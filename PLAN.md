@@ -354,7 +354,13 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       sidecar placement and the API for setting dates; WireGuard throughput on a hotspot.
 - [ ] **0.9 Native-vs-oracle matrix:** GStreamer, `nom-exif`, `rexiv2`, BWF/iXML parser vs
       exiftool/ffprobe/MediaInfo on the card images and an inventory sample → ✅/⚠/❌ per
-      device and field.
+      device and field. Tool: `vidlib-matrix`. *Open decision:* `rexiv2` and its C libraries
+      (gexiv2, Exiv2) are GPL, which `deny.toml` (Invariant 16) excludes; the matrix runs
+      without it, and the evidence decides whether a permissive alternative or targeted
+      parsers cover the gap, or the licence policy changes. Fixture findings so far:
+      GStreamer reports the nominal frame rate on VFR files (frame rate must come from a
+      timestamp scan) and no MP4 `©xyz` location; nom-exif reports a zero QuickTime date as
+      1904-01-01; no native start-timecode reader yet.
 - [ ] **0.10 Laptop proxy benchmark:** real-time playback and scrubbing of candidate recipes
       (ProRes Proxy, DNxHR LB, H.264 all-intra/short-GOP at ¼ and ½ res) in FilmCraft, with
       dropped-frame counts → default proxy recipe; software travel-proxy speed.
