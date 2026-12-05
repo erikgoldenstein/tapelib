@@ -35,6 +35,8 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Path dependencies between the (unpublished) workspace crates.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

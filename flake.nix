@@ -15,6 +15,7 @@
         ascmhl = pkgs.callPackage ./nix/pkgs/ascmhl.nix { };
         vidlib-fixtures = pkgs.callPackage ./nix/pkgs/vidlib-fixtures.nix { };
         vidlib-testkit = pkgs.callPackage ./nix/pkgs/vidlib-testkit.nix { };
+        vidlib-io = pkgs.callPackage ./nix/pkgs/vidlib-io.nix { };
         vidlib-matrix = pkgs.callPackage ./nix/pkgs/vidlib-matrix.nix { };
         vidlib-proxybench = pkgs.callPackage ./nix/pkgs/vidlib-proxybench.nix { };
         vidlib-roundtrip = pkgs.callPackage ./nix/pkgs/vidlib-roundtrip.nix { };
@@ -64,6 +65,10 @@
           imageCard = self.packages.${system}.image-card;
         };
         probe-samba-vm = import ./nix/tests/probe-samba.nix { inherit pkgs; };
+        uncached-read-vm = import ./nix/tests/uncached-read.nix {
+          inherit pkgs;
+          vidlibIo = self.packages.${system}.vidlib-io;
+        };
         probe-zfs-vm = import ./nix/tests/probe-zfs.nix {
           inherit pkgs;
           probeZfs = self.packages.${system}.probe-zfs;

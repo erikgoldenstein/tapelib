@@ -17,7 +17,7 @@ PLAN.md §Invariants 1–17 hold. Phase 0 sharpened them:
 
 | ID | Rule | FMEA | Test |
 |---|---|---|---|
-| S1.1 | Every verification read of a source or a copy MUST come from the medium, not from a cache: `O_DIRECT` where the filesystem supports it, else eviction (`posix_fadvise(DONTNEED)` after `fsync`) checked with `mincore`; a read that cannot be made uncached is reported as a reduced guarantee. | T11, T14 | `int: verify_reads_uncached`; `vm: corruption below the cache fails verify` |
+| S1.1 | Every verification read of a source or a copy MUST come from the medium, not from a cache: `O_DIRECT` where the filesystem supports it, else eviction (`posix_fadvise(DONTNEED)` after `fsync`). Eviction, and any read on a memory, FUSE or network filesystem (where a lower layer or the server may answer from its cache), is reported as a reduced guarantee. | T11, T14 | `int: vidlib-io tests/uncached.rs`; `vm: uncached-read` (blocks overwritten below the page cache on ext4 and vfat) |
 | S1.2 | Carriers are anonymous. No custody decision depends on recognising a carrier; carrier facts (volume serial, label, SD CID) are provenance only. | C4, D7 | `prop: safe_to_format depends only on manifest + verification events` |
 | S1.3 | The whole carrier tree is copied byte for byte. No file is ever excluded from custody by type, name or list; host-OS files are only hidden in the library. | C13, D7 | `oracle: b3sum of the carrier tree = ingest manifest` |
 | S1.4 | Paths are stored as bytes. A path set that cannot coexist on a store (case folding, normalization, reserved names, length) is refused before copying, naming the colliding paths. | T12 | `sim: edge-cases card to a case-insensitive store` |
@@ -186,7 +186,7 @@ evidence. They record decisions already taken in PLAN.md and `docs/decisions.md`
 
 | FMEA | Spec | First test (Phase 1) |
 |---|---|---|
-| T11 | S1.1 | `verify_reads_uncached` |
+| T11 | S1.1 | `vidlib-io` tests, `uncached-read` VM test |
 | C4 | S1.2, S2.4 | testkit `photo-video-recycled` through ingest |
 | C13 | S1.3 | oracle `b3sum` tree = manifest |
 | T3, T5 | S2.2, S2.3, S3.3 | failpoint matrix |
@@ -200,3 +200,4 @@ evidence. They record decisions already taken in PLAN.md and `docs/decisions.md`
 |---|---|---|
 | 2026-12-06 | First version (1.1–1.9) | Phase 1 started by the user before Gate 0; evidence-dependent values provisional |
 | 2026-12-06 | §2.1: `TravelSafe` = none in `home` (was: all in `travel`, which left travel + offsite undefined); unreadable files, empty carriers and failed re-verifications spelled out | Found while implementing the level function |
+| 2026-12-06 | S1.1: `mincore` check dropped; memory, FUSE and network filesystems reported as reduced even with `O_DIRECT` | Found while implementing: tmpfs accepts `O_DIRECT`, FUSE/SMB pass it on to a layer that may cache |
