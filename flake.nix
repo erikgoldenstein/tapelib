@@ -85,6 +85,8 @@
             xxhash
             ddrescue
             zbar # QR decoding oracle for the clock-measurement helper
+            fio # throughput baseline (Phase 0.7)
+            iperf3
             self.packages.${system}.ascmhl
           ];
         in
