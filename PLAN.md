@@ -73,7 +73,8 @@ two devices but one failure domain.
 2. **Nothing counts until verified.** A copy counts only after the receiving store has
    re-hashed it independently and the hash matches the source-side hash. A card ingest also
    requires an independent re-read of the source and a match with camera-written checksums
-   where present.
+   where present. "Independent" means from the medium, never from a cache (page cache, ZFS
+   ARC): a cached re-read compares RAM with RAM (FMEA T11).
 3. **Every crash leaves a recoverable state.** Kill -9 or power loss at any point → restart →
    resume or clean rollback. Never a complete-looking partial ingest, import, sync or render.
 4. **Identity is content, not path.** Assets are keyed by a self-describing ID
@@ -393,10 +394,11 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [ ] **`docs/evidence-report.md`**: devices, layouts, collisions, clock offsets and drift,
       metadata coverage, archive inventory statistics (size, duplicates, file types, time
       sources available), throughput budgets, proxy recipe, FilmCraft findings, probe results.
-- [ ] **`docs/fmea.md`**: every way footage can be lost, corrupted, misdated, duplicated or
+- [~] **`docs/fmea.md`**: every way footage can be lost, corrupted, misdated, duplicated or
       made unfindable — from capture to year 10. Columns: stage, failure, cause, effect,
-      severity, likelihood, detection, mitigation, test. Seeded with the list below and every
-      incident from 0.4.
+      severity, likelihood, detection, mitigation, test. Derived from first principles
+      (property × stage × cause, coverage matrix), 79 rows scored and decided, with a decision
+      log; still to add: every incident from 0.4, and likelihoods from the evidence.
 - [x] **`docs/prior-art.md`**: Hedge / OffShoot / Silverstack / ShotPut Pro feature and report
       table → vidlib report requirements, from vendor docs, manuals and blog posts (no trial
       versions, by decision); plus photo ingest tools and preservation practice (NDSA,
