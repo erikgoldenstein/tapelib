@@ -13,9 +13,40 @@
     {
       packages = forAllSystems (system: pkgs: {
         ascmhl = pkgs.callPackage ./nix/pkgs/ascmhl.nix { };
+        vidlib-fixtures = pkgs.callPackage ./nix/pkgs/vidlib-fixtures.nix { };
+
+        # Phase 0 evidence scripts (run by the user on real hardware, read-only on sources).
+        image-card = pkgs.writeShellApplication {
+          name = "image-card";
+          runtimeInputs = with pkgs; [
+            ddrescue
+            b3sum
+            util-linux
+            jq
+            bc
+            coreutils
+            gnugrep
+            systemd
+            self.packages.${system}.vidlib-fixtures
+          ];
+          text = builtins.readFile ./nix/scripts/image-card.sh;
+        };
       });
 
+      apps = forAllSystems (system: pkgs:
+        nixpkgs.lib.genAttrs [ "image-card" "vidlib-fixtures" ] (name: {
+          type = "app";
+          program = nixpkgs.lib.getExe self.packages.${system}.${name};
+          meta.description = "vidlib Phase 0 evidence tool: ${name}";
+        }));
+
       checks = forAllSystems (system: pkgs: {
+        inherit (self.packages.${system}) vidlib-fixtures image-card;
+        image-card-vm = import ./nix/tests/image-card.nix {
+          inherit pkgs;
+          imageCard = self.packages.${system}.image-card;
+        };
+
         # The oracle behaves as the plan relies on: `ascmhl-debug verify` checks a read-only
         # tree without writing to it, and fails (exit 11) on a single changed byte.
         ascmhl-oracle = pkgs.runCommand "ascmhl-oracle-check"
@@ -41,7 +72,7 @@
             ffmpeg
             mediainfo
             b3sum
-            xxHash
+            xxhash
             ddrescue
             zbar # QR decoding oracle for the clock-measurement helper
             self.packages.${system}.ascmhl
