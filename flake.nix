@@ -75,6 +75,13 @@
 
       devShells = forAllSystems (system: pkgs:
         let
+          # Native media stack (PLAN.md MediaProbe port): libraries vidlib links against.
+          gstLibs = with pkgs.gst_all_1; [
+            gstreamer
+            gst-plugins-base
+            gst-plugins-good
+            gst-plugins-bad
+          ];
           # External tools: oracles and fixture generators for tests and Phase 0 evidence only
           # (PLAN.md Invariant 14). vidlib never shells out to them at runtime.
           oracles = with pkgs; [
@@ -103,7 +110,7 @@
               cargo-nextest
               pkg-config
               jq
-            ] ++ oracles;
+            ] ++ gstLibs ++ oracles;
 
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           };
