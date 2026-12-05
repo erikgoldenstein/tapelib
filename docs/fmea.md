@@ -7,7 +7,8 @@ names its detection, its mitigation and the test that proves it.
 
 **Status (2026-12-05):** derived from first principles (method below), scored, and **every row
 has a decision with its reason**. Likelihoods rest on the stated assumptions until the Phase 0
-evidence replaces them; the card images (0.1), the incident history (0.4) and the probes (0.8)
+evidence replaces them; the synthetic corpus and optional card listings (0.1), the incident
+history (0.4) and the probes (0.8)
 revise rows through the **decision log** at the end — rows are never silently edited.
 
 ## Method
@@ -228,8 +229,8 @@ The rest (≤ 12) get their tests in Phase 2 with the full simulation.
 
 ## Open questions the evidence answers
 
-- C4/C14: what each device's reformat does to names and index files (0.1 before/after images —
-  the user's next step).
+- C4/C14: what real devices' reformats do to names and index files — modelled generically by
+  the synthetic corpus; an optional real card listing (0.1) confirms a device fits the traits.
 - C5: chapter limits and naming per device (0.5).
 - C7/C8: size and drift of real clock offsets (0.2).
 - C12: whether any card in use is counterfeit (`f3` on each card, runbook).

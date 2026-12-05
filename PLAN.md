@@ -127,7 +127,7 @@ two devices but one failure domain.
 | Journey | External check |
 |---|---|
 | J0 | Reconciliation: an independent `b3sum` listing of each source (taken in Phase 0) vs vidlib's import report — every source hash is accounted for; counts and bytes sum to 100 %. |
-| J1, J2 | `ascmhl-debug verify` on every ingest and travel store; `b3sum` of the **raw card image** (`ddrescue`) equals the catalog; under fault injection (`dm-flakey`, yank, kill -9, power cut) a false `SafeToFormat` never occurs (property test + simulation matrix). |
+| J1, J2 | `ascmhl-debug verify` on every ingest and travel store; an independent `b3sum` of the card (a raw image, or the synthetic truth in simulation) equals the ingest manifest; under fault injection (`dm-flakey`, yank, kill -9, power cut) a false `SafeToFormat` never occurs (property test + simulation matrix). |
 | J3 | Corrected times vs the **photographed NTP clock** per device (within the tolerance set in Phase 0); shoot grouping vs **shoots the user labelled by hand** on real past cards (precision/recall reported); Immich shows the corrected dates. |
 | J4 | Dropped-frame counter during playback and scrubbing on the actual laptop. |
 | J5 | Frame numbers decoded from every output frame of frame-numbered media; `ffmpeg -f framemd5` of vidlib's render vs a **reference render** of the same edit made by an independent ffmpeg script from the originals; downscaled PSNR/SSIM proxy-vs-original. |
@@ -389,8 +389,8 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       resolved server-side, escapes refused); the real pool and client apps remain; **Immich**: external library +
       sidecar placement and the API for setting dates; WireGuard throughput on a hotspot.
 - [ ] **0.9 Native-vs-oracle matrix:** GStreamer, `nom-exif` and own parsers (BWF/iXML,
-      MP4/QuickTime, XMP) vs exiftool/ffprobe/MediaInfo on the card images and an inventory
-      sample → ✅/⚠/❌ per device and field. Tool: `vidlib-matrix`. *Decided:* stay
+      MP4/QuickTime, XMP) vs exiftool/ffprobe/MediaInfo on real files per device (a read-only card or an
+      archive sample) and the synthetic corpus → ✅/⚠/❌ per device and field. Tool: `vidlib-matrix`. *Decided:* stay
       permissive — no `rexiv2`/gexiv2/Exiv2 (GPL) linking. The gaps they would have filled
       are small dependency-free parsers instead: MP4 start timecode (`tmcd`), location
       (`©xyz`, 3GPP `loci`, Apple `mdta` keys), make/model, the `mvhd` date (zero = absent,
@@ -435,7 +435,7 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       versions, by decision); plus photo ingest tools and preservation practice (NDSA,
       git-annex, hashdeep). Key finding: duplicate detection in these tools is metadata-based
       (name + size + date), never content-based.
-- [ ] Decisions D1–D6 (§Decisions) re-checked against the evidence; revised where it disagrees.
+- [ ] Decisions D1–D7 (§Decisions) re-checked against the evidence; revised where it disagrees.
 
 **FMEA seed:** card read returns wrong bytes once · reader drops off mid-copy · card yanked ·
 reformatted card with recycled names · camera chaptering split across cards · two devices with
@@ -453,7 +453,7 @@ corrupt · bit rot in a rarely read file · software bug marks unverified copy a
 - [ ] Every ❌ in the oracle matrix and every FMEA row has a decision (mitigate / accept /
       escalate) and, if mitigated, a named test.
 - [ ] Every probe in 0.8 has a result that settles its design question.
-- [ ] Decisions D1–D6 confirmed or revised.
+- [x] Decisions D1–D7 confirmed or revised (with the user, 2026-12-05; `docs/decisions.md`).
 
 ---
 
@@ -716,7 +716,7 @@ Built from the shoot log (0.6). Thin client of the v1 API.
 
 ---
 
-## Decisions D1–D6 (taken 2026-12-05, revised with the user the same day; re-checked against the evidence at Gate 0)
+## Decisions D1–D7 (taken 2026-12-05, revised with the user the same day; re-checked against the evidence at Gate 0)
 Options, trade-offs, proposed refinements and open questions for each: `docs/decisions.md`.
 
 | # | Decision | Taken |
@@ -729,6 +729,28 @@ Options, trade-offs, proposed refinements and open questions for each: `docs/dec
 | D6 | Travel store encryption | Setting: **gocryptfs vault folder** (default; Plasma-Vault compatible), `luks` or `none`; password in the laptop keyring, recovery in a password manager. Laptop disk encryption not required. |
 | D7 | Carrier identity | **None needed.** Carriers are anonymous; "safe to format" is per file content; device identity from the files; host-OS files copied and protected, only hidden from the library. |
 | — | Licence | Deferred (private repo); `cargo-deny` keeps options open. |
+
+**Boundary** (`docs/decisions.md` §The boundary): vidlib moves bytes only where no standard
+tool gives custody's guarantees (card, travel store, legacy import). Replication, snapshots and
+scrubs are left to standard tools (syncoid/zrepl, rclone, ZFS); vidlib verifies and counts.
+
+**Settings** (user's principle: behaviour that is a preference is a setting with a safe
+default, never hard-coded; custody guarantees themselves are not settings):
+
+| Setting | Default | From |
+|---|---|---|
+| `numcopies` | 2 on independent devices, one at home | Inv. 9 |
+| Level required before "safe to format" | `SafeToFormat` (alternative: `Archived`) | D2 |
+| Copy locations (ZFS replica, offline disk, later S3) | none until configured | D2 |
+| Offline disk rotation reminder | 30 days | D2 |
+| `immich.dates` | `independent` (also `vidlib-to-immich`, `immich-to-vidlib`) | D3 |
+| `views.<name>.materialize` | `symlink` (or `clone`) | D4 |
+| Seal check / sample re-hash | daily / daily, 0.1 % of files | D5 |
+| Full re-hash | 365 days on ZFS, 90 days elsewhere and at each rotation | D5 |
+| Restore drills | sample monthly, full yearly (standard tools only) | D5 |
+| `travel.encryption` | `gocryptfs` (or `luks`, `none`) | D6 |
+| Host-OS file list (hidden from the library, still copied and protected) | `.DS_Store`, `._*`, `.Trashes`, `.Spotlight-V100`, `.fseventsd`, `System Volume Information`, `$RECYCLE.BIN` | D7 |
+| Legacy source grace period before deletion is offered | 90 days | D1 |
 
 Already decided (carried over): Rust; own store on git-annex's model; BLAKE3 IDs + xxHash for
 MHL; `numcopies` = 2 on independent devices with a recorded override; ZFS replication by standard tools
@@ -748,9 +770,9 @@ microvm.nix; CI on GitHub (VM tests with KVM or a self-hosted NixOS runner).
 | Whole home lost (fire, theft) | Failure domains; `Archived` level and offline/offsite disk; shown as missing until present |
 | Silent corruption in rarely read files | Scheduled fixity + repair from another copy; `zpool scrub` |
 | Legacy import duplicates or misdates footage | Inventory first, exact reconciliation, derivatives reported not merged, time confidence |
-| Legacy archive too large to copy | D1 adopt-in-place option; source-by-source import |
-| Phase 0 evidence takes the user too long | Tools make each step one command; minimum set: 0.1 for 2 devices, 0.2, 0.3 for one source |
-| Immich ignores corrected dates | Probe 0.8 before design; API adapter |
+| Legacy archive too large to copy | D1 clone-in on the same pool; adopt in place as last resort; source-by-source import |
+| Phase 0 evidence takes the user too long | Tools make each step one command; minimum set: 0.2, 0.3 for one source (0.1 is synthetic) |
+| Immich and vidlib show different dates | D3: `immich.dates` setting, default independent with differences shown; push mode only after probe 0.8 |
 | Laptop too weak for proxies | 0.10 benchmark; travel proxies optional |
 | Conform not frame-accurate; VFR | Proxy contract with timebase rule, reference renderer, frame-numbered tests |
 | FilmCraft alpha; OTIO losses | 0.11 probe; adapters; fake and reference renderers |
@@ -759,7 +781,7 @@ microvm.nix; CI on GitHub (VM tests with KVM or a self-hosted NixOS runner).
 | Shoot grouping wrong | Measured against user labels; tunable; merge/split; descriptive only |
 | Native metadata libs miss fields | 0.9 matrix; targeted parsers; documented gaps |
 | GStreamer crash on corrupt files | Worker isolation, quarantine, fuzzing |
-| Simulation diverges from hardware | Real card images in the simulation; Phase R comparison |
+| Simulation diverges from hardware | Generic synthetic corpus checked by oracles; optional real card listings and images; Phase R comparison |
 | No GPU in the simulation | Encoder-neutral recipes; NVENC in Phase R |
 | SMB backend weaker | Capability probe, read-back verify, shown openly |
 | Client compromise (ransomware) | Append-only credentials; snapshots + holds; replica; offline disk |
@@ -782,15 +804,15 @@ the UI plan; all prior decisions.
 - **MHL history would have written into immutable originals** (later `ascmhl` generations). →
   Seal generation frozen; later generations in `fixity`.
 - **XMP sidecars in a separate dataset are never read by Immich**, and **hardlinked views
-  cannot cross ZFS datasets.** → Probed in Phase 0; Immich API adapter or sidecar view; views
-  as in-share links or block clones.
+  cannot cross ZFS datasets.** → Probed in Phase 0; Immich dates per D3 (independent by default); views
+  as in-share links or block clones (D4).
 - **"Independent devices" treated NAS + replica in the same house as fully safe.** → Failure
   domains and an explicit `Archived` level.
 - **Phase order**: six VMs, card builder and a full spec before any real evidence or running
   code. → Evidence + FMEA first, minimal simulation + walking skeleton in Phase 1, full
   simulation in Phase 2.
 - **Gates judged by our own tests and user review.** → External checks per journey
-  (`ascmhl`, `b3sum` of raw card images, NTP-clock evidence, user-labelled shoots,
+  (`ascmhl`, independent `b3sum` of cards, NTP-clock evidence, user-labelled shoots,
   `framemd5` against a reference render, restore drills).
 - **Failure catalogue derived from the spec (Phase 1.11).** → FMEA in Phase 0 drives the spec.
 - **Proxy contract assumed constant frame rate.** → Explicit VFR rule.
@@ -805,4 +827,4 @@ the UI plan; all prior decisions.
 - Throughput budgets from a measured baseline.
 - Prior-art report checklist (Hedge, OffShoot, Silverstack, ShotPut Pro); OAIS/PREMIS/BagIt.
 - Encrypted travel SSD; tombstoned, reversible admin deletes; capacity and codec-decay watch.
-- Decisions D1–D6 (§Decisions).
+- Decisions D1–D7 (§Decisions).

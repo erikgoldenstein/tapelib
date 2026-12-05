@@ -1,6 +1,6 @@
-# Decisions D1–D6 — options, trade-offs, reasoning
+# Decisions D1–D7 — options, trade-offs, reasoning
 
-PLAN.md §Decisions lists D1–D6 in one line each. This document explains each one so it can be
+PLAN.md §Decisions lists D1–D7 in one line each. This document explains each one so it can be
 reasoned about on its own: the question, what any answer must respect, the options, their
 trade-offs, the decision and why, what would change it, and what is still open. Every change is
 logged at the end; nothing is changed silently.

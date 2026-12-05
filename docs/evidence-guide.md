@@ -132,7 +132,8 @@ this can be read off `files-*/inventory.jsonl` and `exiftool -G1 -a -s <file>`.
 
 ## 0.7 Throughput baseline
 
-- **Card read speed**: `read_mib_per_s` in each `card.json` from 0.1.
+- **Card read speed** (raw, per card and reader; reads only):
+  `sudo dd if=/dev/sdX of=/dev/null bs=4M iflag=direct status=progress` — note MiB/s.
 - **Laptop disk and travel SSD** (write, then read, 4 GiB, direct I/O):
   ```sh
   nix develop -c fio --name=w --filename=/path/on/disk/fio.tmp --size=4G --bs=4M --rw=write --direct=1 --ioengine=libaio --iodepth=8
@@ -173,14 +174,14 @@ Write the numbers into `evidence/0.7-throughput.md`.
 
 ## 0.9 Native-vs-oracle matrix
 
-For each device, probe the files inside its card image (from 0.1) and, for older footage, a
-sample from the 0.3 archive. Mount the image read-only first:
+The synthetic corpus (`docs/synthetic-cards.md`) is covered by the test suite. Real files add
+what synthetic ones cannot: the fields real firmware writes. For each device, probe a folder of
+its real files — a card mounted read-only, or a sample from the 0.3 archive (any tree works;
+the tool only reads):
 
 ```sh
-sudo losetup -r -P -f --show /tank/vidlib-evidence/cards/a7iv-<time>/card.img   # → /dev/loop0
-sudo mount -o ro,noexec,nosuid,nodev /dev/loop0p1 /mnt/card
-nix run .#vidlib-matrix -- probe --label a7iv --out evidence/0.9-matrix/a7iv.jsonl /mnt/card
-sudo umount /mnt/card && sudo losetup -d /dev/loop0
+udisksctl mount -b /dev/sdb1 -o ro          # a card; or point at any folder of real files
+nix run .#vidlib-matrix -- probe --label g7x --out evidence/0.9-matrix/g7x.jsonl <folder>
 ```
 
 Then the matrix for all devices at once:
@@ -204,7 +205,7 @@ nix run .#vidlib-matrix -- report evidence/0.9-matrix/*.jsonl > evidence/0.9-mat
 ## 0.10 Laptop proxy benchmark
 
 **On the weak laptop**, on mains power, nothing else running. Pick one typical clip per
-device from the card images (copy them to the laptop's disk first; the tool only reads them),
+device from your footage (copy them to the laptop's disk first; the tool only reads them),
 ideally including a long one and, if you have it, a variable-frame-rate phone clip:
 
 ```sh
