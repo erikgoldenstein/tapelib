@@ -1,0 +1,6 @@
+//! Custody core (`docs/spec.md`): content identity, computed protection levels and the ingest
+//! state machine. Pure logic; persistence, I/O and transport live behind ports.
+
+pub mod id;
+pub mod ingest;
+pub mod protection;

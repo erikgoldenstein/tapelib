@@ -44,7 +44,7 @@ What changed from the previous plan is listed at the end (§Changes from the pre
 | Level | Meaning |
 |---|---|
 | `Ingested` | ≥ 1 verified copy in a vidlib store. Card **not** safe to format. |
-| `TravelSafe` | ≥ `numcopies` verified copies on independent devices, but all travel copies (same bag). |
+| `TravelSafe` | ≥ `numcopies` verified copies on independent devices, but none at home (e.g. all in the travel bag). |
 | `SafeToFormat` | ≥ `numcopies` verified copies on independent devices, at least one at home. |
 | `Archived` | `SafeToFormat` **and** ≥ 1 verified copy in a second **failure domain** (another site, or an offline disk kept elsewhere). Shown openly as missing until that copy exists. |
 

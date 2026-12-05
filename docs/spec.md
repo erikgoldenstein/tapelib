@@ -63,11 +63,13 @@ for it that is current (§3.2), counted once per device.
 | Level | Condition |
 |---|---|
 | `Ingested` | ≥ 1 current verified copy in a vidlib store |
-| `TravelSafe` | ≥ `numcopies` on independent devices, all in failure domain `travel` |
+| `TravelSafe` | ≥ `numcopies` on independent devices, none in `home` |
 | `SafeToFormat` | ≥ `numcopies` on independent devices, ≥ 1 in `home` |
 | `Archived` | `SafeToFormat` and ≥ 1 in a failure domain other than `home` and `travel` |
 
-A carrier's level = the minimum level over every file in its manifest.
+A carrier's level = the minimum level over every file in its manifest. An unreadable file makes it
+`None`; a carrier with no files has nothing at risk (`Archived`). A copy whose latest
+verification failed does not count, whatever came before.
 
 | ID | Rule | FMEA | Test |
 |---|---|---|---|
@@ -197,3 +199,4 @@ evidence. They record decisions already taken in PLAN.md and `docs/decisions.md`
 | Date | Change | Reason |
 |---|---|---|
 | 2026-12-06 | First version (1.1–1.9) | Phase 1 started by the user before Gate 0; evidence-dependent values provisional |
+| 2026-12-06 | §2.1: `TravelSafe` = none in `home` (was: all in `travel`, which left travel + offsite undefined); unreadable files, empty carriers and failed re-verifications spelled out | Found while implementing the level function |

@@ -1,0 +1,21 @@
+[package]
+name = "vidlib-core"
+description = "Custody core: content identity, protection levels, the ingest state machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3 = "1"
+getrandom = "0.4"
+jiff = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
+
+[lints]
+workspace = true
