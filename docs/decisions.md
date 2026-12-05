@@ -2,9 +2,8 @@
 
 PLAN.md §Decisions lists D1–D6 in one line each. This document explains each one so it can be
 reasoned about on its own: the question, what any answer must respect, the options, their
-trade-offs, the current decision and why, what would change it, and the questions only the
-user can answer. Recommendations marked **proposed** are not decided; the current decision
-stands until the user confirms a change, and every change is logged at the end.
+trade-offs, the decision and why, what would change it, and what is still open. Every change is
+logged at the end; nothing is changed silently.
 
 The constraints that recur:
 - **Invariants** (PLAN.md): originals immutable (1), nothing counts until verified (2), content
@@ -15,219 +14,270 @@ The constraints that recur:
   domain.
 - **FMEA rows** referenced as C…, T…, A… (`docs/fmea.md`).
 
+## The boundary: what vidlib does and what it leaves to other tools
+
+(Added 2026-12-05 after the D2 discussion: "where is the line between vidlib and the fs?")
+
+**vidlib moves bytes only where no standard tool does it with the guarantees custody needs.
+Everywhere else it observes, verifies and counts.**
+
+| Job | Who | Why there |
+|---|---|---|
+| Card → server, travel store → server, legacy import | **vidlib** | Needs uncached re-reads (T11), recycled-name handling (C4), resumable verified transfer and the computed "safe to format" — no standard tool does all of it |
+| Pool → home replica, nightly | **ZFS tools** (syncoid/sanoid or zrepl) | Block-level, incremental, checksummed on receive, far better tested than anything vidlib would write |
+| Copy to an offline disk, S3, another server | **standard tools** first (syncoid, `rclone`, `restic`); a vidlib replicator only where none fits | Same reason; vidlib adds no value by re-implementing sync |
+| "Is this copy really there and intact?" | **vidlib verifier** at each location | The protection level must rest on reads vidlib made, not on another tool's exit code (Inv. 2) |
+| Snapshots, holds, scrub, `readonly` | **ZFS**, configured by the NixOS module | Filesystem features; vidlib checks they are in place (A10) |
+
+So a nightly syncoid replica *counts as a copy* as soon as the vidlib verifier on that machine
+has read and hashed the files; vidlib does not need to run the replication. A location is a
+configured entry (path or endpoint, failure domain, verifier); replication is just how bytes
+arrive there.
+
 ---
 
-## D1 — How existing footage enters vidlib (J0 import mode)
+## D1 — How footage that already exists enters vidlib (J0)
 
-**Question.** Footage already on the NAS and on old drives: copy it into vidlib's archive, or
-let vidlib take custody of it where it lies?
+**The question, sharpened** (2026-12-05). Two situations look alike but are different:
 
-**Must respect.** Sources are never modified (J0). Reconciliation is exact (L3). Originals are
-immutable (Inv. 1) and plain files (Inv. 11). The import must not need double the space if the
-archive is large.
+1. *A client has files, the server may already have them* (card ingest, travel sync, an old
+   drive plugged into the laptop). Your model is exactly right here: the client sends the
+   hashes, the server answers which contents it already holds **verified**, only the missing
+   bytes travel. This is not a D1 option — it is how every vidlib transfer works (content IDs,
+   Inv. 4), now written down as the **have-list exchange** below.
+2. *The files are already on the server*, in some folder on the pool (e.g. `/tank/videos/2019`),
+   outside vidlib's archive. Nothing has to travel — but those files are not sealed, not
+   immutable and not in vidlib's layout. **D1 is only about this case:** how they get into
+   custody. "Files that grow" play no part: the issue is not change over time but that they sit
+   in a folder vidlib does not control.
+
+**Have-list exchange (decided, from your answer).** The client hashes each file from an
+uncached read (T11), sends the list of content IDs, and the server answers with the IDs it holds
+as *sealed and verified* — not merely "known to the catalog" (FMEA T15). Known contents are
+recorded as provenance ("this card also held X"); only unknown ones are transferred. The card's
+`SafeToFormat` is computed per content from the server's verification events, whether the bytes
+came from this card or an earlier one.
+
+**Must respect** (for case 2). Sources never modified (J0). Exact reconciliation (L3). Originals
+immutable (Inv. 1) and plain files (Inv. 11). No doubling of space for a large archive.
 
 | Option | How | For | Against |
 |---|---|---|---|
-| **A. Copy in** (current) | Copy every file into `originals/imports/<time>_<source>/`, verify, seal, journal | One layout and one immutability mechanism for everything; the source stays untouched as a second copy until the user deletes it; the import is an ordinary, tested ingest | Needs the space twice until the source is deleted; takes as long as reading and writing everything |
-| **B. Clone in** (**proposed** refinement of A) | Same as A, but when the source is on the same ZFS pool, `copy_file_range` creates a block clone: same layout, near-zero space and time | All of A's uniformity without the double space; the probe already shows cross-dataset clones work through `copy_file_range` on OpenZFS 2.4 | Only for sources on the same pool; a clone shares blocks with the source, so it is not an extra copy (it never claims to be — the copy count comes from the replica and offline disk); depends on block cloning being enabled and trustworthy on the real pool (probe 0.8) |
-| **C. Adopt in place** (current fallback) | Snapshot the source dataset, set `readonly`, register it as a location; no copy | No space, no time | Two layouts forever; `readonly` is reversible (A10) and the dataset may be shared or written by other tools; folders were never sealed by vidlib, so "immutable" rests on settings, not on design |
-| D. Index only | Catalog the files, take no custody | Cheapest | No guarantee at all; contradicts the custody goal — rejected |
-| E. Move in | Rename files into `originals` | No copy within one dataset | Modifies the source (forbidden); impossible across datasets — rejected |
+| A. Copy in | Copy into `originals/imports/<time>_<source>/`, verify, seal | One layout and one immutability mechanism; source stays as an extra copy | Double space until the source is deleted; reads and writes everything |
+| **B. Clone in** | As A, but `copy_file_range` makes a ZFS block clone: same layout, almost no space or time | A's uniformity at near-zero cost; the 0.8 VM probe shows cross-dataset clones work on OpenZFS 2.4 | Same pool only; a clone shares blocks with the source, so it is never counted as an extra copy (it doesn't claim to be); needs block cloning enabled and trusted on the real pool (probe 0.8) |
+| C. Adopt in place | Snapshot + `readonly`, register as a location | No space, no time | Two layouts forever; immutability rests on a reversible setting (A10) |
+| D. Index only | Catalog, no custody | Cheapest | No guarantees — rejected |
+| E. Move in | Rename into `originals` | No copy in one dataset | Modifies the source; impossible across datasets — rejected |
 
-**Current decision:** A, with C only for a source that does not fit. **Why:** uniformity is what
-makes the custody rules simple and testable; the space cost is temporary.
-**Proposed:** B as the default for same-pool sources, A for drives and other pools, C only if
-neither fits. It removes A's main cost without giving up uniformity.
+**Decision (2026-12-05):** **B** for sources on the same pool, **A** for everything else (old
+drives go through the have-list exchange, so only contents the server lacks travel), **C** only
+if neither fits. **Why:** it matches your intent — content already on the server is never moved
+or duplicated — while keeping one layout and one immutability mechanism.
 
-**What would change it:** the 0.3 inventory size against free space; probe 0.8 (block cloning
-on the real pool: enabled, `copy_file_range` honoured, behaviour under snapshots and send).
+**What would change it:** probe 0.8 on the real pool (block cloning enabled, `copy_file_range`
+honoured, clones surviving snapshots and `zfs send`). If cloning is off or untrusted, B falls
+back to A for sources that fit in free space, C for the rest.
 
-**Questions for you:**
-1. Roughly how large is the existing footage, and how full is the pool?
-2. Should a legacy source remain as an extra copy after import, or be deleted once
-   `SafeToFormat`-equivalent copies exist?
-
----
-
-## D2 — Where the copies live (replica placement, offline copy)
-
-**Question.** Which copies, on which devices, in which places — and which of them must exist
-before a card may be formatted?
-
-**Threats any answer must cover** (FMEA): a disk or pool fails (A2) · the house burns or is
-burgled (A4) · ransomware or an admin mistake deletes or encrypts (A5, A6) · replication
-carries the damage along (A11) · silent corruption (A1) · keys are lost (A13). Disk failure
-rate for scale: about 1.5 % per drive and year (Backblaze 2024).
-
-| Option | Covers | Gaps | Effort / cost |
-|---|---|---|---|
-| **A. Replica at home + rotated offline disk kept elsewhere** (current) | Disk and pool failure (replica, automatic); site loss, ransomware, admin error (offline disk, unreachable by software) | Footage newer than the last rotation exists only at home — up to 30 days at a 30-day rotation | A second machine at home; a disk swapped monthly by hand |
-| B. Replica at another site (family, friend) over WireGuard, pulled | Everything A covers, automatically and within hours | A site disaster no longer has a gap; ransomware still needs the replica's own snapshots and holds (A11); depends on another household | A second site with power and upload bandwidth |
-| C. Cloud object storage with object lock, client-side encrypted | Site loss, ransomware (lock), automatic | Monthly cost; restore speed bound by download; depends on a vendor; privacy rests on the encryption | Subscription; restore drills cost egress |
-| D. Offline disks only (two, rotated) | Site loss, ransomware | No automatic second copy: between rotations a single disk failure loses footage — `SafeToFormat` would wait for a manual copy | Cheapest hardware; most manual work |
-| E. Home replica only | Disk failure | Site loss, ransomware via the network | Cheapest automatic |
-
-**The format rule** is the sharpest trade-off in D2:
-- *Current:* `SafeToFormat` needs two verified copies on independent devices, one at home —
-  so NAS + home replica allow formatting, before the offline disk has the footage. Between
-  formatting and the next rotation, a house fire loses that footage.
-- *Stricter alternative:* format only at `Archived` (a copy outside the house exists). Then the
-  cards themselves are the off-site copy until the next rotation — cards are kept up to 30 days,
-  so more cards are needed.
-
-**Current decision:** A, with the current format rule; `Archived` shown openly as missing.
-**Why:** it covers every threat with one extra machine and one manual habit, and NDSA's levels
-(two copies in separate locations, rising to three facing different threats) are met once the
-offline disk is current.
-**Proposed** (from the FMEA): the home replica *pulls* and keeps its own snapshots and holds;
-the NAS has no delete rights on it (A11). The offline disk is fully read back at every rotation
-(A15).
-
-**What would change it:** a second site becoming available (B makes `Archived` automatic); the
-answer to the format-rule question; the WireGuard throughput probe (0.8) for B.
-
-**Questions for you:**
-1. Is there a second site (family or friend) that could host a small machine?
-2. How many days of footage would you accept losing in a house fire: 0 (stricter format rule),
-   up to the rotation period (current), or "cards are kept anyway"?
-3. Is a cloud subscription acceptable as an offsite copy, or not?
+**Still open:** whether a legacy folder stays after import as an extra copy or is deleted once
+its contents are `SafeToFormat`. (Note that a block-cloned source is *not* an extra copy: the
+same blocks on the same pool.)
 
 ---
 
-## D3 — How Immich shows corrected dates
+## D2 — Where the copies live
 
-**Question.** Immich should show the library with corrected capture times and vidlib's
-descriptive data, but originals are immutable and Immich reads metadata from files or XMP
-sidecars next to them.
+**Question.** Which copies, on which devices, in which places — and which must exist before a
+card may be formatted?
 
-**Must respect.** Originals never altered (Inv. 1, J6 row); the gallery is external and
-replaceable (scope); a rebuilt Immich must come back right without manual work.
+**Threats** (FMEA): disk or pool failure (A2) · house lost (A4) · ransomware or admin mistake
+(A5, A6) · replication carrying damage along (A11) · silent corruption (A1) · lost keys (A13).
+Disk failure ≈ 1.5 % per drive and year (Backblaze 2024).
 
-| Option | How | For | Against |
-|---|---|---|---|
-| **A. Immich API adapter** (current) | Immich indexes the read-only originals as an external library; vidlib sets dates and descriptions through the Immich API, idempotently, and re-applies after an Immich rebuild | No extra files; originals untouched; corrections appear immediately | Coupled to Immich's API, which changes between releases (an adapter to maintain); edits made in Immich have to be either read back or overwritten — a conflict policy is needed |
-| B. Generated view with XMP sidecars (current fallback) | vidlib builds a view (links or block clones) with an XMP sidecar beside each entry; Immich indexes the view | File-based and stateless: any tool reading XMP benefits; a rebuilt Immich just rescans | Depends on how Immich treats links or clones and sidecars in external libraries (probe 0.8); a second tree to keep consistent; rescans after each correction |
-| C. Upload into Immich | Immich owns its own copy | Simplest for Immich | Double storage; Immich's copy is outside custody — rejected |
-| D. No integration | Immich reads the originals as they are | Nothing to build | Dates wrong wherever camera clocks were wrong (C7) — the problem D3 exists to solve |
+| Option | Covers | Gaps |
+|---|---|---|
+| Replica at home (e.g. nightly syncoid) | Disk and pool failure | Site loss; ransomware if the NAS can delete on it |
+| Offline disk, rotated, kept elsewhere | Site loss, ransomware | Footage newer than the last rotation |
+| Replica at another site | Site loss, automatic | Needs another household |
+| Cloud object storage (S3-compatible, object lock, client-side encryption) | Site loss, ransomware (lock), automatic | Cost, restore speed, vendor |
+| Offline disks only | Site loss, ransomware | No automatic second copy |
 
-**Current decision:** A, with B as fallback, decided by probe 0.8. **Why:** A leaves no second
-tree and no files to keep consistent; B is kept ready because the API is the less stable
-interface.
-**Proposed:** decide the conflict policy now — vidlib is the source of truth for dates
-(Immich edits are overwritten and reported); descriptive edits made in Immich are imported into
-the journal.
+**Decision (2026-12-05, from your answer):** these are **all options, not one choice**. vidlib
+knows *locations*, each with a type, a failure domain and a verifier, and computes protection
+levels from what is verified where (see §The boundary). Replication is done by standard tools —
+your nightly syncoid replica is simply a location. Built first: ZFS replica locations (verified
+by `vidlib-verifier` on the replica) and file-copy locations (offline disk). **Later:** an
+S3-compatible location type (a second endpoint as cloud backup); its verifier needs a read-back
+strategy that respects egress costs, designed when it is built.
 
-**What would change it:** probe 0.8 (does Immich accept dates through the API for external
-library assets, and keep them across rescans? does it follow links and read sidecars in a
-view?); how often the user edits in Immich.
+**Settings, with defaults:**
+- `numcopies` = 2; the level required before formatting = `SafeToFormat` (2 verified copies on
+  independent devices, one at home). Can be raised to `Archived` (keep cards until a copy exists
+  outside the house).
+- Offline disk rotation reminder: 30 days.
 
-**Questions for you:**
-1. Do you edit dates or descriptions in Immich today, and should those edits win?
-2. Is Immich the main way you browse, or one of several?
+**Recommendation for your syncoid setup** (not enforced by vidlib, but checked): run it as a
+**pull** from the replica (`syncoid` on the replica host), with the replica's own sanoid
+retention, so the NAS has no rights to delete there (A11). vidlib warns when a replica's
+snapshots disappear faster than its retention allows.
+
+**What would change it:** a second site or an S3 provider becoming the main off-site copy.
+
+---
+
+## D3 — Dates in Immich vs dates in vidlib
+
+**Your requirement (2026-12-05):** if vidlib and Immich disagree, Immich shows its date and
+vidlib shows its own; the behaviour is a user setting.
+
+**Design.** Treat it as a three-way comparison, the way version control merges:
+- **base** — the date in the file's own metadata (what Immich reads when indexing),
+- **vidlib** — the corrected date (clock periods, user decisions),
+- **Immich** — what Immich currently shows.
+
+From these, each side's change is visible: Immich ≠ base means someone edited in Immich;
+vidlib ≠ base means vidlib corrected it. Nothing is ever overwritten that the other side's user
+edited.
+
+Setting `immich.dates`, per library:
+
+| Value | Behaviour | Writes to Immich |
+|---|---|---|
+| **`independent`** (default, your choice) | Each shows its own date. vidlib reads Immich's date (read-only API) and shows "Immich shows a different date" where they differ | Never |
+| `vidlib-to-immich` | vidlib pushes its corrected date — only where Immich still shows the base date (or the date vidlib pushed last); an Immich edit is left alone and reported | Dates only, never files |
+| `immich-to-vidlib` | An Immich edit becomes a *suggested* correction in vidlib; accepting it journals a decision | Never |
+
+Immich indexes the originals as a read-only external library in every mode (J6). In the default
+mode vidlib needs only a read-only Immich token, so a changed Immich API cannot damage anything
+— at worst the "differs" hint disappears until the adapter is updated.
+
+**Options considered and why they lost:** pushing always (overwrites Immich edits — rejected);
+a generated view with XMP sidecars (a second tree to keep consistent; kept only as a fallback if
+the push mode cannot work through the API, probe 0.8); uploading into Immich (Immich's copy is
+outside custody — rejected).
+
+**Decision (2026-12-05):** as above, default `independent`.
+
+**What would change it:** probe 0.8 — whether Immich keeps API-set dates for external-library
+assets across rescans (needed only for `vidlib-to-immich`).
 
 ---
 
 ## D4 — How the library appears as folders (views)
 
-**Question.** Browsable folders by shoot, date, device and type over SMB, without copying
-originals and without touching the immutable `originals` dataset.
+**Question.** Browsable folders by shoot, date, device and type, without copying originals and
+without touching the immutable `originals` dataset.
 
-**Must respect.** Originals immutable and in their own dataset; hardlinks cannot cross datasets;
-views are derived and rebuildable (Inv. 6) and never count as copies (X2).
+**Your answer (2026-12-05):** all kinds of clients (Linux, macOS, iOS, Android; Windows
+possibly later); both options sound reasonable.
 
-| Option | How | For | Against |
-|---|---|---|---|
-| **A. Relative symlinks inside one SMB share** (current) | `views/by-shoot/…` → `../../originals/…`; Samba follows links that stay inside the share and shows them as files | No space; instant rebuild; obviously not copies (X2) | Every client sees them as files only through Samba; NFS clients resolve links themselves (mount layout must match); some tools (Immich, backup tools) treat links differently — probe 0.8 |
-| B. ZFS block clones (current fallback) | Views are real files sharing blocks with originals (`copy_file_range`) | Every client and tool sees normal files | Look exactly like independent copies — the easiest way to make someone believe there is a backup (X2); per-file metadata cost; a rebuild rewrites every view file |
-| C. Hardlinks | — | — | Impossible across datasets; would require views inside `originals` — rejected |
-| D. Virtual filesystem (FUSE or a Samba VFS module) | vidlib serves the views on the fly | No files at all; always current | A vidlib service in the read path of every client; more code to trust and keep running |
-| E. No folder views | UI and Immich only | Nothing to build | J3 promises plain folders over SMB |
+**Why symlinks can work for every platform:** Samba resolves a symlink **on the server** and
+hands the client a normal file, as long as the link stays inside the share (`follow symlinks =
+yes`, `wide links = no`). Windows, macOS and phone file apps therefore see ordinary files. The
+exceptions are clients that resolve links themselves: NFS clients, and Linux SMB clients mounted
+with SMB 3.1.1 POSIX extensions. For them the links are *relative and inside one share*, so they
+resolve correctly whenever the share root is mounted.
 
-**Current decision:** A, with B if probe 0.8 shows client problems. **Why:** links cannot be
-mistaken for copies, cost nothing, and rebuild instantly.
-**Proposed:** none.
+| Option | For | Against |
+|---|---|---|
+| **A. Relative symlinks in one SMB share** | No space; instant rebuild; cannot be mistaken for copies (X2) | Clients that resolve links themselves need the share root mounted; some tools (backup, Immich) may follow or skip links — probe 0.8 |
+| **B. ZFS block clones** | Real files for every client and tool | Look exactly like independent copies (X2 — someone may believe they have a backup, or delete "duplicates"); a rebuild rewrites every file |
+| C. Hardlinks | — | Impossible across datasets — rejected |
+| D. Virtual filesystem (FUSE / Samba VFS) | No files, always current | A vidlib service in every client's read path — rejected for now |
 
-**What would change it:** probe 0.8 from your actual clients (macOS Finder, Windows Explorer,
-Linux, Immich): do in-share links open, play and stay read-only?
+**Decision (2026-12-05):** both, as a **per-view setting**: `views.<name>.materialize =
+symlink` (default) or `clone`. Clone views live in a separate, clearly named dataset
+(`views-files/`), are excluded from copy counting and from backups by default.
 
-**Questions for you:**
-1. Which clients browse the NAS (macOS, Windows, Linux, phones, TV/media players)?
-2. Do any of them, or any backup tool, need to see real files rather than links?
+**What would change it:** probe 0.8 from real clients (macOS Finder, Linux, iOS/Android file
+apps; Windows when it arrives): do in-share links open, play and stay read-only?
 
 ---
 
-## D5 — How often everything is re-checked (fixity and restore drills)
+## D5 — Re-checking copies (fixity) and restore drills
 
-**Question.** How often every original is re-read and compared with its hash, and how often
-restoring is actually practised.
+**What fixity is:** re-reading every file of every copy and comparing its BLAKE3 hash with the
+hash recorded at ingest — yes, re-checking all hashes. Your question "is it necessary, with
+ZFS?" is the right one. What ZFS already does, and what it cannot:
 
-**Why both:** `zpool scrub` finds blocks that no longer match their ZFS checksum on that pool.
-It does not find a file changed through a legitimate write path (a bug, an application writing
-through a share before it was read-only, an admin), a damaged replica that is not scrubbed, or
-a restore procedure that no longer works. vidlib's fixity produces a per-asset event
-(Inv. 8) and compares across copies; drills prove the copies are usable, not only present.
+| Damage | `zpool scrub` | vidlib fixity |
+|---|---|---|
+| Bits rot on a disk of the pool | finds and repairs (if redundant) | finds |
+| Wrong bytes written in the first place (bad RAM before write, a bug, an app writing through a share before it was read-only) | **no** — ZFS checksums whatever it was given | finds: the reference is the hash taken from the card |
+| A file deleted or replaced by a legitimate write | **no** — scrub doesn't know which files should exist | finds |
+| Copies not on ZFS (offline ext4 disk, S3, travel SSD) | **no** | finds |
+| A replica silently stale or broken | **no** | finds — and copies count only while recently verified (A3) |
 
-**Cost, for scale (assumed numbers):** a 20 TB archive read at 200 MB/s takes about 28 hours.
-A full pass every 90 days is about 19 minutes of reading per day on average; every 30 days,
-about an hour a day.
+**Making it cheap on ZFS** (new, first principles): an originals dataset is never written after
+seal. So on a ZFS location, "nothing changed logically since the seal" can be proven without
+reading the data: the seal snapshot still exists and is held, and **`zfs diff <seal-snapshot>`
+is empty** (and the dataset's `written` property is 0 since it). Together with a clean scrub,
+that covers the table above for ZFS locations at near-zero cost. The full hash re-read then only
+guards against ZFS itself being wrong, which justifies a long interval.
 
-| Option | Detection time for silent damage | Cost | Notes |
+**Decision (2026-12-05), all intervals are settings:**
+
+| Check | Where | Default | Cost |
 |---|---|---|---|
-| **A. Full pass every 90 days + a random sample daily** (current) | ≤ 90 days per file; a systematic problem (bad firmware, a bug) shows in the daily sample within days | Low, spread out | Short against disk lifetimes, so a second copy is very unlikely to fail in the same window |
-| B. `zpool scrub` only | Physical damage on that pool only | Lowest | Misses logical changes and replicas; no per-asset evidence |
-| C. Every 30 days | ≤ 30 days | 3× A's reads | Little gain while two independent copies exist |
-| D. Yearly | ≤ a year | Lowest of the passes | A failing second copy in the same year becomes plausible |
+| Seal check (snapshot held, `zfs diff` empty, last scrub clean) | ZFS locations | daily | seconds |
+| Random sample re-hash | every location | daily, ~0.1 % of files | minutes |
+| Full re-hash | ZFS locations | 365 days | 20 TB at 200 MB/s ≈ 28 h, spread out |
+| Full re-hash | non-ZFS locations | 90 days, and at every rotation for offline disks | as above |
+| Restore drill | sample monthly; full yearly, **with standard tools only** (`b3sum -c`, `ascmhl-debug verify`) and the escrowed keys | — | ~30 min of your time per year |
 
-**Drills — current:** a random sample restored and verified monthly, a full restore yearly.
-**Proposed** (from the FMEA): (1) the offline disk is fully read back at every rotation, so the
-yearly full drill is mostly already done (A15); (2) once a year a drill uses **only standard
-tools** (`b3sum -c`, `ascmhl-debug verify`, no vidlib), proving the archive survives vidlib
-(A14); (3) drills use the escrowed keys, not the ones cached on the machine (A13).
+The daily sample is there for *systematic* problems (a firmware bug, a broken replica): with
+0.1 % a day, a problem affecting 1 % of files is found within days, not after a full interval.
+The drill checks something fixity cannot: that a restore actually works — the procedure, the
+tools, the keys.
 
-**Current decision:** A, monthly sample drill, yearly full. **Why:** at this archive size the
-cost is small, and 90 days keeps the window for a double failure negligible.
-
-**What would change it:** the archive size (0.3) and pool read speed (0.7) — if a full pass
-took weeks, the period would grow and the sample would carry more weight.
-
-**Questions for you:**
-1. Is a background read of the whole pool every 90 days acceptable on your NAS (noise, other
-   users)?
-2. Are you willing to do a 30-minute manual drill once a year?
+**What would change it:** the archive size (0.3) and read speed (0.7); probe 0.8 confirming
+`zfs diff` and holds behave as expected on the replica after syncoid receives.
 
 ---
 
 ## D6 — How the travel SSD is protected
 
-**Question.** The portable SSD holds the travel copies (J2). It can be lost or stolen — often
-together with the laptop (S1, S6). How is it encrypted and unlocked?
+**Your proposal (2026-12-05):** an encrypted *folder* on a normal drive (as in KDE Plasma
+Vault), instead of encrypting the whole drive with LUKS; do not require laptop disk encryption.
 
-**Must respect.** Zero required interactions for a known device (J1/J2); the copy must stay
-readable when the laptop breaks on the road (S7); a thief with the bag must not read it.
+**Is it a fair approach? Yes.** Plasma Vault is a front end for **gocryptfs** (or CryFS): every
+file is encrypted on its own and stored as an ordinary file in a folder. Compared with LUKS:
 
-| Option | Unlock | For | Against |
-|---|---|---|---|
-| **A. LUKS2, key in the laptop keyring, recovery key at home** (current) | Automatic on the laptop | No interaction | Protects against a thief with the bag only if the laptop disk is itself encrypted and the laptop is off or locked; with the laptop broken, the SSD is unreadable until home |
-| B. LUKS2, passphrase at every mount | Typed | Independent of the laptop | One interaction per trip; a forgotten passphrase loses the travel copy |
-| C. LUKS2 with TPM2 or FIDO2 enrolment (`systemd-cryptenroll`) + a recovery passphrase | Automatic on this laptop / with the key | No interaction; a stolen SSD alone is useless; the recovery passphrase opens it anywhere | Tied to the laptop's TPM; needs a recovery passphrase that is actually reachable on the road |
-| D. No encryption | — | Readable anywhere | A lost SSD exposes everything — rejected for footage of people |
-| E. Hardware-encrypted SSD | Vendor PIN or software | No setup | Closed implementation with a history of flawed vendor encryption; not checkable — rejected |
-| F. VeraCrypt | Passphrase | Readable on Windows and macOS too | Extra software; usually a passphrase per mount |
+| | Encrypted folder (gocryptfs) | LUKS (whole drive) |
+|---|---|---|
+| Drive stays normal, usable for other things | **yes** | no |
+| Readable on other systems | Linux; macOS via macFUSE; Windows via cppcryptfs (same format) | Linux only in practice |
+| Hides contents and names | yes | yes |
+| Hides file count, approximate sizes, folder shape, timestamps | no | yes |
+| Corruption detected on read | yes (authenticated encryption: a damaged file gives a read error, never wrong bytes) | no (ZFS/ext4 above would have to) |
+| Speed | FUSE overhead; well above a USB SSD's needs | native |
+| Licence / how vidlib uses it | MIT, run as an external program (as with exiv2) | kernel |
 
-**Current decision:** A. **Why:** LUKS is native, checkable and standard on NixOS; keyring
-unlock keeps J2 interaction-free.
-**Proposed:** keep LUKS2, but (1) make full-disk encryption of the laptop a stated
-precondition (without it, A protects nothing when both are stolen); (2) keep the recovery
-passphrase in a password manager reachable from the phone, not only at home (S7); (3) optional
-TPM2 enrolment (C) instead of a keyfile in the keyring.
+What leaks — how many clips, roughly how big, when written — does not matter for footage. The
+read-time integrity check is a bonus for custody.
 
-**What would change it:** whether the laptop disk is encrypted; whether the SSD must be read on
-non-Linux machines.
+**The real risk is the filesystem underneath, not the encryption.** "A normal drive" usually
+means **exFAT**, which has no journal: unplugging during a write can damage the directory
+structure, not just the file being written (FMEA S8). Mitigations: vidlib never counts a travel
+copy before it has been read back (Inv. 2), and the travel store is re-verified after every
+reconnect. Recommendation: **ext4** if the drive is only used with Linux machines, exFAT only if
+it must be read on macOS/Windows without extra software.
 
-**Questions for you:**
-1. Is the laptop's disk encrypted today?
-2. Would you ever need to read the travel SSD on a Mac or Windows machine?
-3. Where do you keep recovery secrets today (password manager, paper)?
+**Laptop disk encryption is not required:** the vault password sits in the laptop's keyring
+(KWallet / GNOME Keyring), which is itself encrypted with your login password. A thief with the
+switched-off laptop needs that password. Without disk encryption this protection is only as
+strong as the login password — documented, not enforced.
+
+Rejected: EncFS (known weaknesses, Plasma Vault itself warns about it); hardware-encrypted SSDs
+(closed, with a history of broken implementations); no encryption at all as a default (footage of
+people) — but available as a setting.
+
+**Decision (2026-12-05):** setting `travel.encryption = gocryptfs` (default) | `luks` | `none`.
+Default: a gocryptfs vault folder on the travel drive, password in the laptop keyring, recovery
+password in your password manager (reachable from the phone, S7). A vault created by Plasma
+Vault (gocryptfs backend) can be used as is.
+
+**What would change it:** a practical problem with FUSE on the laptop; needing the travel copy on
+Windows without cppcryptfs.
 
 ---
 
@@ -236,4 +286,11 @@ non-Linux machines.
 | Date | Decision | Change | Reason |
 |---|---|---|---|
 | 2026-12-05 | D1–D6 | Taken (PLAN.md §Decisions) | Plan rewrite |
-| 2026-12-05 | D1–D6 | Options and trade-offs written up; refinements **proposed**, not applied: D1 clone-in for same-pool sources; D2 pull replica with own snapshots, offline disk read back at rotation; D3 conflict policy; D5 standard-tools drill and escrowed keys; D6 laptop FDE precondition and reachable recovery passphrase | First-principles review and the new FMEA rows (A11, A13–A15, S7, X2) |
+| 2026-12-05 | D1–D6 | Options and trade-offs written up; refinements proposed | First-principles review, new FMEA rows |
+| 2026-12-05 | — | §The boundary added: vidlib moves bytes only where no standard tool gives custody's guarantees; elsewhere it verifies and counts | User's D2 question |
+| 2026-12-05 | D1 | Copy in → **clone in** (same pool), copy in otherwise, adopt as last resort; **have-list exchange** written down for all transfers | User: "only send the files that are not on the server yet" |
+| 2026-12-05 | D2 | One placement → **locations as options**; replication by standard tools (syncoid); S3 location later; format level a setting | User: "they should be options … add a second S3 endpoint later" |
+| 2026-12-05 | D3 | API push → **`immich.dates` setting, default `independent`** (each shows its own date, differences shown in vidlib); three-way comparison for the push/pull modes | User: "show the immich date in immich and the vidlib date in vidlib … a setting" |
+| 2026-12-05 | D4 | Symlinks with clones as fallback → **per-view setting**, symlinks default | User: all platforms, both options reasonable |
+| 2026-12-05 | D5 | 90-day full pass → **tiered**: daily ZFS seal check + daily sample; full re-hash yearly on ZFS, 90 days elsewhere and at rotation; all intervals settings | User asked whether a full re-hash is needed on ZFS; `zfs diff` against the held seal snapshot proves "no logical change" cheaply |
+| 2026-12-05 | D6 | LUKS → **gocryptfs vault folder** (setting: gocryptfs / luks / none); laptop FDE not required | User: "an encrypted folder … keeps the drive very normal"; "do not necessitate disk encryption" |

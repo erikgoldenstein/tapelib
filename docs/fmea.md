@@ -106,6 +106,7 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | T12 | Paths that cannot coexist on the target (case-only differences, Unicode normalization, invalid names, length) | X: case-insensitive SMB/exFAT/APFS | Two files collapse into one: silent loss | 5 | 2 | 1 | Preflight: case-folded and normalized path collisions (inventory `stats` already reports them) | Paths kept as bytes; target capabilities declared; refuse before copying | `sim:` source with `A.WAV` and `a.wav` to a case-insensitive target | mitigate |
 | T13 | Agent or server clock wrong | X: no NTP, dead RTC | Wrong ingest-time bounds and journal times | 3 | 3 | 2 | NTP sync state checked and journaled | Upper bounds only from a synced clock | `sim:` unsynced server clock | mitigate |
 | T14 | Faulty RAM corrupts a buffer between read and write | H: non-ECC laptop | Corrupt copy | 5 | 2 | 1 | The receiving machine re-reads and re-hashes (different RAM) | Inv. 2 with T11; ECC recommended for the NAS | covered by `sim: dm-flakey under archive` | mitigate |
+| T15 | Server answers "already have it" for content it does not hold verified (catalog stale, copy damaged, ingest not sealed) | B/X | The card file is not sent; the card is formatted; content lost | 5 | 2 | 1 | Have-list answered from verification events, not the catalog | Only sealed and recently verified contents count as "have"; `SafeToFormat` per content from those events (D1) | `sim:` have-list with a damaged server copy → file is sent | mitigate |
 
 ## Travel and sync
 
@@ -116,8 +117,9 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | S3 | Sync never finishes | E: bad networks | Travel copies are the only copies for long | 4 | 3 | 1 | Backlog metric and UI | Prioritized, resumable sync | `sim: tunnel drops mid-sync` | mitigate |
 | S4 | Tunnel drops or laptop sleeps mid-sync | E | Torn or duplicate uploads | 3 | 4 | 1 | Byte-offset resume with hashes | Upload by content ID; server re-hash | `sim: laptop sleeps repeatedly` | mitigate |
 | S5 | Travel store reclaimed before the home copy is verified | B | Loss | 5 | 2 | 2 | Level check before reclaim | Reclaim only at `SafeToFormat` at home | `sim: travel store reclaimable` | mitigate |
-| S6 | Stolen travel SSD exposes footage | A | Privacy breach | 2 | 2 | 5 | — | LUKS (D6) | `vm:` LUKS setup | mitigate |
+| S6 | Stolen travel SSD exposes footage | A | Privacy breach | 2 | 2 | 5 | — | Encrypted travel store: gocryptfs vault by default (D6); file count and sizes stay visible (accepted) | `vm:` vault setup and unlock from the keyring | mitigate |
 | S7 | Travel SSD key unavailable on the road (laptop broken) | H/U | Travel copy unreadable until home | 2 | 2 | 1 | Unlock fails | Recovery passphrase reachable from the phone (D6) | `runbook:` unlock on another machine | **accept**: the data is inaccessible, not lost, and the cards are kept until `SafeToFormat` |
+| S8 | Travel drive unplugged mid-write damages the filesystem beyond the file being written (exFAT has no journal) | U/H | Earlier travel copies unreadable | 4 | 3 | 1 | Travel store re-verified on every reconnect | ext4 recommended for Linux-only drives; no travel copy counts before read-back (D6) | `sim:` SSD unplugged with exFAT under the vault | mitigate |
 
 ## Storage, replication, years later
 
@@ -137,7 +139,9 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | A12 | Pool full forces snapshot deletion | U/E | Reversibility and history gone; ingest stops | 4 | 3 | 1 | Capacity forecast, alert at 80 % | Snapshot space reserved; forecast from ingest history | `sim:` pool at 80 % and 95 % | mitigate |
 | A13 | Encryption or signing keys lost | U | Offline disk, travel SSD or hash-list signatures unusable | 5 | 2 | 2 | Restore drill with the escrowed key, not a cached one | Key escrow runbook (paper + password manager) | `runbook:` key escrow; `real:` drill | mitigate |
 | A14 | Knowledge lost: vidlib unmaintained, admin unavailable | T | Archive not restorable by others | 4 | 3 | 3 | Yearly drill *without* vidlib | Plain files + `b3sum` + ASC MHL (Inv. 7, 11); runbooks | `real:` yearly restore with standard tools only | mitigate |
-| A15 | Offline disk degrades or is unreadable elsewhere | H/X: disk aging, filesystem choice | `Archived` copy useless when needed | 4 | 3 | 2 | Full read-back at every rotation | Verify on rotation; ext4/ZFS on LUKS, documented | `sim:` offline disk with a bad sector | mitigate |
+| A15 | Offline disk degrades or is unreadable elsewhere | H/X: disk aging, filesystem choice | `Archived` copy useless when needed | 4 | 3 | 2 | Full read-back at every rotation | Verify on rotation; filesystem and encryption documented (D2, D6) | `sim:` offline disk with a bad sector | mitigate |
+| A16 | A copy is changed by a legitimate write path (bug, admin, app before shares were read-only) — ZFS checksums the new bytes, scrub stays clean | B/U/X | Silent loss of the original content on that copy | 5 | 2 | 1 | Daily seal check: held seal snapshot, `zfs diff` empty (D5); fixity against the ingest hash | Repair from another copy | `sim:` file rewritten in `originals` after seal → seal check fails | mitigate |
+| A17 | Replication tool (syncoid) misconfigured: push with delete rights, or retention pruning the replica faster than intended | U | A11 risk returns; replica history shorter than believed | 4 | 3 | 2 | Verifier checks replica snapshot ages against its declared retention | Pull from the replica recommended (D2); warning on short history | `sim:` replica snapshots pruned early | mitigate |
 
 ## Access, shares and Immich
 
@@ -146,7 +150,7 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | X1 | A client app writes into originals through a share (metadata writers, `._` files) | X | Originals altered | 4 | 4 | 1 | Writes refused; fixity | Shares and NFS exports read-only on the server, ZFS `readonly` | `vm:` write through SMB/NFS refused | mitigate |
 | X2 | A view is mistaken for a copy (backed up, or "duplicates" deleted through it) | U | False sense of safety | 3 | 3 | 3 | — | Views read-only and labelled; never counted as copies | `sim:` delete through a view refused | mitigate |
 | X3 | Footage visible to the wrong people (open share, public link) | U/A | Privacy breach | 2 | 3 | 3 | Share inventory in the status page | Authelia; per-share ACLs; no anonymous shares | `vm:` anonymous access refused | mitigate |
-| J6 | Immich rewrites or moves files | X | Originals altered | 5 | 3 | 1 | Read-only export; fixity | Originals exported read-only; API adapter (D3) | `sim: Immich shows corrected dates`; fixity | mitigate |
+| J6 | Immich rewrites or moves files | X | Originals altered | 5 | 3 | 1 | Read-only export; fixity | Originals exported read-only; `immich.dates` never writes files, only dates through the API in push mode (D3) | `sim: Immich shows corrected dates`; fixity | mitigate |
 
 ## Catalog, journal, metadata
 
@@ -160,6 +164,7 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | J7 | Catalog shows more than the journal supports (projection bug) | B | Protection shown that does not exist | 4 | 3 | 2 | Periodic rebuild and diff | Levels always recomputed from events; rebuild-diff scheduled | `sim:` rebuild equals the live catalog | mitigate |
 | J8 | Time-zone rules change (tzdata) | X | Corrected times shift retroactively | 2 | 3 | 3 | Stored offsets vs recomputed | Store the offset used with each correction; recompute only explicitly | `unit:` correction keeps its offset | mitigate |
 | J9 | Card attributed to the wrong device | U/X: identical cameras | Wrong clock period, wrong shoot | 3 | 3 | 3 | Camera serial in metadata vs the chosen device | Device identity from serial where present; the prompt shows the evidence | `sim:` two identical cameras | mitigate |
+| J10 | Immich and vidlib show different dates for the same clip | X/U: by design in `immich.dates = independent` | User searches the wrong date in one of them | 2 | 4 | 1 | vidlib reads Immich dates and lists differences | Difference shown in vidlib; push or pull mode available (D3) | `sim:` Immich date edited → difference shown, nothing overwritten | **accept**: the user chose independent dates; differences are shown, not hidden |
 
 ## Existing archive (J0)
 
@@ -193,11 +198,11 @@ Rows per stage × property. An empty cell is explained below the table.
 | Stage | Existence | Integrity | Time | Provenance | Findability | Confidentiality | Usability | Truthful status |
 |---|---|---|---|---|---|---|---|---|
 | Capture, card | C3 C9 C10 C12 C13 C15 C16 | C1 C11 C12 | C7 C8 | C4 C6 C14 | C5 | (a) | C11 | C10 |
-| Ingest, transfer, seal | C2 T2 T3 T8 T12 | T1 T4 T11 T14 | T13 | T12 | T6 | — (b) | — | T7 T9 T10 T11 |
-| Travel, sync | S1 S2 S5 | S4 | — (c) | — (c) | — | S6 | S7 | S3 |
-| Storage, replication | A2 A4 A5 A6 A11 A12 A13 | A1 A15 | — (c) | — (c) | — | (d) | A9 | A3 A7 A8 A10 |
+| Ingest, transfer, seal | C2 T2 T3 T8 T12 T15 | T1 T4 T11 T14 | T13 | T12 | T6 | — (b) | — | T7 T9 T10 T11 |
+| Travel, sync | S1 S2 S5 S8 | S4 | — (c) | — (c) | — | S6 | S7 | S3 |
+| Storage, replication | A2 A4 A5 A6 A11 A12 A13 A17 | A1 A15 A16 | — (c) | — (c) | — | (d) | A9 | A3 A7 A8 A10 |
 | Access, Immich | — | X1 J6 | — | — | X2 | X3 | — | X2 |
-| Catalog, journal | J3 | J4 | J8 | J9 | J1 J2 | — | J5 | J7 |
+| Catalog, journal | J3 | J4 | J8 J10 | J9 | J1 J2 J10 | — | J5 | J7 |
 | Existing archive | L3 L6 L10 | L7 L9 | L2 | L8 | L1 L4 | — | L7 | L5 |
 | Edit, render | — (e) | E2 | — | E2 | — | — | E1 E3 E4 E5 | — |
 | Operation, years | A14 | — | — | — | — | — | A9 A14 | A14 |
@@ -246,3 +251,5 @@ and the reason or evidence. Rows are never changed without an entry.
 | 2026-12-05 | C4 | Effect widened: a metadata duplicate rule skipping a recycled-name clip | Prior art: OffShoot and Lightroom match by name + size + date |
 | 2026-12-05 | J5 | Mitigation: own MP4/XMP parsers, optional external exiv2 | Licence decision (stay permissive) |
 | 2026-12-05 | E1 | Detection: time-based frame verify | 0.11 finding: VFR conform is by time |
+| 2026-12-05 | T15, S8, A16, A17, J10 | Added | Decisions revised with the user (D1 have-list, D6 vault on a normal drive, D5 seal check, D2 standard replication tools, D3 independent dates) |
+| 2026-12-05 | S6, A15, J6 | Mitigation text follows D6 (gocryptfs), D2, D3 | Same |

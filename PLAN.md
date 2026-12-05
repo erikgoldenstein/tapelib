@@ -143,8 +143,8 @@ two devices but one failure domain.
 | NAS | NixOS + ZFS, datasets with mixed share methods | `vidlib-server` as a NixOS module on local ZFS (preferred); originals exported read-only (SMB for viewing, NFS for workers) | `home` |
 | NAS (alternative) | any SMB server | `vidlib-server` elsewhere, writing to an SMB share with reduced, openly reported guarantees | `home` |
 | GPU node | NixOS, NVIDIA | `vidlib-worker` (probe, proxies, sprites, waveforms, HLS), `vidlib-render` (renderer adapter; first FilmCraft) | — |
-| Replica | NixOS + ZFS | zrepl target + `vidlib-verifier`; counts once verified | `home` (D2) |
-| Offline disk (D2) | any FS, LUKS, kept outside the house | file-copy replica, rotated; gives `Archived` | `offline` / `offsite` |
+| Replica | NixOS + ZFS | ZFS replication target (syncoid or zrepl, pulled) + `vidlib-verifier`; counts once verified | `home` (D2) |
+| Offline disk (D2) | any FS, encrypted (gocryptfs or LUKS), kept outside the house | file-copy replica, rotated; gives `Archived` | `offline` / `offsite` |
 | Immich | — | Read-only external library; corrected dates via the Immich adapter (§Immich) | — |
 
 Networking: native WireGuard only (NixOS `networking.wireguard` / systemd-networkd), mTLS on
@@ -241,8 +241,8 @@ tank/vidlib/views       # by-shoot / by-date / by-device / by-type; Immich view 
   into `originals` (that would break Invariant 1); they write new MHL generations and reports
   to `fixity`, and an `ascmhl`-compatible full history can be assembled from both.
 - **Views cannot hardlink across datasets.** Views are relative symlinks inside one SMB share
-  rooted above `originals` and `views` (Samba follows in-share links) — or ZFS block clones if
-  probe 0.8 shows they work on this pool. Decided by probe, not assumed.
+  rooted above `originals` and `views` (Samba follows in-share links) by default, or ZFS block
+  clones in a separate dataset — a per-view setting (D4); the probe decides the default.
   Simulation finding (OpenZFS 2.4.4, `probe-zfs` VM test): clones across datasets work only
   through `copy_file_range`, not `FICLONE` (`cp --reflink=always` gets EXDEV); hardlinks get
   EXDEV as expected. The real pool is probed with `nix run .#probe-zfs`.
@@ -253,10 +253,12 @@ tank/vidlib/views       # by-shoot / by-date / by-device / by-type; Immich view 
 Immich needs XMP sidecars **next to** the file it indexes, but originals are read-only and
 immutable, so `tank/vidlib/sidecars` (old plan) would never be read. Options, decided by
 probe 0.8 (D3):
-1. **Immich API adapter** (chosen): vidlib pushes corrected dates and
-   descriptive data to Immich assets via its API, idempotently, re-applied after an Immich
-   rebuild. Originals untouched.
-2. **Immich view** (fallback): an external library pointed at a generated view (block clones or links)
+1. **Setting `immich.dates`** (decided, `docs/decisions.md`): default `independent` — Immich
+   indexes the read-only originals and shows its own dates, vidlib shows its own and flags
+   differences (read-only API). Optional `vidlib-to-immich` pushes corrected dates through the
+   API only where Immich was not edited (three-way comparison); `immich-to-vidlib` turns Immich
+   edits into suggested corrections. Originals untouched in every mode.
+2. **Immich view** (fallback for the push mode): an external library pointed at a generated view (block clones or links)
    with sidecars beside each entry.
 XMP files are still exported to `derived` for other tools.
 
@@ -397,7 +399,7 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [~] **`docs/fmea.md`**: every way footage can be lost, corrupted, misdated, duplicated or
       made unfindable — from capture to year 10. Columns: stage, failure, cause, effect,
       severity, likelihood, detection, mitigation, test. Derived from first principles
-      (property × stage × cause, coverage matrix), 79 rows scored and decided, with a decision
+      (property × stage × cause, coverage matrix), 84 rows scored and decided, with a decision
       log; still to add: every incident from 0.4, and likelihoods from the evidence.
 - [x] **`docs/prior-art.md`**: Hedge / OffShoot / Silverstack / ShotPut Pro feature and report
       table → vidlib report requirements, from vendor docs, manuals and blog posts (no trial
@@ -498,7 +500,7 @@ reconciliation. Every later phase deepens one part of this.
       ArchiveStore local FS and SMB with capability probe.
 - [ ] `vidlib-agent`: UDisks2 source, read-only mount, zero-prompt known devices; home mode with
       source re-verification and camera checksums; **travel mode** (automatic when home is
-      unreachable): laptop disk + **LUKS-encrypted** SSD, each verified, local MHL + journal;
+      unreachable): laptop disk + **encrypted** SSD (gocryptfs vault by default, D6), each verified, local MHL + journal;
       **sync home**: manifests and journal first, then originals oldest-first, resumable at byte
       offsets, bandwidth-limited, survives sleep and tunnel drops; travel store reclaimable only
       after `SafeToFormat` at home; desktop notifications with protection levels.
@@ -509,7 +511,7 @@ reconciliation. Every later phase deepens one part of this.
       and new MHL generations in `fixity`; complements `zpool scrub`.
 - [ ] Hash-list export (`b3sum` format, signed with a server key) after every seal and fixity
       pass, replicated to every location.
-- [ ] Replication: zrepl config in the modules + `vidlib-verifier` (counts only after verify);
+- [ ] Replication: syncoid/zrepl config (pull from the replica) in the modules + `vidlib-verifier` (counts only after verify);
       file-copy replicator for USB/offline/SMB targets with rotation tracking ("offline disk
       last verified N days ago").
 - [ ] Restore drill command: restore a sample or everything from a location to scratch, verify
@@ -523,7 +525,7 @@ reconciliation. Every later phase deepens one part of this.
 - [ ] Organizer: shoot grouping on every seal/import; regroup on clock-period change;
       provenance hints (legacy folder names) as suggested shoot names.
 - [ ] Clock periods + measurement helper (QR NTP clock).
-- [ ] Views (symlinks or block clones per probe); Immich adapter (per probe); XMP export.
+- [ ] Views (symlinks or block clones per probe); Immich date comparison + optional push (D3); XMP export.
 - [ ] Operations: NixOS modules with systemd hardening and watchdog; `tracing`; Prometheus
       metrics (sync backlog, fixity coverage and age, copies per level, pool fill with alert
       at 80 %, travel store usage); `vidlib verify | whereis | rebuild-derived |
@@ -547,7 +549,7 @@ reconciliation. Every later phase deepens one part of this.
 | Multi-day trip, two devices | Shoots grouped across cards and devices |
 | Clock period change (zone + DST) | Corrected times and shoots update; journaled |
 | Bit flip in an archived original | Fixity detects; repair from replica; journaled |
-| Replica stale (zrepl stopped) | Protection levels drop; alert |
+| Replica stale (replication stopped) | Protection levels drop; alert |
 | Delete catalog → `rebuild-catalog` | Identical, including shoot renames and clock periods (Inv. 5) |
 | Truncate journal tail / break a chain link | Detected, reported, no silent replay |
 | `rebuild-derived` | Inv. 6 |
@@ -685,22 +687,22 @@ Built from the shoot log (0.6). Thin client of the v1 API.
 
 ---
 
-## Decisions D1–D6 (taken 2026-12-05; re-checked against the evidence at Gate 0)
+## Decisions D1–D6 (taken 2026-12-05, revised with the user the same day; re-checked against the evidence at Gate 0)
 Options, trade-offs, proposed refinements and open questions for each: `docs/decisions.md`.
 
 | # | Decision | Taken |
 |---|---|---|
-| D1 | J0 import mode | **Copy in** to `originals/imports` (uniform immutability and layout). Adopt in place (snapshot + `readonly` + registered as a location) only for a source that does not fit. Legacy sources stay read-only until an admin deletes them at `SafeToFormat`. |
-| D2 | Replica placement, offline copy | Replica at home (counts for `SafeToFormat`, failure domain `home`). Plus a rotated **LUKS offline disk kept outside the house** (file-copy replicator) for `Archived`; rotation reminder after 30 days. |
-| D3 | Immich integration | **Immich API adapter** (pushes corrected dates and descriptive data, idempotent). Fallback if probe 0.8 fails: external library on a generated view with sidecars. |
-| D4 | Views | **Relative symlinks inside one SMB share** rooted above `originals` and `views`. Fallback if probe 0.8 shows client problems: ZFS block clones. |
-| D5 | Fixity and drills | Full fixity pass every **90 days** + daily random sample; restore drill **monthly sample, yearly full**. |
-| D6 | Travel SSD key | **LUKS**; key in the laptop keyring, recovery key stored at home. |
+| D1 | J0 import mode | **Clone in** (ZFS block clone into `originals/imports`) for sources on the same pool; **copy in** otherwise; adopt in place only if neither fits. All transfers use the **have-list exchange**: only contents the server holds unverified or not at all travel. |
+| D2 | Copy locations | **Locations are options** (ZFS replica, offline disk, later S3), each with a failure domain and a verifier. Replication by standard tools (syncoid/zrepl, pull from the replica); vidlib verifies and counts. Format level a setting (default `SafeToFormat`). |
+| D3 | Immich dates | Setting `immich.dates`: **`independent`** (default: each shows its own date, vidlib shows where they differ), `vidlib-to-immich`, `immich-to-vidlib`; three-way comparison, never overwrites an edit made on the other side. |
+| D4 | Views | Per-view setting: **relative symlinks** in one SMB share (default; Samba resolves them server-side) or ZFS block clones in a separate dataset. |
+| D5 | Fixity and drills | Tiered, all intervals settings: daily ZFS seal check (held snapshot, empty `zfs diff`, clean scrub) + daily 0.1 % sample; full re-hash yearly on ZFS, 90 days elsewhere and at each offline-disk rotation; drills monthly sample, yearly full with standard tools only. |
+| D6 | Travel store encryption | Setting: **gocryptfs vault folder** (default; Plasma-Vault compatible), `luks` or `none`; password in the laptop keyring, recovery in a password manager. Laptop disk encryption not required. |
 | — | Licence | Deferred (private repo); `cargo-deny` keeps options open. |
 
 Already decided (carried over): Rust; own store on git-annex's model; BLAKE3 IDs + xxHash for
-MHL; `numcopies` = 2 on independent devices with a recorded override; zrepl to a NixOS + ZFS
-replica counted via `vidlib-verifier` + native file replication for non-ZFS targets; ZFS
+MHL; `numcopies` = 2 on independent devices with a recorded override; ZFS replication by standard tools
+(syncoid or zrepl) to a NixOS + ZFS replica, counted via `vidlib-verifier` + native file replication for non-ZFS targets; ZFS
 snapshot + hold after each seal; Authelia; native WireGuard; GStreamer + nom-exif + own
 parsers behind ports (no GPL linking; exiv2 only as an opt-in external program); FilmCraft
 only as first adapter and test target; SvelteKit + Tauri 2; NixOS VM tests + optional
