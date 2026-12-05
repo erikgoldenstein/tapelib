@@ -329,6 +329,8 @@ XMP files are still exported to `derived` for other tools.
 ---
 
 ## Repository layout (target)
+Libraries in `crates/`, user-facing programs in `apps/`, port implementations in `adapters/`,
+dev-only evidence tools in `tools/` (the common split for multi-binary Rust workspaces).
 ```
 vidlib/
 ├── flake.nix  flake.lock  Cargo.toml  deny.toml
@@ -336,18 +338,22 @@ vidlib/
 ├── docs/
 │   ├── evidence-report.md  fmea.md  prior-art.md  spec.md  simulation.md  runbooks/
 │   └── adr/
-├── evidence/                     # Phase 0 outputs: inventories, oracle dumps (no media; media stays on the NAS)
-├── crates/
-│   ├── vidlib-ports/  vidlib-core/  vidlib-journal/  vidlib-catalog/
-│   ├── vidlib-agent/  vidlib-server/  vidlib-worker/  vidlib-render/  vidlib-verifier/
-│   ├── vidlib-import/            # J0: inventory, classify, import, reconcile
-│   ├── vidlib-fixtures/          # capture tool, oracle comparison harness
+├── evidence/                     # Phase 0 outputs: inventories, oracle dumps (no media)
+├── apps/                         # what users and operators run
+│   ├── vidlib-agent/             # laptop client: cards and folders in, travel store, sync home, checkout
+│   ├── vidlib-server/            # NAS: API, verify, seal, journal, catalog, fixity scheduler
+│   ├── vidlib-worker/            # GPU node: probe, health check, proxies
+│   ├── vidlib-render/            # GPU node: render jobs through a Renderer adapter
+│   ├── vidlib-verifier/          # every other location (replica, offline disk): verify and report
+│   └── vidlib/                   # CLI: import, verify, whereis, restore-drill, rebuild-*, checkout, send
+├── crates/                       # libraries
+│   ├── vidlib-ports/  vidlib-core/  vidlib-journal/  vidlib-catalog/  vidlib-io/  vidlib-mhl/
+│   ├── vidlib-store/  vidlib-api/  vidlib-import/  vidlib-organizer/
 │   └── vidlib-testkit/           # conformance suites, fault injection, fakes, synthetic media
-├── adapters/                     # source-udisks, source-folder, archivestore-*, journal-jsonl,
-│                                 # immutability-zfs, replicator-*, mediaprobe-*, encoder-gstreamer,
-│                                 # projectformat-*, renderer-filmcraft, gallery-immich, transport-https
-├── nix/{modules,sim,cards,pkgs}/
-├── tests/  fault/  soak/  oracle/  fuzz/
+├── adapters/                     # source-udisks, source-folder, immutability-zfs, mediaprobe-*,
+│                                 # encoder-gstreamer, projectformat-*, renderer-*, gallery-immich
+├── tools/                        # Phase 0: vidlib-fixtures, -matrix, -proxybench, -roundtrip
+├── nix/{modules,sim,pkgs,tests,scripts}/
 └── ui/                           # Phase 5
 ```
 

@@ -16,6 +16,9 @@ rustPlatform.buildRustPackage {
       ../../Cargo.toml
       ../../Cargo.lock
       ../../crates
+      (fs.maybeMissing ../../apps)
+      (fs.maybeMissing ../../adapters)
+      (fs.maybeMissing ../../tools)
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
