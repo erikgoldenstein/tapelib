@@ -147,7 +147,7 @@ two devices but one failure domain.
 | GPU node | NixOS, NVIDIA | `vidlib-worker` (probe, proxies, sprites, waveforms, HLS), `vidlib-render` (renderer adapter; first FilmCraft) | — |
 | Replica | NixOS + ZFS | ZFS replication target (syncoid or zrepl, pulled) + `vidlib-verifier`; counts once verified | `home` (D2) |
 | Offline disk (D2) | any FS, encrypted (gocryptfs or LUKS), kept outside the house | file-copy replica, rotated; gives `Archived` | `offline` / `offsite` |
-| Immich | — | Read-only external library; corrected dates via the Immich adapter (§Immich) | — |
+| Immich | — | Read-only external library; dates per D3 (`immich.dates`, default independent) | — |
 
 Networking: native WireGuard only (NixOS `networking.wireguard` / systemd-networkd), mTLS on
 top; vidlib is overlay-agnostic (`services.vidlib.network.overlay`); tunnel-down mid-transfer is
@@ -167,7 +167,7 @@ phase; `cargo-deny` keeps every licence option open.
  │   travel proxies ─ sync ──┼─────────►│        ├─► vidlib-render (GPU): renderer adapter  │
  │ checkout: proxies ◄───────┼──────────┼────────┤                                          │
  │ editor ── project ─ send ─┼─────────►│        ├─► fixity scheduler, hash-list export     │
- └───────────────────────────┘          │        └─► zrepl ─► replica + vidlib-verifier     │
+ └───────────────────────────┘          │        └─► syncoid ─► replica + vidlib-verifier   │
                                         └───────────────────────────────────────────────────┘
  Out-of-process clients of the API (OpenAPI v1, SSE): web UI · Tauri app · editor/renderer
  adapters · Immich adapter · import CLI · scripts.
@@ -458,6 +458,9 @@ duplicated under a new name · legacy timestamps rewritten by old copies · hash
 corrupt · bit rot in a rarely read file · software bug marks unverified copy as verified.
 
 ### Gate 0
+*2026-12-06: the user started Phase 1 before Gate 0 passed. Evidence-dependent values in the
+spec (time budgets, throughput, tolerances, real-pool and Immich probes) are marked
+**provisional** there and re-checked when the evidence arrives; the gate items stay open.*
 - [ ] Evidence report, FMEA, prior-art table exist and the user has reviewed them.
 - [ ] Every ❌ in the oracle matrix and every FMEA row has a decision (mitigate / accept /
       escalate) and, if mitigated, a named test.
@@ -471,8 +474,10 @@ corrupt · bit rot in a rarely read file · software bug marks unverified copy a
 **Goal:** the custody core specified and running end to end, early, in a small simulation.
 
 ### 1A. Spec (`docs/spec.md`), short and testable; every statement maps to an FMEA row and a test
-- [ ] **1.1 Invariants** refined with Phase 0.
-- [ ] **1.2 Ingest/import state machine** (card, folder and travel share one machine with
+*2026-12-06: first version of every item written (`docs/spec.md`, `docs/adr/`); [~] until the user
+has reviewed it (Gate 1).*
+- [~] **1.1 Invariants** refined with Phase 0.
+- [~] **1.2 Ingest/import state machine** (card, folder and travel share one machine with
       different sources and stores):
   ```
   Detected ─► Staging ─► Transferred ─► Verified ─► Sealed ─► (Replicated ─► Verified@loc)* 
@@ -481,19 +486,19 @@ corrupt · bit rot in a rarely read file · software bug marks unverified copy a
   ```
   One SQLite transaction + journal entry + required fsyncs per transition; Rust typestate;
   resume rules.
-- [ ] **1.3 Journal format**, chain, fsync rules, replay semantics, schema evolution.
-- [ ] **1.4 Durability protocol** per backend (write/fsync/rename/dir-fsync, capability probe).
-- [ ] **1.5 Asset model:** `Asset`, `Location` (device, failure domain), `AssetLocation`
+- [~] **1.3 Journal format**, chain, fsync rules, replay semantics, schema evolution.
+- [~] **1.4 Durability protocol** per backend (write/fsync/rename/dir-fsync, capability probe).
+- [~] **1.5 Asset model:** `Asset`, `Location` (device, failure domain), `AssetLocation`
       (verified when, by what), `Clip` (chapters + sidecars, grouped per ingest manifest), `Occurrence`, `Device`, `Ingest`,
       `Import` (provenance), `Shoot`, time model, technical vs descriptive metadata, `Render`.
       Plus the content-analysis seams: field candidates (source, confidence, precedence),
       `ClockSession`, `Observation`, `Proposal`, the `analyze` job contract
       (`docs/content-analysis.md`).
-- [ ] **1.6 Archive layout** (§Archive layout, with probe results).
-- [ ] **1.7 Transfer report** content (from `prior-art.md`), human-readable + JSON.
-- [ ] **1.8 Ports** and conformance contracts for Source, ArchiveStore, Journal, Catalog,
+- [~] **1.6 Archive layout** (§Archive layout, with probe results).
+- [~] **1.7 Transfer report** content (from `prior-art.md`), human-readable + JSON.
+- [~] **1.8 Ports** and conformance contracts for Source, ArchiveStore, Journal, Catalog,
       Transport.
-- [ ] **1.9 ADRs:** Rust; transport; hashes; own store vs git-annex; journal + projection
+- [~] **1.9 ADRs:** Rust; transport; hashes; own store vs git-annex; journal + projection
       catalog; ports and capabilities; archive backends; ZFS immutability; protection levels and
       failure domains; views and Immich integration; simulation-first.
 
