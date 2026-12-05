@@ -313,6 +313,40 @@ Windows without cppcryptfs.
 
 ---
 
+## D7 — Does vidlib need to know which card (data carrier) it is?
+
+**Question** (user, 2026-12-05): is it enough to check whether every file is already backed
+up, and which files matter, instead of remembering carriers?
+
+**What carrier identity could be for, and why each fails or is not needed:**
+
+| Use | Needs carrier identity? |
+|---|---|
+| "Is this card backed up?" / safe to format | **No.** Hash every file (it must be read anyway, T11) and ask the have-list (D1): a card is safe when *every file on it* has enough verified copies. This is exact; carrier identity would only be a shortcut, and the shortcut is the dangerous rule (name + size + date, prior art). |
+| Skip re-reading a known card | **Must not.** Names recycle (C4) and files change (C14); only reading the bytes proves anything. |
+| Which *device* recorded (clock correction, shoots) | **The wrong key.** Cards move between devices and devices use many cards. Device identity comes from the files: embedded make/model/serial; else the layout (naming pattern, file kinds) as a learned hint; else "unknown device" — custody never waits for it. |
+| History ("this card was ingested before") | **No.** Derived from content: "all 120 files already archived, first on …". |
+| Provenance | Kept, not used: volume serial, label and SD CID (when the reader exposes it) are journaled with each ingest as facts, never as a decision input. |
+
+**Which files matter:** all of them by default — vidlib copies the whole tree byte for byte
+(C13); it cannot know which bytes a device or a person will need. One generic exception: files
+written by *host operating systems*, not by the device (`.DS_Store`, `._*`, `.Trashes`,
+`.Spotlight-V100`, `.fseventsd`, `System Volume Information`, `$RECYCLE.BIN`, …). They are
+copied and protected like every other file (the card is read-only mounted and copied in one
+pass, so they never need an exemption from "safe to format"); they are only kept out of the
+library view (no assets, proxies or shoots) and counted separately in the report. The list is a
+small, documented, user-editable setting — no device-specific rules. Nothing is ever excluded
+from custody by a list.
+
+**Decision (2026-12-05):** carriers are anonymous. Every custody decision is per file content;
+carrier facts are provenance only. J1's "known device → zero interactions" means a device
+recognised from its files, not a recognised card.
+
+**What would change it:** nothing in custody; a device without any identifying content and an
+ambiguous layout only lowers the time-correction confidence.
+
+---
+
 ## Decision log
 
 | Date | Decision | Change | Reason |
@@ -329,3 +363,4 @@ Windows without cppcryptfs.
 | 2026-12-05 | D1 | Legacy sources after import: **retire → grace period (90 days, setting) → delete**, never automatic; an old drive may instead be registered as an offline location | Open question closed; pros and cons in §D1 |
 | 2026-12-05 | D5 | Originals datasets get `atime=off`; seal check = empty `zfs diff` **and** `written@` = 0 | `probe-zfs-vm`: with `atime=on`, reads make `written@` non-zero |
 | 2026-12-05 | D4 | Server-side link resolution confirmed in a VM (smbclient and kernel cifs); only real client apps remain to check | `probe-samba-vm` |
+| 2026-12-05 | D7 | Added: carriers are anonymous; custody per file content; device identity from content; host-OS artifacts copied and protected, hidden from the library | User: "do you need to remember if a data carrier is the same?" |

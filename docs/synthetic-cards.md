@@ -27,7 +27,7 @@ A device writes files onto storage over time. Everything vidlib can observe foll
 
 | Trait | Spec | Why vidlib cares (FMEA) |
 |---|---|---|
-| Storage | `storage.filesystem` (mtime resolution: FAT 2 s, exFAT 10 ms), `label`, volume serial (changes on format) | Card identity, time precision |
+| Storage | `storage.filesystem` (mtime resolution: FAT 2 s, exFAT 10 ms), `label`, volume serial (changes on format) | Provenance only (D7), time precision |
 | Identity | `identity.make/model/serial`, written where the format has a field (EXIF, QuickTime keys, BWF originator) | Device attribution (C6, J9) |
 | Naming | `naming.dir`/`file` patterns with `{n}`, `{dir}`, `{chapter}`, `{date}`, `{time}`, `{take}`; folder rollover; counter `on_format = reset/continue` | Recycled names (C4), never identity |
 | Takes | Named kinds; each produces files: a primary and sidecars, any `kind` (video, audio, image, text, opaque, empty), each with its own folder or name pattern | Multi-file clips, sidecars (C13) |

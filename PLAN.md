@@ -33,7 +33,7 @@ What changed from the previous plan is listed at the end (§Changes from the pre
 | # | Journey | Acceptance criteria |
 |---|---|---|
 | J0 | **Bring in what already exists** — footage already on the NAS and on old drives | A read-only **inventory** first: every file hashed and classified (new / duplicate of / already in vidlib / unreadable / excluded with reason). Then import with provenance (original path, folder names, time source). **Reconciliation is exact:** imported + duplicates + excluded = 100 % of source files, by count and bytes. Sources are never modified; deleting them is the user's decision, offered only when `numcopies` is met. |
-| J1 | **Ingest at home** — plug in the card | Known device: **zero required interactions**. New device: one optional prompt (name it). Progress, a transfer report, and a **"safe to format"** notification. Total time ≤ 2.2× the card's raw read time (copy + source re-read), measured in Phase 0. |
+| J1 | **Ingest at home** — plug in the card | Known device (recognised from its files, not from the card, D7): **zero required interactions**. New device: one optional prompt (name it). Progress, a transfer report, and a **"safe to format"** notification. Total time ≤ 2.2× the card's raw read time (copy + source re-read), measured in Phase 0. |
 | J2 | **Ingest on the go** — no home network or a bad one | Same as J1, fully offline, to laptop disk + portable SSD (encrypted), each verified: **travel-safe**. Syncs home automatically (resumable, prioritized, over WireGuard) when possible; the home copy is re-verified before it counts. |
 | J3 | **Library without organizing** | Every asset lands in an automatic **shoot** (grouped by corrected capture time across devices and cards), with proxies and thumbnails. Browsable by shoot, date, device and type in the vidlib UI, in Immich (correct dates) and as plain folders over SMB. Corrected times carry a **confidence**. Renaming, merging, tags and ratings are optional. |
 | J4 | **Edit on the weak laptop** | Check out a shoot or selection in one action; proxies play and scrub in real time on the actual laptop (measured); works offline after checkout. |
@@ -246,8 +246,8 @@ tank/vidlib/views       # by-shoot / by-date / by-device / by-type; Immich view 
   Simulation finding (OpenZFS 2.4.4, `probe-zfs` VM test): clones across datasets work only
   through `copy_file_range`, not `FICLONE` (`cp --reflink=always` gets EXDEV); hardlinks get
   EXDEV as expected. The real pool is probed with `nix run .#probe-zfs`.
-- Card identity: SD CID if the reader exposes it (probe 0.8), else volume serial + label +
-  file-tree fingerprint; documented as a weaker identity.
+- Carriers are anonymous (D7): custody decisions are per file content; volume serial, label and
+  SD CID are journaled as provenance only. Device identity comes from the files.
 
 ### Immich
 Immich needs XMP sidecars **next to** the file it indexes, but originals are read-only and
@@ -359,7 +359,7 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [ ] **0.7 Throughput baseline:** card reader raw read speed per card, laptop→NAS over LAN and
       over WireGuard, laptop disk and SSD write speed → sets the J1/J2 time budgets.
 - [ ] **0.8 Infra probes** (in a scratch dataset / throwaway VM first): card re-read
-      consistency; SD CID visibility through the user's readers; ZFS immutability options
+      consistency; ZFS immutability options
       (`readonly`, snapshot + hold, `chattr +i`); **block cloning across datasets** on this pool;
       Samba in-share symlink behaviour from the user's clients; *Simulated 2026-12-05:* `probe-zfs-vm`
       (clone in, seal check: `atime=off` needed for `written@`) and `probe-samba-vm` (links
@@ -704,6 +704,7 @@ Options, trade-offs, proposed refinements and open questions for each: `docs/dec
 | D4 | Views | Per-view setting: **relative symlinks** in one SMB share (default; Samba resolves them server-side) or ZFS block clones in a separate dataset. |
 | D5 | Fixity and drills | Tiered, all intervals settings: daily ZFS seal check (held snapshot, empty `zfs diff`, clean scrub) + daily 0.1 % sample; full re-hash yearly on ZFS, 90 days elsewhere and at each offline-disk rotation; drills monthly sample, yearly full with standard tools only. |
 | D6 | Travel store encryption | Setting: **gocryptfs vault folder** (default; Plasma-Vault compatible), `luks` or `none`; password in the laptop keyring, recovery in a password manager. Laptop disk encryption not required. |
+| D7 | Carrier identity | **None needed.** Carriers are anonymous; "safe to format" is per file content; device identity from the files; host-OS files copied and protected, only hidden from the library. |
 | — | Licence | Deferred (private repo); `cargo-deny` keeps options open. |
 
 Already decided (carried over): Rust; own store on git-annex's model; BLAKE3 IDs + xxHash for

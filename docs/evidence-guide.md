@@ -146,7 +146,7 @@ Write the numbers into `evidence/0.7-throughput.md`.
 
 ## 0.8 Infrastructure probes
 
-- **Card re-read consistency, SD CID**: from 0.1 (`--reread`, `sd_cid` in `card.json`). Try
+- **Card re-read consistency** (and SD CID, provenance only, D7): from `image-card --reread`. Try
   each card reader you own; built-in SD slots often expose the CID, USB readers usually don't.
 - **ZFS** (on the NAS, needs root; works only inside a scratch dataset it creates and destroys):
   ```sh
