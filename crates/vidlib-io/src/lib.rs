@@ -24,7 +24,10 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use vidlib_core::id::ContentId;
+pub mod digest;
+pub mod durable;
+
+pub use digest::{Digests, MultiHasher, hash_reader};
 
 /// How a read avoided the page cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +41,7 @@ pub enum Method {
 /// The result of a verification read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UncachedRead {
-    pub id: ContentId,
+    pub digests: Digests,
     pub method: Method,
     /// Why the read may still not reflect the medium, from the filesystem type.
     pub limitation: Option<&'static str>,
@@ -103,8 +106,8 @@ pub fn hash_uncached(path: &Path) -> io::Result<UncachedRead> {
         Ok(f) => {
             let limitation = limitation(&f);
             match hash_direct(f) {
-                Ok(id) => Ok(UncachedRead {
-                    id,
+                Ok(digests) => Ok(UncachedRead {
+                    digests,
                     method: Method::Direct,
                     limitation,
                 }),
@@ -118,22 +121,20 @@ pub fn hash_uncached(path: &Path) -> io::Result<UncachedRead> {
     }
 }
 
-fn hash_direct(mut f: File) -> io::Result<ContentId> {
+fn hash_direct(mut f: File) -> io::Result<Digests> {
     let mut buf = AlignedBuf::new(CHUNK);
     let buf = buf.bytes();
-    let mut h = blake3::Hasher::new();
-    let mut total = 0u64;
+    let mut h = MultiHasher::new();
     loop {
         // Every read starts at an aligned offset with an aligned length; only the last one
         // (at end of file) comes back short.
         let n = read_full(&mut f, buf)?;
         h.update(&buf[..n]);
-        total += n as u64;
         if n < buf.len() {
             break;
         }
     }
-    Ok(ContentId::from_hasher(&h, total))
+    Ok(h.finish())
 }
 
 /// Reads until `buf` is full or the file ends.
@@ -163,8 +164,7 @@ fn hash_evicted(path: &Path) -> io::Result<UncachedRead> {
     let _ = rustix::fs::fsync(&f);
     rustix::fs::fadvise(&f, 0, None::<NonZeroU64>, rustix::fs::Advice::DontNeed)?;
     let mut buf = vec![0u8; CHUNK];
-    let mut h = blake3::Hasher::new();
-    let mut total = 0u64;
+    let mut h = MultiHasher::new();
     loop {
         let n = match f.read(&mut buf) {
             Ok(n) => n,
@@ -175,12 +175,11 @@ fn hash_evicted(path: &Path) -> io::Result<UncachedRead> {
             break;
         }
         h.update(&buf[..n]);
-        total += n as u64;
     }
     // Leave nothing behind for the next verification either.
     let _ = rustix::fs::fadvise(&f, 0, None::<NonZeroU64>, rustix::fs::Advice::DontNeed);
     Ok(UncachedRead {
-        id: ContentId::from_hasher(&h, total),
+        digests: h.finish(),
         method: Method::Evicted,
         limitation,
     })

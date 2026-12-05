@@ -15,7 +15,7 @@ fn main() -> ExitCode {
         match vidlib_io::hash_uncached(&p) {
             Ok(r) => println!(
                 "{} {:?} {} {}",
-                r.id,
+                r.digests.id,
                 r.method,
                 if r.is_guaranteed() {
                     "guaranteed"

@@ -27,7 +27,8 @@ fn check(dir: &Path) -> Vec<UncachedRead> {
         let p = dir.join(format!("f{size}"));
         std::fs::write(&p, &bytes).unwrap();
         let r = hash_uncached(&p).unwrap();
-        assert_eq!(r.id, ContentId::of(&bytes), "size {size}");
+        assert_eq!(r.digests, vidlib_io::Digests::of(&bytes), "size {size}");
+        assert_eq!(r.digests.id, ContentId::of(&bytes));
         reads.push(r);
     }
     reads
