@@ -59,9 +59,11 @@ two devices but one failure domain.
 - **Extensions (ports allow them, not in the phases):** MTP/PTP devices (`gphoto2`), live
   watched folders for scanners/DVRs, native SMB client, S3 targets, more editors and renderers,
   Tailscale/Headscale overlay.
-- **Future work, not planned:** faces, places, embeddings, transcription, waveform/timecode
-  multi-device sync. The design only leaves room: derived data keyed by asset + recipe,
-  analysis = another worker job type, extensible descriptive metadata.
+- **Content analysis (designed, analyzers are extensions):** data read from what files show
+  and sound like — marker codes (QR on a phone screen or a sound) carrying true time, GPS,
+  project, notes; later faces, speech, scenes, audio-based multi-device sync. Phase 1 builds
+  the seams (field candidates with source, clock sessions, `analyze` jobs, observation store,
+  proposal → decision flow), so an analyzer is a worker + a schema. `docs/content-analysis.md`.
 - **Not goals:** a gallery (Immich), an editor (FilmCraft or others), a general backup tool.
 
 ---
@@ -183,6 +185,8 @@ LocationVerifier local MHL/hash-list verify · remote verifier service
 Catalog          SQLite (rusqlite), a projection of the journal
 Organizer        shoot grouping by corrected-time gaps (+ provenance hints for imports) · [ext: GPS, smarter grouping]
 MediaProbe       GStreamer · nom-exif · own parsers (BWF/iXML, MP4/QuickTime boxes, XMP) · [opt-in: exiv2 program, external]
+Analyzer         out-of-process `analyze` jobs → observations · [ext: QR/audio markers, faces, speech, audio sync]
+Interpreter      rules: observations → proposals (clock offset, location, project, …), versioned
 DerivedEncoder   GStreamer software · GStreamer NVENC
 ProjectFormat    OTIO · FCP7 XML · CMX EDL
 Renderer         FilmCraft (control protocol or engine crate — ADR) · fake (tests)
@@ -209,7 +213,8 @@ Clock            system · fake (tests)
   previous entry (tamper-evident chain). Fsynced before the API acknowledges.
 - Event kinds: `ingest.*`, `import.*`, `seal`, `verify` (with tool and version), `replicate`,
   `location.verified`, `restore_drill`, `device.*`, `clock_period.*`, `shoot.*` (rename,
-  merge, split), `descriptive.*` (tags, ratings), `override.format_anyway`, `delete` (tombstone).
+  merge, split), `descriptive.*` (tags, ratings), `annotation.*` (accepted/rejected proposals
+  from content analysis), `override.format_anyway`, `delete` (tombstone).
 - Replicated with the originals; included in the exported hash list.
 - `vidlib rebuild-catalog` = replay journal over originals + MHL.
 
@@ -242,6 +247,10 @@ inferred from folders or names:
   mtime) and a **confidence** (`measured`, `metadata`, `inferred`, `upper-bound`).
 - Per-device `clock_periods`: offset, drift (ppm, if measured twice), IANA time zone, validity
   range, measurement source (NTP-clock photo, GPS, user entry).
+- **Clock sessions**: runs of a device's clips with a continuously running clock (split where
+  device time jumps back or disagrees with true elapsed-time bounds); a measured offset (QR
+  marker, audio sync) applies to its session — covers clocks that are random after each
+  power-on but stable while running (`docs/content-analysis.md`).
 - `corrected_time` = f(raw_time, clock period); `ingest_time` (trusted server clock) is always
   stored and serves as an **upper bound** when nothing better exists.
 - Measurement helper: a page on the laptop/phone shows a large NTP-synced clock + QR code;
@@ -477,6 +486,9 @@ corrupt · bit rot in a rarely read file · software bug marks unverified copy a
 - [ ] **1.5 Asset model:** `Asset`, `Location` (device, failure domain), `AssetLocation`
       (verified when, by what), `Clip` (chapters + sidecars, grouped per ingest manifest), `Occurrence`, `Device`, `Ingest`,
       `Import` (provenance), `Shoot`, time model, technical vs descriptive metadata, `Render`.
+      Plus the content-analysis seams: field candidates (source, confidence, precedence),
+      `ClockSession`, `Observation`, `Proposal`, the `analyze` job contract
+      (`docs/content-analysis.md`).
 - [ ] **1.6 Archive layout** (§Archive layout, with probe results).
 - [ ] **1.7 Transfer report** content (from `prior-art.md`), human-readable + JSON.
 - [ ] **1.8 Ports** and conformance contracts for Source, ArchiveStore, Journal, Catalog,
@@ -751,6 +763,7 @@ default, never hard-coded; custody guarantees themselves are not settings):
 | `travel.encryption` | `gocryptfs` (or `luks`, `none`) | D6 |
 | Host-OS file list (hidden from the library, still copied and protected) | `.DS_Store`, `._*`, `.Trashes`, `.Spotlight-V100`, `.fseventsd`, `System Volume Information`, `$RECYCLE.BIN` | D7 |
 | Legacy source grace period before deletion is offered | 90 days | D1 |
+| `analysis.<kind>.apply` | `suggest` (`clock-offset` from vidlib markers: `auto`, it adds a measurement and never replaces a raw time) | content analysis |
 
 Already decided (carried over): Rust; own store on git-annex's model; BLAKE3 IDs + xxHash for
 MHL; `numcopies` = 2 on independent devices with a recorded override; ZFS replication by standard tools

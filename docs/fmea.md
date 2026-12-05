@@ -167,6 +167,8 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | J9 | Card attributed to the wrong device | U/X: identical cameras | Wrong clock period, wrong shoot | 3 | 3 | 3 | Camera serial in metadata vs the chosen device | Device identity from serial where present; the prompt shows the evidence | `sim:` two identical cameras | mitigate |
 | J10 | Immich and vidlib show different dates for the same clip | X/U: by design in `immich.dates = independent` | User searches the wrong date in one of them | 2 | 4 | 1 | vidlib reads Immich dates and lists differences | Difference shown in vidlib; push or pull mode available (D3) | `sim:` Immich date edited → difference shown, nothing overwritten | **accept**: the user chose independent dates; differences are shown, not hidden |
 | J11 | A sidecar is attached to the wrong clip (recycled names after a format; sidecar not re-copied because its bytes were already archived) | B | Wrong metadata (time, frame rate, colour settings) applied to a clip | 3 | 4 | 2 | Grouping re-run and diffed against the manifests | Clips grouped within one ingest manifest only, keyed by the primary's content ID; manifests list every file including known ones (PLAN §What belongs together) | `sim:` testkit `photo-video-recycled` 1-asis then 3-recorded: each pair stays with its own clip | mitigate |
+| J12 | A foreign or stale marker is read (someone else's code, a screenshot of an old one, a code visible in the background) | U/A | Wrong clock offset, location or project applied to many clips | 3 | 3 | 2 | Plausibility: offsets within a clock session must agree; marker time vs ingest-time bounds | Marker ID + optional household signature; payload checksums; proposals are journaled decisions and reversible; raw times never replaced | `sim:` testkit take showing a foreign and a stale marker → rejected or flagged | mitigate |
+| J13 | A proposal is applied to the wrong scope (clock session boundary wrong, location carried past a move) | B | Misdated or mislocated clips | 3 | 3 | 3 | Evidence shown per value; conflicts with file metadata shown | Explicit, bounded scopes (session, time window); default policy `suggest`; precedence rule keeps every candidate | `sim:` two clock sessions with one marker each; location window ends at the next marker | mitigate |
 
 ## Existing archive (J0)
 
@@ -204,7 +206,7 @@ Rows per stage × property. An empty cell is explained below the table.
 | Travel, sync | S1 S2 S5 S8 | S4 | — (c) | — (c) | — | S6 | S7 | S3 |
 | Storage, replication | A2 A4 A5 A6 A11 A12 A13 A17 | A1 A15 A16 | — (c) | — (c) | — | (d) | A9 | A3 A7 A8 A10 |
 | Access, Immich | — | X1 J6 | — | — | X2 | X3 | — | X2 |
-| Catalog, journal | J3 | J4 | J8 J10 | J9 J11 | J1 J2 J10 | — | J5 | J7 |
+| Catalog, journal | J3 | J4 | J8 J10 J12 J13 | J9 J11 | J1 J2 J10 J13 | — | J5 | J7 |
 | Existing archive | L3 L6 L10 | L7 L9 | L2 | L8 | L1 L4 | — | L7 | L5 |
 | Edit, render | — (e) | E2 | — | E2 | — | — | E1 E3 E4 E5 | — |
 | Operation, years | A14 | — | — | — | — | — | A9 A14 | A14 |
@@ -258,3 +260,4 @@ and the reason or evidence. Rows are never changed without an entry.
 | 2026-12-05 | A16, X1 | Detection confirmed in VMs: `zfs diff` sees a rewritten original, ignores reads; writes and deletes through the read-only share are refused | `probe-zfs-vm`, `probe-samba-vm`; `atime=off` on originals so `written@` is usable too |
 | 2026-12-05 | C4, C5, C7, C11, C13, C14, T12 | Test basis: the synthetic card corpus (`vidlib-testkit`) generates each case with ground truth; real card images optional | User: vendor- and format-agnostic testing |
 | 2026-12-05 | J11 | Added | User question: how files that belong together stay together across formats |
+| 2026-12-05 | J12, J13 | Added | Content-analysis design (markers carrying time, location, project) |
