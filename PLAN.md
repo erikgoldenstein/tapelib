@@ -380,8 +380,9 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       made unfindable — from capture to year 10. Columns: stage, failure, cause, effect,
       severity, likelihood, detection, mitigation, test. Seeded with the list below and every
       incident from 0.4.
-- [ ] **`docs/prior-art.md`**: Hedge / OffShoot / Silverstack / ShotPut Pro feature and report
-      table (from public docs and trial versions) → vidlib report requirements.
+- [~] **`docs/prior-art.md`**: Hedge / OffShoot / Silverstack / ShotPut Pro feature and report
+      table (from public docs and trial versions) → vidlib report requirements. Public docs
+      done; trial-version check still open.
 - [ ] Decisions D1–D6 (§Decisions) re-checked against the evidence; revised where it disagrees.
 
 **FMEA seed:** card read returns wrong bytes once · reader drops off mid-copy · card yanked ·

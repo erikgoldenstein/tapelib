@@ -32,6 +32,7 @@ Phase R check.
 | C8 | FAT mtime without zone used as capture time | No metadata time | Off by the zone offset | 3 | ? | Time source recorded with confidence `upper-bound`/`inferred` | Prefer metadata; zone from device clock period | `unit:` time-source ranking | mitigate |
 | C9 | Card is physically failing (bad sectors) | Wear, damage | Some files unreadable | 5 | ? | ddrescue-like retries; EIO per file | Report unreadable files per file; never `SafeToFormat` while any file failed | `sim: dm-error under card` | mitigate |
 | C10 | Card formatted before copies are verified | Misread notification, manual override | Footage lost | 5 | ? | `SafeToFormat` computed, never asserted (Inv. 9) | Override journaled and warned until copies exist | `prop:` no false protection level | mitigate |
+| C11 | Card returns 0-byte files | Card ejected without unmount (exFAT), camera crash during recording [prior-art: OffShoot alerts on it] | Empty or truncated clip archived as if complete | 4 | ? | 0-byte or size-vs-duration mismatch per file; container parse fails | Flag per file in the transfer report; never `SafeToFormat` silently with such files; keep the card image option (0.1) | `sim:` 0-byte and truncated files on a card (to add) | mitigate |
 
 ## Transfer, staging and seal
 
@@ -45,6 +46,8 @@ Phase R check.
 | T6 | Same card ingested twice | User re-plugs | Duplicates | 2 | ? | Content IDs | Zero new assets on re-ingest | `sim: re-ingest same card` | mitigate |
 | T7 | Software bug marks an unverified copy as verified | Bug in state machine / level logic | False `SafeToFormat` → footage lost | 5 | ? | Levels computed from verification events; external checks | Typestate; property tests; `ascmhl-debug verify` / `b3sum -c` at every gate | `prop:` sequences; `oracle:` at gates | mitigate |
 | T8 | Staging area cleaned while still needed | Bug, manual cleanup | Lost data mid-ingest | 4 | ? | Staging referenced by journal state | Staging never exported; cleaned only after Sealed | `sim:` failpoint matrix | mitigate |
+| T9 | "Verified" means only size/mtime compared | Verification mode weaker than the label suggests [prior-art: OffShoot default "Transfer" mode is size-only] | False confidence, card formatted, corrupt copies | 5 | ? | Protection levels list the evidence they rest on | Levels require byte hashes from an independent read of every copy; no size-only mode exists | `prop:` levels only from hash verification events | mitigate |
+| T10 | Hash taken over from an existing manifest (MHL) treated as verified | Reusing a manifest gated only by size and mtime [prior-art: OffShoot] | Source corruption since the manifest goes unnoticed | 4 | ? | Manifest hashes recorded as *claimed* | J0/ingest compare claimed vs read hashes; only read hashes count | `sim:` J0 import of a folder whose MHL disagrees with its bytes | mitigate |
 
 ## Travel and sync
 
