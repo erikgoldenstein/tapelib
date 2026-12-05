@@ -363,7 +363,11 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       1904-01-01; no native start-timecode reader yet.
 - [ ] **0.10 Laptop proxy benchmark:** real-time playback and scrubbing of candidate recipes
       (ProRes Proxy, DNxHR LB, H.264 all-intra/short-GOP at ¼ and ½ res) in FilmCraft, with
-      dropped-frame counts → default proxy recipe; software travel-proxy speed.
+      dropped-frame counts → default proxy recipe; software travel-proxy speed. Tool:
+      `vidlib-proxybench` (editor-neutral measurements; the in-editor check stays manual).
+      Findings: H.264 must use openh264 (BSD) — x264 is GPL; GStreamer's DNxHR encoder takes
+      only 1920×1080/1280×720 and `qtmux` cannot carry DNxHD, so DNxHR proxies are MXF and
+      size-limited.
 - [ ] **0.11 FilmCraft round-trip probe:** edit on proxies, export OTIO, conform, render with
       `filmcraft-cli` headless; what survives (cuts, speed, effects, grades, scaling, timecode,
       VFR).
