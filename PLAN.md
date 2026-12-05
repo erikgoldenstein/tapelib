@@ -88,7 +88,10 @@ two devices but one failure domain.
    are rebuilt from originals + journal, keyed by `asset ID + recipe version`.
 7. **Every claim is independently checkable.** Seal-time ASC MHL in every ingest, and a plain
    `b3sum`-format hash list of the whole archive exported to every copy location, so
-   `ascmhl verify`, `b3sum -c` or `xxhsum` can verify the archive without vidlib.
+   `ascmhl-debug verify`, `b3sum -c` or `xxhsum` can verify the archive without vidlib.
+   (ascmhl 1.2 ships its read-only `verify` in the `ascmhl-debug` binary; `ascmhl create`
+   also verifies but writes a new generation, so it is never run on originals. Pinned by the
+   `ascmhl-oracle` flake check.)
 8. **Every verification is an event.** Each fixity check, replication verify and restore
    drill is a journal event (who, what, when, result, tool version) — a preservation history
    per asset (PREMIS-style), not only a current status.
@@ -121,7 +124,7 @@ two devices but one failure domain.
 | Journey | External check |
 |---|---|
 | J0 | Reconciliation: an independent `b3sum` listing of each source (taken in Phase 0) vs vidlib's import report — every source hash is accounted for; counts and bytes sum to 100 %. |
-| J1, J2 | `ascmhl verify` on every ingest and travel store; `b3sum` of the **raw card image** (`ddrescue`) equals the catalog; under fault injection (`dm-flakey`, yank, kill -9, power cut) a false `SafeToFormat` never occurs (property test + simulation matrix). |
+| J1, J2 | `ascmhl-debug verify` on every ingest and travel store; `b3sum` of the **raw card image** (`ddrescue`) equals the catalog; under fault injection (`dm-flakey`, yank, kill -9, power cut) a false `SafeToFormat` never occurs (property test + simulation matrix). |
 | J3 | Corrected times vs the **photographed NTP clock** per device (within the tolerance set in Phase 0); shoot grouping vs **shoots the user labelled by hand** on real past cards (precision/recall reported); Immich shows the corrected dates. |
 | J4 | Dropped-frame counter during playback and scrubbing on the actual laptop. |
 | J5 | Frame numbers decoded from every output frame of frame-numbered media; `ffmpeg -f framemd5` of vidlib's render vs a **reference render** of the same edit made by an independent ffmpeg script from the originals; downscaled PSNR/SSIM proxy-vs-original. |
@@ -316,9 +319,9 @@ vidlib/
 except into a scratch dataset; nothing touches a card except read-only imaging.
 
 ### 0A. Minimal dev environment
-- [ ] `flake.nix` dev shell: pinned Rust, `cargo-deny`, `cargo-nextest`, oracles (`exiftool`,
+- [x] `flake.nix` dev shell: pinned Rust, `cargo-deny`, `cargo-nextest`, oracles (`exiftool`,
       `ffmpeg`/`ffprobe`, MediaInfo, `b3sum`, `xxhash`, `ascmhl`, `ddrescue`), `deny.toml`.
-- [ ] CI on GitHub Actions: fmt, clippy, tests, `cargo deny check`.
+- [x] CI on GitHub Actions: fmt, clippy, tests, `cargo deny check`.
 
 ### 0B. Raw evidence (collected by the user with scripts/tools from this phase)
 - [ ] **0.1 Card images:** `ddrescue` image + map of one card per device, and one card before
@@ -424,14 +427,14 @@ corrupt · bit rot in a rarely read file · software bug marks unverified copy a
 
 ### 1C. Walking skeleton
 Card hot-plugged into `laptop` → streamed with hash → verified + source re-read → sealed with
-MHL + journal → hash list exported → `ascmhl verify` and `b3sum -c` pass → one proxy (software)
+MHL + journal → hash list exported → `ascmhl-debug verify` and `b3sum -c` pass → one proxy (software)
 → a shoot → checkout of that proxy → an OTIO edit → sent → rendered by a fake renderer →
 `render` asset with lineage. Plus: a folder source imports a small synthetic tree with
 reconciliation. Every later phase deepens one part of this.
 
 ### Gate 1
 - [ ] Spec reviewed by the user; every invariant and FMEA row names a test.
-- [ ] Skeleton green in CI; its outputs pass `ascmhl verify`, `b3sum -c`, and reconciliation.
+- [ ] Skeleton green in CI; its outputs pass `ascmhl-debug verify`, `b3sum -c`, and reconciliation.
 - [ ] `rebuild-catalog` from the archive is identical to the live catalog.
 
 ---
@@ -513,7 +516,7 @@ reconciliation. Every later phase deepens one part of this.
 | Delete catalog → `rebuild-catalog` | Identical, including shoot renames and clock periods (Inv. 5) |
 | Truncate journal tail / break a chain link | Detected, reported, no silent replay |
 | `rebuild-derived` | Inv. 6 |
-| `ascmhl verify`, `b3sum -c`, `xxhsum` on archive, travel store, replica | Inv. 7 |
+| `ascmhl-debug verify`, `b3sum -c`, `xxhsum` on archive, travel store, replica | Inv. 7 |
 | Restore drill from replica and offline disk | J6 |
 | Agent credentials try delete/overwrite | Rejected (Inv. 10) |
 | Admin delete below `numcopies` | Refused; above: tombstone, reversible |
