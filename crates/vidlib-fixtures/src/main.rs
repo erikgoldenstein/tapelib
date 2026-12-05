@@ -1,9 +1,10 @@
 //! `vidlib-fixtures` — Phase 0 evidence tools (PLAN.md §Phase 0). Read-only on sources.
 
 mod b3sum;
+mod clock;
 mod inventory;
-mod priority;
 mod stats;
+mod sys;
 
 use std::path::PathBuf;
 
@@ -48,6 +49,32 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Clock evidence (PLAN.md 0.2): QR clock page and offset measurement.
+    #[command(subcommand)]
+    Clock(ClockCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum ClockCommand {
+    /// Serve the QR clock page. Run it on an NTP-synchronized host.
+    Serve {
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        listen: String,
+    },
+    /// Decode the clock QR in photos/videos of the page and compare with the device's own
+    /// time tags. One JSON line per file on stdout.
+    Measure {
+        files: Vec<PathBuf>,
+        /// IANA zone the device clock was set to, e.g. Europe/Berlin.
+        #[arg(long)]
+        tz: Option<String>,
+        /// Force one exiftool tag (e.g. QuickTime:CreateDate) as the device time.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Seconds of each video to decode.
+        #[arg(long, default_value_t = 6.0)]
+        seconds: f64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -84,6 +111,34 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&s)?);
             } else {
                 print_stats(&s);
+            }
+        }
+        Command::Clock(ClockCommand::Serve { listen }) => clock::serve::run(&listen)?,
+        Command::Clock(ClockCommand::Measure {
+            files,
+            tz,
+            tag,
+            seconds,
+        }) => {
+            let results = clock::measure::run(&clock::measure::Options {
+                files,
+                tz,
+                tag,
+                seconds,
+            })?;
+            let mut failed = 0;
+            for m in &results {
+                println!("{}", serde_json::to_string(m)?);
+                if m.qr.is_none() || m.device_time.is_none() {
+                    failed += 1;
+                }
+                for p in &m.problems {
+                    eprintln!("{}: {p}", m.file);
+                }
+            }
+            if failed > 0 {
+                eprintln!("{failed} file(s) without a complete measurement");
+                std::process::exit(2);
             }
         }
     }

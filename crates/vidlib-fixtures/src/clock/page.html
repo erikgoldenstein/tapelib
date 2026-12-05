@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vidlib clock</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; color: #000; font-family: ui-monospace, monospace; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2vh; }
+  #qr { width: min(92vw, 72vh); height: min(92vw, 72vh); }
+  #qr svg { width: 100%; height: 100%; display: block; }
+  #time { font-size: min(7vw, 7vh); font-weight: 700; letter-spacing: 0.02em; }
+  #status { font-size: 14px; color: #444; text-align: center; padding: 0 1em; }
+  #warn { display: none; background: #b00020; color: #fff; padding: 0.6em 1em; font-size: 18px; }
+</style>
+</head>
+<body>
+<div id="warn"></div>
+<div id="qr"></div>
+<div id="time">syncing…</div>
+<div id="status"></div>
+<script>
+"use strict";
+const SLOT = 100;
+const abs = (t) => performance.timeOrigin + t;   // client wall time of a performance.now()
+let offset = null;      // host time minus client time, ms
+let rtt = null;
+let host = null;
+let misses = 0;
+const cache = new Map();
+let fetching = false;
+
+async function sync() {
+  const samples = [];
+  for (let i = 0; i < 8; i++) {
+    const t0 = performance.now();
+    const r = await fetch("/now", { cache: "no-store" });
+    const t1 = performance.now();
+    const j = await r.json();
+    samples.push({ off: j.unix_ms - abs((t0 + t1) / 2), rtt: t1 - t0, sync: j.sync });
+  }
+  samples.sort((a, b) => a.rtt - b.rtt);
+  offset = samples[0].off;
+  rtt = samples[0].rtt;
+  host = samples[0].sync;
+  const warn = document.getElementById("warn");
+  if (!host || !host.synchronized) {
+    warn.textContent = "Host clock is NOT synchronized — do not use these measurements";
+    warn.style.display = "block";
+  } else if (rtt > 50) {
+    warn.textContent = `Network round trip ${rtt.toFixed(0)} ms is high — move closer to the host`;
+    warn.style.display = "block";
+  } else {
+    warn.style.display = "none";
+  }
+}
+
+async function prefetch(now) {
+  if (fetching) return;
+  const want = Math.floor(now / SLOT) * SLOT;
+  let from = want;
+  while (cache.has(from) && from < want + 3000) from += SLOT;
+  if (from >= want + 2000) return;
+  fetching = true;
+  try {
+    const r = await fetch(`/qr-batch?from=${from}&n=40`, { cache: "no-store" });
+    for (const q of await r.json()) cache.set(q.t, q);
+    for (const t of cache.keys()) if (t < want - 1000) cache.delete(t);
+  } finally {
+    fetching = false;
+  }
+}
+
+function fmt(ms) {
+  const d = new Date(ms);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ` +
+    `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}.` +
+    `${Math.floor(d.getUTCMilliseconds() / 100)} UTC`;
+}
+
+let shown = null;
+function frame() {
+  if (offset !== null) {
+    const now = abs(performance.now()) + offset;
+    const slot = Math.floor(now / SLOT) * SLOT;
+    if (slot !== shown) {
+      const q = cache.get(slot);
+      if (q) {
+        document.getElementById("qr").innerHTML =
+          `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${q.w} ${q.w}" shape-rendering="crispEdges">` +
+          `<rect width="${q.w}" height="${q.w}" fill="#fff"/><path d="${q.d}" fill="#000"/></svg>`;
+        document.getElementById("time").textContent = fmt(slot);
+        shown = slot;
+      } else if (shown !== null) {
+        // Never show a QR that does not match the current slot; retry on the next frame.
+        document.getElementById("qr").innerHTML = "";
+        document.getElementById("time").textContent = "…";
+        shown = null;
+        misses++;
+      }
+    }
+    prefetch(now);
+    // Some NTP daemons leave the estimated error at 0; the kernel maximum error is the bound.
+    const h = host ? (host.synchronized
+      ? `synchronized, kernel est. error ±${(host.est_error_us / 1000).toFixed(1)} ms, max error ±${(host.max_error_us / 1000).toFixed(0)} ms`
+      : "NOT synchronized") : "unknown";
+    document.getElementById("status").textContent =
+      `host clock: ${h} · round trip ${rtt.toFixed(1)} ms · missed slots ${misses}`;
+  }
+  requestAnimationFrame(frame);
+}
+
+sync()
+  .then(() => prefetch(abs(performance.now()) + offset))
+  .then(() => { requestAnimationFrame(frame); setInterval(sync, 20000); });
+</script>
+</body>
+</html>

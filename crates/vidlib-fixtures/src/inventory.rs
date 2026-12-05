@@ -25,7 +25,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 
-use crate::{b3sum, priority};
+use crate::{b3sum, sys};
 
 pub const JSONL: &str = "inventory.jsonl";
 pub const META: &str = "meta.json";
@@ -359,7 +359,7 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
         let low = opts.low_priority;
         let prio_warning = Arc::clone(&prio_warning);
         workers.push(std::thread::spawn(move || {
-            if low && let Err(e) = priority::lower_current_thread() {
+            if low && let Err(e) = sys::lower_current_thread_priority() {
                 prio_warning.lock().expect("poisoned").get_or_insert(e);
             }
             loop {

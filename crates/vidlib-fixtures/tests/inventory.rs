@@ -1,6 +1,8 @@
 //! End-to-end checks of `vidlib-fixtures inventory`, judged by the external `b3sum -c`
 //! (PLAN.md §Evidence of correctness). Run inside `nix develop`, which provides `b3sum`.
 
+#![allow(clippy::unwrap_used)]
+
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;

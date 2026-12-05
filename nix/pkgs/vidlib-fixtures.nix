@@ -1,4 +1,4 @@
-{ lib, rustPlatform, b3sum }:
+{ lib, rustPlatform, b3sum, ffmpeg, exiftool }:
 
 let
   fs = lib.fileset;
@@ -19,8 +19,9 @@ rustPlatform.buildRustPackage {
 
   cargoBuildFlags = [ "-p" "vidlib-fixtures" ];
   cargoTestFlags = [ "-p" "vidlib-fixtures" ];
-  # Integration tests check the inventory with the external b3sum.
-  nativeCheckInputs = [ b3sum ];
+  # Integration tests use the oracles: b3sum checks inventories, ffmpeg and exiftool build
+  # clock-evidence fixtures.
+  nativeCheckInputs = [ b3sum ffmpeg exiftool ];
 
   meta.mainProgram = "vidlib-fixtures";
 }

@@ -1,3 +1,5 @@
+//! The only unsafe code in this crate: thin wrappers over Linux system calls.
+//!
 //! Run the calling thread at the lowest CPU and I/O priority, so an inventory of the live NAS
 //! does not compete with anything else on it (PLAN.md 0.3: "low priority").
 #![allow(unsafe_code)]
@@ -6,7 +8,7 @@
 ///
 /// Both are per-thread on Linux, so every worker calls this itself. Failures are returned
 /// so the caller can report them; they never stop the inventory.
-pub fn lower_current_thread() -> Result<(), String> {
+pub fn lower_current_thread_priority() -> Result<(), String> {
     let mut problems = Vec::new();
 
     // SAFETY: setpriority with PRIO_PROCESS and who = 0 only changes the calling thread's
@@ -40,4 +42,39 @@ pub fn lower_current_thread() -> Result<(), String> {
     } else {
         Err(problems.join("; "))
     }
+}
+
+/// The kernel's view of whether the system clock is disciplined by NTP (`ntp_adjtime`, read
+/// only), as chrony/ntpd/timesyncd leave it.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct ClockSync {
+    /// False when the kernel reports `TIME_ERROR` / `STA_UNSYNC`.
+    pub synchronized: bool,
+    /// Estimated error in microseconds, as last set by the NTP daemon.
+    pub est_error_us: i64,
+    /// Maximum error in microseconds.
+    pub max_error_us: i64,
+}
+
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn kernel_clock_sync() -> Option<ClockSync> {
+    // SAFETY: timex is plain data; zeroed with modes = 0 makes ntp_adjtime a pure read.
+    let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+    // SAFETY: tx is a valid, exclusively borrowed timex for the duration of the call.
+    let state = unsafe { libc::ntp_adjtime(&raw mut tx) };
+    if state < 0 {
+        return None;
+    }
+    Some(ClockSync {
+        synchronized: state != libc::TIME_ERROR && tx.status & libc::STA_UNSYNC == 0,
+        est_error_us: tx.esterror,
+        max_error_us: tx.maxerror,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn kernel_clock_sync() -> Option<ClockSync> {
+    None
 }
