@@ -686,6 +686,8 @@ Built from the shoot log (0.6). Thin client of the v1 API.
 ---
 
 ## Decisions D1–D6 (taken 2026-12-05; re-checked against the evidence at Gate 0)
+Options, trade-offs, proposed refinements and open questions for each: `docs/decisions.md`.
+
 | # | Decision | Taken |
 |---|---|---|
 | D1 | J0 import mode | **Copy in** to `originals/imports` (uniform immutability and layout). Adopt in place (snapshot + `readonly` + registered as a location) only for a source that does not fit. Legacy sources stay read-only until an admin deletes them at `SafeToFormat`. |
