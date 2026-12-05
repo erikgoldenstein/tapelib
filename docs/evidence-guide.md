@@ -157,10 +157,36 @@ Write the numbers into `evidence/0.7-throughput.md`.
   Note the Immich version.
 - **WireGuard on a hotspot**: the iperf3 numbers from 0.7.
 
-## 0.9 – 0.11
+## 0.9 Native-vs-oracle matrix
 
-Tools for the native-vs-oracle matrix (0.9), the laptop proxy benchmark (0.10) and the
-FilmCraft round-trip probe (0.11) come next; they run on the 0.1 card images.
+For each device, probe the files inside its card image (from 0.1) and, for older footage, a
+sample from the 0.3 archive. Mount the image read-only first:
+
+```sh
+sudo losetup -r -P -f --show /tank/vidlib-evidence/cards/a7iv-<time>/card.img   # → /dev/loop0
+sudo mount -o ro,noexec,nosuid,nodev /dev/loop0p1 /mnt/card
+nix run .#vidlib-matrix -- probe --label a7iv --out evidence/0.9-matrix/a7iv.jsonl /mnt/card
+sudo umount /mnt/card && sudo losetup -d /dev/loop0
+```
+
+Then the matrix for all devices at once:
+
+```sh
+nix run .#vidlib-matrix -- report evidence/0.9-matrix/*.jsonl > evidence/0.9-matrix/matrix.md
+```
+
+- Each file goes through the native readers (GStreamer, nom-exif, vidlib's BWF/iXML parser)
+  and the oracles (exiftool, ffprobe, MediaInfo). A cell is ✅ when a native reader agrees
+  with every oracle on every file, ⚠ when only partly, ❌ when it disagrees or never has the
+  field. The JSONL keeps every reader's value per file, so each ⚠ and ❌ can be looked up.
+- Frame count and VFR come from a scan of every frame timestamp (no decoding) — slow on
+  long clips. `--no-frames` skips it; use it for a large archive sample, not for the cards.
+- The JSONL holds file paths; the same privacy note as 0.3 applies.
+
+## 0.10 – 0.11
+
+Tools for the laptop proxy benchmark (0.10) and the FilmCraft round-trip probe (0.11) come
+next; they run on the 0.1 card images.
 
 ---
 
