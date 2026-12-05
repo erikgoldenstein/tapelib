@@ -338,6 +338,22 @@ library view (no assets, proxies or shoots) and counted separately in the report
 small, documented, user-editable setting — no device-specific rules. Nothing is ever excluded
 from custody by a list.
 
+**Fingerprinting card layouts to skip "unneeded" files** (user question, 2026-12-05, e.g.
+per-clip XML sidecars):
+
+| | Skip by layout fingerprint | Keep everything |
+|---|---|---|
+| Space saved | Sidecars, catalogues, thumbnails are KB next to GB of video: well under 0.1 % | — |
+| If the guess is wrong | Irreversible once the card is formatted: e.g. a sidecar that holds the only copy of capture frame rate, gamma/colour settings, time-zone offset or timecode changes, which grading and conform tools read | Nothing lost |
+| Maintenance | A table per vendor and firmware; a firmware change silently misclassifies files | None |
+| Agnostic | No | Yes |
+
+Rejected for custody: everything is kept. Layout knowledge is still useful, but only for
+*presentation*: grouping a sidecar, thumbnail or proxy with its clip, hiding it in the library,
+and reading metadata from it. Clutter is solved by the view, not by deleting bytes. Grouping is
+generic first (shared counter and stem, same folder or a parallel one, recorded together); a
+small optional table of layout hints only improves grouping and can never drop a file.
+
 **Decision (2026-12-05):** carriers are anonymous. Every custody decision is per file content;
 carrier facts are provenance only. J1's "known device → zero interactions" means a device
 recognised from its files, not a recognised card.
@@ -364,3 +380,4 @@ ambiguous layout only lowers the time-correction confidence.
 | 2026-12-05 | D5 | Originals datasets get `atime=off`; seal check = empty `zfs diff` **and** `written@` = 0 | `probe-zfs-vm`: with `atime=on`, reads make `written@` non-zero |
 | 2026-12-05 | D4 | Server-side link resolution confirmed in a VM (smbclient and kernel cifs); only real client apps remain to check | `probe-samba-vm` |
 | 2026-12-05 | D7 | Added: carriers are anonymous; custody per file content; device identity from content; host-OS artifacts copied and protected, hidden from the library | User: "do you need to remember if a data carrier is the same?" |
+| 2026-12-05 | D7 | Layout fingerprints may only group and hide files, never skip them | User asked whether common card layouts could be fingerprinted to skip XML sidecars |

@@ -60,7 +60,7 @@ are written by the testkit itself.
 
 | Spec | Traits it combines |
 |---|---|
-| `photo-video-recycled` | Photo + video with thumbnail sidecar, catalogue index, clock 37 min fast with drift, local time written as UTC, counter reset on format (same paths, new content) |
+| `photo-video-recycled` | Photo + video with thumbnail, metadata-XML (different stem) and proxy (other folder) sidecars, catalogue index, clock 37 min fast with drift, local time written as UTC, counter reset on format (same paths, new content) |
 | `no-clock-chapters` | No battery clock (year 2000 after each power-on), no embedded time, VFR, 3 chapters per take with a telemetry sidecar each, power cut in the last take, counter continues across formats |
 | `audio-multitrack` | One take = two WAV tracks, BWF time stamps, date-based names, clock 5 s slow |
 | `data-logger` | Not media at all: CSV + opaque binary, only names and file times, a zero-filled region |

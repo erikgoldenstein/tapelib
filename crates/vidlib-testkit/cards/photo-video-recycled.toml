@@ -36,6 +36,10 @@ duration_s = 1.0
 files = [
   { kind = "video", ext = "MP4", container = "mp4", audio = true, timecode = true },
   { kind = "image", ext = "THM" },
+  # Sidecars whose names differ from the clip: a metadata XML with a suffix, a proxy in
+  # another folder (grouping must not rely on identical stems).
+  { kind = "text", ext = "XML", file = "SYN_{n:04}M01" },
+  { kind = "video", ext = "MP4", container = "mp4", size = "96x54", dir = "PRIVATE/SUB", file = "SYN_{n:04}S03" },
 ]
 
 [[steps]]
