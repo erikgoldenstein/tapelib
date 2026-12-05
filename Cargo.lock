@@ -1497,6 +1497,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vidlib-proxybench"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-pbutils",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

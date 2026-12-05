@@ -15,6 +15,7 @@
         ascmhl = pkgs.callPackage ./nix/pkgs/ascmhl.nix { };
         vidlib-fixtures = pkgs.callPackage ./nix/pkgs/vidlib-fixtures.nix { };
         vidlib-matrix = pkgs.callPackage ./nix/pkgs/vidlib-matrix.nix { };
+        vidlib-proxybench = pkgs.callPackage ./nix/pkgs/vidlib-proxybench.nix { };
 
         # Phase 0 evidence scripts (run by the user on real hardware, read-only on sources).
         image-card = pkgs.writeShellApplication {
@@ -41,14 +42,14 @@
       });
 
       apps = forAllSystems (system: pkgs:
-        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "vidlib-fixtures" "vidlib-matrix" ] (name: {
+        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "vidlib-fixtures" "vidlib-matrix" "vidlib-proxybench" ] (name: {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
           meta.description = "vidlib Phase 0 evidence tool: ${name}";
         }));
 
       checks = forAllSystems (system: pkgs: {
-        inherit (self.packages.${system}) vidlib-fixtures vidlib-matrix image-card;
+        inherit (self.packages.${system}) vidlib-fixtures vidlib-matrix vidlib-proxybench image-card;
         image-card-vm = import ./nix/tests/image-card.nix {
           inherit pkgs;
           imageCard = self.packages.${system}.image-card;
@@ -82,6 +83,7 @@
             gst-plugins-base
             gst-plugins-good
             gst-plugins-bad
+            gst-libav # LGPL ffmpeg codecs: ProRes/DNxHR encoders, software decoders
           ];
           # External tools: oracles and fixture generators for tests and Phase 0 evidence only
           # (PLAN.md Invariant 14). vidlib never shells out to them at runtime.

@@ -183,10 +183,37 @@ nix run .#vidlib-matrix -- report evidence/0.9-matrix/*.jsonl > evidence/0.9-mat
   long clips. `--no-frames` skips it; use it for a large archive sample, not for the cards.
 - The JSONL holds file paths; the same privacy note as 0.3 applies.
 
-## 0.10 – 0.11
+## 0.10 Laptop proxy benchmark
 
-Tools for the laptop proxy benchmark (0.10) and the FilmCraft round-trip probe (0.11) come
-next; they run on the 0.1 card images.
+**On the weak laptop**, on mains power, nothing else running. Pick one typical clip per
+device from the card images (copy them to the laptop's disk first; the tool only reads them),
+ideally including a long one and, if you have it, a variable-frame-rate phone clip:
+
+```sh
+nix run .#vidlib-proxybench -- run --out ~/proxybench ~/clips/a7iv.MP4 ~/clips/pixel8.mp4 \
+  > evidence/0.10-proxies/results.jsonl
+nix run .#vidlib-proxybench -- report evidence/0.10-proxies/results.jsonl > evidence/0.10-proxies/report.md
+```
+
+For each clip and each recipe (`vidlib-proxybench recipes`: ProRes Proxy, DNxHR LB, H.264
+all-intra and GOP 12, each at ½ and ¼ resolution) it measures:
+- **encode ×RT** — software proxy creation speed on this machine (the travel-proxy budget);
+- **decode ×RT** — how much faster than real time the proxy decodes (headroom);
+- **playback dropped** — frames lost during real-time playback (decode side, no screen);
+- **seek median / p95** — accurate-seek latency in a paused player (scrubbing);
+- **contract** — the proxy has the source's frame count.
+
+Then the **in-editor check** (the part the tool cannot do): open the proxies it left in
+`~/proxybench/` in FilmCraft (or your editor) and note for the two or three best candidates
+whether playback stutters and scrubbing feels immediate. Write that, and the recipe you would
+choose, into `evidence/0.10-proxies/notes.md`.
+
+Known limit: GStreamer's DNxHR encoder takes only 1920×1080 and 1280×720 frames, so DNxHR
+recipes work only where the scaled size lands on one of those (e.g. ½ of UHD).
+
+## 0.11
+
+The FilmCraft round-trip probe (0.11) comes next.
 
 ---
 
