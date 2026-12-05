@@ -31,10 +31,16 @@
           ];
           text = builtins.readFile ./nix/scripts/image-card.sh;
         };
+
+        probe-zfs = pkgs.writeShellApplication {
+          name = "probe-zfs";
+          runtimeInputs = with pkgs; [ jq coreutils gawk diffutils e2fsprogs ];
+          text = builtins.readFile ./nix/scripts/probe-zfs.sh;
+        };
       });
 
       apps = forAllSystems (system: pkgs:
-        nixpkgs.lib.genAttrs [ "image-card" "vidlib-fixtures" ] (name: {
+        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "vidlib-fixtures" ] (name: {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
           meta.description = "vidlib Phase 0 evidence tool: ${name}";
@@ -45,6 +51,10 @@
         image-card-vm = import ./nix/tests/image-card.nix {
           inherit pkgs;
           imageCard = self.packages.${system}.image-card;
+        };
+        probe-zfs-vm = import ./nix/tests/probe-zfs.nix {
+          inherit pkgs;
+          probeZfs = self.packages.${system}.probe-zfs;
         };
 
         # The oracle behaves as the plan relies on: `ascmhl-debug verify` checks a read-only
