@@ -78,9 +78,29 @@ or duplicated — while keeping one layout and one immutability mechanism.
 honoured, clones surviving snapshots and `zfs send`). If cloning is off or untrusted, B falls
 back to A for sources that fit in free space, C for the rest.
 
-**Still open:** whether a legacy folder stays after import as an extra copy or is deleted once
-its contents are `SafeToFormat`. (Note that a block-cloned source is *not* an extra copy: the
-same blocks on the same pool.)
+**After the import: what happens to the legacy source** (decided 2026-12-05).
+
+| | Keep it | Delete it |
+|---|---|---|
+| Same-pool folder (cloned in) | Pro: a fallback if the import had a bug. Con: it is **not** an extra copy (same blocks, same pool), so it protects only against vidlib mistakes, not against disk or pool loss; it stays writable and shared, so people keep using and sorting the old tree; Immich and other tools index the footage twice | Pro: one tree, no duplicates in Immich, nothing to confuse. Con: frees almost no space (the clone still references the blocks); an import bug found later has no fallback |
+| Old drive (copied in) | Pro: a real extra copy on separate hardware. Con: an old, unmonitored drive of unknown health; it counts for nothing unless registered and verified | Pro: the drive can be reused. Con: one fewer physical copy |
+
+**Decision:** vidlib never deletes a source by itself (J0). Once every content of a source is
+`SafeToFormat`, it offers a three-step **retirement**:
+1. **Retire:** the source is unshared and set read-only, so nobody keeps working in the old
+   tree (a same-pool folder is snapshotted first).
+2. **Grace period:** default 90 days (setting). The user works only with the vidlib library; an
+   import bug found now can still be repaired from the snapshot.
+3. **Delete:** offered after the grace period, admin-confirmed, journaled. Same-pool: destroy
+   the folder and its snapshot. Old drive: "may be wiped or reused" — or, if the user prefers,
+   register it as an *offline location*: then it counts as a copy, but only while it passes
+   verification at each rotation like any offline disk.
+
+**Why:** keeping a same-pool folder only protects against vidlib's own import bugs, and the
+snapshot during the grace period buys exactly that without two live trees. The VM probe
+confirms a clone stays intact when its source is deleted (`clone_survives_source_delete`). An
+old drive is worth keeping only if it is verified, so it becomes a location by choice, not by
+neglect.
 
 ---
 
@@ -188,8 +208,14 @@ resolve correctly whenever the share root is mounted.
 symlink` (default) or `clone`. Clone views live in a separate, clearly named dataset
 (`views-files/`), are excluded from copy counting and from backups by default.
 
+**VM probe result (2026-12-05, `probe-samba-vm`):** with `follow symlinks = yes`, `wide links =
+no`, `read only = yes`, a pure SMB client (smbclient, as Windows and macOS speak it) and the
+Linux kernel client (SMB 3.1.1) both get the in-share link as a **regular file** with the
+original's bytes; links leaving the share (absolute or `..`) are refused; writes and deletes
+are refused.
+
 **What would change it:** probe 0.8 from real clients (macOS Finder, Linux, iOS/Android file
-apps; Windows when it arrives): do in-share links open, play and stay read-only?
+apps; Windows when it arrives): do in-share links open, play and stay read-only? The VM settles the server side; only the real client apps remain.
 
 ---
 
@@ -210,7 +236,13 @@ ZFS?" is the right one. What ZFS already does, and what it cannot:
 **Making it cheap on ZFS** (new, first principles): an originals dataset is never written after
 seal. So on a ZFS location, "nothing changed logically since the seal" can be proven without
 reading the data: the seal snapshot still exists and is held, and **`zfs diff <seal-snapshot>`
-is empty** (and the dataset's `written` property is 0 since it). Together with a clean scrub,
+is empty** (and the dataset's `written@<seal-snapshot>` is 0).
+
+VM probe result (2026-12-05, OpenZFS 2.4): `zfs diff` stays empty after reads and shows a
+written file; but with `atime=on`, merely *reading* files makes `written@` non-zero (13 KB of
+access-time metadata). So originals datasets get **`atime=off`** (also less wear), and the seal
+check uses both: empty `zfs diff` and `written@` = 0. Replicas received with `zfs send`
+contain cloned files as full data (`clone_replicates_via_send`). Together with a clean scrub,
 that covers the table above for ZFS locations at near-zero cost. The full hash re-read then only
 guards against ZFS itself being wrong, which justifies a long interval.
 
@@ -294,3 +326,6 @@ Windows without cppcryptfs.
 | 2026-12-05 | D4 | Symlinks with clones as fallback → **per-view setting**, symlinks default | User: all platforms, both options reasonable |
 | 2026-12-05 | D5 | 90-day full pass → **tiered**: daily ZFS seal check + daily sample; full re-hash yearly on ZFS, 90 days elsewhere and at rotation; all intervals settings | User asked whether a full re-hash is needed on ZFS; `zfs diff` against the held seal snapshot proves "no logical change" cheaply |
 | 2026-12-05 | D6 | LUKS → **gocryptfs vault folder** (setting: gocryptfs / luks / none); laptop FDE not required | User: "an encrypted folder … keeps the drive very normal"; "do not necessitate disk encryption" |
+| 2026-12-05 | D1 | Legacy sources after import: **retire → grace period (90 days, setting) → delete**, never automatic; an old drive may instead be registered as an offline location | Open question closed; pros and cons in §D1 |
+| 2026-12-05 | D5 | Originals datasets get `atime=off`; seal check = empty `zfs diff` **and** `written@` = 0 | `probe-zfs-vm`: with `atime=on`, reads make `written@` non-zero |
+| 2026-12-05 | D4 | Server-side link resolution confirmed in a VM (smbclient and kernel cifs); only real client apps remain to check | `probe-samba-vm` |

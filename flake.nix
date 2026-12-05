@@ -44,7 +44,7 @@
 
         probe-zfs = pkgs.writeShellApplication {
           name = "probe-zfs";
-          runtimeInputs = with pkgs; [ jq coreutils gawk diffutils e2fsprogs ];
+          runtimeInputs = with pkgs; [ jq coreutils gawk diffutils e2fsprogs b3sum ];
           text = builtins.readFile ./nix/scripts/probe-zfs.sh;
         };
       });
@@ -62,6 +62,7 @@
           inherit pkgs;
           imageCard = self.packages.${system}.image-card;
         };
+        probe-samba-vm = import ./nix/tests/probe-samba.nix { inherit pkgs; };
         probe-zfs-vm = import ./nix/tests/probe-zfs.nix {
           inherit pkgs;
           probeZfs = self.packages.${system}.probe-zfs;

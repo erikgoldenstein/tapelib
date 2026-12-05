@@ -157,11 +157,18 @@ Write the numbers into `evidence/0.7-throughput.md`.
   sudo nix run .#probe-zfs -- --parent tank > evidence/0.8-probes/zfs.json
   ```
   It answers: hardlinks and block clones across datasets (FICLONE and `copy_file_range`),
-  `chattr +i`, snapshot holds, read-only snapshot dirs, `readonly=on`.
-- **Samba in-share symlinks** (D4): on the NAS, create a test share with two subfolders and a
-  relative symlink from one into the other; open it from each client OS you use (Linux,
-  macOS, Windows, phone) and note whether the link opens. Note the share's `follow symlinks`
-  / `wide links` settings.
+  `chattr +i`, snapshot holds, read-only snapshot dirs, `readonly=on`; whether a clone survives
+  deleting its source and replicates via `zfs send` (D1 clone in); whether `zfs diff` and
+  `written@` detect writes but ignore reads, with `atime` on and off (D5 seal check). The same
+  probe passes in a VM (`probe-zfs-vm`); the real pool answers whether block cloning is enabled
+  there (`environment.pool_feature_block_cloning`).
+- **Samba in-share symlinks** (D4): the server side is settled in a VM (`probe-samba-vm`: with
+  `follow symlinks = yes`, `wide links = no`, `read only = yes` links arrive as regular files,
+  links leaving the share are refused). What remains is your client apps: on the NAS, make a
+  read-only test share with those three settings, a folder with a video and a second folder
+  holding a relative symlink to it (`ln -s ../a/clip.mp4 b/clip.mp4`). From each device
+  (macOS Finder, iOS Files, Android file app, Linux file manager, Windows later) note: does
+  `b/clip.mp4` show as a file, play, and refuse rename/delete?
 - **Immich** (D3): with a throwaway album/library, check (a) whether an external library
   picks up an XMP sidecar placed next to a file, (b) whether `PUT /api/assets/{id}` with
   `dateTimeOriginal` changes the shown date, and whether it survives a library rescan.

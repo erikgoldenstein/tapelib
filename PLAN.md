@@ -357,7 +357,9 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [ ] **0.8 Infra probes** (in a scratch dataset / throwaway VM first): card re-read
       consistency; SD CID visibility through the user's readers; ZFS immutability options
       (`readonly`, snapshot + hold, `chattr +i`); **block cloning across datasets** on this pool;
-      Samba in-share symlink behaviour from the user's clients; **Immich**: external library +
+      Samba in-share symlink behaviour from the user's clients; *Simulated 2026-12-05:* `probe-zfs-vm`
+      (clone in, seal check: `atime=off` needed for `written@`) and `probe-samba-vm` (links
+      resolved server-side, escapes refused); the real pool and client apps remain; **Immich**: external library +
       sidecar placement and the API for setting dates; WireGuard throughput on a hotspot.
 - [ ] **0.9 Native-vs-oracle matrix:** GStreamer, `nom-exif` and own parsers (BWF/iXML,
       MP4/QuickTime, XMP) vs exiftool/ffprobe/MediaInfo on the card images and an inventory

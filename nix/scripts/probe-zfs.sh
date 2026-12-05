@@ -101,6 +101,44 @@ record copy_file_range_bcloneused_delta_bytes "$(jq -n --arg a "$after" --arg b 
 ln -s ../originals/sealed.bin "$mp/views/link.bin"
 record relative_symlink_resolves "$(cmp -s "$mp/originals/sealed.bin" "$mp/views/link.bin" && echo true || echo false)"
 
+# D1 clone in: a legacy folder on the same pool is block-cloned into originals. The clone must
+# stay intact when the legacy file is deleted, and must replicate as full data via zfs send.
+zfs create "$probe/legacy"
+head -c 2097152 /dev/urandom > "$mp/legacy/clip.mov"
+legacy_hash=$(b3sum --no-names "$mp/legacy/clip.mov")
+zpool sync "$pool"
+cp --reflink=auto "$mp/legacy/clip.mov" "$mp/originals/imported.mov"
+rm "$mp/legacy/clip.mov"
+zpool sync "$pool"
+record clone_survives_source_delete "$([ "$(b3sum --no-names "$mp/originals/imported.mov")" = "$legacy_hash" ] && echo true || echo false)"
+
+# D5 seal check: after a seal snapshot, `zfs diff` and written@ must show "unchanged" even
+# after reads (atime), and must show a change after a write.
+zfs snapshot "$probe/originals@seal-2"
+cat "$mp/originals/imported.mov" "$mp/originals/sealed.bin" > /dev/null
+zpool sync "$pool"
+record atime "$(jq -n --arg v "$(zfs get -H -o value atime "$probe/originals")" '$v')"
+record seal_diff_after_reads "$(jq -n --arg v "$(zfs diff "$probe/originals@seal-2" 2>&1)" '$v')"
+record seal_written_after_reads "$(zfs get -Hp -o value "written@seal-2" "$probe/originals")"
+# Same with atime=off (the planned setting for originals): reads must leave written@ at 0.
+zfs set atime=off "$probe/originals"
+zfs snapshot "$probe/originals@seal-2b"
+cat "$mp/originals/imported.mov" "$mp/originals/sealed.bin" > /dev/null
+zpool sync "$pool"
+record seal_written_after_reads_atime_off "$(zfs get -Hp -o value "written@seal-2b" "$probe/originals")"
+
+# Replication of a dataset containing clones (D2: replicas get full data).
+zfs send "$probe/originals@seal-2" | zfs receive "$probe/replica"
+rmp=$(zfs get -H -o value mountpoint "$probe/replica")
+record clone_replicates_via_send "$([ "$(b3sum --no-names "$rmp/imported.mov")" = "$legacy_hash" ] && echo true || echo false)"
+
+head -c 4096 /dev/urandom > "$mp/originals/seal-test.bin"
+zfs snapshot "$probe/originals@seal-3"
+echo x >> "$mp/originals/seal-test.bin"
+zpool sync "$pool"
+record seal_diff_after_write "$(jq -n --arg v "$(zfs diff "$probe/originals@seal-3" 2>&1)" '$v')"
+record seal_written_after_write "$(zfs get -Hp -o value "written@seal-3" "$probe/originals")"
+
 # chattr +i on ZFS: blocks even root?
 attempt chattr_immutable chattr +i "$mp/originals/immutable.bin"
 attempt chattr_immutable_blocks_root_write sh -c "echo x >> '$mp/originals/immutable.bin'"
@@ -133,6 +171,11 @@ results=$(jq '. + {interpretation: {
   hold_prevents_snapshot_destroy: (.destroy_held_snapshot.succeeded | not),
   snapshot_dir_read_only: (.write_into_snapshot_dir.succeeded | not),
   readonly_blocks_writes: ((.readonly_blocks_root_write.succeeded | not) and (.readonly_blocks_root_create.succeeded | not)),
-  readonly_reversible_by_admin: .readonly_can_be_unset.succeeded
+  readonly_reversible_by_admin: .readonly_can_be_unset.succeeded,
+  clone_in_safe: (.clone_survives_source_delete and .clone_replicates_via_send),
+  seal_diff_quiet_after_reads: (.seal_diff_after_reads == ""),
+  atime_on_dirties_written: (.seal_written_after_reads > 0),
+  seal_written_quiet_with_atime_off: (.seal_written_after_reads_atime_off == 0),
+  seal_check_sees_writes: (.seal_diff_after_write != "" and .seal_written_after_write > 0)
 }}' <<<"$results")
 echo "$results"

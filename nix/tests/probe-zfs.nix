@@ -32,6 +32,10 @@ pkgs.testers.runNixOSTest {
     assert i["readonly_reversible_by_admin"] is True
     assert r["relative_symlink_resolves"] is True
     assert r["sealed_unchanged"] is True
+    assert i["clone_in_safe"] is True, "D1 clone in"
+    assert i["seal_check_sees_writes"] is True, "D5 seal check"
+    assert i["seal_diff_quiet_after_reads"] is True, "D5: zfs diff must ignore reads"
+    assert i["seal_written_quiet_with_atime_off"] is True, "D5: written@ is usable with atime=off"
     assert "zfs_version" in r["environment"]
 
     # Only its own dataset was created and it is gone again; the rest is untouched.
