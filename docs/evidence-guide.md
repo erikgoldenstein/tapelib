@@ -52,6 +52,32 @@ Note in `evidence/0.1-cards/<label>/notes.md`: device model and firmware, card m
 size, reader model, and anything unusual (spanned clips, a second card slot, proxies the camera
 recorded, …).
 
+### The sequence per device (four images of the same card)
+
+Each image is one state of the card's life; the differences between them are the evidence.
+Label them `<device>-<n>-<state>`, e.g. `g7x-1-asis`.
+
+| # | State | How to get there | Answers |
+|---|---|---|---|
+| 1 | `asis` | The card as it is now, with your real footage, untouched | Real-world content, names, folders, damaged files, sidecars (C11, C13, 0.9) |
+| — | *safety stop* | Image 1 finished with exit code 0, `b3sum -c card.img.b3sum` passes. Only then format | The image is now your backup of that footage |
+| 2 | `formatted` | **Format in the device** (its menu, not a computer), take nothing | What the device writes on a fresh card: folders, index files, volume serial and label (card identity, C14) |
+| 3 | `recorded` | Record the test set below | Whether names restart at 0001 after the format (C4), clock offset (0.2), chaptering (C5), broken files (C11) |
+| 4 | `appended` | Record a few more clips, **no format** | What changes on a card that is ingested twice: new files only, or index files rewritten too (C14, T6) |
+
+Test set for state 3 (and a little of it again for state 4):
+- First clip or photo: the clock page from 0.2, held in frame for 5 s. Repeat as the last clip.
+- Every format the device can record that you actually use (photo JPEG and RAW, video modes,
+  frame rates).
+- Something that splits: a video longer than the device's file limit (often 4 GB or ~30 min),
+  if feasible.
+- A broken recording: cut the power while recording (battery out), only if the device tolerates
+  it — this is the most common real-world damage and the FMEA needs a real example.
+
+Device notes for `notes.md`: the camera's file-numbering setting (many cameras, including
+Canon, offer *Continuous* vs *Auto reset* — it decides C4), its time-zone/DST setting, whether
+the device has a battery-backed clock at all (FPV goggles often don't).
+
 ## 0.2 Clock evidence
 
 On a computer whose clock is NTP-synchronized (the NAS or the laptop at home):
