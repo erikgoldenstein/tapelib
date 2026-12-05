@@ -63,6 +63,8 @@ fn fixtures(d: &Path) {
             "-timecode",
             "01:02:03:04",
             "-metadata",
+            "location=+48.1000+011.5000/",
+            "-metadata",
             "creation_time=2024-05-01T10:20:30Z",
             "plain.mp4",
         ],
@@ -161,6 +163,36 @@ fn fixtures(d: &Path) {
         "-Orientation#=6",
         "photo.jpg",
     ]));
+    // XMP only (no EXIF), and the same packet as a sidecar.
+    ffmpeg(
+        d,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x480",
+            "-frames:v",
+            "1",
+            "xmp.jpg",
+        ],
+    );
+    run(Command::new("exiftool").current_dir(d).args([
+        "-q",
+        "-overwrite_original",
+        "-XMP-exif:DateTimeOriginal=2024:05:01 12:00:00+02:00",
+        "-XMP-tiff:Make=XmpCam",
+        "-XMP-tiff:Model=X2",
+        "-XMP-exif:GPSLatitude=48.1",
+        "-XMP-exif:GPSLongitude=-11.5",
+        "xmp.jpg",
+    ]));
+    let out = Command::new("exiftool")
+        .current_dir(d)
+        .args(["-b", "-XMP", "xmp.jpg"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    std::fs::write(d.join("shot.xmp"), out.stdout).unwrap();
 }
 
 #[test]
@@ -171,7 +203,16 @@ fn probe_and_report() {
     fixtures(&media);
     let out = dir.path().join("m.jsonl");
     run(Command::new(env!("CARGO_BIN_EXE_vidlib-matrix"))
-        .args(["probe", "--label", "fixture", "--timeout-s", "30", "--out"])
+        .args([
+            "probe",
+            "--label",
+            "fixture",
+            "--timeout-s",
+            "30",
+            "--exiv2",
+            "exiv2",
+            "--out",
+        ])
         .arg(&out)
         .arg(&media));
 
@@ -180,7 +221,7 @@ fn probe_and_report() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(recs.len(), 5);
+    assert_eq!(recs.len(), 7);
     let rec = |name: &str| {
         recs.iter()
             .find(|r| r["path"].as_str().unwrap().ends_with(name))
@@ -218,8 +259,32 @@ fn probe_and_report() {
         ],
         "match",
     );
-    // No native timecode reader yet: the matrix must say so.
-    expect("plain.mp4", &["timecode"], "missing");
+    // vidlib-mp4: start timecode (tmcd) and location (©xyz).
+    expect("plain.mp4", &["timecode", "gps_lat", "gps_lon"], "match");
+    assert_eq!(
+        rec("plain.mp4")["fields"]["timecode"]["native"]["vidlib-mp4"],
+        "01:02:03:04"
+    );
+    // vidlib-xmp: XMP in a JPEG without EXIF, and in a sidecar.
+    for name in ["xmp.jpg", "shot.xmp"] {
+        expect(
+            name,
+            &["create_time", "make", "model", "gps_lat", "gps_lon"],
+            "match",
+        );
+        assert_eq!(
+            rec(name)["fields"]["make"]["native"]["vidlib-xmp"],
+            "XmpCam"
+        );
+    }
+    // The external exiv2 fallback (run because of `--exiv2`) agrees on the EXIF photo.
+    for (f, v) in [("make", "TestCam"), ("model", "X1")] {
+        assert_eq!(rec("photo.jpg")["fields"][f]["native"]["exiv2"], v, "{f}");
+    }
+    assert_eq!(
+        rec("photo.jpg")["fields"]["gps_lat"]["native"]["exiv2"],
+        48.1
+    );
     expect("rotated.mp4", &["rotation_cw"], "match");
     assert_eq!(
         rec("rotated.mp4")["fields"]["rotation_cw"]["oracle"]["ffprobe"],

@@ -1,4 +1,4 @@
-{ lib, rustPlatform, pkg-config, makeWrapper, gst_all_1, ffmpeg, exiftool, mediainfo }:
+{ lib, rustPlatform, pkg-config, makeWrapper, gst_all_1, ffmpeg, exiftool, mediainfo, exiv2 }:
 
 let
   fs = lib.fileset;
@@ -25,7 +25,9 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [ pkg-config makeWrapper ];
   buildInputs = gstPlugins;
-  nativeCheckInputs = oracles;
+  # exiv2 (GPL) only for testing the optional `--exiv2` fallback: it is run as a separate
+  # program, never linked, and deliberately not put on the wrapped PATH.
+  nativeCheckInputs = oracles ++ [ exiv2 ];
 
   postInstall = ''
     wrapProgram $out/bin/vidlib-matrix \

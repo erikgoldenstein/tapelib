@@ -175,12 +175,16 @@ Then the matrix for all devices at once:
 nix run .#vidlib-matrix -- report evidence/0.9-matrix/*.jsonl > evidence/0.9-matrix/matrix.md
 ```
 
-- Each file goes through the native readers (GStreamer, nom-exif, vidlib's BWF/iXML parser)
-  and the oracles (exiftool, ffprobe, MediaInfo). A cell is ✅ when a native reader agrees
+- Each file goes through the native readers (GStreamer, nom-exif, and vidlib's own BWF/iXML,
+  MP4/QuickTime and XMP parsers) and the oracles (exiftool, ffprobe, MediaInfo). A cell is ✅ when a native reader agrees
   with every oracle on every file, ⚠ when only partly, ❌ when it disagrees or never has the
   field. The JSONL keeps every reader's value per file, so each ⚠ and ❌ can be looked up.
 - Frame count and VFR come from a scan of every frame timestamp (no decoding) — slow on
   long clips. `--no-frames` skips it; use it for a large archive sample, not for the cards.
+- `--exiv2` adds the external `exiv2` program as a fallback reader (column `exiv2`). It is GPL,
+  so vidlib runs it as a separate program and never links or bundles it: install it yourself
+  (`nix shell nixpkgs#exiv2`, or it is in the dev shell). Use it to check whether it fills a
+  gap the own parsers leave; if it does, report it so the own parsers can be extended.
 - The JSONL holds file paths; the same privacy note as 0.3 applies.
 
 ## 0.10 Laptop proxy benchmark

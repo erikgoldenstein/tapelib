@@ -1,6 +1,7 @@
 //! `vidlib-matrix` — Phase 0.9 evidence tool (PLAN.md §Phase 0): which fields the native media
-//! readers (`GStreamer`, nom-exif, vidlib's BWF/iXML parser) get right, compared with exiftool,
-//! ffprobe and `MediaInfo`, per device and field. Read-only on its inputs.
+//! readers (`GStreamer`, nom-exif, vidlib's BWF/iXML, MP4 and XMP parsers; optionally the
+//! external `exiv2` program) get right, compared with exiftool, ffprobe and `MediaInfo`, per
+//! device and field. Read-only on its inputs.
 
 mod field;
 mod native;
@@ -42,6 +43,10 @@ enum Cmd {
         /// Per-file timeout for `GStreamer`, seconds.
         #[arg(long, default_value_t = 120)]
         timeout_s: u64,
+        /// Also run the external `exiv2` program (GPL, not linked, not bundled) as a fallback
+        /// reader; optionally its path.
+        #[arg(long, num_args = 0..=1, default_missing_value = "exiv2", value_name = "BIN")]
+        exiv2: Option<PathBuf>,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
@@ -59,6 +64,7 @@ fn main() -> Result<()> {
             out,
             no_frames,
             timeout_s,
+            exiv2,
             paths,
         } => {
             native::gst::init()?;
@@ -71,6 +77,7 @@ fn main() -> Result<()> {
             let opt = probe::Options {
                 frames: !no_frames,
                 timeout: Duration::from_secs(timeout_s),
+                exiv2,
             };
             let mut n = 0usize;
             for root in &paths {
@@ -80,7 +87,7 @@ fn main() -> Result<()> {
                         continue;
                     }
                     eprintln!("probing {}", entry.path().display());
-                    let rec = probe::probe(&label, entry.path(), opt)?;
+                    let rec = probe::probe(&label, entry.path(), &opt)?;
                     serde_json::to_writer(&mut w, &rec)?;
                     w.write_all(b"\n")?;
                     n += 1;

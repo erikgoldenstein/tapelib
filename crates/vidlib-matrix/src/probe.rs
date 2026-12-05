@@ -1,7 +1,7 @@
 //! Run every reader on one file and compare native values with the oracles, field by field.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -10,7 +10,15 @@ use serde::{Deserialize, Serialize};
 use crate::field::{Cmp, FIELDS, Fields, Val, compare};
 use crate::{native, oracle};
 
-pub const NATIVE: &[&str] = &["gstreamer", "nom-exif", "vidlib-bwf"];
+/// Native readers; `exiv2` is the optional external fallback (a separate GPL program, never linked).
+pub const NATIVE: &[&str] = &[
+    "gstreamer",
+    "nom-exif",
+    "vidlib-bwf",
+    "vidlib-mp4",
+    "vidlib-xmp",
+    "exiv2",
+];
 pub const ORACLES: &[&str] = &["exiftool", "ffprobe", "mediainfo"];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,10 +65,12 @@ pub struct FieldResult {
     pub oracle: BTreeMap<String, Val>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     pub frames: bool,
     pub timeout: Duration,
+    /// Path of the `exiv2` program, if the external fallback is wanted.
+    pub exiv2: Option<PathBuf>,
 }
 
 fn timed<T>(f: impl FnOnce() -> Result<T>) -> (Result<T>, u64) {
@@ -72,7 +82,7 @@ fn timed<T>(f: impl FnOnce() -> Result<T>) -> (Result<T>, u64) {
     )
 }
 
-pub fn probe(label: &str, path: &Path, opt: Options) -> Result<Record> {
+pub fn probe(label: &str, path: &Path, opt: &Options) -> Result<Record> {
     let size = std::fs::metadata(path)?.len();
     let mut readers: BTreeMap<String, ReaderRun> = BTreeMap::new();
 
@@ -133,6 +143,23 @@ pub fn probe(label: &str, path: &Path, opt: Options) -> Result<Record> {
         Ok(None) => {}
         Ok(Some(f)) => drop(readers.insert("vidlib-bwf".into(), finish(Ok(f), ms, true))),
         Err(e) => drop(readers.insert("vidlib-bwf".into(), finish(Err(e), ms, true))),
+    }
+    // Own parsers return `None` for files they do not apply to (no empty reader rows).
+    for (name, read) in [
+        (
+            "vidlib-mp4",
+            native::mp4::read as fn(&Path) -> Result<Option<Fields>>,
+        ),
+        ("vidlib-xmp", native::xmp::read),
+    ] {
+        let (r, ms) = timed(|| read(path));
+        if let Some(r) = r.transpose() {
+            readers.insert(name.into(), finish(r, ms, true));
+        }
+    }
+    if let Some(bin) = &opt.exiv2 {
+        let (r, ms) = timed(|| native::exiv2::read(bin, path));
+        readers.insert("exiv2".into(), finish(r, ms, true));
     }
 
     let fields = FIELDS

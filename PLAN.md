@@ -111,7 +111,9 @@ two devices but one failure domain.
 14. **Native at runtime.** No per-job shelling out. External tools (exiftool, ffprobe,
     MediaInfo, ascmhl, b3sum, xxhsum, ffmpeg) only in tests, as oracles and fixture
     generators. External applications (renderer, zrepl, Immich) are integrated through
-    documented APIs/protocols as supervised services.
+    documented APIs/protocols as supervised services. One opt-in exception, off by default:
+    the `exiv2` program as a fallback metadata reader — GPL, so it runs as a separate process,
+    is never linked or bundled, and every value it supplies is recorded as coming from it.
 15. **Modular by ports, not by product.** The core knows no specific editor, renderer, gallery,
     GPU vendor, storage product or network overlay.
 16. **Open-source dependencies only** (`cargo-deny`, UI licence check). Exceptions: NVIDIA
@@ -179,7 +181,7 @@ Replicator       external-ZFS (verify + count) · file copy (incl. travel → ho
 LocationVerifier local MHL/hash-list verify · remote verifier service
 Catalog          SQLite (rusqlite), a projection of the journal
 Organizer        shoot grouping by corrected-time gaps (+ provenance hints for imports) · [ext: GPS, smarter grouping]
-MediaProbe       GStreamer · nom-exif · rexiv2 · native parsers (BWF/iXML, MP4 boxes, …)
+MediaProbe       GStreamer · nom-exif · own parsers (BWF/iXML, MP4/QuickTime boxes, XMP) · [opt-in: exiv2 program, external]
 DerivedEncoder   GStreamer software · GStreamer NVENC
 ProjectFormat    OTIO · FCP7 XML · CMX EDL
 Renderer         FilmCraft (control protocol or engine crate — ADR) · fake (tests)
@@ -352,15 +354,18 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       (`readonly`, snapshot + hold, `chattr +i`); **block cloning across datasets** on this pool;
       Samba in-share symlink behaviour from the user's clients; **Immich**: external library +
       sidecar placement and the API for setting dates; WireGuard throughput on a hotspot.
-- [ ] **0.9 Native-vs-oracle matrix:** GStreamer, `nom-exif`, `rexiv2`, BWF/iXML parser vs
-      exiftool/ffprobe/MediaInfo on the card images and an inventory sample → ✅/⚠/❌ per
-      device and field. Tool: `vidlib-matrix`. *Open decision:* `rexiv2` and its C libraries
-      (gexiv2, Exiv2) are GPL, which `deny.toml` (Invariant 16) excludes; the matrix runs
-      without it, and the evidence decides whether a permissive alternative or targeted
-      parsers cover the gap, or the licence policy changes. Fixture findings so far:
-      GStreamer reports the nominal frame rate on VFR files (frame rate must come from a
-      timestamp scan) and no MP4 `©xyz` location; nom-exif reports a zero QuickTime date as
-      1904-01-01; no native start-timecode reader yet.
+- [ ] **0.9 Native-vs-oracle matrix:** GStreamer, `nom-exif` and own parsers (BWF/iXML,
+      MP4/QuickTime, XMP) vs exiftool/ffprobe/MediaInfo on the card images and an inventory
+      sample → ✅/⚠/❌ per device and field. Tool: `vidlib-matrix`. *Decided:* stay
+      permissive — no `rexiv2`/gexiv2/Exiv2 (GPL) linking. The gaps they would have filled
+      are small dependency-free parsers instead: MP4 start timecode (`tmcd`), location
+      (`©xyz`, 3GPP `loci`, Apple `mdta` keys), make/model, the `mvhd` date (zero = absent,
+      not 1904) and XMP (JPEG `APP1`, `.xmp` sidecars, MP4 `XMP_`/`uuid`). `--exiv2` runs the
+      `exiv2` program as an opt-in external fallback (Invariant 14 exception). Fixture
+      findings: GStreamer reports the nominal frame rate on VFR files (frame rate must come
+      from a timestamp scan) and no MP4 location; nom-exif reports a zero `QuickTime` date as
+      1904-01-01; ffmpeg writes MP4 location as `loci`, not `©xyz`. The XMP reader matches
+      properties by their customary prefixes, not by namespace URI.
 - [ ] **0.10 Laptop proxy benchmark:** real-time playback and scrubbing of candidate recipes
       (ProRes Proxy, DNxHR LB, H.264 all-intra/short-GOP at ¼ and ½ res) in FilmCraft, with
       dropped-frame counts → default proxy recipe; software travel-proxy speed. Tool:
@@ -688,9 +693,10 @@ Built from the shoot log (0.6). Thin client of the v1 API.
 Already decided (carried over): Rust; own store on git-annex's model; BLAKE3 IDs + xxHash for
 MHL; `numcopies` = 2 on independent devices with a recorded override; zrepl to a NixOS + ZFS
 replica counted via `vidlib-verifier` + native file replication for non-ZFS targets; ZFS
-snapshot + hold after each seal; Authelia; native WireGuard; GStreamer + nom-exif/rexiv2 behind
-ports; FilmCraft only as first adapter and test target; SvelteKit + Tauri 2; NixOS VM tests +
-optional microvm.nix; CI on GitHub (VM tests with KVM or a self-hosted NixOS runner).
+snapshot + hold after each seal; Authelia; native WireGuard; GStreamer + nom-exif + own
+parsers behind ports (no GPL linking; exiv2 only as an opt-in external program); FilmCraft
+only as first adapter and test target; SvelteKit + Tauri 2; NixOS VM tests + optional
+microvm.nix; CI on GitHub (VM tests with KVM or a self-hosted NixOS runner).
 
 ---
 

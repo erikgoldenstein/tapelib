@@ -99,6 +99,7 @@
             exiftool
             ffmpeg
             mediainfo
+            exiv2 # optional external fallback reader (`vidlib-matrix --exiv2`); GPL, never linked
             b3sum
             xxhash
             ddrescue

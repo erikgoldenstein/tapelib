@@ -71,6 +71,15 @@ pub fn exiftool(path: &Path) -> Result<(Fields, Option<String>)> {
         .and_then(|s| parse_time(s, true))
     {
         out.insert("create_time".into(), Val::Time(t));
+    } else if let Some(t) = [
+        "XMP-exif:DateTimeOriginal",
+        "XMP-photoshop:DateCreated",
+        "XMP-xmp:CreateDate",
+    ]
+    .iter()
+    .find_map(|k| parse_time(g(k)?.as_str()?, false))
+    {
+        out.insert("create_time".into(), Val::Time(t));
     }
     let first =
         |suffix: &str, groups: &[&str]| groups.iter().find_map(|gr| g(&format!("{gr}:{suffix}")));
@@ -79,7 +88,14 @@ pub fn exiftool(path: &Path) -> Result<(Fields, Option<String>)> {
         "make",
         first(
             "Make",
-            &["IFD0", "Keys", "UserData", "ItemList", "QuickTime"],
+            &[
+                "IFD0",
+                "Keys",
+                "UserData",
+                "ItemList",
+                "QuickTime",
+                "XMP-tiff",
+            ],
         ),
     );
     put_text(
@@ -87,7 +103,14 @@ pub fn exiftool(path: &Path) -> Result<(Fields, Option<String>)> {
         "model",
         first(
             "Model",
-            &["IFD0", "Keys", "UserData", "ItemList", "QuickTime"],
+            &[
+                "IFD0",
+                "Keys",
+                "UserData",
+                "ItemList",
+                "QuickTime",
+                "XMP-tiff",
+            ],
         ),
     );
 
@@ -109,6 +132,7 @@ pub fn exiftool(path: &Path) -> Result<(Fields, Option<String>)> {
             first("ImageHeight", &["File", "QuickTime", "PNG"]),
         );
         if let Some(v) = g("IFD0:Orientation")
+            .or_else(|| g("XMP-tiff:Orientation"))
             .and_then(Value::as_u64)
             .and_then(exif_orientation)
         {
@@ -143,8 +167,16 @@ pub fn exiftool(path: &Path) -> Result<(Fields, Option<String>)> {
         put_num(&mut out, "audio_sample_rate", g("RIFF:SampleRate"));
         put_num(&mut out, "audio_channels", g("RIFF:NumChannels"));
     }
-    put_num(&mut out, "gps_lat", g("Composite:GPSLatitude"));
-    put_num(&mut out, "gps_lon", g("Composite:GPSLongitude"));
+    put_num(
+        &mut out,
+        "gps_lat",
+        g("Composite:GPSLatitude").or_else(|| g("XMP-exif:GPSLatitude")),
+    );
+    put_num(
+        &mut out,
+        "gps_lon",
+        g("Composite:GPSLongitude").or_else(|| g("XMP-exif:GPSLongitude")),
+    );
 
     // BWF bext (exiftool's RIFF group) and iXML (XML group).
     if let Some(t) = g("RIFF:DateTimeOriginal")
