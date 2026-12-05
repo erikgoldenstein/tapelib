@@ -240,6 +240,9 @@ tank/vidlib/views       # by-shoot / by-date / by-device / by-type; Immich view 
 - **Views cannot hardlink across datasets.** Views are relative symlinks inside one SMB share
   rooted above `originals` and `views` (Samba follows in-share links) — or ZFS block clones if
   probe 0.8 shows they work on this pool. Decided by probe, not assumed.
+  Simulation finding (OpenZFS 2.4.4, `probe-zfs` VM test): clones across datasets work only
+  through `copy_file_range`, not `FICLONE` (`cp --reflink=always` gets EXDEV); hardlinks get
+  EXDEV as expected. The real pool is probed with `nix run .#probe-zfs`.
 - Card identity: SD CID if the reader exposes it (probe 0.8), else volume serial + label +
   file-tree fingerprint; documented as a weaker identity.
 
