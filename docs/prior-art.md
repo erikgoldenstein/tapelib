@@ -1,8 +1,10 @@
-# Prior art: on-set offload tools
+# Prior art: offload, ingest and preservation tools
 
-What the established DIT offload tools do about verification, hash manifests and card reuse,
-and what vidlib takes from them. Sources are vendor documentation read on 2026-12-05; each
-claim cites its source. Gaps are marked as gaps, not filled from memory.
+What the established DIT offload tools, photo ingest tools and preservation practice do about
+verification, hash manifests, duplicates, recycled names and card reuse, and what vidlib takes
+from them. Sources are vendor documentation, manuals and vendor blog posts read on 2026-12-05;
+each claim cites its source. Gaps are marked as gaps, not filled from memory. No trial
+versions were used: everything here is what the vendors document.
 
 ## Hedge OffShoot
 
@@ -33,8 +35,20 @@ claim cites its source. Gaps are marked as gaps, not filled from memory.
   - A missing-files check runs at the end of each transfer.
   - Re-verifying an MHL chain (OffShoot 24.3+, which absorbed the former Checkpoint app) finds
     missing files and hash mismatches ([docs][hedge-verify], [Checkpoint][hedge-checkpoint]).
-- **Not covered by the pages read:** a "safe to format" signal, file-name collisions,
-  duplicate detection.
+- **Duplicate detection** ([OffShoot docs][hedge-dup]): a file is not copied "when *all* of these
+  conditions are met": same name in the target folder, same size, same modification date. If
+  the name exists but size or date differ, the file is copied under a Finder-style counter
+  (`B002C006_180327_R1ZA.mov` → `B002C006_180327_R1ZA 2.mov`). Skipped files are listed in
+  the transfer log ("Skipped files (already on destination)"). The date check can be turned
+  off (26.1.2+ macOS, 26.2+ Windows), leaving name + size. No checksum is involved.
+- **Why not names alone** ([Hedge blog, 2018][hedge-dup-blog]): "only checking just for
+  filenames isn't good enough when working with clips". Known failure: cameras with one
+  card-level metadata file (Sony `MEDIAPRO.XML`) produce `MEDIAPRO (1).XML`,
+  `MEDIAPRO (2).XML` on repeated offloads; the post suggests erasing such cards after each
+  offload.
+- **Not covered by the pages read:** a "safe to format" signal (the overview only offers
+  "Eject", which "disconnects the disk"); detecting that a card was offloaded before
+  ([overview][hedge-overview]).
 
 ## Pomfort Silverstack / Offload Manager
 
@@ -50,9 +64,32 @@ claim cites its source. Gaps are marked as gaps, not filled from memory.
 - **MD5 default (2018):** at that time MD5 was the default checksum, "as it is often required by
   productions (though it might limit the copy speed)". The article itself says features may
   have changed since ([Pomfort article][pomfort-behaviour]).
-- **Not covered by the pages read:** what exactly each mode re-reads, how MHL generations are
-  handled on the cascading run, collisions, duplicates, a "safe to format" signal. Two KB pages
-  (`kb.pomfort.com/?p=12022`, `?p=4378`) returned 404.
+- **Verification modes** ([Offload Manager manual 1.5, 2022][pomfort-om]): "All destinations,
+  with source" — destinations read back and the source "read again and verified, this can
+  detect reliability problems with the source medium. This is the most secure and recommended
+  setting"; "All destinations, no source verification"; and "No verification, file size check
+  only". Checksums: "XXHash64 BE (Fast): This is the fastest and recommended", MD5, SHA-1.
+- **Already offloaded** ([manual][pomfort-om]): the scan shows "duplicate warnings (if the volume
+  has been offloaded already)". With "Allow ingest of duplicates" off, "the Offload button stays
+  disabled when the scan process finds clips offloaded before in the same project". Silverstack
+  likewise detects clips already in the project library and skips them by default
+  ([Silverstack KB][pomfort-offload], via a search summary: the page refused automated
+  fetches). How a clip is matched (name, size, checksum, metadata) is not documented in what
+  was read.
+- **Recycled names:** the offload's "bin" name can be edited, "helpful, if you are using a camera
+  that always uses the same card name" ([manual][pomfort-om]). Silverstack can rename files on
+  offload with a counter that "guarantees unique file names if the source holds files with the
+  same name in multiple folders" (only `.mp4`/`.mov`; original names kept as metadata)
+  ([Pomfort KB][pomfort-rename]).
+- **ASC MHL continuation** ([manual][pomfort-om]): an existing history on the source is
+  continued on the destination; if it cannot be (e.g. hash formats differ), "the fallback
+  behavior is to start a new history". The wizard shows whether the source carries a history
+  and "checks if any files are missing".
+- **Failed files** ([manual][pomfort-om]): the job "continues to execute all other file tasks"
+  and shows as failed at the end; a yellow bar while it runs.
+- **Not covered by the pages read:** a "safe to format" signal (the manual offers "eject the
+  source volume"). Two KB pages (`kb.pomfort.com/?p=12022`, `?p=4378`) returned 404; the
+  Silverstack offload page refused automated fetches (403).
 
 ## Imagine Products ShotPut Pro
 
@@ -62,6 +99,42 @@ claim cites its source. Gaps are marked as gaps, not filled from memory.
   fetched directly).
 - **Vendor advice:** move from MD5 to xxHash for speed ([offload-speed article][shotput-speed]).
 - **Gap:** the pages read don't say whether ShotPut Pro re-reads the source.
+- **Gap:** nothing found on duplicate or existing-file handling. Version 6 can offload into
+  existing destination folders ([RedShark review][shotput-review]); 5.0.5 added keeping source
+  creation and modification dates ([changelog][shotput-changelog]).
+
+## Photo ingest tools (for comparison)
+
+- **Photo Mechanic, Incremental Ingest** ([Camera Bits docs][pm-ingest]): "only new photos
+  added to the ingest source(s) since the previous Ingest will be copied"; it "remember[s]
+  which images it has Ingested to that computer". The matching method is not documented, and
+  the history is per computer. The docs advise to "verify that all photos have successfully
+  been ingested … before ejecting" and recommend *not* using the erase-card option.
+- **Lightroom Classic, "Don't import suspected duplicates"** ([Adobe help][lr-import]): the help
+  page does not state the rule. Adobe Community posts quoting older documentation give: same
+  original file name, same EXIF capture date and time, same file size ([community][lr-dup]);
+  renaming on import defeats it. Community source only.
+
+## Preservation and deduplication practice
+
+- **NDSA Levels of Digital Preservation** ([NDSA][ndsa]; v2.1, March 2026, matrix on OSF):
+  storage starts at two complete copies in separate locations and rises to three copies in
+  geographic locations facing different disaster threats; fixity is checked on ingest, on
+  transfer and periodically ([LOC Signal, 2014][loc-fixity]). The exact v2.1 cell text was not
+  read.
+- **git-annex keys** ([backends][annex]): content keys carry the size (`SHA256E-s744506832--…`);
+  the `WORM` backend "assumes that any file with the same filename, size, and modification time
+  has the same content" and is documented as not guaranteeing unchanged content. vidlib's
+  `blake3-s<size>-<hash>` follows the content-key model, not WORM.
+- **hashdeep audit mode** ([hashdeep][hashdeep]): "An audit is said to pass if each input file is
+  matched against exactly one file in set of knowns"; "Any collisions, new files, or missing
+  files will make the audit fail" — the shape of J0 reconciliation.
+- **fclones** ([README][fclones]): groups by size, then a hash of the first and last block, then
+  the full hash — fast for *finding* duplicates, but "there is no byte-by-byte comparison", and
+  the early stages only prove difference, never sameness. A custody inventory needs the full
+  hash of every file (`docs/inventory.md`).
+- **Disk failure rates** ([Backblaze 2024][backblaze]): "The 2024 AFR for all drives listed was
+  1.57%"; lifetime 1.31 %. Used for FMEA likelihoods.
 
 ## Feature table → vidlib report requirements
 
@@ -70,17 +143,17 @@ PLAN.md §Acceptance: every item these tools report, vidlib reports or explicitl
 
 | Item | OffShoot | Silverstack | ShotPut Pro | vidlib transfer report (1.7) |
 |---|---|---|---|---|
-| Verification mode actually used (what was re-read) | yes, 3 modes | copy-included or separate job | — | **required**: per copy, the read that proved it (source re-read, destination read-back) |
-| Checksum algorithms | XXH64BE always; MD5/SHA1/C4 optional | MD5 default (2018); ASC MHL | xxHash 64/3-64/128, MD5, SHA-1/2, C4, CRC-32, size | **required**: BLAKE3 ID + xxHash64 in MHL; MD5/SHA on request (export) |
+| Verification mode actually used (what was re-read) | yes, 3 modes (default size-only) | 3 modes (recommended: destinations + source re-read; also size-only) | — | **required**: per copy, the read that proved it (source re-read, destination read-back) |
+| Checksum algorithms | XXH64BE always; MD5/SHA1/C4 optional | XXH64BE recommended (2022 manual); MD5, SHA-1 | xxHash 64/3-64/128, MD5, SHA-1/2, C4, CRC-32, size | **required**: BLAKE3 ID + xxHash64 in MHL; MD5/SHA on request (export) |
 | ASC MHL written and continued | yes, with history (chain) | yes (9.0+, default) | — | **required**: one generation per seal; `ascmhl-debug verify` passes |
 | Source checksums in the manifest | yes (beyond the spec) | — | — | **required** (journal + MHL) |
 | Re-verify an existing manifest / backup | yes (24.3+, chain) | yes (verify ASC MHL histories) | — | **required** (J6 fixity) |
-| Errors and warnings per file | stops on source issue; destination issues as warnings | — | — | **required**, and a failed copy never counts |
+| Errors and warnings per file | stops on source issue; destination issues as warnings | job continues, ends as failed | — | **required**, and a failed copy never counts |
 | Missing / 0-byte files | yes (alerts) | — | — | **required** (FMEA C11) |
 | Cascading copy | — | yes, after verification | — | travel → home: only from verified copies |
 | "Safe to format" | — | — | — | **required**: computed protection level with its evidence |
-| Name collisions / recycled numbers | — | — | — | **required**: shown, harmless by content IDs |
-| Duplicate detection across ingests | — | — | — | **required**: "already in the library" per file |
+| Name collisions / recycled numbers | renamed with a counter (`name 2.mov`) | rename-on-offload with a counter; editable bin name | **required**: shown, harmless by content IDs |
+| Duplicate detection across ingests | same name + size + mtime in the target folder → skipped | "offloaded before in the same project" warning, blocks offload unless allowed (matching rule not documented) | **required**: "already in the library" per file |
 
 ## Lessons for vidlib
 
@@ -105,12 +178,32 @@ PLAN.md §Acceptance: every item these tools report, vidlib reports or explicitl
    intermediate.
 7. **The industry has converged on xxHash64 for speed and MHL interchange,** with MD5 or SHA
    as production-mandated extras. That fits PLAN.md: BLAKE3 IDs internally, xxHash for MHL.
-8. **No collision or duplicate handling is documented** in what was read. vidlib's
-   content-addressed store and its collision rules (PLAN.md) go beyond what these tools document.
+8. **Duplicate detection in these tools is metadata-based, not content-based.** OffShoot skips
+   by name + size + mtime in the target folder; Lightroom (per community sources) by name +
+   capture time + size; Photo Mechanic keeps a per-computer history with an undocumented rule;
+   Offload Manager warns "offloaded before" with an undocumented rule. Two consequences:
+   - *False "already there":* a reformatted card can produce a new clip with a recycled name,
+     equal size (fixed-bitrate codecs) and — with a reset clock — an equal date. A
+     metadata rule would skip it and the user formats the card: loss. vidlib decides "already
+     in the library" only by content hash, after reading the bytes.
+   - *False "new":* the same content under another name or after a copy that rewrote mtimes
+     is copied again. Harmless for safety, costly in space; content IDs remove it.
+9. **Recycled names are handled by renaming,** which loses the camera's name or hides it in a
+   database. vidlib keeps the card tree byte-for-byte under a per-ingest directory, so names
+   never collide and never change.
+10. **Card-level index files change between offloads** (Sony `MEDIAPRO.XML`): same name,
+    different content, on every offload of a card that kept recording. Per-ingest directories
+    keep each version; the FMEA lists it (C15).
+11. **Nobody documents a "safe to format" signal.** Tools offer "eject"; Photo Mechanic tells the
+    user to check before ejecting and not to let the tool erase cards. vidlib's computed
+    `SafeToFormat` is new ground, so it must be the most carefully tested claim (FMEA T7).
+12. **A preservation baseline exists** (NDSA): two copies in separate locations at the lowest
+    level, three copies facing different disaster threats at the top, fixity on ingest, on
+    transfer and periodically. vidlib's `SafeToFormat` (≥ 2 independent devices) and
+    `Archived` (+ another failure domain) map onto it (`docs/decisions.md`, D2 and D5).
 
-Still open: hands-on comparison of the tools (trial versions), and their behaviour on name
-collisions and recycled file numbers after reformat. Useful at Gate 0 if the user owns any of
-them.
+Not done: hands-on trials of the tools. Everything above is what the vendors document; where
+they are silent, the table says "—" and vidlib does not assume either way.
 
 [hedge-verify]: https://docs.hedge.video/offshoot/features/verification
 [hedge-mhl]: https://hedge.co/blog/asc-mhl
@@ -121,3 +214,20 @@ them.
 [pomfort-cascading]: https://pomfort.com/article/multi-destination-offload-vs-cascading-copy/
 [shotput]: https://imagineproducts.freshdesk.com/support/solutions/articles/35000203787-what-are-the-differences-between-the-verification-options-available-on-shotput-pro-
 [shotput-speed]: https://imagineproducts.freshdesk.com/support/solutions/articles/35000240966-how-can-i-improve-offload-speeds-on-shotput-pro-mac-
+[hedge-dup]: https://docs.hedge.video/offshoot/features/duplicate-detect
+[hedge-dup-blog]: https://hedge.co/blog/save-time-copy-just-what-s-new
+[hedge-overview]: https://docs.hedge.video/offshoot/overview
+[pomfort-om]: https://kb.pomfort.com/manuals/Offload-Manager-Manual.pdf
+[pomfort-rename]: https://kb.pomfort.com/silverstack/hands-on/managing-data/file-renaming-on-offload/
+[shotput-review]: https://www.redsharknews.com/post/item/3729-redshark-review-shotput-pro-6
+[shotput-changelog]: https://www.softpedia.com/progChangelog/ShotPut-Pro-Changelog-190418.html
+[pm-ingest]: https://docs.camerabits.com/support/solutions/articles/48000207409
+[lr-import]: https://helpx.adobe.com/lightroom-classic/help/photo-video-import-options.html
+[lr-dup]: https://community.adobe.com/t5/lightroom-classic-discussions/quot-don-t-import-suspected-duplicates-quot-isn-t-working-properly/m-p/10563565
+[ndsa]: https://ndsa.org/publications/levels-of-digital-preservation/
+[loc-fixity]: https://blogs.loc.gov/thesignal/2014/04/protect-your-data-file-fixity-and-data-integrity/
+[annex]: https://git-annex.branchable.com/backends/
+[hashdeep]: https://github.com/jessek/hashdeep
+[fclones]: https://docs.rs/crate/fclones/latest/source/README.md
+[backblaze]: https://www.backblaze.com/blog/backblaze-drive-stats-for-2024/
+[pomfort-offload]: https://kb.pomfort.com/silverstack/offloadandbackup/
