@@ -93,7 +93,7 @@ fn main() -> Result<()> {
         } => {
             let m = fixtures::Manifest::load(&manifest)?;
             let items = otio::items(&otio::load(&otio)?)?;
-            let exp = otio::expected(&items, &m)?;
+            let exp = otio::expected(&items, &m, &|a| otio::frame_times(&a.original))?;
             let got = strip::decode_video(&render)?;
             let v = otio::verify(&exp.frames, &got);
             println!(

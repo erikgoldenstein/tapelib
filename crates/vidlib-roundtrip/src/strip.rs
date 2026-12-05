@@ -34,16 +34,20 @@ pub struct Stamp {
 }
 
 /// Decoding size: every frame is scaled to this before reading the strip.
-const DW: usize = 320;
+const DW: usize = 640;
 #[allow(clippy::cast_precision_loss)] // small constants
 const DW_F: f64 = DW as f64;
-const DH: usize = 180;
+const DH: usize = 360;
 #[allow(clippy::cast_precision_loss)]
 const DH_F: f64 = DH as f64;
 
-/// Where to look for a strip: (x0, width, y) as fractions of the frame. Full frame, and the
-/// picture scaled to 50 % around the centre (a common transform in the probe edit).
-const LAYOUTS: &[(f64, f64, f64)] = &[(0.0, 1.0, 1.0 / 36.0), (0.25, 0.5, 0.25 + 1.0 / 72.0)];
+/// Where to look for a strip: (x0, width, y) as fractions of the frame. The picture full frame,
+/// scaled to 50 % and to 25 % around the centre (a half-size proxy at 100 % or 50 % scale).
+const LAYOUTS: &[(f64, f64, f64)] = &[
+    (0.0, 1.0, 1.0 / 36.0),
+    (0.25, 0.5, 0.25 + 1.0 / 72.0),
+    (0.375, 0.25, 0.375 + 1.0 / 144.0),
+];
 
 fn decode_at(img: &[u8], (x0, w, y): (f64, f64, f64)) -> Option<Stamp> {
     let mut v = 0u32;

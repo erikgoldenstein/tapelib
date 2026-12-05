@@ -223,10 +223,60 @@ pub struct Expected {
     pub notes: Vec<String>,
 }
 
+/// Presentation times (seconds from the first frame, ascending) of every frame of a file.
+pub fn frame_times(path: &Path) -> Result<Vec<f64>> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+        ])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "ffprobe {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mut t: Vec<f64> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+        .collect();
+    t.sort_by(f64::total_cmp);
+    let first = *t.first().context("no video packets")?;
+    Ok(t.into_iter().map(|x| x - first).collect())
+}
+
+/// Speed of a clip from its `LinearTimeWarp`.
+fn time_scalar(it: &Item) -> f64 {
+    it.effects
+        .iter()
+        .find_map(|e| e.get("time_scalar").and_then(Value::as_f64))
+        .unwrap_or(1.0)
+}
+
+/// Source time (seconds into the file) where a clip starts: OTIO states it in the clip's
+/// rate, relative to the media's available range (which carries the start timecode).
+fn source_seconds(it: &Item) -> f64 {
+    let rate = if it.rate > 0.0 { it.rate } else { 25.0 };
+    (it.source_start.unwrap_or(0.0) - it.available_start.unwrap_or(0.0)) / rate
+}
+
 /// The stamps a render of the first video track must show, frame by frame, according to the
-/// OTIO itself: source start relative to the media's available range (timecode-based starts
-/// included), `LinearTimeWarp` speed, gaps as `None`.
-pub fn expected(items: &[Item], m: &Manifest) -> Result<Expected> {
+/// OTIO itself. Time-based, as OTIO is: output frame `i` of a clip shows the last source frame
+/// whose real timestamp is at or before `start + i · speed / rate` — exact for constant-rate
+/// media and the only correct reading for variable-rate sources. Gaps are `None`.
+pub fn expected(
+    items: &[Item],
+    m: &Manifest,
+    times: &dyn Fn(&Asset) -> Result<Vec<f64>>,
+) -> Result<Expected> {
     let track = items
         .iter()
         .find(|i| i.kind == "Video" && i.schema.starts_with("Clip"))
@@ -249,28 +299,22 @@ pub fn expected(items: &[Item], m: &Manifest) -> Result<Expected> {
             .as_deref()
             .context("clip without media reference")?;
         let asset = resolve(m, url)?;
-        let start = it.source_start.unwrap_or(0.0);
-        let offset = start - it.available_start.unwrap_or(0.0);
+        let pts = times(asset)?;
+        let (t0, scalar) = (source_seconds(it), time_scalar(it));
+        let rate = if it.rate > 0.0 { it.rate } else { 25.0 };
         notes.push(format!(
-            "{}: source start {start} − available start {:?} = file frame {offset}",
+            "{}: source start {:?} − available start {:?} at {rate} fps = {t0:.4} s, speed {scalar}",
             it.name.as_deref().unwrap_or("?"),
-            it.available_start
+            it.source_start,
+            it.available_start,
         ));
-        let scalar = it
-            .effects
-            .iter()
-            .find_map(|e| e.get("time_scalar").and_then(Value::as_f64))
-            .unwrap_or(1.0);
         for i in 0..n {
-            #[allow(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss
-            )]
-            let f = (offset + (i as f64 * scalar + 1e-6).floor()) as u32;
+            #[allow(clippy::cast_precision_loss)]
+            let t = t0 + i as f64 * scalar / rate + 1e-6;
+            let k = pts.partition_point(|p| *p <= t).saturating_sub(1);
             frames.push(Some(Stamp {
                 clip: asset.clip,
-                frame: f,
+                frame: u32::try_from(k)?,
             }));
         }
     }
@@ -332,7 +376,11 @@ pub fn reference_render(items: &[Item], out: &Path) -> Result<()> {
         .iter()
         .find(|i| i.track == track && i.rate > 0.0)
         .map_or(25.0, |i| i.rate);
-    let tb = timebase(rate);
+    // Exact frame rate for ffmpeg (`30000/1001`, not 29.97).
+    let fr = timebase(rate)
+        .split_once('/')
+        .map(|(a, b)| format!("{b}/{a}"))
+        .unwrap_or_default();
     let mut inputs: Vec<String> = Vec::new();
     let mut graph = String::new();
     let mut labels = String::new();
@@ -344,7 +392,7 @@ pub fn reference_render(items: &[Item], out: &Path) -> Result<()> {
             let d = n as f64 / rate;
             write!(
                 graph,
-                "color=black:s=1920x1080:r={rate}:d={d},format=yuv420p,setsar=1[v{k}];"
+                "color=black:s=1920x1080:r={fr}:d={d},format=yuv420p,setsar=1[v{k}];"
             )?;
         } else if it.schema.starts_with("Clip") {
             let url = it
@@ -353,17 +401,17 @@ pub fn reference_render(items: &[Item], out: &Path) -> Result<()> {
                 .context("clip without media reference")?;
             inputs.push(url_path(url).to_string_lossy().into_owned());
             let i = inputs.len() - 1;
-            let offset = it.source_start.unwrap_or(0.0) - it.available_start.unwrap_or(0.0);
-            let scalar = it
-                .effects
-                .iter()
-                .find_map(|e| e.get("time_scalar").and_then(Value::as_f64))
-                .unwrap_or(1.0);
-            // Source frames by index (robust to VFR timestamps), then retimed to the track rate.
+            let (t0, scalar) = (source_seconds(it), time_scalar(it));
+            // Real timestamps from 0; keep frames from the one shown at t0 (half a frame of
+            // slack against float rounding), shift so t0 is 0, retime by the speed, then let
+            // `fps` sample at the track rate: `round=up` gives each slot the last frame at or
+            // before its start, the same rule as `expected`.
+            let cut = (t0 - 0.5 / rate).max(0.0);
             write!(
                 graph,
-                "[{i}:v]select='gte(n\\,{offset})',settb={tb},setpts=N/{scalar},\
-                 fps={rate}:round=down,trim=end_frame={n},setpts=PTS-STARTPTS,\
+                "[{i}:v]settb=AVTB,setpts=PTS-STARTPTS,trim=start={cut},\
+                 setpts=(PTS-({t0}/TB))/{scalar},\
+                 fps={fr}:round=up,trim=start_frame=0:end_frame={n},setpts=PTS-STARTPTS,\
                  scale=1920:1080,format=yuv420p,setsar=1[v{k}];"
             )?;
         } else {
@@ -388,7 +436,7 @@ pub fn reference_render(items: &[Item], out: &Path) -> Result<()> {
         "-crf",
         "12",
     ])
-    .args(["-r", &rate.to_string()])
+    .args(["-r", &fr])
     .arg(out);
     let o = cmd.output()?;
     if !o.status.success() {
@@ -460,7 +508,9 @@ mod tests {
             json!({"OTIO_SCHEMA": "Gap.1", "source_range": {"OTIO_SCHEMA": "TimeRange.1", "start_time": rt(0.0), "duration": rt(2.0)}}),
             clip("file:///p/B002__vl-b3-bbbb.mov", 10.0, 4.0, 0.0, Some(0.5)),
         ]);
-        let e = expected(&items(&t).unwrap(), &manifest()).unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let cfr = |_: &Asset| Ok((0..200).map(|k| f64::from(k) / 25.0).collect());
+        let e = expected(&items(&t).unwrap(), &manifest(), &cfr).unwrap();
         let s = |clip, frame| Some(Stamp { clip, frame });
         assert_eq!(
             e.frames,

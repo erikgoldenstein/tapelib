@@ -368,9 +368,19 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       Findings: H.264 must use openh264 (BSD) — x264 is GPL; GStreamer's DNxHR encoder takes
       only 1920×1080/1280×720 and `qtmux` cannot carry DNxHD, so DNxHR proxies are MXF and
       size-limited.
-- [ ] **0.11 FilmCraft round-trip probe:** edit on proxies, export OTIO, conform, render with
+- [x] **0.11 FilmCraft round-trip probe:** edit on proxies, export OTIO, conform, render with
       `filmcraft-cli` headless; what survives (cuts, speed, effects, grades, scaling, timecode,
-      VFR).
+      VFR). Tool: `nix run .#filmcraft-roundtrip` (FilmCraft 0.21, synthetic frame-numbered
+      fixtures). Findings: cuts, gaps, timecode-based source starts (`available_range` carries
+      the start timecode) and speed (`LinearTimeWarp`) survive in plain OTIO and render
+      frame-exact (proxy edit, conformed originals, ffmpeg reference: 70/70 frames). VFR
+      sources are cut by time, not frame index — `expected` and the reference renderer sample
+      real timestamps. Motion and grade live only in FilmCraft's private `metadata.filmcraft`;
+      the Motion **anchor is in source pixels**, so a plain conform to larger originals shifts
+      the picture (15/70: only the gaps match) — the FilmCraft adapter must rescale the anchor
+      by original ÷ proxy size (then 70/70). FCP7 XML drops Lumetri curves and uses absolute
+      `pathurl`s; EDL drops the grade and truncates reel names to 8 characters (`A001__VL`),
+      so reel names are never an identity.
 
 ### 0D. Analysis
 - [ ] **`docs/evidence-report.md`**: devices, layouts, collisions, clock offsets and drift,

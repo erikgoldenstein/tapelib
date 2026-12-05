@@ -35,6 +35,13 @@
           text = builtins.readFile ./nix/scripts/image-card.sh;
         };
 
+        # Phase 0.11: needs a filmcraft-cli built from source (not in nixpkgs), passed by path.
+        filmcraft-roundtrip = pkgs.writeShellApplication {
+          name = "filmcraft-roundtrip";
+          runtimeInputs = with pkgs; [ jq gawk coreutils self.packages.${system}.vidlib-roundtrip ];
+          text = builtins.readFile ./nix/scripts/filmcraft-roundtrip.sh;
+        };
+
         probe-zfs = pkgs.writeShellApplication {
           name = "probe-zfs";
           runtimeInputs = with pkgs; [ jq coreutils gawk diffutils e2fsprogs ];
@@ -43,7 +50,7 @@
       });
 
       apps = forAllSystems (system: pkgs:
-        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "vidlib-fixtures" "vidlib-matrix" "vidlib-proxybench" "vidlib-roundtrip" ] (name: {
+        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "filmcraft-roundtrip" "vidlib-fixtures" "vidlib-matrix" "vidlib-proxybench" "vidlib-roundtrip" ] (name: {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
           meta.description = "vidlib Phase 0 evidence tool: ${name}";

@@ -211,9 +211,32 @@ choose, into `evidence/0.10-proxies/notes.md`.
 Known limit: GStreamer's DNxHR encoder takes only 1920×1080 and 1280×720 frames, so DNxHR
 recipes work only where the scaled size lands on one of those (e.g. ½ of UHD).
 
-## 0.11
+## 0.11 FilmCraft round-trip probe
 
-The FilmCraft round-trip probe (0.11) comes next.
+Headless and self-contained: it generates frame-numbered originals (a 16-cell strip at the top
+of every frame encodes clip and frame number) and ½-res proxies carrying the asset ID, then
+drives `filmcraft-cli`. You only need FilmCraft built from source
+(`cargo build --release -p filmcraft-cli` in a checkout of github.com/storytold/filmcraft):
+
+```sh
+nix run .#filmcraft-roundtrip -- --filmcraft ~/src/filmcraft/target/release/filmcraft-cli \
+  --out ~/fcrt
+mkdir -p evidence/0.11-roundtrip
+cp ~/fcrt/results.json ~/fcrt/edit.otio ~/fcrt/edit.xml ~/fcrt/edit.edl evidence/0.11-roundtrip/
+```
+
+The edit, on a 25 fps 1080p sequence: A001 (timecode 01:00:00:00) from frame 10 for 20
+frames; a 5-frame gap; B002 from frame 30 at 50 % speed; the variable-frame-rate phone clip
+from frame 40 scaled to 50 %; a grade on A001; all clips set to scale to frame size. FilmCraft
+exports OTIO, FCP7 XML and EDL and renders the proxy edit; `vidlib-roundtrip conform` maps
+every proxy to its original by the `__vl-<id>` in its name; FilmCraft imports the conformed
+OTIO and renders from the originals; `vidlib-roundtrip reference` renders it independently with
+ffmpeg. Every render is checked frame by frame against what the OTIO says
+(`renders.*.matching` must equal `expected`).
+
+To probe your own footage, edit the `vidlib-roundtrip fixtures` output in the FilmCraft GUI
+instead and run `vidlib-roundtrip conform` / `verify` by hand; note anything that did not
+survive in `evidence/0.11-roundtrip/notes.md`.
 
 ---
 
