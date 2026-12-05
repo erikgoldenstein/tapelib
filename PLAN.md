@@ -213,6 +213,29 @@ Clock            system · fake (tests)
 - Replicated with the originals; included in the exported hash list.
 - `vidlib rebuild-catalog` = replay journal over originals + MHL.
 
+### What belongs together: ingests, occurrences, clips
+Recycled names make "same name" meaningless across formats, and the have-list (D1) means an
+ingest folder holds only the bytes that were new. So relations are stored as facts, not
+inferred from folders or names:
+- **Ingest** (a transfer): one read of one carrier, with a time-sortable ID, journaled.
+- **Ingest manifest**: *every* file on the carrier — card path, size, mtime, content ID, and
+  where its bytes are (this ingest, or the earlier ingest that already had them). Written into
+  the ingest folder and sealed with it, so it is checkable without vidlib (Inv. 7).
+- **Occurrence** = (ingest, card path, content ID). One asset can have many (re-ingest of an
+  unformatted card, the same file on several old drives).
+- **Clip** = primary file + chapters + sidecars, **grouped within one ingest manifest**. Inside
+  one read of one card a path is unique, so `0001.MP4` + `0001.XML` from before a format and
+  the new pair after it can never mix: they are in different ingests. A clip is identified by
+  its primary file's content ID, so re-ingesting an unformatted card finds the same clip; a
+  sidecar whose bytes changed since (rewritten by the device) becomes a second version on the
+  same clip, both kept.
+- **Across ingests** only by content and metadata, never by name: a chapter continued on the
+  next card (same device, consecutive counter, end time = start time, C5).
+- Grouping rules are versioned and re-run over the manifests (the facts); user corrections
+  are journaled decisions. Rejected: relying on folder co-location (breaks with deduplication
+  and multi-card clips), renaming files or writing IDs into them (alters originals, Inv. 1),
+  carrier identity (D7).
+
 ### Time model
 - `raw_time` per asset with its **source** (EXIF/QuickTime, BWF `OriginationDate/Time` +
   `TimeReference`, filename pattern, folder name, FAT mtime — local time without zone, file
@@ -227,7 +250,7 @@ Clock            system · fake (tests)
 ### Archive layout (versioned, mapped to ZFS datasets)
 ```
 tank/vidlib/originals   # only vidlib-server writes; exported read-only (SMB, NFS)
-│ ├── ingests/<YYYYMMDD-HHMMSS>_<device>_<card>/{card tree…, ascmhl/ (seal generation), report.*, SEALED}
+│ ├── ingests/<YYYYMMDD-HHMMSS>_<ingest-id>/{new files in card layout, manifest.jsonl, ascmhl/, report.*, SEALED}
 │ └── imports/<YYYYMMDD-HHMMSS>_<source-label>/{source tree…, ascmhl/, report.*, SEALED}
 tank/vidlib/renders     # render outputs, sealed like originals
 tank/vidlib/journal     # append-only journal (Invariant 5)
@@ -452,7 +475,7 @@ corrupt · bit rot in a rarely read file · software bug marks unverified copy a
 - [ ] **1.3 Journal format**, chain, fsync rules, replay semantics, schema evolution.
 - [ ] **1.4 Durability protocol** per backend (write/fsync/rename/dir-fsync, capability probe).
 - [ ] **1.5 Asset model:** `Asset`, `Location` (device, failure domain), `AssetLocation`
-      (verified when, by what), `Clip` (chapters + sidecars), `Device`, `Card`, `Ingest`,
+      (verified when, by what), `Clip` (chapters + sidecars, grouped per ingest manifest), `Occurrence`, `Device`, `Ingest`,
       `Import` (provenance), `Shoot`, time model, technical vs descriptive metadata, `Render`.
 - [ ] **1.6 Archive layout** (§Archive layout, with probe results).
 - [ ] **1.7 Transfer report** content (from `prior-art.md`), human-readable + JSON.
