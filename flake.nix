@@ -16,6 +16,7 @@
         vidlib-fixtures = pkgs.callPackage ./nix/pkgs/vidlib-fixtures.nix { };
         vidlib-matrix = pkgs.callPackage ./nix/pkgs/vidlib-matrix.nix { };
         vidlib-proxybench = pkgs.callPackage ./nix/pkgs/vidlib-proxybench.nix { };
+        vidlib-roundtrip = pkgs.callPackage ./nix/pkgs/vidlib-roundtrip.nix { };
 
         # Phase 0 evidence scripts (run by the user on real hardware, read-only on sources).
         image-card = pkgs.writeShellApplication {
@@ -42,14 +43,14 @@
       });
 
       apps = forAllSystems (system: pkgs:
-        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "vidlib-fixtures" "vidlib-matrix" "vidlib-proxybench" ] (name: {
+        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "vidlib-fixtures" "vidlib-matrix" "vidlib-proxybench" "vidlib-roundtrip" ] (name: {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
           meta.description = "vidlib Phase 0 evidence tool: ${name}";
         }));
 
       checks = forAllSystems (system: pkgs: {
-        inherit (self.packages.${system}) vidlib-fixtures vidlib-matrix vidlib-proxybench image-card;
+        inherit (self.packages.${system}) vidlib-fixtures vidlib-matrix vidlib-proxybench vidlib-roundtrip image-card;
         image-card-vm = import ./nix/tests/image-card.nix {
           inherit pkgs;
           imageCard = self.packages.${system}.image-card;

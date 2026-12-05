@@ -1,0 +1,24 @@
+[package]
+name = "vidlib-roundtrip"
+description = "Phase 0.11: editor round-trip probe (frame-numbered originals, proxies, OTIO inspection, conform, frame-accurate render check)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vidlib-roundtrip"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
