@@ -19,64 +19,34 @@ All commands run from the repository root. `nix run .#<tool> -- …` works anywh
 
 ---
 
-## 0.1 Card images
+## 0.1 Card corpus (synthetic first; real cards optional)
 
-For **each device**, one card as it comes out of the device (with real footage on it). For
-**one device**, also a card **before and after an in-camera reformat**, to see what reformat
-does (names recycled? volume serial changed?).
-
-```sh
-lsblk -o NAME,SIZE,TRAN,RM,MODEL     # find the card, e.g. /dev/sdb (the whole card, not sdb1)
-sudo nix run .#image-card -- --device /dev/sdb --out /tank/vidlib-evidence/cards --label a7iv --reread
-```
-
-- `--label`: a short name for the device (`a7iv`, `zoomf3`, `gopro11`, `pixel8`…), the same
-  name in every step.
-- `--reread` reads the card a second time and compares (probe 0.8: re-read consistency). It
-  doubles the time; use it on at least two cards with two different readers.
-- The script refuses a partition, a non-removable disk, a read-write mounted card, and an
-  output directory on the card. If the desktop auto-mounted the card, unmount it first
-  (`udisksctl unmount -b /dev/sdb1`).
-- Exit code 3 means the image is incomplete, the second read differed, or a file inside could
-  not be read. Keep that evidence — it is exactly what the FMEA needs.
-
-Then copy the small results into the repository (not `card.img`):
+vidlib must work with any recorder — cameras, audio recorders, goggles, phones, data loggers —
+so its test corpus is **synthetic and generic**: `vidlib-testkit` generates card trees from
+device specs made only of generic traits (naming, takes, clock, format behaviour, faults), with
+a ground truth for every file. See `docs/synthetic-cards.md`.
 
 ```sh
-d=/tank/vidlib-evidence/cards/a7iv-<time>
-mkdir -p evidence/0.1-cards/a7iv
-cp -r $d/card.json $d/card.img.b3sum $d/card.img.status.txt $d/device $d/files-* evidence/0.1-cards/a7iv/
+nix run .#vidlib-testkit -- card --out /tmp/cards crates/vidlib-testkit/cards/*.toml
 ```
 
-Note in `evidence/0.1-cards/<label>/notes.md`: device model and firmware, card model and
-size, reader model, and anything unusual (spanned clips, a second card slot, proxies the camera
-recorded, …).
+**What you can add (optional, small, no footage):** a *listing* of a real card, to check that
+your devices are combinations of the traits the specs already cover. Mount the card read-only
+and inventory it — names, sizes, times and hashes only, no media:
 
-### The sequence per device (four images of the same card)
+```sh
+lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MODEL     # e.g. /dev/sdb1; note FSTYPE, LABEL, UUID
+udisksctl mount -b /dev/sdb1 -o ro              # or: sudo mount -o ro /dev/sdb1 /mnt/card
+nix run .#vidlib-fixtures -- inventory --allow-live --out evidence/0.1-cards/<label>-<state> <mountpoint>
+```
 
-Each image is one state of the card's life; the differences between them are the evidence.
-Label them `<device>-<n>-<state>`, e.g. `g7x-1-asis`.
+Do it for the states that tell something (`asis`, and after an in-device format + a few new
+clips). If a listing shows something no spec covers (a new sidecar, a naming rule, an index
+file), it becomes a new trait or a new spec in `crates/vidlib-testkit/cards/` — not device
+code in vidlib.
 
-| # | State | How to get there | Answers |
-|---|---|---|---|
-| 1 | `asis` | The card as it is now, with your real footage, untouched | Real-world content, names, folders, damaged files, sidecars (C11, C13, 0.9) |
-| — | *safety stop* | Image 1 finished with exit code 0, `b3sum -c card.img.b3sum` passes. Only then format | The image is now your backup of that footage |
-| 2 | `formatted` | **Format in the device** (its menu, not a computer), take nothing | What the device writes on a fresh card: folders, index files, volume serial and label (card identity, C14) |
-| 3 | `recorded` | Record the test set below | Whether names restart at 0001 after the format (C4), clock offset (0.2), chaptering (C5), broken files (C11) |
-| 4 | `appended` | Record a few more clips, **no format** | What changes on a card that is ingested twice: new files only, or index files rewritten too (C14, T6) |
-
-Test set for state 3 (and a little of it again for state 4):
-- First clip or photo: the clock page from 0.2, held in frame for 5 s. Repeat as the last clip.
-- Every format the device can record that you actually use (photo JPEG and RAW, video modes,
-  frame rates).
-- Something that splits: a video longer than the device's file limit (often 4 GB or ~30 min),
-  if feasible.
-- A broken recording: cut the power while recording (battery out), only if the device tolerates
-  it — this is the most common real-world damage and the FMEA needs a real example.
-
-Device notes for `notes.md`: the camera's file-numbering setting (many cameras, including
-Canon, offer *Continuous* vs *Auto reset* — it decides C4), its time-zone/DST setting, whether
-the device has a battery-backed clock at all (FPV goggles often don't).
+A **full image** (`nix run .#image-card`, see `--help`) is only worth it for a card that is
+failing or behaves strangely: then the exact bytes are the evidence. It stays outside the repo.
 
 ## 0.2 Clock evidence
 

@@ -1,0 +1,57 @@
+name = "no-clock-chapters"
+description = """A recorder without a battery-backed clock (restarts at 2000-01-01 on every
+power-on), no embedded time, variable frame rate, long takes split into chapters with a
+telemetry text sidecar per chapter, and a power cut during the last take. The counter
+continues across formats (FMEA C5, C7, C11)."""
+start = "2026-06-02T15:30:00Z"
+seed = "no-clock"
+
+[storage]
+filesystem = "fat32"
+label = "DVR"
+
+[clock]
+resets_to = "2000-01-01T00:00:00"
+metadata_time = "absent"
+
+[naming]
+dir = "DCIM"
+file = "REC{n:04}_{chapter:02}"
+on_format = "continue"
+
+[takes.flight]
+duration_s = 1.0
+files = [
+  { kind = "video", ext = "MP4", container = "mp4", vfr = true, fps = "60", chapters = 3 },
+  { kind = "text", ext = "SRT", chapters = 3 },
+]
+
+[[steps]]
+action = "record"
+take = "flight"
+count = 2
+gap_s = 600
+fault = "truncate"
+[[steps]]
+action = "snapshot"
+name = "1-asis"
+[[steps]]
+action = "format"
+[[steps]]
+action = "snapshot"
+name = "2-formatted"
+[[steps]]
+action = "wait"
+days = 1
+[[steps]]
+action = "record"
+take = "flight"
+[[steps]]
+action = "snapshot"
+name = "3-recorded"
+[[steps]]
+action = "record"
+take = "flight"
+[[steps]]
+action = "snapshot"
+name = "4-appended"

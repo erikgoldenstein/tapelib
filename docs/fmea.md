@@ -254,3 +254,4 @@ and the reason or evidence. Rows are never changed without an entry.
 | 2026-12-05 | T15, S8, A16, A17, J10 | Added | Decisions revised with the user (D1 have-list, D6 vault on a normal drive, D5 seal check, D2 standard replication tools, D3 independent dates) |
 | 2026-12-05 | S6, A15, J6 | Mitigation text follows D6 (gocryptfs), D2, D3 | Same |
 | 2026-12-05 | A16, X1 | Detection confirmed in VMs: `zfs diff` sees a rewritten original, ignores reads; writes and deletes through the read-only share are refused | `probe-zfs-vm`, `probe-samba-vm`; `atime=off` on originals so `written@` is usable too |
+| 2026-12-05 | C4, C5, C7, C11, C13, C14, T12 | Test basis: the synthetic card corpus (`vidlib-testkit`) generates each case with ground truth; real card images optional | User: vendor- and format-agnostic testing |

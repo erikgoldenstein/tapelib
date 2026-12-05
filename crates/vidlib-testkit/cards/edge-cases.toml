@@ -1,0 +1,31 @@
+name = "edge-cases"
+description = """Names and containers no single device produces together: spaces, Unicode,
+paths differing only in case, hidden files, deep and empty directories, a 0-byte file, and
+one file per common container (FMEA C11, C13, T12)."""
+start = "2026-06-05T12:00:00Z"
+seed = "edge"
+
+[clock]
+metadata_time = "utc"
+
+[[steps]]
+action = "place"
+files = [
+  { path = "DCIM/100_SYN/clip one.mp4", kind = "video", container = "mp4" },
+  { path = "DCIM/100_SYN/CLIP.MP4", kind = "video", container = "mp4" },
+  { path = "DCIM/100_SYN/clip.mp4", kind = "opaque", bytes = 1000 },
+  { path = "ünïcödé/фото 1.jpg", kind = "image", exif = true },
+  { path = ".hidden/state.bin", kind = "opaque", bytes = 512 },
+  { path = "deep/a/b/c/d/e/f/g/h/i/j/notes.txt", kind = "text" },
+  { path = "empty-dir/", kind = "empty" },
+  { path = "zero.MOV", kind = "empty" },
+  { path = "containers/test.mov", kind = "video", container = "mov", audio = true, timecode = true },
+  { path = "containers/test.mkv", kind = "video", container = "matroska", audio = true },
+  { path = "containers/test.MTS", kind = "video", container = "mpegts", audio = true, timecode = true },
+  { path = "containers/test.AVI", kind = "video", container = "avi", audio = true },
+  { path = "containers/vfr.mov", kind = "video", container = "mov", vfr = true, fps = "30000/1001" },
+  { path = "containers/test.wav", kind = "audio", bext = true },
+]
+[[steps]]
+action = "snapshot"
+name = "1-asis"

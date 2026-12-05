@@ -332,8 +332,11 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [x] CI on GitHub Actions: fmt, clippy, tests, `cargo deny check`.
 
 ### 0B. Raw evidence (collected by the user with scripts/tools from this phase)
-- [ ] **0.1 Card images:** `ddrescue` image + map of one card per device, and one card before
-      and after an in-camera reformat; `b3sum` of each image and of every file in it.
+- [x] **0.1 Card corpus:** synthetic and device-agnostic — `vidlib-testkit` generates card
+      trees with ground truth from generic trait specs (`docs/synthetic-cards.md`), including
+      before/after-format states. *Changed 2026-12-05 (user):* real card images are no longer
+      required; optionally, a read-only *listing* of a real card checks that real devices are
+      combinations of the modelled traits. Full images (`image-card`) only for failing cards.
 - [ ] **0.2 Clock evidence:** each device films/photographs the QR NTP clock (start and end of a
       few days, to estimate drift); note the device's time-zone and DST settings.
 - [ ] **0.3 Existing archive inventory:** read-only `b3sum` + size + mtime + path listing of
@@ -344,9 +347,10 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       diverging-copy reports across sources).
 - [ ] **0.4 Incident history:** the user's past losses, near-misses, misdated or duplicated
       footage, wrongly formatted cards — each becomes an FMEA row.
-- [ ] **0.5 Device facts:** per device, from manuals and the images: folder/file naming,
-      number wraparound, chapter splitting, sidecars, camera checksums, timecode, VFR or CFR,
-      what reformat does.
+- [ ] **0.5 Device facts:** per device the user owns, a trait spec in
+      `crates/vidlib-testkit/cards/` (from the manual or a card listing): naming, wraparound,
+      chapters, sidecars, camera checksums, timecode, VFR, what reformat does. Optional; vidlib
+      itself stays device-agnostic.
 - [ ] **0.6 Shoot labels and log:** the user labels the shoots on 3–5 real past cards (ground
       truth for grouping) and keeps a log for the next 2–3 shoots (what they did, searched for,
       how shoots should be named).
@@ -460,8 +464,8 @@ corrupt · bit rot in a rarely read file · software bug marks unverified copy a
 
 ### 1B. Minimal simulation (`nix/sim/`, NixOS VM tests)
 - [ ] VMs: `laptop` (UDisks2, QEMU `usb-storage` hot-plug) and `nas` (ZFS, `vidlib-server`),
-      WireGuard between them. Card images from `nix/cards/` (synthetic, per device profile from
-      0.5) **and** the real card images from 0.1 (outside the repo, opt-in).
+      WireGuard between them. Card images built in the VM from `vidlib-testkit` snapshots (FAT/exFAT
+      written from the generated trees) and, opt-in, real card images (outside the repo).
 - [ ] Fault knobs needed by the skeleton: yank card, kill -9, cut link.
 
 ### 1C. Walking skeleton

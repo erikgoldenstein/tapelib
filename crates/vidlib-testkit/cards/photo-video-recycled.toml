@@ -1,0 +1,75 @@
+name = "photo-video-recycled"
+description = """Photos and videos with a thumbnail sidecar and a card catalogue. The clock is
+37 min fast and drifts; metadata writes local time as UTC. A format restarts the counter, so
+names come back with new content (FMEA C4, C7, C14)."""
+start = "2026-06-01T07:00:00Z"
+seed = "photo-video"
+skeleton = ["DCIM", "MISC"]
+index = { path = "MISC/CATALOG.TXT" }
+
+[storage]
+filesystem = "exfat"
+label = "SYNCAM"
+
+[identity]
+make = "Synthetic"
+model = "Camera A"
+serial = "SA-000123"
+
+[clock]
+offset_s = 2220
+drift_ppm = 20
+utc_offset = "+02:00"
+records_zone = true
+metadata_time = "local-as-utc"
+
+[naming]
+dir = "DCIM/{dir:03}_SYN"
+file = "SYN_{n:04}"
+on_format = "reset"
+
+[takes.photo]
+files = [{ kind = "image", ext = "JPG", exif = true }]
+
+[takes.video]
+duration_s = 1.0
+files = [
+  { kind = "video", ext = "MP4", container = "mp4", audio = true, timecode = true },
+  { kind = "image", ext = "THM" },
+]
+
+[[steps]]
+action = "record"
+take = "video"
+count = 2
+[[steps]]
+action = "record"
+take = "photo"
+count = 2
+[[steps]]
+action = "snapshot"
+name = "1-asis"
+[[steps]]
+action = "format"
+[[steps]]
+action = "snapshot"
+name = "2-formatted"
+[[steps]]
+action = "wait"
+days = 3
+[[steps]]
+action = "record"
+take = "video"
+count = 2
+[[steps]]
+action = "snapshot"
+name = "3-recorded"
+[[steps]]
+action = "wait"
+s = 3600
+[[steps]]
+action = "record"
+take = "photo"
+[[steps]]
+action = "snapshot"
+name = "4-appended"

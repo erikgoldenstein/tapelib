@@ -1,0 +1,49 @@
+name = "audio-multitrack"
+description = """An audio recorder: one take is several files (one per track) named by date,
+BWF bext time stamps, a clock 5 s slow, correct UTC elsewhere (FMEA C6, C8)."""
+start = "2026-06-03T18:00:00Z"
+seed = "audio"
+
+[storage]
+filesystem = "fat32"
+label = "REC"
+
+[identity]
+model = "Recorder B"
+
+[clock]
+offset_s = -5
+utc_offset = "+02:00"
+metadata_time = "utc"
+
+[naming]
+dir = ""
+file = "{date}_{n:03}"
+
+[takes.song]
+duration_s = 1.0
+files = [
+  { kind = "audio", ext = "WAV", bext = true, file = "{date}_{n:03}_Tr1" },
+  { kind = "audio", ext = "WAV", bext = true, file = "{date}_{n:03}_Tr2" },
+]
+
+[[steps]]
+action = "record"
+take = "song"
+count = 3
+gap_s = 120
+[[steps]]
+action = "snapshot"
+name = "1-asis"
+[[steps]]
+action = "format"
+[[steps]]
+action = "wait"
+days = 2
+[[steps]]
+action = "record"
+take = "song"
+count = 2
+[[steps]]
+action = "snapshot"
+name = "3-recorded"
