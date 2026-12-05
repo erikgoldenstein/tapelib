@@ -1,0 +1,14 @@
+/target
+/result
+/result-*
+# Phase 0 media never enters the repo; only listings and reports do (PLAN.md §Repository layout).
+*.img
+*.img.map
+*.mov
+*.mp4
+*.MOV
+*.MP4
+*.wav
+*.WAV
+*.jpg
+*.JPG
