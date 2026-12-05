@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: fmt
+        run: nix develop -c cargo fmt --all --check
+      - name: clippy
+        run: nix develop -c cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: tests (oracles from the dev shell)
+        run: nix develop -c cargo nextest run --workspace --locked
+      - name: cargo deny
+        run: nix develop -c cargo deny check
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: flake check
+        run: nix flake check --print-build-logs
