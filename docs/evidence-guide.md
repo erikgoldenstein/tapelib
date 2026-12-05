@@ -94,7 +94,18 @@ nix run .#vidlib-fixtures -- inventory /tank/footage/.zfs/snapshot/vidlib-invent
 nix run .#vidlib-fixtures -- stats evidence/0.3-inventory/tank-footage > evidence/0.3-inventory/tank-footage/stats.txt
 ```
 
-For an old drive: mount it read-only (`mount -o ro …`) and pass `--allow-live`.
+For an old drive: mount it read-only (`mount -o ro …`) and pass `--allow-live`. A drive that
+shows read errors: image it with `ddrescue` first and inventory the image.
+
+Do one inventory per source (each dataset, each old drive), then run `stats` over **all of them
+together** — that is what shows footage that exists in only one place, and copies that
+disagree:
+
+```sh
+nix run .#vidlib-fixtures -- stats evidence/0.3-inventory/* > evidence/0.3-inventory/stats.txt
+```
+
+What the report means, and why the inventory works the way it does: `docs/inventory.md`.
 
 Keep the snapshot until Phase 3 (or note its name): the listing is the reference that J0
 reconciliation is checked against, and `cd <snapshot> && b3sum -c inventory.b3sum` re-checks

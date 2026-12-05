@@ -108,6 +108,33 @@ fn listing_is_checked_by_b3sum_and_resumes() {
     assert_eq!(s["files"]["count"], 7);
     assert_eq!(s["symlinks"], 1);
     assert_eq!(s["errors"], 0);
+    assert_eq!(s["sources"][0]["sealed_intact"], true);
+
+    // Every walked entry is accounted for, and the run sealed its output.
+    let last = &runs.as_array().unwrap()[2];
+    assert_eq!(
+        last["entries_walked"].as_u64().unwrap(),
+        last["records_written"].as_u64().unwrap() + last["skipped_unchanged"].as_u64().unwrap()
+    );
+    let b3 = Command::new("b3sum")
+        .arg("--no-names")
+        .arg(out.join("inventory.jsonl"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&b3.stdout).trim(),
+        last["jsonl_blake3"].as_str().unwrap()
+    );
+
+    // A reference that changed afterwards is refused.
+    let mut j = fs::OpenOptions::new()
+        .append(true)
+        .open(out.join("inventory.jsonl"))
+        .unwrap();
+    std::io::Write::write_all(&mut j, b"{\"v\":1,\"path\":\"forged\",\"kind\":\"file\",\"size\":1,\"mtime_ns\":0,\"dev\":0,\"ino\":0,\"nlink\":1,\"blake3\":\"00\"}\n").unwrap();
+    let stats = bin().arg("stats").arg(&out).output().unwrap();
+    assert!(!stats.status.success());
+    assert!(String::from_utf8_lossy(&stats.stderr).contains("changed since"));
 }
 
 #[test]

@@ -41,10 +41,13 @@ enum Command {
         #[arg(long, short)]
         quiet: bool,
     },
-    /// Summary of an inventory: sizes, duplicates, file types, mtime spread, errors.
+    /// Summary of one or more inventories: sizes, duplicates, file types, time spread, errors,
+    /// diverging copies, recycled names, zero-filled files, case collisions, and (with several
+    /// inventories, one per source) how many sources hold each content.
     Stats {
-        /// Inventory output directory.
-        dir: PathBuf,
+        /// Inventory output directories.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -105,8 +108,8 @@ fn main() -> Result<()> {
                 std::process::exit(2);
             }
         }
-        Command::Stats { dir, json } => {
-            let s = stats::run(&dir)?;
+        Command::Stats { dirs, json } => {
+            let s = stats::run(&dirs)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&s)?);
             } else {
@@ -150,52 +153,102 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
+fn cb(c: stats::CountBytes) -> String {
+    format!("{} ({:.2} GiB)", c.count, gib(c.bytes))
+}
+
+#[allow(clippy::too_many_lines)] // a flat report
 fn print_stats(s: &stats::Stats) {
-    println!("root:                {}", s.root.as_deref().unwrap_or("?"));
-    println!(
-        "consistent snapshot: {}",
-        s.consistent_snapshot
-            .map_or("?", |b| if b { "yes" } else { "NO" })
-    );
-    println!(
-        "files:               {} ({:.2} GiB)",
-        s.files.count,
-        gib(s.files.bytes)
-    );
-    println!(
-        "unique contents:     {} ({:.2} GiB)",
-        s.unique_contents.count,
-        gib(s.unique_contents.bytes)
-    );
+    for (i, src) in s.sources.iter().enumerate() {
+        println!(
+            "source {i}:            {}",
+            src.root.as_deref().unwrap_or(&src.dir)
+        );
+        println!(
+            "  consistent snapshot: {}   inventory intact: {}",
+            src.consistent_snapshot
+                .map_or("?", |b| if b { "yes" } else { "NO" }),
+            src.sealed_intact
+                .map_or("? (older inventory)", |b| if b { "yes" } else { "NO" })
+        );
+        println!("  files:             {}", cb(src.files));
+        if s.sources.len() > 1 {
+            println!("  only in this source: {}", cb(src.only_here));
+        }
+    }
+    println!("\nfiles:               {}", cb(s.files));
+    println!("unique contents:     {}", cb(s.unique_contents));
     println!(
         "duplicates:          {} groups, {} redundant copies ({:.2} GiB)",
         s.duplicate_groups,
         s.redundant.count,
         gib(s.redundant.bytes)
     );
-    println!(
-        "hardlinks:           {} ({:.2} GiB)",
-        s.hardlinks.count,
-        gib(s.hardlinks.bytes)
-    );
+    println!("hardlinks:           {}", cb(s.hardlinks));
     println!("symlinks / other:    {} / {}", s.symlinks, s.other);
     println!("errors:              {}", s.errors);
     for (p, e) in &s.error_samples {
         println!("  {p}: {e}");
     }
+    if s.sources.len() > 1 {
+        println!("\ncontents by number of sources holding them:");
+        for (k, c) in &s.copies_by_sources {
+            println!("  {k:<3} {}", cb(*c));
+        }
+    }
+
+    println!("\ncustody signals (look at each):");
+    println!(
+        "  same name + size, different content: {} groups (corrupt or partial copy?)",
+        s.diverging_groups
+    );
+    for d in &s.diverging_copies {
+        println!(
+            "    {} ({} bytes): {}",
+            d.name,
+            d.size,
+            d.variants.join("  |  ")
+        );
+    }
+    println!(
+        "  names held by several contents:      {} (recycled camera numbers, generic names)",
+        s.recycled_names
+    );
+    for (n, k) in s.recycled_name_samples.iter().take(10) {
+        println!("    {n}: {k} contents");
+    }
+    println!(
+        "  zero-length files:                   {}",
+        s.zero_length.count
+    );
+    println!(
+        "  mostly zero-filled (≥ 1 MiB):        {}",
+        cb(s.mostly_zero)
+    );
+    for p in &s.mostly_zero_samples {
+        println!("    {p}");
+    }
+    println!(
+        "  paths differing only in case:        {} (collapse on case-insensitive targets)",
+        s.case_collisions
+    );
+    for c in s.case_collision_samples.iter().take(10) {
+        println!("    {}", c.join("  |  "));
+    }
+    println!(
+        "  copied with mtime preserved:         {} (birth time after mtime)",
+        cb(s.copied_preserving_mtime)
+    );
+
     println!("\nby extension:");
     let mut ext: Vec<_> = s.by_extension.iter().collect();
     ext.sort_by_key(|(_, cb)| std::cmp::Reverse(cb.bytes));
-    for (e, cb) in ext.iter().take(30) {
-        println!(
-            "  {e:<10} {:>9} files {:>10.2} GiB",
-            cb.count,
-            gib(cb.bytes)
-        );
+    for (e, c) in ext.iter().take(30) {
+        println!("  {e:<10} {:>9} files {:>10.2} GiB", c.count, gib(c.bytes));
     }
     println!("\nby mtime year:");
-    for (y, cb) in &s.by_mtime_year {
-        println!("  {y}  {:>9} files {:>10.2} GiB", cb.count, gib(cb.bytes));
+    for (y, c) in &s.by_mtime_year {
+        println!("  {y}  {:>9} files {:>10.2} GiB", c.count, gib(c.bytes));
     }
     if !s.top_shared_mtimes.is_empty() {
         println!("\nmost files sharing one mtime (second) — possible rewritten timestamps:");

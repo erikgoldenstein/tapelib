@@ -336,7 +336,9 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [ ] **0.3 Existing archive inventory:** read-only `b3sum` + size + mtime + path listing of
       every NAS dataset and old drive that holds footage (`vidlib-fixtures inventory`, resumable,
       low priority, ZFS snapshot as the source so the listing is consistent). Stored in
-      `evidence/` and **kept outside vidlib as the reference for J0 reconciliation**.
+      `evidence/` and **kept outside vidlib as the reference for J0 reconciliation**. Design
+      and rationale: `docs/inventory.md` (walk accounting, sealed output, single-copy and
+      diverging-copy reports across sources).
 - [ ] **0.4 Incident history:** the user's past losses, near-misses, misdated or duplicated
       footage, wrongly formatted cards — each becomes an FMEA row.
 - [ ] **0.5 Device facts:** per device, from manuals and the images: folder/file naming,

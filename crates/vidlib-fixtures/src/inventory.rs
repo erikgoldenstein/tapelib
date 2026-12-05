@@ -34,6 +34,8 @@ const RECORD_VERSION: u32 = 1;
 const READ_BUF: usize = 1 << 20;
 const SYNC_EVERY_RECORDS: usize = 256;
 const SYNC_EVERY: Duration = Duration::from_secs(5);
+/// Granularity of the zero-run measure (aligned blocks within each read).
+pub const ZERO_BLOCK: usize = 64 << 10;
 
 /// What was found at a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +73,14 @@ pub struct Record {
     pub symlink_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Birth time, where the filesystem records it. A birth time after the mtime means the file
+    /// was copied here with its mtime preserved; equal ones on many files, a bulk copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btime_ns: Option<i128>,
+    /// Bytes in all-zero [`ZERO_BLOCK`]-sized blocks: large zero runs in media files point at
+    /// truncated recordings, preallocated-but-unwritten files or failed copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_bytes: Option<u64>,
 }
 
 impl Record {
@@ -111,6 +121,18 @@ pub struct RunMeta {
     pub skipped_unchanged: u64,
     pub errors_this_run: u64,
     pub priority_warning: Option<String>,
+    /// Entries the walk found (files, links, others, unreadable); must equal
+    /// `records_written + skipped_unchanged`, or the run fails — no entry goes unaccounted.
+    #[serde(default)]
+    pub entries_walked: u64,
+    #[serde(default)]
+    pub records_written: u64,
+    /// BLAKE3 of `inventory.jsonl` and `inventory.b3sum` when the run finished: the reference
+    /// itself is checkable (`b3sum`), and `stats` refuses one that changed since.
+    #[serde(default)]
+    pub jsonl_blake3: Option<String>,
+    #[serde(default)]
+    pub b3sum_blake3: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +242,8 @@ fn error_record(rel: &[u8], error: String) -> Record {
         blake3: None,
         symlink_target: None,
         error: Some(error),
+        btime_ns: None,
+        zero_bytes: None,
     }
 }
 
@@ -232,6 +256,10 @@ fn base_record(rel: &[u8], kind: Kind, md: &fs::Metadata) -> Record {
         ino: md.ino(),
         nlink: md.nlink(),
         error: None,
+        btime_ns: md.created().ok().and_then(|t| {
+            let d = t.duration_since(UNIX_EPOCH).ok()?;
+            i128::try_from(d.as_nanos()).ok()
+        }),
         ..error_record(rel, String::new())
     }
 }
@@ -239,24 +267,34 @@ fn base_record(rel: &[u8], kind: Kind, md: &fs::Metadata) -> Record {
 /// Hash one regular file, checking that it did not change while it was read.
 fn hash_file(abs: &Path, rel: &[u8], before: &fs::Metadata) -> Record {
     let mut rec = base_record(rel, Kind::File, before);
-    let result = (|| -> std::io::Result<(blake3::Hash, u64, fs::Metadata)> {
+    let result = (|| -> std::io::Result<(blake3::Hash, u64, u64, fs::Metadata)> {
         let mut f = File::open(abs)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; READ_BUF];
-        let mut total = 0u64;
+        let (mut total, mut zeros) = (0u64, 0u64);
         loop {
-            let n = f.read(&mut buf)?;
+            // Fill the buffer completely (short reads would misalign the zero blocks).
+            let mut n = 0;
+            while n < buf.len() {
+                let k = f.read(&mut buf[n..])?;
+                if k == 0 {
+                    break;
+                }
+                n += k;
+            }
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
+            zeros += zero_bytes(&buf[..n]);
             total += n as u64;
         }
         let after = f.metadata()?;
-        Ok((hasher.finalize(), total, after))
+        Ok((hasher.finalize(), total, zeros, after))
     })();
     match result {
-        Ok((hash, read, after)) => {
+        Ok((hash, read, zeros, after)) => {
+            rec.zero_bytes = Some(zeros);
             if read != before.len()
                 || after.len() != before.len()
                 || mtime_ns(&after) != rec.mtime_ns
@@ -279,6 +317,14 @@ fn hash_file(abs: &Path, rel: &[u8], before: &fs::Metadata) -> Record {
         }
     }
     rec
+}
+
+/// Bytes of `buf` in [`ZERO_BLOCK`]-sized chunks (the last one may be shorter) that are all zero.
+fn zero_bytes(buf: &[u8]) -> u64 {
+    buf.chunks(ZERO_BLOCK)
+        .filter(|c| c.iter().all(|b| *b == 0))
+        .map(|c| c.len() as u64)
+        .sum()
 }
 
 struct Job {
@@ -327,6 +373,10 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
         skipped_unchanged: 0,
         errors_this_run: 0,
         priority_warning: None,
+        entries_walked: 0,
+        records_written: 0,
+        jsonl_blake3: None,
+        b3sum_blake3: None,
     };
     if let Some(last) = read_meta(&out_dir)?.last()
         && last.root != meta.root
@@ -377,8 +427,8 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
     drop(rec_tx);
     let walker = {
         let root = root.clone();
-        std::thread::spawn(move || -> Result<u64> {
-            let mut skipped = 0u64;
+        std::thread::spawn(move || -> Result<(u64, u64)> {
+            let (mut skipped, mut walked) = (0u64, 0u64);
             for entry in walkdir::WalkDir::new(&root)
                 .follow_links(false)
                 .sort_by_file_name()
@@ -387,6 +437,7 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
                 let entry = match entry {
                     Ok(e) => e,
                     Err(e) => {
+                        walked += 1;
                         let rel = e
                             .path()
                             .and_then(|p| p.strip_prefix(&root).ok())
@@ -406,6 +457,7 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
                 let md = match entry.metadata() {
                     Ok(md) => md,
                     Err(e) => {
+                        walked += 1;
                         let _ = walk_tx.send(error_record(&rel, format!("stat: {e}")));
                         continue;
                     }
@@ -414,6 +466,7 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
                 if ft.is_dir() {
                     continue;
                 }
+                walked += 1;
                 if ft.is_symlink() {
                     let mut rec = base_record(&rel, Kind::Symlink, &md);
                     rec.symlink_target = fs::read_link(entry.path())
@@ -445,7 +498,7 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
                     break;
                 }
             }
-            Ok(skipped)
+            Ok((skipped, walked))
         })
     };
 
@@ -457,6 +510,7 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
     for rec in rec_rx {
         serde_json::to_writer(&mut out, &rec)?;
         out.write_all(b"\n")?;
+        meta.records_written += 1;
         match rec.kind {
             Kind::File => {
                 meta.files_hashed_this_run += 1;
@@ -488,7 +542,7 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
     out.get_ref().sync_all()?;
     drop(out);
 
-    meta.skipped_unchanged = walker.join().expect("walker panicked")?;
+    (meta.skipped_unchanged, meta.entries_walked) = walker.join().expect("walker panicked")?;
     for w in workers {
         w.join().expect("worker panicked");
     }
@@ -497,7 +551,17 @@ pub fn run(opts: &Options) -> Result<RunMeta> {
         eprintln!("warning: could not lower priority: {w}");
     }
 
+    if meta.entries_walked != meta.records_written + meta.skipped_unchanged {
+        bail!(
+            "accounting error: walked {} entries but wrote {} records and skipped {}",
+            meta.entries_walked,
+            meta.records_written,
+            meta.skipped_unchanged
+        );
+    }
     write_b3sum(&out_dir)?;
+    meta.jsonl_blake3 = Some(hash_file_hex(&jsonl_path)?);
+    meta.b3sum_blake3 = Some(hash_file_hex(&out_dir.join(B3SUM))?);
     meta.finished_unix = Some(unix_now());
     replace_last_meta(&out_dir, &meta)?;
     if opts.progress {
@@ -517,6 +581,13 @@ fn progress(meta: &RunMeta, start: Instant) {
         meta.skipped_unchanged,
         meta.errors_this_run
     );
+}
+
+/// BLAKE3 of a whole file, hex.
+pub fn hash_file_hex(p: &Path) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(File::open(p).with_context(|| format!("open {}", p.display()))?)?;
+    Ok(h.finalize().to_hex().to_string())
 }
 
 /// Read every run recorded in `meta.json`.
