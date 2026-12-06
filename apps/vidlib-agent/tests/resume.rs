@@ -78,7 +78,9 @@ impl Source for Yanked {
 }
 
 fn card(dir: &Path) -> FolderSource {
-    let big: Vec<u8> = (0..BIG).map(|i| u8::try_from(i * 7 % 251).unwrap()).collect();
+    let big: Vec<u8> = (0..BIG)
+        .map(|i| u8::try_from(i * 7 % 251).unwrap())
+        .collect();
     for (p, b) in [
         ("DCIM/100/C0001.MP4", big),
         ("DCIM/100/C0001.XML", b"<x/>".to_vec()),

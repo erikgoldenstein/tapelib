@@ -1,17 +1,22 @@
 //! vidlib-worker: pull-based derivative jobs (PLAN 2D). Runs on the GPU node (or anywhere):
-//! asks the server which originals lack a proxy for each configured recipe, fetches the
-//! original into scratch, checks decode health, encodes under the proxy contract, uploads,
-//! and the server hashes and places the result. A file that fails to decode is reported once
-//! (quarantine: not offered again to the same tool version) and never blocks the queue.
+//! asks the server which originals lack each configured derivative (proxies, sprite sheets,
+//! waveforms, HLS, photo thumbnails), fetches each original once into scratch, checks decode
+//! health (video), makes every missing derivative, uploads, and the server hashes and places
+//! the results. A file that fails to decode is reported once (quarantine: not offered again
+//! to the same tool version) and never blocks the queue.
 
-use std::path::PathBuf;
+pub mod thumb;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 use vidlib_api::Client;
 use vidlib_core::event::Health;
 use vidlib_core::id::ContentId;
-use vidlib_media_gstreamer::proxy::{self, RECIPES_VERSION, Recipe};
+use vidlib_media_gstreamer::derive;
+use vidlib_media_gstreamer::proxy::{self, RECIPES_VERSION};
 
 pub const TOOL: &str = concat!("vidlib-worker ", env!("CARGO_PKG_VERSION"));
 
@@ -36,11 +41,70 @@ pub struct Server {
     pub key: PathBuf,
 }
 
-fn default_recipes() -> Vec<String> {
-    vec![proxy::DEFAULT.into()]
+/// Everything the worker can make by default: the default proxy, sprite sheets, waveforms,
+/// HLS and photo thumbnails.
+#[must_use]
+pub fn default_recipes() -> Vec<String> {
+    let mut r = vec![proxy::DEFAULT.to_owned()];
+    r.extend(derive::ALL.iter().map(|d| d.name.to_owned()));
+    r.push(thumb::RECIPE.to_owned());
+    r
 }
 fn default_interval() -> u64 {
     30
+}
+
+/// One configured recipe, resolved to the module that makes it.
+#[derive(Debug, Clone, Copy)]
+enum Job {
+    Proxy(proxy::Recipe),
+    Derive(derive::Recipe),
+    Thumb,
+}
+
+impl Job {
+    fn find(name: &str) -> Option<Self> {
+        if let Some(r) = proxy::Recipe::find(name) {
+            return Some(Self::Proxy(r));
+        }
+        if let Some(r) = derive::Recipe::find(name) {
+            return Some(Self::Derive(r));
+        }
+        (name == thumb::RECIPE).then_some(Self::Thumb)
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Proxy(r) => r.name,
+            Self::Derive(r) => r.name,
+            Self::Thumb => thumb::RECIPE,
+        }
+    }
+
+    /// (kind, version, extension)
+    fn kind(&self) -> (&'static str, u32, &'static str) {
+        match self {
+            Self::Proxy(r) => ("proxy", RECIPES_VERSION, r.container().1),
+            Self::Derive(r) => {
+                let (k, e) = r.kind_ext();
+                (k, derive::VERSION, e)
+            }
+            Self::Thumb => ("thumb", thumb::VERSION, "jpg"),
+        }
+    }
+
+    /// Needs the video stream to decode (checked once per original first).
+    fn video(&self) -> bool {
+        matches!(self.kind().0, "proxy" | "sprite" | "hls")
+    }
+
+    fn make(&self, c: ContentId, src: &Path, out: &Path) -> Res<serde_json::Value> {
+        Ok(match self {
+            Self::Proxy(r) => serde_json::to_value(proxy::make(src, r, &c.to_string(), out)?)?,
+            Self::Derive(r) => r.make(src, out)?,
+            Self::Thumb => serde_json::to_value(thumb::make(src, out).map_err(|e| e.to_string())?)?,
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -74,57 +138,85 @@ impl Worker {
         Ok(Self { cfg, client })
     }
 
-    /// One pass over every recipe's queue.
+    /// One pass: every recipe's queue, grouped per original (fetched and checked once).
     pub fn pass(&self) -> Res<Pass> {
         let mut p = Pass::default();
+        let mut todo: BTreeMap<ContentId, Vec<Job>> = BTreeMap::new();
         for name in &self.cfg.recipes {
-            let recipe = Recipe::find(name).ok_or_else(|| format!("unknown recipe {name}"))?;
+            let job = Job::find(name).ok_or_else(|| format!("unknown recipe {name}"))?;
+            let (kind, version, _) = job.kind();
             let jobs: Vec<ContentId> = self.client.get(&format!(
-                "/v1/jobs/proxies?recipe={name}&version={RECIPES_VERSION}&tool={}",
+                "/v1/jobs/derived?kind={kind}&recipe={name}&version={version}&tool={}",
                 TOOL.replace(' ', "%20")
             ))?;
             for c in jobs {
-                match self.job(c, &recipe) {
-                    Ok(true) => p.made += 1,
-                    Ok(false) => p.quarantined += 1,
-                    Err(e) => p.errors.push(format!("{c} {name}: {e}")),
-                }
+                todo.entry(c).or_default().push(job);
+            }
+        }
+        for (c, jobs) in todo {
+            if let Err(e) = self.original(c, &jobs, &mut p) {
+                p.errors.push(format!("{c}: {e}"));
             }
         }
         Ok(p)
     }
 
-    /// Ok(false): the original does not decode (reported, quarantined).
-    fn job(&self, c: ContentId, recipe: &Recipe) -> Res<bool> {
-        let dir = tempfile_dir(&self.cfg.scratch, &c)?;
-        let src = dir.join("original");
-        self.client.download(&format!("/v1/contents/{c}"), &src)?;
-        let h = vidlib_media_gstreamer::health(&src, Duration::from_secs(3600));
+    fn report(&self, c: ContentId, ok: bool, frames: u64, error: Option<String>) -> Res<()> {
         self.client.post_json::<_, serde_json::Value>(
             "/v1/health-reports",
             &Health {
                 content: c,
-                ok: h.ok,
-                frames: h.frames,
-                error: h.error.clone(),
+                ok,
+                frames,
+                error,
                 tool: TOOL.into(),
             },
         )?;
-        if !h.ok {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Ok(false);
-        }
-        let (_, ext) = recipe.container();
-        let out = dir.join(format!("proxy.{ext}"));
-        let made = proxy::make(&src, recipe, &c.to_string(), &out)?;
-        self.client
-            .put_file(&format!("/v1/derived/{c}/{}", recipe.name), &out)?;
-        self.client.post_json::<_, serde_json::Value>(
-            &format!("/v1/derived/{c}/{}", recipe.name),
-            &serde_json::json!({ "kind": "proxy", "recipes_version": RECIPES_VERSION, "ext": ext, "made": made, "tool": TOOL }),
-        )?;
+        Ok(())
+    }
+
+    /// Every missing derivative of one original. A video that does not decode, or a file whose
+    /// only derivatives (thumbnail, waveform) cannot be made, is reported and quarantined.
+    fn original(&self, c: ContentId, jobs: &[Job], p: &mut Pass) -> Res<()> {
+        let dir = tempfile_dir(&self.cfg.scratch, &c)?;
+        let r = (|| -> Res<()> {
+            let src = dir.join("original");
+            self.client.download(&format!("/v1/contents/{c}"), &src)?;
+            let video = jobs.iter().any(Job::video);
+            if video {
+                let h = vidlib_media_gstreamer::health(&src, Duration::from_secs(3600));
+                self.report(c, h.ok, h.frames, h.error.clone())?;
+                if !h.ok {
+                    p.quarantined += 1;
+                    return Ok(());
+                }
+            }
+            for job in jobs {
+                let (kind, version, ext) = job.kind();
+                let out = dir.join(format!("{}.{ext}", job.name()));
+                match job.make(c, &src, &out) {
+                    Ok(made) => {
+                        self.client
+                            .put_file(&format!("/v1/derived/{c}/{}", job.name()), &out)?;
+                        self.client.post_json::<_, serde_json::Value>(
+                            &format!("/v1/derived/{c}/{}", job.name()),
+                            &serde_json::json!({ "kind": kind, "recipes_version": version, "ext": ext, "made": made, "tool": TOOL }),
+                        )?;
+                        p.made += 1;
+                    }
+                    // Nothing vouched for the decode: this file cannot be read by this tool.
+                    Err(e) if !video => {
+                        self.report(c, false, 0, Some(format!("{}: {e}", job.name())))?;
+                        p.quarantined += 1;
+                        return Ok(());
+                    }
+                    Err(e) => p.errors.push(format!("{c} {}: {e}", job.name())),
+                }
+            }
+            Ok(())
+        })();
         let _ = std::fs::remove_dir_all(&dir);
-        Ok(true)
+        r
     }
 
     /// Runs forever (or `max_passes` times).

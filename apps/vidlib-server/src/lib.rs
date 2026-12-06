@@ -248,6 +248,8 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(fixity_run))
         .routes(routes!(clips))
         .routes(routes!(proxy_jobs))
+        .routes(routes!(derived_jobs))
+        .routes(routes!(hls_playlist))
         .routes(routes!(get_derived, put_derived, add_derived))
         .routes(routes!(health_report))
         .routes(routes!(shoots))
@@ -835,9 +837,16 @@ async fn clock_period(
     Ok(Json(serde_json::json!({})))
 }
 
-/// Streams a file to the client (an original or a derivative), read on a blocking thread.
-async fn stream_file(p: std::path::PathBuf) -> Result<Response, ApiFailure> {
-    let f = tokio::fs::File::open(&p)
+/// Streams a file to the client (an original or a derivative). One `Range` (`bytes=a-b`,
+/// `a-`, `-n`) is honoured with 206, so players can seek and HLS can fetch byte ranges; other
+/// range forms get the whole file.
+async fn stream_file(
+    p: std::path::PathBuf,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, ApiFailure> {
+    use axum::http::header;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    let mut f = tokio::fs::File::open(&p)
         .await
         .map_err(|e| api_err(StatusCode::NOT_FOUND, "not_found", e))?;
     let len = f
@@ -845,18 +854,80 @@ async fn stream_file(p: std::path::PathBuf) -> Result<Response, ApiFailure> {
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
         .len();
-    let body = Body::from_stream(tokio_util::io::ReaderStream::new(f));
-    Ok((
+    let ctype = match p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mov") => "video/quicktime",
+        Some("mp4") => "video/mp4",
+        Some("ts") => "video/mp2t",
+        Some("mxf") => "application/mxf",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    };
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| byte_range(v, len));
+    let (status, start, n) = match range {
+        Some(Ok((a, b))) => (StatusCode::PARTIAL_CONTENT, a, b - a + 1),
+        Some(Err(())) => {
+            return Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{len}"))],
+            )
+                .into_response());
+        }
+        None => (StatusCode::OK, 0, len),
+    };
+    f.seek(std::io::SeekFrom::Start(start))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(f.take(n)));
+    let mut r = (
+        status,
         [
-            (axum::http::header::CONTENT_LENGTH, len.to_string()),
-            (
-                axum::http::header::CONTENT_TYPE,
-                "application/octet-stream".to_owned(),
-            ),
+            (header::CONTENT_LENGTH, n.to_string()),
+            (header::CONTENT_TYPE, ctype.to_owned()),
+            (header::ACCEPT_RANGES, "bytes".to_owned()),
         ],
         body,
     )
-        .into_response())
+        .into_response();
+    if status == StatusCode::PARTIAL_CONTENT {
+        r.headers_mut().insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{}/{len}", start + n - 1)
+                .parse()
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?,
+        );
+    }
+    Ok(r)
+}
+
+/// One `bytes=` range of a `len`-byte file: `Some(Ok((first, last)))`, `Some(Err(()))` when
+/// it cannot be satisfied, `None` when absent or not a single range (the whole file is sent).
+fn byte_range(v: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = v.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    let r = match (a.parse::<u64>().ok(), b.parse::<u64>().ok()) {
+        (Some(a), Some(b)) if a <= b => (a, b.min(len.saturating_sub(1))),
+        (Some(a), None) if b.is_empty() => (a, len.saturating_sub(1)),
+        (None, Some(n)) if a.is_empty() && n > 0 => (len.saturating_sub(n), len.saturating_sub(1)),
+        _ => return None,
+    };
+    Some(if len == 0 || r.0 >= len {
+        Err(())
+    } else {
+        Ok(r)
+    })
 }
 
 /// `GET /v1/contents/{cid}`: the bytes of an original (readers, workers, admin; Inv. 10 never
@@ -865,6 +936,7 @@ async fn stream_file(p: std::path::PathBuf) -> Result<Response, ApiFailure> {
 async fn download(
     State(st): State<AppState>,
     UrlPath(cid): UrlPath<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
     let p = with_archive(&st, move |a| {
@@ -877,7 +949,7 @@ async fn download(
         })
     })
     .await?;
-    stream_file(p).await
+    stream_file(p, &headers).await
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -886,6 +958,58 @@ struct JobsQ {
     recipe: String,
     version: u32,
     tool: String,
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct DerivedJobsQ {
+    /// `proxy`, `sprite`, `waveform`, `hls` or `thumb`.
+    kind: String,
+    recipe: String,
+    version: u32,
+    tool: String,
+}
+
+#[utoipa::path(get, path = "/v1/jobs/derived", tag = "derived", params(DerivedJobsQ), responses((status = 200, description = "Originals of the kind's media class lacking this derivative", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
+async fn derived_jobs(
+    State(st): State<AppState>,
+    Query(q): Query<DerivedJobsQ>,
+) -> ApiResult<Vec<ContentId>> {
+    with_archive(&st, move |a| {
+        Ok(a.derivative_jobs(&q.kind, &q.recipe, q.version, &q.tool)?)
+    })
+    .await
+    .map(Json)
+}
+
+/// `GET /v1/derived/{cid}/{recipe}/index.m3u8`: the HLS playlist of an `hls` derivative, byte
+/// ranges into the one file at `/v1/derived/{cid}/{recipe}`.
+#[utoipa::path(get, path = "/v1/derived/{cid}/{recipe}/index.m3u8", tag = "derived", params(("cid" = String, Path, description = "Content ID"), ("recipe" = String, Path, description = "HLS recipe")), responses((status = 200, description = "HLS media playlist", content_type = "application/vnd.apple.mpegurl", body = String), (status = "default", description = "Error", body = ApiError)))]
+async fn hls_playlist(
+    State(st): State<AppState>,
+    UrlPath((cid, recipe)): UrlPath<(String, String)>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let r = recipe.clone();
+    let d = with_archive(&st, move |a| {
+        a.catalog()
+            .derivatives()
+            .map_err(Error::from)?
+            .remove(&(c, r))
+            .filter(|d| d.kind == "hls")
+            .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "no such HLS derivative"))
+    })
+    .await?;
+    let index: vidlib_core::hls::Index = serde_json::from_value(d.made)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/vnd.apple.mpegurl",
+        )],
+        vidlib_core::hls::playlist(&index, &format!("/v1/derived/{cid}/{recipe}")),
+    )
+        .into_response())
 }
 
 #[utoipa::path(get, path = "/v1/jobs/proxies", tag = "derived", params(JobsQ), responses((status = 200, description = "Originals lacking this proxy", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
@@ -904,6 +1028,7 @@ async fn proxy_jobs(
 async fn get_derived(
     State(st): State<AppState>,
     UrlPath((cid, recipe)): UrlPath<(String, String)>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
     let p = with_archive(&st, move |a| {
@@ -911,7 +1036,7 @@ async fn get_derived(
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "no such derivative"))
     })
     .await?;
-    stream_file(p).await
+    stream_file(p, &headers).await
 }
 
 #[utoipa::path(put, path = "/v1/derived/{cid}/{recipe}", tag = "derived", params(("cid" = String, Path, description = "Content ID"), ("recipe" = String, Path, description = "Derivative recipe")), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 200, description = "`{len}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
@@ -1072,6 +1197,7 @@ async fn render_jobs(State(st): State<AppState>) -> ApiResult<Vec<ContentId>> {
 async fn get_render(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let id = content_id(&id)?;
     let p = with_archive(&st, move |a| {
@@ -1080,7 +1206,7 @@ async fn get_render(
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "no render"))
     })
     .await?;
-    stream_file(p).await
+    stream_file(p, &headers).await
 }
 
 #[utoipa::path(put, path = "/v1/renders/{id}", tag = "edit", params(("id" = String, Path, description = "Project content ID")), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 200, description = "`{len}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
@@ -1192,4 +1318,25 @@ async fn clock_periods(
     })
     .await
     .map(Json)
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::byte_range;
+
+    #[test]
+    fn single_byte_ranges() {
+        assert_eq!(byte_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(byte_range("bytes=900-", 1000), Some(Ok((900, 999))));
+        assert_eq!(byte_range("bytes=-100", 1000), Some(Ok((900, 999))));
+        assert_eq!(byte_range("bytes=-5000", 1000), Some(Ok((0, 999))));
+        assert_eq!(byte_range("bytes=990-5000", 1000), Some(Ok((990, 999))));
+        assert_eq!(byte_range("bytes=1000-", 1000), Some(Err(())));
+        assert_eq!(byte_range("bytes=0-", 0), Some(Err(())));
+        // Not one satisfiable-or-not single range: the whole file.
+        assert_eq!(byte_range("bytes=0-1,5-9", 1000), None);
+        assert_eq!(byte_range("bytes=9-1", 1000), None);
+        assert_eq!(byte_range("items=0-1", 1000), None);
+        assert_eq!(byte_range("bytes=-0", 1000), None);
+    }
 }

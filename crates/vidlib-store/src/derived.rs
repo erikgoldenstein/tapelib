@@ -109,18 +109,50 @@ impl Archive {
     /// picture size and a duration) without a current one, excluding quarantined ones (decode
     /// health failed with this `tool`; a newer tool tries again).
     pub fn proxy_jobs(&self, recipe: &str, version: u32, tool: &str) -> Result<Vec<ContentId>> {
+        self.derivative_jobs("proxy", recipe, version, tool)
+    }
+
+    /// Originals that need the derivative `recipe` of `kind` at `version`, by media class:
+    /// `proxy`, `sprite`, `hls` for video clips; `waveform` for anything with a duration
+    /// (video and audio); `thumb` for stills (by extension, or a picture size without a
+    /// duration). Quarantined originals are left out as for proxies.
+    pub fn derivative_jobs(
+        &self,
+        kind_: &str,
+        recipe: &str,
+        version: u32,
+        tool: &str,
+    ) -> Result<Vec<ContentId>> {
+        const STILLS: &[&str] = &[
+            "jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "webp", "dng", "cr2", "cr3",
+            "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
+        ];
+        let class = |c: &vidlib_organize::Clip, p: Option<&serde_json::Value>| {
+            let f = p.map(|p| &p["fields"]);
+            let has = |k: &str| f.is_some_and(|f| f[k].is_number());
+            let still = std::path::Path::new(&c.primary)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| STILLS.contains(&e.to_ascii_lowercase().as_str()))
+                || (has("width") && !has("duration_s"));
+            match kind_ {
+                "proxy" | "sprite" | "hls" => !still && has("width") && has("duration_s"),
+                "waveform" => !still && has("duration_s"),
+                "thumb" => still,
+                _ => false,
+            }
+        };
+        if !matches!(kind_, "proxy" | "sprite" | "hls" | "waveform" | "thumb") {
+            return Err(Error::BadPath(format!("unknown derivative kind {kind_:?}")));
+        }
         let (clips, _) = self.organize(&vidlib_organize::Settings::default())?;
         let probes = self.catalog().probes()?;
         let have = self.catalog().derivatives()?;
         let health = self.catalog().health()?;
         Ok(clips
             .into_iter()
+            .filter(|c| class(c, probes.get(&c.id).map(|(_, p)| p)))
             .map(|c| c.id)
-            .filter(|c| {
-                probes.get(c).is_some_and(|(_, p)| {
-                    p["fields"]["width"].is_number() && p["fields"]["duration_s"].is_number()
-                })
-            })
             .filter(|c| {
                 have.get(&(*c, recipe.to_owned())).is_none_or(|d| {
                     d.recipes_version < version || !self.config().root.join(&d.path).is_file()

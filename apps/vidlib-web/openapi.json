@@ -547,6 +547,57 @@
         }
       }
     },
+    "/v1/derived/{cid}/{recipe}/index.m3u8": {
+      "get": {
+        "tags": [
+          "derived"
+        ],
+        "summary": "`GET /v1/derived/{cid}/{recipe}/index.m3u8`: the HLS playlist of an `hls` derivative, byte\nranges into the one file at `/v1/derived/{cid}/{recipe}`.",
+        "operationId": "hls_playlist",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipe",
+            "in": "path",
+            "description": "HLS recipe",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "HLS media playlist",
+            "content": {
+              "application/vnd.apple.mpegurl": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/events": {
       "get": {
         "tags": [
@@ -1201,6 +1252,76 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/derived": {
+      "get": {
+        "tags": [
+          "derived"
+        ],
+        "operationId": "derived_jobs",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "`proxy`, `sprite`, `waveform`, `hls` or `thumb`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipe",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Originals of the kind's media class lacking this derivative",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ContentId"
+                  }
+                }
               }
             }
           },

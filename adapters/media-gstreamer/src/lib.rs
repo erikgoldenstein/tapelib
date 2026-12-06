@@ -4,6 +4,7 @@
 //! GStreamer runs in the worker process only; a crash on a corrupt file takes down a worker
 //! job, never custody (Risks: worker isolation, quarantine).
 
+pub mod derive;
 pub mod proxy;
 pub mod render;
 

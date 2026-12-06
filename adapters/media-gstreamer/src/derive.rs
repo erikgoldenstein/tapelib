@@ -1,0 +1,404 @@
+//! Derivatives beyond proxies (PLAN 2D): sprite sheets for scrubbing, audio waveforms, and web
+//! streaming (HLS). Each is reproducible from the original by its recipe; [`VERSION`] versions
+//! them all (bumped when any output changes). Photo thumbnails are not `GStreamer`'s job (the
+//! worker makes them).
+#![allow(clippy::many_single_char_names)] // pixel and sample loops
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use serde::{Deserialize, Serialize};
+
+use crate::{ct, discover, run_to_eos};
+
+/// Bumped whenever a recipe below changes its output.
+pub const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A JPEG contact sheet of evenly spaced frames, for hover-scrubbing.
+    Sprite { tile_width: u32 },
+    /// Min/max peaks of the mixed-down audio (audiowaveform JSON, version 2).
+    Waveform,
+    /// H.264/AAC in MPEG-TS, one file with a byte-range playlist (HLS v4).
+    Hls { max_height: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Recipe {
+    pub name: &'static str,
+    pub kind: Kind,
+}
+
+pub const ALL: &[Recipe] = &[
+    Recipe {
+        name: "sprite-160",
+        kind: Kind::Sprite { tile_width: 160 },
+    },
+    Recipe {
+        name: "waveform",
+        kind: Kind::Waveform,
+    },
+    Recipe {
+        name: "hls-720",
+        kind: Kind::Hls { max_height: 720 },
+    },
+];
+
+impl Recipe {
+    #[must_use]
+    pub fn find(name: &str) -> Option<Self> {
+        ALL.iter().copied().find(|r| r.name == name)
+    }
+
+    /// The derivative kind the server files it under, and its file extension.
+    #[must_use]
+    pub fn kind_ext(&self) -> (&'static str, &'static str) {
+        match self.kind {
+            Kind::Sprite { .. } => ("sprite", "jpg"),
+            Kind::Waveform => ("waveform", "json"),
+            Kind::Hls { .. } => ("hls", "ts"),
+        }
+    }
+
+    /// Makes the derivative of `src` at `out`; returns what the server stores as `made`.
+    pub fn make(&self, src: &Path, out: &Path) -> Result<serde_json::Value> {
+        Ok(match self.kind {
+            Kind::Sprite { tile_width } => serde_json::to_value(sprite(src, tile_width, out)?)?,
+            Kind::Waveform => serde_json::to_value(waveform(src, out)?)?,
+            Kind::Hls { max_height } => serde_json::to_value(hls(src, max_height, out)?)?,
+        })
+    }
+}
+
+/// Where each tile of a sprite sheet comes from (the UI maps a hover position to a tile).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sprite {
+    pub version: u32,
+    pub interval_s: f64,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub columns: u32,
+    pub rows: u32,
+    pub count: u32,
+}
+
+/// At most this many tiles: one per second for short clips, evenly spread for long ones.
+const MAX_TILES: u32 = 100;
+const COLUMNS: u32 = 10;
+
+/// A sprite sheet: one frame per `interval_s` (the keyframe at or before it: a fast seek, and
+/// plenty for scrubbing), `COLUMNS` wide.
+pub fn sprite(src: &Path, tile_width: u32, out: &Path) -> Result<Sprite> {
+    let info = discover(src)?;
+    let dur = info.duration_s.max(0.001);
+    let interval_s = (dur / f64::from(MAX_TILES)).max(1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let count = ((dur / interval_s).ceil() as u32).clamp(1, MAX_TILES);
+    let tw = tile_width.min(info.width.max(2)) & !1;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let th = ((f64::from(tw) * f64::from(info.height) / f64::from(info.width.max(1))).round()
+        as u32)
+        .max(2)
+        & !1;
+    let columns = count.min(COLUMNS);
+    let rows = count.div_ceil(columns);
+    let desc = format!(
+        "filesrc name=src ! decodebin ! videoconvert ! videoscale ! \
+         video/x-raw,format=RGB,width={tw},height={th},pixel-aspect-ratio=1/1 ! \
+         appsink name=sink sync=false max-buffers=1"
+    );
+    let pipeline = gst::parse::launch(&desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+    pipeline
+        .by_name("src")
+        .ok_or_else(|| anyhow!("src"))?
+        .set_property("location", src);
+    let sink = pipeline
+        .by_name("sink")
+        .ok_or_else(|| anyhow!("sink"))?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| anyhow!("not an appsink"))?;
+    pipeline.set_state(gst::State::Paused)?;
+    let (r, _, _) = pipeline.state(ct(Duration::from_secs(60)));
+    r.map_err(|e| anyhow!("preroll: {e}"))?;
+    let (w, h) = (tw as usize, th as usize);
+    let sheet_w = w * columns as usize;
+    let mut sheet = vec![0u8; sheet_w * h * rows as usize * 3];
+    for i in 0..count {
+        let t = Duration::from_secs_f64(f64::from(i) * interval_s);
+        if i > 0 {
+            pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, ct(t))?;
+        }
+        let Some(sample) = sink.try_pull_preroll(ct(Duration::from_secs(30))) else {
+            break;
+        };
+        let b = sample.buffer().ok_or_else(|| anyhow!("no buffer"))?;
+        let m = b.map_readable()?;
+        // RGB rows are padded to a 4-byte stride.
+        let stride = m.len() / h.max(1);
+        let (col, row) = ((i % columns) as usize, (i / columns) as usize);
+        for y in 0..h {
+            let from = &m[y * stride..y * stride + w * 3];
+            let at = ((row * h + y) * sheet_w + col * w) * 3;
+            sheet[at..at + w * 3].copy_from_slice(from);
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    encode_jpeg(&sheet, sheet_w, h * rows as usize, out)?;
+    Ok(Sprite {
+        version: VERSION,
+        interval_s,
+        tile_width: tw,
+        tile_height: th,
+        columns,
+        rows,
+        count,
+    })
+}
+
+/// One RGB picture to a JPEG file.
+fn encode_jpeg(rgb: &[u8], w: usize, h: usize, out: &Path) -> Result<()> {
+    let desc = format!(
+        "appsrc name=src format=time caps=video/x-raw,format=RGB,width={w},height={h},framerate=0/1 ! \
+         videoconvert ! jpegenc quality=80 ! filesink name=sink"
+    );
+    let pipeline = gst::parse::launch(&desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+    pipeline
+        .by_name("sink")
+        .ok_or_else(|| anyhow!("sink"))?
+        .set_property("location", out);
+    let src = pipeline
+        .by_name("src")
+        .ok_or_else(|| anyhow!("src"))?
+        .downcast::<gst_app::AppSrc>()
+        .map_err(|_| anyhow!("not an appsrc"))?;
+    // videoconvert expects 4-byte aligned RGB rows.
+    let stride = (w * 3).div_ceil(4) * 4;
+    let mut padded = vec![0u8; stride * h];
+    for y in 0..h {
+        padded[y * stride..y * stride + w * 3].copy_from_slice(&rgb[y * w * 3..(y + 1) * w * 3]);
+    }
+    // appsrc queues the picture and the end of stream until the pipeline runs.
+    let mut buf = gst::Buffer::from_mut_slice(padded);
+    buf.get_mut()
+        .ok_or_else(|| anyhow!("buffer"))?
+        .set_pts(gst::ClockTime::ZERO);
+    src.push_buffer(buf).map_err(|e| anyhow!("push: {e:?}"))?;
+    src.end_of_stream().map_err(|e| anyhow!("eos: {e:?}"))?;
+    run_to_eos(&pipeline, Duration::from_secs(60))
+}
+
+/// audiowaveform's JSON (version 2): `data` holds min, max pairs of 8-bit peaks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Waveform {
+    pub version: u32,
+    pub channels: u32,
+    pub sample_rate: u32,
+    pub samples_per_pixel: u32,
+    pub bits: u32,
+    pub length: u32,
+    pub data: Vec<i8>,
+}
+
+const WAVE_RATE: u32 = 16_000;
+/// At most this many peaks per file; at least 100 per second.
+const MAX_PIXELS: f64 = 20_000.0;
+
+/// Peaks of the mixed-down audio. A file without audio gets an empty waveform (so it is not
+/// offered again).
+pub fn waveform(src: &Path, out: &Path) -> Result<Waveform> {
+    let d = gstreamer_pbutils::Discoverer::new(ct(Duration::from_secs(60)))?;
+    let info = d.discover_uri(&crate::uri(src)?)?;
+    #[allow(clippy::cast_precision_loss)]
+    let dur = info.duration().map_or(0.0, |d| d.nseconds() as f64 / 1e9);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let spp = ((dur * f64::from(WAVE_RATE) / MAX_PIXELS).ceil() as u32).max(WAVE_RATE / 100);
+    let mut w = Waveform {
+        version: 2,
+        channels: 1,
+        sample_rate: WAVE_RATE,
+        samples_per_pixel: spp,
+        bits: 8,
+        length: 0,
+        data: Vec::new(),
+    };
+    if !info.audio_streams().is_empty() {
+        let desc = format!(
+            "filesrc name=src ! decodebin ! audioconvert ! audioresample ! \
+             audio/x-raw,format=S16LE,channels=1,rate={WAVE_RATE} ! appsink name=sink sync=false"
+        );
+        let pipeline = gst::parse::launch(&desc)?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("not a pipeline"))?;
+        pipeline
+            .by_name("src")
+            .ok_or_else(|| anyhow!("src"))?
+            .set_property("location", src);
+        let sink = pipeline
+            .by_name("sink")
+            .ok_or_else(|| anyhow!("sink"))?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| anyhow!("not an appsink"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        let (mut lo, mut hi, mut n) = (i16::MAX, i16::MIN, 0u32);
+        let push = |lo: i16, hi: i16, data: &mut Vec<i8>| {
+            #[allow(clippy::cast_possible_truncation)]
+            data.extend([(lo >> 8) as i8, (hi >> 8) as i8]);
+        };
+        loop {
+            let Some(s) = sink.try_pull_sample(ct(Duration::from_secs(60))) else {
+                if sink.is_eos() {
+                    break;
+                }
+                let _ = pipeline.set_state(gst::State::Null);
+                bail!("audio decode stalled");
+            };
+            let Some(b) = s.buffer() else { continue };
+            let m = b.map_readable()?;
+            for x in m.as_chunks::<2>().0 {
+                let v = i16::from_le_bytes([x[0], x[1]]);
+                lo = lo.min(v);
+                hi = hi.max(v);
+                n += 1;
+                if n == spp {
+                    push(lo, hi, &mut w.data);
+                    (lo, hi, n) = (i16::MAX, i16::MIN, 0);
+                }
+            }
+        }
+        if n > 0 {
+            push(lo, hi, &mut w.data);
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        w.length = u32::try_from(w.data.len() / 2)?;
+    }
+    let mut f = std::fs::File::create(out)?;
+    f.write_all(&serde_json::to_vec(&w)?)?;
+    f.sync_all()?;
+    Ok(w)
+}
+
+pub use vidlib_core::hls::{Index as Hls, Segment, playlist};
+
+/// Seconds per segment (a keyframe starts each).
+const SEGMENT_S: u32 = 4;
+
+/// H.264 (openh264, BSD) and AAC (libav, LGPL) segments by `hlssink2`, joined into one file;
+/// the playlist (byte ranges into that file) is generated from [`Hls::segments`].
+pub fn hls(src: &Path, max_height: u32, out: &Path) -> Result<Hls> {
+    let info = discover(src)?;
+    let h = info.height.min(max_height).max(2) & !1;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let w = ((f64::from(h) * f64::from(info.width) / f64::from(info.height.max(1))).round() as u32)
+        .max(2)
+        & !1;
+    let fps = crate::proxy::timebase(info.fps);
+    let fps_f = f64::from(fps.0) / f64::from(fps.1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let gop = (fps_f * f64::from(SEGMENT_S) / 2.0).round().max(1.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bitrate = (f64::from(w) * f64::from(h) * fps_f * 0.08) as u64;
+    let dir = out
+        .parent()
+        .ok_or_else(|| anyhow!("no parent"))?
+        .join(".hls");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let audio = if info.has_audio {
+        "d. ! queue ! audioconvert ! audioresample ! audio/x-raw,rate=48000 ! avenc_aac bitrate=128000 ! aacparse ! queue ! hls.audio"
+    } else {
+        ""
+    };
+    let desc = format!(
+        "filesrc name=src ! decodebin name=d \
+         d. ! queue ! videoconvert ! videorate ! videoscale ! \
+         video/x-raw,format=I420,width={w},height={h},pixel-aspect-ratio=1/1,framerate={n}/{dd} ! \
+         openh264enc gop-size={gop} rate-control=bitrate bitrate={bitrate} complexity=low ! \
+         h264parse ! queue ! hls.video \
+         {audio} \
+         hlssink2 name=hls target-duration={SEGMENT_S} max-files=0 playlist-length=0 \
+           location={seg} playlist-location={pl}",
+        n = fps.0,
+        dd = fps.1,
+        seg = dir.join("seg%05d.ts").display(),
+        pl = dir.join("index.m3u8").display(),
+    );
+    let pipeline = gst::parse::launch(&desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+    pipeline
+        .by_name("src")
+        .ok_or_else(|| anyhow!("src"))?
+        .set_property("location", src);
+    run_to_eos(
+        &pipeline,
+        Duration::from_secs_f64((info.duration_s * 30.0).max(120.0)),
+    )?;
+    let playlist = std::fs::read_to_string(dir.join("index.m3u8"))?;
+    let mut f = std::fs::File::create(out)?;
+    let mut segments = Vec::new();
+    let mut offset = 0u64;
+    for (dur, name) in parse_playlist(&playlist) {
+        let bytes = std::fs::read(dir.join(&name))?;
+        f.write_all(&bytes)?;
+        let length = bytes.len() as u64;
+        segments.push(Segment {
+            offset,
+            length,
+            duration_s: dur,
+        });
+        offset += length;
+    }
+    f.sync_all()?;
+    let _ = std::fs::remove_dir_all(&dir);
+    if segments.is_empty() {
+        bail!("hlssink2 wrote no segments");
+    }
+    Ok(Hls {
+        version: VERSION,
+        width: w,
+        height: h,
+        segments,
+    })
+}
+
+/// `#EXTINF:<seconds>,` followed by the segment's URI.
+fn parse_playlist(m3u8: &str) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    let mut dur = None;
+    for line in m3u8.lines().map(str::trim) {
+        if let Some(d) = line.strip_prefix("#EXTINF:") {
+            dur = d.split(',').next().and_then(|d| d.parse().ok());
+        } else if !line.is_empty()
+            && !line.starts_with('#')
+            && let Some(d) = dur.take()
+        {
+            let name = line.rsplit('/').next().unwrap_or(line).to_owned();
+            out.push((d, name));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hlssink_playlists_parse() {
+        let m = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg00000.ts\n#EXTINF:1.5,\n/x/seg00001.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(
+            parse_playlist(m),
+            vec![(4.0, "seg00000.ts".into()), (1.5, "seg00001.ts".into())]
+        );
+    }
+}

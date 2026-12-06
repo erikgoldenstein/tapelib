@@ -2,6 +2,7 @@
 //! state machine. Pure logic; persistence, I/O and transport live behind ports.
 
 pub mod event;
+pub mod hls;
 pub mod id;
 pub mod ingest;
 pub mod protection;
