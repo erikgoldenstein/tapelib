@@ -40,7 +40,15 @@ impl Client {
             .add_root_certificate(ca)
             .identity(id)
             .connect_timeout(Duration::from_secs(10))
+            // No overall timeout (a seal or a large upload may take long), but a dead link
+            // must fail the request instead of hanging it for the kernel's ~15 minutes of
+            // retransmissions: unacknowledged data for 60 s, or 3 lost keepalives while waiting
+            // for an answer, ends the connection and the agent retries (resuming).
             .timeout(None)
+            .tcp_user_timeout(Duration::from_secs(60))
+            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3)
             .build()
             .map_err(err)?;
         Ok(Self {

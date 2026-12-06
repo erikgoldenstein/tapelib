@@ -128,13 +128,19 @@ pub fn second_read(source: &dyn Source, offered: &[Offered]) -> SourceEvidence {
     ev
 }
 
-fn walk(source: &dyn Source) -> Result<Walk> {
-    if !source.present() {
-        return Err(Error::Source(io::Error::new(
+fn still_there(source: &dyn Source) -> Result<()> {
+    if source.present() {
+        Ok(())
+    } else {
+        Err(Error::Source(io::Error::new(
             io::ErrorKind::NotFound,
             "source removed",
-        )));
+        )))
     }
+}
+
+fn walk(source: &dyn Source) -> Result<Walk> {
+    still_there(source)?;
     source.walk().map_err(Error::Source)
 }
 
@@ -201,12 +207,16 @@ fn finish(
     w: &Walk,
 ) -> Result<Vec<Sealed>> {
     let offered = first_read(source, w);
+    // Read errors from a card that was pulled out are not unreadable files: stop, so the
+    // ingest resumes when the card is back instead of sealing with holes.
+    still_there(source)?;
     for (t, id) in targets.iter_mut().zip(ids) {
         let missing = t.offer(*id, offered.clone())?;
         upload(&mut **t, source, &offered, &missing)?;
         t.staged(*id)?;
     }
     let ev = second_read(source, &offered);
+    still_there(source)?;
     let mut out = Vec::with_capacity(targets.len());
     for (t, id) in targets.iter_mut().zip(ids) {
         t.verify(*id, &ev)?;
@@ -231,7 +241,9 @@ pub fn resume(target: &mut dyn Target, id: IngestId, source: &dyn Source) -> Res
         Some("staged") => {
             let w = walk(source)?;
             let offered = first_read(source, &w);
-            target.verify(id, &second_read(source, &offered))?;
+            let ev = second_read(source, &offered);
+            still_there(source)?;
+            target.verify(id, &ev)?;
             target.seal(id)
         }
         Some("verified") => target.seal(id),

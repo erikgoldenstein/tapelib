@@ -66,17 +66,39 @@ fn main() -> ExitCode {
             Cmd::Watch { interval_s, max } => {
                 let vols = vidlib_source_udisks::Volumes::system()
                     .map_err(|e| vidlib_agent::Error::Other(e.to_string()))?;
-                let mut seen = std::collections::BTreeSet::new();
+                // Ingested volumes (until removed) and failed ones with their next attempt:
+                // a card that stays in is retried (the ingest resumes), with backoff.
+                let mut done = std::collections::BTreeSet::new();
+                let mut retry: std::collections::BTreeMap<String, (std::time::Instant, u32)> =
+                    std::collections::BTreeMap::new();
                 let mut n = 0;
                 loop {
                     let now = vols
                         .poll()
                         .map_err(|e| vidlib_agent::Error::Other(e.to_string()))?;
-                    seen.retain(|o: &String| now.iter().any(|v| &v.object == o));
+                    done.retain(|o: &String| now.iter().any(|v| &v.object == o));
+                    retry.retain(|o, _| now.iter().any(|v| &v.object == o));
                     for v in now {
-                        if !seen.insert(v.object.clone()) {
+                        if done.contains(&v.object)
+                            || retry
+                                .get(&v.object)
+                                .is_some_and(|(at, _)| std::time::Instant::now() < *at)
+                        {
                             continue;
                         }
+                        let mut failed = |why: String| {
+                            let r = retry
+                                .entry(v.object.clone())
+                                .or_insert((std::time::Instant::now(), 0));
+                            r.1 += 1;
+                            let wait = Duration::from_secs((5u64 << r.1.min(4)).min(60));
+                            r.0 = std::time::Instant::now() + wait;
+                            eprintln!(
+                                "vidlib-agent: {} FAILED: {why} — do not format this card; retrying in {}s",
+                                v.device,
+                                wait.as_secs()
+                            );
+                        };
                         eprintln!(
                             "vidlib-agent: new volume {} ({})",
                             v.device,
@@ -85,7 +107,7 @@ fn main() -> ExitCode {
                         let src = match vols.mount_read_only(&v) {
                             Ok(s) => s,
                             Err(e) => {
-                                eprintln!("vidlib-agent: cannot mount {}: {e}", v.device);
+                                failed(format!("cannot mount: {e}"));
                                 continue;
                             }
                         };
@@ -96,14 +118,13 @@ fn main() -> ExitCode {
                                     v.device, o.level, o.files, o.new_files
                                 );
                                 print(&o);
+                                done.insert(v.object.clone());
+                                retry.remove(&v.object);
+                                n += 1;
                             }
-                            Err(e) => eprintln!(
-                                "vidlib-agent: {} FAILED: {e} — do not format this card",
-                                v.device
-                            ),
+                            Err(e) => failed(e.to_string()),
                         }
                         let _ = vols.unmount(&v);
-                        n += 1;
                     }
                     if max.is_some_and(|m| n >= m) {
                         return Ok(());

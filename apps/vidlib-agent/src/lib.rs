@@ -156,15 +156,73 @@ impl Agent {
         )?)
     }
 
+    /// Home ingests begun and not sealed yet, by carrier: a retry (after a dropped link, a
+    /// yanked card, a crash of either side) continues the same ingest, and its uploads continue
+    /// at the bytes the server already has, instead of starting over.
+    fn inflight(&self) -> BTreeMap<String, IngestId> {
+        std::fs::read(self.cfg.state_dir.join("inflight.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_inflight(&self, m: &BTreeMap<String, IngestId>) -> Result<()> {
+        vidlib_io::durable::create_dir_all_durable(&self.cfg.state_dir)
+            .map_err(|e| Error::Other(e.to_string()))?;
+        vidlib_io::durable::write_durable(
+            &self.cfg.state_dir,
+            "inflight.json",
+            &serde_json::to_vec_pretty(m).map_err(|e| Error::Other(e.to_string()))?,
+        )
+        .map_err(|e| Error::Other(e.to_string()))
+    }
+
+    /// Continues this carrier's open ingest at home, or begins one.
+    fn ingest_home(
+        &self,
+        c: &mut Client,
+        source: &dyn Source,
+    ) -> Result<vidlib_core::wire::Sealed> {
+        let key = serde_json::to_string(&(source.kind(), source.facts()))
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let mut inflight = self.inflight();
+        if let Some(&id) = inflight.get(&key) {
+            let open = c
+                .state(id)?
+                .is_some_and(|s| !matches!(s.as_str(), "sealed" | "failed" | "reclaimed"));
+            if open {
+                match vidlib_ingest::resume(c, id, source) {
+                    Ok(s) => {
+                        inflight.remove(&key);
+                        self.save_inflight(&inflight)?;
+                        return Ok(s);
+                    }
+                    // Unreachable again: keep the ingest for the next try.
+                    Err(e) if self.home().is_none() => return Err(e.into()),
+                    // The carrier is not what was begun (another card without an ID), or the
+                    // server refused to continue: begin afresh.
+                    Err(e) => eprintln!("vidlib-agent: cannot resume {id}: {e}; beginning anew"),
+                }
+            }
+        }
+        let id = c.begin(
+            source.kind(),
+            source.facts(),
+            self.agent_clock(),
+            source.read_only(),
+        )?;
+        inflight.insert(key.clone(), id);
+        self.save_inflight(&inflight)?;
+        let s = vidlib_ingest::resume(c, id, source)?;
+        inflight.remove(&key);
+        self.save_inflight(&inflight)?;
+        Ok(s)
+    }
+
     /// Ingests one carrier: home if reachable, else travel.
     pub fn ingest(&self, source: &dyn Source) -> Result<Outcome> {
         if let Some(mut c) = self.home() {
-            let s = vidlib_ingest::ingest(
-                &mut [&mut c as &mut dyn Target],
-                source,
-                &self.agent_clock(),
-            )?
-            .remove(0);
+            let s = self.ingest_home(&mut c, source)?;
             return Ok(Outcome {
                 mode: "home".into(),
                 level: s.level,
