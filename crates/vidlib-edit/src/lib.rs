@@ -3,7 +3,10 @@
 //! name, VFR sources must be used at their declared timebase, and the result is a render plan
 //! over originals. Nothing is guessed: any doubt rejects the project with the reason.
 
+pub mod edl;
+pub mod fcp7;
 pub mod otio;
+pub mod tc;
 
 use serde::{Deserialize, Serialize};
 use vidlib_core::id::ContentId;
@@ -46,6 +49,9 @@ pub struct Asset {
     /// Declared constant timebase of its proxies (fps), and whether the original is VFR.
     pub timebase: Option<f64>,
     pub vfr: bool,
+    /// Start timecode of the original (`HH:MM:SS:FF`), for EDL and OTIO source times.
+    #[serde(default)]
+    pub start_tc: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,9 +125,34 @@ impl Plan {
     }
 }
 
-/// Resolves every clip of the first video track and builds the plan, or lists every problem.
+/// Formats a project may be sent in: `otio`, `fcp7` (xmeml), `edl` or `edl:<fps>`.
+pub fn items(format: &str, bytes: &[u8]) -> Result<Vec<otio::Item>, String> {
+    let text = || std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"));
+    match format.split_once(':').unwrap_or((format, "")) {
+        ("otio", _) => otio::items(&otio::parse(bytes)?),
+        ("fcp7" | "xml", _) => fcp7::items(text()?),
+        ("edl", r) => edl::items(
+            text()?,
+            if r.is_empty() {
+                25.0
+            } else {
+                r.parse().map_err(|_| format!("bad EDL rate {r}"))?
+            },
+        ),
+        (f, _) => Err(format!(
+            "unsupported project format {f:?} (otio, fcp7, edl)"
+        )),
+    }
+}
+
+/// Resolves every clip of an OTIO timeline's first video track (see [`plan_items`]).
 pub fn plan(timeline: &serde_json::Value, assets: &[Asset]) -> Result<Plan, Vec<RefError>> {
     let items = otio::items(timeline).map_err(|e| vec![RefError::Unresolved { url: e }])?;
+    plan_items(&items, assets)
+}
+
+/// Resolves every clip of the first video track and builds the plan, or lists every problem.
+pub fn plan_items(items: &[otio::Item], assets: &[Asset]) -> Result<Plan, Vec<RefError>> {
     let Some(track) = items
         .iter()
         .find(|i| i.kind == "Video" && i.schema.starts_with("Clip"))
@@ -177,9 +208,16 @@ pub fn plan(timeline: &serde_json::Value, assets: &[Asset]) -> Result<Plan, Vec<
         if !used.contains(&a.id) {
             used.push(a.id);
         }
+        let rate_c = if it.rate > 0.0 { it.rate } else { 25.0 };
+        // Source start relative to the media: OTIO and FCP7 state the media start; an EDL
+        // speaks timecode, so the original's start timecode is subtracted.
+        let avail = it
+            .available_start
+            .or_else(|| a.start_tc.as_deref().and_then(|t| tc::frames(t, rate_c)))
+            .unwrap_or(0.0);
         segments.push(Segment::Clip {
             content: a.id,
-            start_s: otio::source_seconds(it),
+            start_s: (it.source_start.unwrap_or(0.0) - avail) / rate_c,
             frames,
             speed: otio::time_scalar(it),
         });
@@ -219,11 +257,13 @@ mod tests {
             id: ContentId::of(b"a"),
             timebase: Some(25.0),
             vfr: false,
+            start_tc: None,
         };
         let v = Asset {
             id: ContentId::of(b"v"),
             timebase: Some(30.0),
             vfr: true,
+            start_tc: None,
         };
         let ua = format!(
             "file:///w/{}",
@@ -266,5 +306,98 @@ mod tests {
             proxy_file_name("a b.MOV", &c, "mov")
         );
         assert_eq!(tag_of(&u), Some(asset_tag(&c)));
+    }
+}
+
+#[cfg(test)]
+mod formats {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn assets() -> (Asset, Asset) {
+        let a = Asset {
+            id: ContentId::of(b"a"),
+            timebase: Some(25.0),
+            vfr: false,
+            start_tc: Some("01:00:00:00".into()),
+        };
+        let b = Asset {
+            id: ContentId::of(b"b"),
+            timebase: Some(25.0),
+            vfr: false,
+            start_tc: None,
+        };
+        (a, b)
+    }
+
+    /// The same edit in three formats: A from frame 10 for 30 frames, 5 frames gap, B from
+    /// frame 50 for 20 frames at 2× speed.
+    fn expected(a: &Asset, b: &Asset) -> Vec<Segment> {
+        vec![
+            Segment::Clip {
+                content: a.id,
+                start_s: 0.4,
+                frames: 30,
+                speed: 1.0,
+            },
+            Segment::Gap { frames: 5 },
+            Segment::Clip {
+                content: b.id,
+                start_s: 2.0,
+                frames: 20,
+                speed: 2.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn fcp7_xml() {
+        let (a, b) = assets();
+        let (na, nb) = (
+            proxy_file_name("A001.MOV", &a.id, "mov"),
+            proxy_file_name("B002.MOV", &b.id, "mov"),
+        );
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE xmeml><xmeml version="4"><sequence id="s"><name>edit</name>
+<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate><media><video><track>
+<clipitem id="c1"><name>A001</name><rate><timebase>25</timebase></rate><start>0</start><end>30</end><in>10</in><out>40</out>
+<file id="f1"><name>{na}</name><pathurl>file:///Users/me/work/{na}</pathurl></file></clipitem>
+<clipitem id="c2"><name>B002</name><rate><timebase>25</timebase></rate><start>35</start><end>55</end><in>50</in><out>90</out>
+<file id="f2"><pathurl>file:///Users/me/work/{nb}</pathurl></file></clipitem>
+</track></video></media></sequence></xmeml>"#
+        );
+        let p = plan_items(
+            &items("fcp7", xml.as_bytes()).unwrap(),
+            &[a.clone(), b.clone()],
+        )
+        .unwrap();
+        assert_eq!(p.segments, expected(&a, &b));
+    }
+
+    #[test]
+    fn cmx_edl() {
+        let (a, b) = assets();
+        let (na, nb) = (
+            proxy_file_name("A001.MOV", &a.id, "mov"),
+            proxy_file_name("B002.MOV", &b.id, "mov"),
+        );
+        let edl = format!(
+            "TITLE: edit\nFCM: NON-DROP FRAME\n\n\
+001  A001     V     C        01:00:00:10 01:00:01:15 01:00:00:00 01:00:01:05\n* FROM CLIP NAME: {na}\n\n\
+002  B002     V     C        00:00:02:00 00:00:03:15 01:00:01:10 01:00:02:05\nM2   B002       050.0                00:00:02:00\n* FROM CLIP NAME: {nb}\n"
+        );
+        let p = plan_items(
+            &items("edl:25", edl.as_bytes()).unwrap(),
+            &[a.clone(), b.clone()],
+        )
+        .unwrap();
+        assert_eq!(p.segments, expected(&a, &b));
+        let bad = "001  A001     V     D    025 01:00:00:10 01:00:01:15 01:00:00:00 01:00:01:05\n";
+        assert!(
+            items("edl", bad.as_bytes())
+                .unwrap_err()
+                .contains("transition")
+        );
+        assert!(items("aaf", b"").unwrap_err().contains("unsupported"));
     }
 }

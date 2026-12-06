@@ -149,13 +149,17 @@ enum Cmd {
         #[arg(long, default_value = "h264-gop12-half,h264-gop12-quarter")]
         recipes: String,
     },
-    /// J5: send an edit (OTIO) for rendering; refused with every unresolved reference.
+    /// J5: send an edit (OTIO, FCP7 XML or CMX EDL) for rendering; refused with every
+    /// unresolved reference.
     Send {
         #[command(flatten)]
         remote: Remote,
         project: PathBuf,
         #[arg(long)]
         name: Option<String>,
+        /// Frame rate of an EDL (25, 29.97, …).
+        #[arg(long)]
+        edl_rate: Option<f64>,
     },
 }
 
@@ -406,24 +410,42 @@ fn run(cli: Cli) -> R {
             remote,
             project,
             name,
+            edl_rate,
         } => {
-            let format = match project.extension().and_then(|e| e.to_str()) {
-                Some("otio") => "otio",
-                e => return Err(format!("unsupported project format {e:?} (OTIO first)").into()),
+            let format = match (
+                project
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                edl_rate,
+            ) {
+                (Some("otio"), _) => "otio".to_owned(),
+                (Some("xml"), _) => "fcp7".to_owned(),
+                (Some("edl"), Some(r)) => format!("edl:{r}"),
+                (Some("edl"), None) => {
+                    return Err("an EDL does not state its frame rate: pass --edl-rate".into());
+                }
+                (e, _) => {
+                    return Err(format!(
+                        "unsupported project format {e:?} (.otio, FCP7 .xml, .edl)"
+                    )
+                    .into());
+                }
             };
-            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&project)?)?;
+            let bytes = std::fs::read(&project)?;
             let name = name.unwrap_or_else(|| {
                 project
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-            let sent: serde_json::Value = remote.client()?.post_json(
+            let sent: serde_json::Value = remote.client()?.post_bytes(
                 &format!(
                     "/v1/projects?format={format}&name={}",
                     name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
                 ),
-                &v,
+                bytes,
             )?;
             print(&sent);
         }

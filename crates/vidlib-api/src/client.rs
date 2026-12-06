@@ -74,6 +74,18 @@ impl Client {
         Self::check(r)?.json().map_err(err)
     }
 
+    /// POSTs raw bytes (a project file as sent, hashed by the server as is).
+    pub fn post_bytes<T: DeserializeOwned>(&self, p: &str, body: Vec<u8>) -> Result<T> {
+        let r = self
+            .http
+            .post(self.url(p))
+            .header("content-type", "application/octet-stream")
+            .body(body)
+            .send()
+            .map_err(err)?;
+        Self::check(r)?.json().map_err(err)
+    }
+
     pub fn get<T: DeserializeOwned>(&self, p: &str) -> Result<T> {
         let r = self.http.get(self.url(p)).send().map_err(err)?;
         Self::check(r)?.json().map_err(err)

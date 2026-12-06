@@ -373,6 +373,61 @@ fn checkout_send_render_is_frame_accurate() {
 
     // A render of the proxies frames like the original render (same plan, other inputs).
     let plan: Plan = gpu.get(&format!("/v1/projects/{project}/plan")).unwrap();
+
+    // The same edit as a CMX EDL (source timecodes; the originals' start timecodes come from
+    // their probes) and as FCP7 XML plans identically.
+    let name = |c: ContentId| {
+        co.items
+            .iter()
+            .find(|i| i.content == c)
+            .unwrap()
+            .file_name
+            .clone()
+    };
+    let edl = format!(
+        "TITLE: edit\nFCM: NON-DROP FRAME\n\n001  A001     V     C        01:00:00:10 01:00:01:15 01:00:00:00 01:00:01:05\n* FROM CLIP NAME: {}\n\n002  B002     V     C        02:00:02:00 02:00:03:15 01:00:01:10 01:00:02:05\nM2   B002       050.0                02:00:02:00\n* FROM CLIP NAME: {}\n\n003  A001     V     C        01:00:00:00 01:00:00:03 01:00:02:05 01:00:02:08\n* FROM CLIP NAME: {}\n",
+        name(a),
+        name(b),
+        name(a)
+    );
+    let sent_edl: Value = laptop
+        .post_bytes("/v1/projects?format=edl:25&name=edit-edl", edl.into_bytes())
+        .unwrap();
+    let edl_plan: Plan = gpu
+        .get(&format!(
+            "/v1/projects/{}/plan",
+            sent_edl["project"].as_str().unwrap()
+        ))
+        .unwrap();
+    assert_eq!(
+        edl_plan.segments, plan.segments,
+        "EDL and OTIO plan the same render"
+    );
+    let clipitem = |c: ContentId, start: u32, end: u32, inp: u32, out: u32| {
+        format!(
+            "<clipitem><rate><timebase>25</timebase></rate><start>{start}</start><end>{end}</end><in>{inp}</in><out>{out}</out><file><pathurl>{}</pathurl></file></clipitem>",
+            url(c)
+        )
+    };
+    let xml = format!(
+        "<?xml version=\"1.0\"?><!DOCTYPE xmeml><xmeml version=\"4\"><sequence><rate><timebase>25</timebase></rate><media><video><track>{}{}{}</track></video></media></sequence></xmeml>",
+        clipitem(a, 0, 30, 10, 40),
+        clipitem(b, 35, 55, 50, 90),
+        clipitem(a, 55, 58, 0, 3)
+    );
+    let sent_xml: Value = laptop
+        .post_bytes("/v1/projects?format=fcp7&name=edit-xml", xml.into_bytes())
+        .unwrap();
+    let xml_plan: Plan = gpu
+        .get(&format!(
+            "/v1/projects/{}/plan",
+            sent_xml["project"].as_str().unwrap()
+        ))
+        .unwrap();
+    assert_eq!(
+        xml_plan.segments, plan.segments,
+        "FCP7 XML and OTIO plan the same render"
+    );
     let on_proxies: BTreeMap<ContentId, std::path::PathBuf> = co
         .items
         .iter()

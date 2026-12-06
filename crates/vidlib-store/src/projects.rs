@@ -16,7 +16,7 @@ use crate::{Archive, Error, Result, io_at};
 pub enum Refused {
     #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     References(Vec<RefError>),
-    #[error("unsupported project format {0:?} (OTIO first; FCP7 XML and CMX EDL later)")]
+    #[error("unsupported project format {0:?} (otio, fcp7, edl or edl:<fps>)")]
     Format(String),
     #[error(transparent)]
     Store(#[from] Error),
@@ -26,6 +26,7 @@ impl Archive {
     /// What every original's proxies declare (timebase, VFR), for resolution.
     fn edit_assets(&self) -> Result<Vec<Asset>> {
         let derived = self.catalog().derivatives()?;
+        let probes = self.catalog().probes()?;
         Ok(self
             .catalog()
             .sealed_contents()?
@@ -43,10 +44,14 @@ impl Archive {
                 let vfr = d
                     .and_then(|d| d.made.get("conformed_vfr")?.as_bool())
                     .unwrap_or(false);
+                let start_tc = probes
+                    .get(&c)
+                    .and_then(|(_, p)| p["fields"]["timecode"].as_str().map(str::to_owned));
                 Asset {
                     id: c,
                     timebase: fps,
                     vfr,
+                    start_tc,
                 }
             })
             .collect())
@@ -54,12 +59,14 @@ impl Archive {
 
     /// Resolves and plans a project; nothing is stored when anything is unresolved.
     pub fn plan_project(&self, format: &str, bytes: &[u8]) -> std::result::Result<Plan, Refused> {
-        if format != "otio" {
-            return Err(Refused::Format(format.to_owned()));
-        }
-        let tl = vidlib_edit::otio::parse(bytes)
-            .map_err(|e| Refused::References(vec![RefError::Unresolved { url: e }]))?;
-        vidlib_edit::plan(&tl, &self.edit_assets()?).map_err(Refused::References)
+        let items = vidlib_edit::items(format, bytes).map_err(|e| {
+            if e.starts_with("unsupported") {
+                Refused::Format(format.to_owned())
+            } else {
+                Refused::References(vec![RefError::Unresolved { url: e }])
+            }
+        })?;
+        vidlib_edit::plan_items(&items, &self.edit_assets()?).map_err(Refused::References)
     }
 
     /// Accepts a project (J5 send): resolved, stored by hash, journaled.
@@ -74,7 +81,11 @@ impl Archive {
         let id = ContentId::of(bytes);
         let dir = self.config().root.join("projects");
         create_dir_all_durable(&dir).map_err(io_at(&dir))?;
-        let file = format!("{id}.{format}");
+        let ext = match format.split(':').next().unwrap_or(format) {
+            "fcp7" | "xml" => "xml",
+            e => e,
+        };
+        let file = format!("{id}.{ext}");
         write_durable(&dir, &file, bytes).map_err(io_at(&dir))?;
         let p = event::ProjectSent {
             project: id,
