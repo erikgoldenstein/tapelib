@@ -72,14 +72,10 @@ enum Cmd {
         #[arg(long, requires = "server")]
         identity: Option<String>,
     },
-    /// Import a folder (read-only mount or snapshot) into the archive (server stopped).
+    /// J0: inventory, import and release of an existing archive (Phase 3).
     Import {
-        #[arg(long)]
-        config: PathBuf,
-        path: PathBuf,
-        /// Accept a writable folder (only for trees nothing else writes to; reported).
-        #[arg(long)]
-        assume_read_only: bool,
+        #[command(subcommand)]
+        cmd: ImportCmd,
     },
 }
 
@@ -269,28 +265,7 @@ fn run(cli: Cli) -> R {
                 return Err(format!("restore drill: {} files failed", r.failed.len()).into());
             }
         }
-        Cmd::Import {
-            config,
-            path,
-            assume_read_only,
-        } => {
-            let cfg = server_cfg(&config)?;
-            let mut a = vidlib_server::open_archive(&cfg)?;
-            let mut src = vidlib_source_folder::FolderSource::new(&path, "folder");
-            if assume_read_only {
-                src = src.assume_read_only();
-            }
-            let s = vidlib_ingest::ingest(
-                &mut [&mut a as &mut dyn vidlib_ingest::Target],
-                &src,
-                &vidlib_core::event::AgentClock {
-                    agent: "vidlib-cli".into(),
-                    ..Default::default()
-                },
-            )?
-            .remove(0);
-            print(&s.report);
-        }
+        Cmd::Import { cmd } => import(cmd)?,
     }
     Ok(())
 }
@@ -303,4 +278,171 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[derive(Subcommand)]
+enum ImportCmd {
+    /// Read-only: hash and classify every file of the source; resumable (state outside the
+    /// source); optionally reconciled against the Phase 0 `b3sum` listing.
+    Inventory {
+        source: PathBuf,
+        #[arg(long)]
+        state: PathBuf,
+        /// Archive root: duplicates of existing assets are recognized (catalog read only).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        b3sum: Option<PathBuf>,
+        /// Exclusion rules (TOML); the defaults leave out system files and caches.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+    },
+    /// Copy the source into originals/imports with the same verify/seal/journal as a card
+    /// (server stopped). Excluded files are counted, not copied.
+    Run {
+        source: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        /// Source label recorded as provenance (e.g. "old-nas", "drive-2014").
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Accept a writable folder (only for trees nothing else writes to; reported).
+        #[arg(long)]
+        assume_read_only: bool,
+    },
+    /// Whether the source may be deleted: every imported file at SafeToFormat or better, and
+    /// nothing unreadable. Lists what holds it back.
+    Release {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+    },
+}
+
+fn rules_of(p: Option<&Path>) -> Result<vidlib_import::Rules, Box<dyn std::error::Error>> {
+    Ok(match p {
+        Some(p) => toml::from_str(&std::fs::read_to_string(p)?)?,
+        None => vidlib_import::Rules::default(),
+    })
+}
+
+fn import(cmd: ImportCmd) -> R {
+    match cmd {
+        ImportCmd::Inventory {
+            source,
+            state,
+            root,
+            b3sum,
+            rules,
+        } => {
+            let rules = rules_of(rules.as_deref())?;
+            let records = vidlib_import::inventory(&source, &state, &rules)?;
+            let catalog = root
+                .map(|r| Catalog::open(&r.join("catalog/catalog.db")))
+                .transpose()?;
+            let have = |c| {
+                catalog
+                    .as_ref()
+                    .is_some_and(|k| k.holder(c).ok().flatten().is_some())
+            };
+            let items = vidlib_import::classify(&records, &have, &rules);
+            let list = b3sum.map(std::fs::read_to_string).transpose()?;
+            let r = vidlib_import::reconcile(&items, list.as_deref());
+            let mut out = String::new();
+            for i in &items {
+                out.push_str(&serde_json::to_string(i)?);
+                out.push('\n');
+            }
+            vidlib_io::durable::write_durable(&state, "classified.jsonl", out.as_bytes())?;
+            vidlib_io::durable::write_durable(
+                &state,
+                "reconciliation.json",
+                &serde_json::to_vec_pretty(&r)?,
+            )?;
+            print!("{}", r.text());
+            if !r.sums_up() {
+                return Err("reconciliation does not sum up".into());
+            }
+            if r.external
+                .as_ref()
+                .is_some_and(|x| !x.differing.is_empty() || !x.missing.is_empty())
+            {
+                return Err("the source differs from its external listing".into());
+            }
+        }
+        ImportCmd::Run {
+            source,
+            config,
+            label,
+            rules,
+            assume_read_only,
+        } => {
+            let cfg = server_cfg(&config)?;
+            let mut a = vidlib_server::open_archive(&cfg)?;
+            let mut inner = vidlib_source_folder::FolderSource::new(&source, "import").with_facts(
+                vidlib_core::ingest::CarrierFacts {
+                    source_kind: "import".into(),
+                    label: Some(label),
+                    ..Default::default()
+                },
+            );
+            if assume_read_only {
+                inner = inner.assume_read_only();
+            }
+            let src = vidlib_import::Filtered {
+                inner,
+                rules: rules_of(rules.as_deref())?,
+            };
+            let s = vidlib_ingest::ingest(
+                &mut [&mut a as &mut dyn vidlib_ingest::Target],
+                &src,
+                &vidlib_core::event::AgentClock {
+                    agent: "vidlib-cli".into(),
+                    ..Default::default()
+                },
+            )?
+            .remove(0);
+            let _ = a.probe_new();
+            print(&s.report);
+        }
+        ImportCmd::Release { state, root } => {
+            let c = Catalog::open(&root.join("catalog/catalog.db"))?;
+            let now = jiff::Timestamp::now();
+            let facts = c.facts(None)?;
+            let mut held = Vec::new();
+            for line in std::fs::read_to_string(state.join("classified.jsonl"))?.lines() {
+                let i: vidlib_import::Classified = serde_json::from_str(line)?;
+                match (&i.class, i.content) {
+                    (vidlib_import::Class::Excluded { .. }, _) => {}
+                    (vidlib_import::Class::Unreadable { error }, _) => held.push(format!(
+                        "{}: unreadable ({error}): not in the archive",
+                        i.path
+                    )),
+                    (_, Some(id)) => {
+                        let level =
+                            facts.level(id, vidlib_core::protection::Policy::default(), now);
+                        if level < vidlib_core::protection::Level::SafeToFormat {
+                            held.push(format!("{}: {level:?}", i.path));
+                        }
+                    }
+                    (_, None) => held.push(format!("{}: no content", i.path)),
+                }
+            }
+            if held.is_empty() {
+                println!(
+                    "The source may be deleted: every file is in the archive at SafeToFormat or better."
+                );
+            } else {
+                println!("Keep the source. {} files are not safe yet:", held.len());
+                for h in held.iter().take(50) {
+                    println!("  {h}");
+                }
+                return Err("not releasable".into());
+            }
+        }
+    }
+    Ok(())
 }

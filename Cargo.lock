@@ -3177,6 +3177,7 @@ dependencies = [
  "vidlib-api",
  "vidlib-catalog",
  "vidlib-core",
+ "vidlib-import",
  "vidlib-ingest",
  "vidlib-io",
  "vidlib-mhl",
@@ -3278,6 +3279,24 @@ version = "0.0.0"
 dependencies = [
  "libloading",
  "vidlib-ports",
+]
+
+[[package]]
+name = "vidlib-import"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vidlib-core",
+ "vidlib-ingest",
+ "vidlib-io",
+ "vidlib-media",
+ "vidlib-organize",
+ "vidlib-ports",
+ "vidlib-source-folder",
+ "vidlib-store",
 ]
 
 [[package]]

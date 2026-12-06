@@ -66,6 +66,9 @@ pub struct WalkAccounting {
     pub dirs: u64,
     pub symlinks: u64,
     pub errors: u64,
+    /// Left out by an explicit, reported rule (J0 imports: system files, caches).
+    #[serde(default)]
+    pub excluded: u64,
 }
 
 /// Where a content's bytes are kept.
@@ -191,7 +194,7 @@ impl Ingest<Detected> {
 
     /// The walk must account for every entry.
     pub fn scanned(self, walk: WalkAccounting) -> Result<Ingest<Scanned>, Failure> {
-        let accounted = walk.files + walk.dirs + walk.symlinks + walk.errors;
+        let accounted = walk.files + walk.dirs + walk.symlinks + walk.errors + walk.excluded;
         if accounted != walk.walked {
             return Err(Failure::new(
                 format!(

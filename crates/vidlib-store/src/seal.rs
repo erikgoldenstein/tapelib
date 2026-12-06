@@ -103,9 +103,17 @@ fn place(src: &Path, dst: &Path) -> io::Result<bool> {
 }
 
 impl Archive {
+    /// `imports` for J0 imports (source kind `import`), `ingests` for everything else.
+    pub(crate) fn group_of(&self, id: IngestId) -> &'static str {
+        match self.catalog.ingest(id) {
+            Ok(Some(r)) if r.source_kind == "import" => "imports",
+            _ => "ingests",
+        }
+    }
+
     pub(crate) fn sealing_path(&self, id: IngestId, rel: &[u8]) -> PathBuf {
         self.originals()
-            .join("ingests")
+            .join(self.group_of(id))
             .join(ingest_dir_name(id))
             .join("files")
             .join(std::ffi::OsStr::from_bytes(rel))
@@ -143,7 +151,7 @@ impl Archive {
         let manifest = v.state().manifest.clone();
         let reduced = v.state().reduced_guarantee.clone();
         let name = ingest_dir_name(id);
-        let rel_dir = format!("ingests/{name}");
+        let rel_dir = format!("{}/{name}", self.group_of(id));
         let dir = self.originals().join(&rel_dir);
         let files_dir = dir.join("files");
 
@@ -460,18 +468,24 @@ impl Archive {
     /// S2.3: a directory with `SEALED` but no `seal` event is completed; one without `SEALED`
     /// is removed (its contents are still in staging); verified ingests are then sealed.
     pub(crate) fn finish_interrupted_seals(&mut self) -> Result<()> {
-        let base = self.originals().join("ingests");
-        let mut dirs: Vec<(IngestId, String)> = Vec::new();
-        for e in fs::read_dir(&base).map_err(io_at(&base))?.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if let Some(id) = n
-                .split_once('_')
-                .and_then(|(_, i)| i.parse::<IngestId>().ok())
-            {
-                dirs.push((id, n));
+        let mut dirs: Vec<(IngestId, &'static str, String)> = Vec::new();
+        for group in ["ingests", "imports"] {
+            let base = self.originals().join(group);
+            let Ok(rd) = fs::read_dir(&base) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if let Some(id) = n
+                    .split_once('_')
+                    .and_then(|(_, i)| i.parse::<IngestId>().ok())
+                {
+                    dirs.push((id, group, n));
+                }
             }
         }
-        for (id, name) in dirs {
+        for (id, group, name) in dirs {
+            let base = self.originals().join(group);
             let state = self.catalog.ingest(id)?.map(|r| r.state);
             if matches!(state.as_deref(), Some("sealed" | "reclaimed")) {
                 continue;
@@ -501,7 +515,7 @@ impl Archive {
                     .collect();
                 self.complete_seal(
                     id,
-                    &format!("ingests/{name}"),
+                    &format!("{group}/{name}"),
                     &manifest,
                     &here,
                     None,

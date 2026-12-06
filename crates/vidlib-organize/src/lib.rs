@@ -95,6 +95,9 @@ pub struct Shoot {
     pub clips: Vec<ContentId>,
     pub devices: Vec<String>,
     pub rules: u32,
+    /// A name suggested by the clips' folder names (legacy imports: "2019-07-14 Wedding").
+    #[serde(default)]
+    pub suggested_name: Option<String>,
 }
 
 fn split_name(path: &str) -> (&str, &str, Option<&str>) {
@@ -292,10 +295,40 @@ pub fn shoots(clips: &[Clip], s: &Settings) -> Vec<Shoot> {
                 clips: vec![c.id],
                 devices: vec![dev],
                 rules: RULES_VERSION,
+                suggested_name: None,
             }),
         }
     }
+    for sh in &mut out {
+        sh.suggested_name = suggest_name(
+            clips
+                .iter()
+                .filter(|c| sh.clips.contains(&c.id))
+                .map(|c| c.primary.as_str()),
+        );
+    }
     out
+}
+
+/// The most common folder name among the paths that a person chose (not a device folder such
+/// as `DCIM`, `100CANON` or `PRIVATE`: up to 8 upper-case letters, digits and `_`).
+fn suggest_name<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut count: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (i, p) in paths.enumerate() {
+        for d in p.rsplit_once('/').map_or("", |(d, _)| d).split('/') {
+            let device = d.len() <= 8
+                && d.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if !d.is_empty() && !device {
+                let e = count.entry(d).or_insert((0, i));
+                e.0 += 1;
+            }
+        }
+    }
+    count
+        .into_iter()
+        .max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.1.1.cmp(&a.1.1)))
+        .map(|(d, _)| d.to_owned())
 }
 
 #[cfg(test)]
@@ -443,5 +476,30 @@ mod tests {
             ),
         ];
         assert_eq!(dedup(clips(&files, &[], &Settings::default())).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod names {
+    #[test]
+    fn legacy_folder_names_are_suggested_device_folders_are_not() {
+        assert_eq!(
+            super::suggest_name(
+                [
+                    "2019-07-14 Wedding/C0001.MOV",
+                    "2019-07-14 Wedding/C0002.MOV",
+                    "Backup/x.MOV"
+                ]
+                .into_iter()
+            )
+            .as_deref(),
+            Some("2019-07-14 Wedding")
+        );
+        assert_eq!(
+            super::suggest_name(
+                ["DCIM/100CANON/IMG_1.JPG", "PRIVATE/M4ROOT/CLIP/C1.MP4"].into_iter()
+            ),
+            None
+        );
     }
 }

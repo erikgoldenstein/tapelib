@@ -991,6 +991,7 @@ impl vidlib_ports::Source for SealedIngestSource {
             dirs: 0,
             symlinks: 0,
             errors: w.errors.len() as u64,
+            excluded: 0,
         };
         Ok(w)
     }

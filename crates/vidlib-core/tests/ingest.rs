@@ -28,6 +28,7 @@ fn walk(files: u64, dirs: u64, errors: u64) -> WalkAccounting {
         dirs,
         symlinks: 0,
         errors,
+        excluded: 0,
     }
 }
 
@@ -72,6 +73,7 @@ fn the_walk_must_account_for_every_entry() {
         dirs: 1,
         symlinks: 0,
         errors: 0,
+        excluded: 0,
     };
     let e = d.scanned(bad).unwrap_err();
     assert!(e.resumable && e.reason.contains("5 walked"));
