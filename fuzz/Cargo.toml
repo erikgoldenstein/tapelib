@@ -1,0 +1,62 @@
+[package]
+name = "vidlib-fuzz-targets"
+description = "libFuzzer targets over vidlib-fuzz's bodies (cargo fuzz; nightly or RUSTC_BOOTSTRAP=1)"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vidlib-fuzz = { path = "../tools/vidlib-fuzz" }
+
+# Not part of the main workspace: it needs instrumented builds.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "mhl_generation"
+path = "fuzz_targets/mhl_generation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mhl_chain"
+path = "fuzz_targets/mhl_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal"
+path = "fuzz_targets/journal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "media_probe"
+path = "fuzz_targets/media_probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xmp_sidecar"
+path = "fuzz_targets/xmp_sidecar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edit_formats"
+path = "fuzz_targets/edit_formats.rs"
+test = false
+doc = false
+bench = false

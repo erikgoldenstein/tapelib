@@ -149,6 +149,7 @@
               rustfmt
               rust-analyzer
               cargo-deny
+              cargo-fuzz
               cargo-nextest
               pkg-config
               jq

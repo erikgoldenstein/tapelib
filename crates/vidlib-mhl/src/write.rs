@@ -42,6 +42,8 @@ fn esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        // XML parsers normalise a raw CR to LF; a character reference survives.
+        .replace('\r', "&#13;")
 }
 
 fn xml_time(t: Timestamp) -> String {

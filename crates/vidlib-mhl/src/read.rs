@@ -82,7 +82,10 @@ fn elements(file: &Path, text: &str) -> Result<Vec<Element>, Error> {
             }
             Event::End(_) => {
                 let (n, a, t) = stack.pop().ok_or_else(|| fmt_err(file, "unbalanced"))?;
-                out.push((n, a, t.trim().to_owned()));
+                // A path is the file name byte for byte (leading/trailing spaces are legal
+                // names); every other value is trimmed of formatting whitespace.
+                let t = if n == "path" { t } else { t.trim().to_owned() };
+                out.push((n, a, t));
             }
             Event::Eof => return Ok(out),
             _ => {}

@@ -1,0 +1,37 @@
+name: fuzz
+
+# libFuzzer over the parsers (MHL, journal, metadata, edit formats). The stable property tests
+# in tools/vidlib-fuzz run on every push; this goes deeper, nightly.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [mhl_generation, mhl_chain, journal, media_probe, xmp_sidecar, edit_formats]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: seed corpus
+        run: VIDLIB_WRITE_CORPUS=$GITHUB_WORKSPACE/fuzz/corpus nix develop -c cargo test -p vidlib-fuzz --test bodies corpus --locked
+      # The flake's stable rustc: -Z flags via RUSTC_BOOTSTRAP; no ASan runtime ships with it,
+      # and the workspace forbids unsafe code, so coverage-guided panics are what we look for.
+      - name: fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        run: RUSTC_BOOTSTRAP=1 nix develop .. -c cargo fuzz run -s none ${{ matrix.target }} -- -max_total_time=600
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/

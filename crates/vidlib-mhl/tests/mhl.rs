@@ -113,10 +113,12 @@ fn ascmhl_accepts_and_checks_vidlib_generations() {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("ingest");
-    let files: [(&str, &[u8]); 3] = [
+    let files: [(&str, &[u8]); 4] = [
         ("DCIM/100/C0001.MP4", b"frames"),
         ("M4ROOT/CLIP/C0001M01.XML", b"<x/>"),
         ("a & b.txt", b"x"),
+        // Kept byte for byte: the reader must not trim names.
+        ("DCIM/ edge .JPG", b"y"),
     ];
     let mut entries = Vec::new();
     for (p, b) in files {

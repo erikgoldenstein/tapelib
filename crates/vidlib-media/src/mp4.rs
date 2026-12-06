@@ -41,7 +41,7 @@ pub fn read(path: &Path) -> Result<Option<Fields>> {
             1 if n >= 16 => (u64::from_be_bytes(h[8..16].try_into()?), 16),
             s => (u64::from(s), 8),
         };
-        if size < hdr || pos + size > len {
+        if size < hdr || pos.checked_add(size).is_none_or(|end| end > len) {
             break; // truncated file: use what was read
         }
         let body = size - hdr;
@@ -357,6 +357,19 @@ mod tests {
         assert_eq!(find(&b, &[b"udta", b"XMP_"]), Some(&b"abcd"[..]));
         // A truncated child ends the list instead of reading past the body.
         assert_eq!(children(&b[..b.len() - 1]).len(), 1);
+    }
+
+    #[test]
+    fn huge_box_size_is_truncation_not_overflow() {
+        // Fuzz find: a 64-bit box size near u64::MAX after the first box overflowed `pos + size`.
+        let mut b = b"\0\0\0\x10ftypqt  \0\0\0\0".to_vec();
+        b.extend(1u32.to_be_bytes());
+        b.extend(b"free");
+        b.extend(u64::MAX.to_be_bytes());
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("x.mov");
+        std::fs::write(&f, b).unwrap();
+        assert!(read(&f).unwrap_err().to_string().contains("no moov"));
     }
 
     #[test]

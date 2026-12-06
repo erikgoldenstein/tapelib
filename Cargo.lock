@@ -3509,6 +3509,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vidlib-fuzz"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "vidlib-edit",
+ "vidlib-journal",
+ "vidlib-media",
+ "vidlib-mhl",
+]
+
+[[package]]
 name = "vidlib-immutability-zfs"
 version = "0.0.0"
 dependencies = [

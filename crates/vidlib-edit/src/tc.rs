@@ -12,6 +12,16 @@ pub fn frames(tc: &str, rate: f64) -> Option<f64> {
     let [h, m, s, f] = parts[..] else { return None };
     #[allow(clippy::cast_possible_truncation)]
     let fps = rate.round() as i64;
+    // A timecode names a frame within a second within a minute: anything else is not one
+    // (and would overflow the arithmetic below).
+    if !(1..=1000).contains(&fps)
+        || !(0..100).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..60).contains(&s)
+        || !(0..fps).contains(&f)
+    {
+        return None;
+    }
     let nominal = ((h * 60 + m) * 60 + s) * fps + f;
     if !drop || fps % 30 != 0 {
         #[allow(clippy::cast_precision_loss)]
@@ -36,5 +46,11 @@ mod tests {
         assert_eq!(frames("01:00:00;00", 29.97), Some(107_892.0));
         assert_eq!(frames("00:01:00;02", 29.97), Some(1800.0));
         assert_eq!(frames("garbage", 25.0), None);
+        // Fuzz finds: out-of-range fields overflowed; they are not timecodes.
+        assert_eq!(frames("9223372036854775807:00:00:00", 25.0), None);
+        assert_eq!(frames("00:00:00:25", 25.0), None);
+        assert_eq!(frames("00:61:00:00", 25.0), None);
+        assert_eq!(frames("00:00:00:00", 0.0), None);
+        assert_eq!(frames("00:00:00:00", f64::NAN), None);
     }
 }
