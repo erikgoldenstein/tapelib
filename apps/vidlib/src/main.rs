@@ -92,6 +92,16 @@ enum Cmd {
         #[arg(long)]
         sidecars: bool,
     },
+    /// D3: compare vidlib's dates with Immich's (three-way); push or suggest per the
+    /// `mode` in the Immich config. Reads the catalog only; originals are never written.
+    Immich {
+        #[arg(long)]
+        root: PathBuf,
+        /// TOML: url, api_key, path_prefix, mode (independent | vidlib-to-immich |
+        /// immich-to-vidlib), tolerance_s.
+        #[arg(long)]
+        immich: PathBuf,
+    },
     /// Copy sealed ingests and hash lists to a non-ZFS target (USB/offline disk, SMB share).
     /// The target counts once `vidlib-verifier` (or `restore-drill --location`) has verified it.
     Replicate {
@@ -364,6 +374,7 @@ fn run(cli: Cli) -> R {
                 &vidlib_store::views::ViewSettings { mode, sidecars },
             )?);
         }
+        Cmd::Immich { root, immich } => immich_dates(&root, &immich)?,
         Cmd::Replicate { root, to } => print(&vidlib_store::replicate::replicate(&root, &to)?),
         Cmd::Repair {
             config,
@@ -667,5 +678,73 @@ fn checkout(
             co.missing
         );
     }
+    Ok(())
+}
+
+fn immich_dates(root: &Path, cfg: &Path) -> R {
+    use vidlib_library_immich::{Immich, Item, Outcome};
+    let cfg: vidlib_library_immich::Config = toml::from_str(&std::fs::read_to_string(cfg)?)?;
+    let catalog = Catalog::open(&root.join("catalog/catalog.db"))?;
+    let settings = vidlib_organize::Settings::default();
+    let (clips, _) = vidlib_store::library::organize_catalog(&catalog, &settings)?;
+    let tz = jiff::tz::TimeZone::get(&settings.default_tz)?;
+    let mut items = Vec::new();
+    for c in &clips {
+        let Some(h) = catalog.holder(c.id)? else {
+            continue;
+        };
+        let base = c.raw_time.as_ref().and_then(|r| match r.offset_min {
+            Some(m) => jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(m * 60).ok()?)
+                .to_ambiguous_timestamp(r.civil)
+                .compatible()
+                .ok(),
+            None => tz.to_ambiguous_timestamp(r.civil).compatible().ok(),
+        });
+        items.push(Item {
+            content: c.id.to_string(),
+            path: format!(
+                "originals/{}/files/{}",
+                h.dir,
+                String::from_utf8_lossy(&h.path)
+            ),
+            base,
+            vidlib: c.time,
+        });
+    }
+    let state_dir = root.join("derived/immich");
+    std::fs::create_dir_all(&state_dir)?;
+    let mut pushed = std::fs::read(state_dir.join("pushed.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let out = Immich::new(cfg)
+        .map_err(|e| e.to_string())?
+        .run(&items, &mut pushed)
+        .map_err(|e| e.to_string())?;
+    vidlib_io::durable::write_durable(
+        &state_dir,
+        "pushed.json",
+        &serde_json::to_vec_pretty(&pushed)?,
+    )?;
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for (c, o) in &out {
+        let k = match o {
+            Outcome::Same => "same",
+            Outcome::Differs {
+                edited_in_immich: true,
+                ..
+            } => "edited in Immich (left alone)",
+            Outcome::Differs { .. } => "differs",
+            Outcome::Pushed { .. } => "pushed",
+            Outcome::Suggested { immich } => {
+                println!("suggestion: {c} -> {immich} (from Immich)");
+                "suggested"
+            }
+            Outcome::NotInImmich => "not in Immich",
+            Outcome::NoDate => "no vidlib date",
+        };
+        *counts.entry(k).or_default() += 1;
+    }
+    print(&counts);
     Ok(())
 }

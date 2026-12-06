@@ -50,10 +50,20 @@ impl Archive {
 
     /// Clips (deduplicated across re-ingests) and shoots, from the catalog's facts.
     pub fn organize(&self, s: &Settings) -> Result<(Vec<Clip>, Vec<Shoot>)> {
-        let probes = self.catalog.probes()?;
-        let periods = self.catalog.clock_periods()?;
+        organize_catalog(&self.catalog, s)
+    }
+}
+
+/// The organizer over a catalog opened read-only (CLI tools beside a running server).
+pub fn organize_catalog(
+    catalog: &vidlib_catalog::Catalog,
+    s: &Settings,
+) -> Result<(Vec<Clip>, Vec<Shoot>)> {
+    {
+        let probes = catalog.probes()?;
+        let periods = catalog.clock_periods()?;
         let mut facts = Vec::new();
-        for row in self.catalog.ingests()? {
+        for row in catalog.ingests()? {
             if row.state != "sealed" {
                 continue;
             }
@@ -61,8 +71,8 @@ impl Archive {
                 continue;
             };
             let ingested_at: Timestamp = row.detected_at.parse().unwrap_or_default();
-            let label = self.catalog.carrier(id)?.and_then(|c| c.label);
-            for f in self.catalog.manifest(id)?.files {
+            let label = catalog.carrier(id)?.and_then(|c| c.label);
+            for f in catalog.manifest(id)?.files {
                 let Some(content) = f.content else { continue };
                 facts.push(FileFact {
                     ingest: id,
