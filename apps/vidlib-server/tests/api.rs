@@ -245,8 +245,19 @@ fn agent_ingests_over_mtls_and_roles_hold() {
         )
         .unwrap();
     assert_eq!((r.seal_checked, r.rehashed, r.failed.len()), (3, 3, 0));
+    // Metrics: three originals, verified at home and on the replica: SafeToFormat.
+    let metrics = admin.get_text("/v1/metrics").unwrap();
+    assert!(metrics.contains("vidlib_contents 3\n"), "{metrics}");
+    assert!(
+        metrics.contains("vidlib_contents_by_level{level=\"SafeToFormat\"} 3\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("vidlib_location_current_contents{location=\"nas\"} 3\n"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("vidlib_pool_fill_ratio "), "{metrics}");
 }
-
 #[test]
 fn certificates_from_another_ca_are_refused() {
     let t = tempfile::tempdir().unwrap();

@@ -72,6 +72,14 @@ enum Cmd {
         #[arg(long, requires = "server")]
         identity: Option<String>,
     },
+    /// Inv. 6: re-hash derivatives; missing or altered ones are removed and made again by the
+    /// workers (`--all`: remove every derivative). Server stopped.
+    RebuildDerived {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        all: bool,
+    },
     /// Copy sealed ingests and hash lists to a non-ZFS target (USB/offline disk, SMB share).
     /// The target counts once `vidlib-verifier` (or `restore-drill --location`) has verified it.
     Replicate {
@@ -317,6 +325,13 @@ fn run(cli: Cli) -> R {
             }
         }
         Cmd::Import { cmd } => import(cmd)?,
+        Cmd::RebuildDerived { config, all } => {
+            let a = vidlib_server::open_archive(&server_cfg(&config)?)?;
+            let (checked, removed) = a.rebuild_derived(all)?;
+            println!(
+                "{checked} derivatives checked, {removed} removed; the workers make them again"
+            );
+        }
         Cmd::Replicate { root, to } => print(&vidlib_store::replicate::replicate(&root, &to)?),
         Cmd::Repair {
             config,

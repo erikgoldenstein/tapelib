@@ -232,6 +232,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/health-reports", post(health_report))
         .route("/v1/shoots", get(shoots))
         .route("/v1/clock-periods", post(clock_period))
+        .route("/v1/metrics", get(metrics))
         .route("/v1/checkout", get(checkout))
         .route("/v1/projects", post(send_project).get(projects))
         .route("/v1/projects/{id}/plan", get(project_plan))
@@ -998,4 +999,17 @@ async fn add_render(
     with_archive(&st, move |a| Ok(a.add_render(c, &d.ext, d.made, &d.tool)?))
         .await
         .map(Json)
+}
+
+/// Prometheus text format (scrape with a reader certificate).
+async fn metrics(State(st): State<AppState>) -> Result<Response, ApiFailure> {
+    let text = with_archive(&st, |a| Ok(a.metrics()?)).await?;
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        text,
+    )
+        .into_response())
 }

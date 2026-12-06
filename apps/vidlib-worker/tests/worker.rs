@@ -131,6 +131,10 @@ fn proxies_are_made_and_broken_files_quarantined() {
         .unwrap()
         .collect();
     assert_eq!(proxies.len(), 1);
+    // Inv. 6: a lost derivative is made again from the original.
+    let lost = proxies[0].as_ref().unwrap().path();
+    std::fs::remove_dir_all(&lost).unwrap();
+    assert_eq!(w.pass().unwrap().made, 1);
     // The worker may not touch anything else (Inv. 10).
     let c = vidlib_api::Client::new(
         &format!("https://localhost:{port}"),

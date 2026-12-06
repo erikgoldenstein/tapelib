@@ -19,6 +19,7 @@ pub mod drill;
 mod failpoint;
 pub mod fixity;
 pub mod library;
+pub mod metrics;
 pub mod projects;
 pub mod replicate;
 pub mod sign;

@@ -122,11 +122,34 @@ impl Archive {
                 })
             })
             .filter(|c| {
-                have.get(&(*c, recipe.to_owned()))
-                    .is_none_or(|d| d.recipes_version < version)
+                have.get(&(*c, recipe.to_owned())).is_none_or(|d| {
+                    d.recipes_version < version || !self.config().root.join(&d.path).is_file()
+                })
             })
             .filter(|c| health.get(c).is_none_or(|h| h.ok || h.tool != tool))
             .collect())
+    }
+
+    /// Inv. 6 (`vidlib rebuild-derived`): re-hashes every derivative and render; missing or
+    /// altered files are removed, so the workers make them again from the originals. With
+    /// `all`, every derivative is removed (a full rebuild, e.g. after a recipe bump).
+    pub fn rebuild_derived(&self, all: bool) -> Result<(usize, usize)> {
+        let mut checked = 0;
+        let mut removed = 0;
+        let root = self.config().root.clone();
+        for d in self.catalog().derivatives()?.into_values() {
+            checked += 1;
+            let p = root.join(&d.path);
+            let good =
+                !all && vidlib_io::hash_uncached(&p).is_ok_and(|h| h.digests.id == d.derived);
+            if !good {
+                if p.exists() {
+                    fs::remove_file(&p).map_err(io_at(&p))?;
+                }
+                removed += 1;
+            }
+        }
+        Ok((checked, removed))
     }
 
     /// The file of a derivative, if present.
