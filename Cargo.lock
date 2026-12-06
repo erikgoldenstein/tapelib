@@ -3330,7 +3330,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "vidlib-media",
  "walkdir",
+]
+
+[[package]]
+name = "vidlib-media"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "nom-exif",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -3345,6 +3356,19 @@ dependencies = [
  "thiserror",
  "vidlib-core",
  "vidlib-io",
+]
+
+[[package]]
+name = "vidlib-organize"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vidlib-core",
+ "vidlib-media",
+ "vidlib-testkit",
 ]
 
 [[package]]

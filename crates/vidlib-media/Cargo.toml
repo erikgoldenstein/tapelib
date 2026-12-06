@@ -1,0 +1,18 @@
+[package]
+name = "vidlib-media"
+description = "Own metadata readers (ISO BMFF, BWF/iXML, XMP, EXIF via nom-exif), normalized fields"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+nom-exif = "3.8"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

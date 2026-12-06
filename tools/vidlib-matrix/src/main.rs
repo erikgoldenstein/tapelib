@@ -3,7 +3,7 @@
 //! external `exiv2` program) get right, compared with exiftool, ffprobe and `MediaInfo`, per
 //! device and field. Read-only on its inputs.
 
-mod field;
+use vidlib_media::field;
 mod native;
 mod oracle;
 mod probe;

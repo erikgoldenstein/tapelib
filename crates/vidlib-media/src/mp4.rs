@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::field::{Fields, Val, iso6709, parse_time, text, unix_time};
-use crate::native::xmp;
+use crate::xmp;
 
 /// A `moov` larger than this is not a camera file's index.
 const MAX_MOOV: u64 = 64 << 20;
@@ -66,6 +66,7 @@ pub fn read(path: &Path) -> Result<Option<Fields>> {
         out.extend(xmp::fields(&x));
     }
     mvhd(&moov, &mut out);
+    video_size(&moov, &mut out);
     udta(&moov, &mut out);
     mdta(&moov, &mut out);
     if let Some(tc) = timecode(&moov, &mut f)? {
@@ -243,6 +244,29 @@ fn location(s: Option<&str>, out: &mut Fields) {
 fn put_text(out: &mut Fields, field: &str, s: Option<&str>) {
     if let Some(v) = s.and_then(text) {
         out.insert(field.into(), v);
+    }
+}
+
+/// Width and height (pixels, before rotation) from the first video track's `tkhd`.
+fn video_size(moov: &[u8], out: &mut Fields) {
+    for (kind, trak) in children(moov) {
+        if &kind != b"trak"
+            || find(trak, &[b"mdia", b"hdlr"]).and_then(|h| h.get(8..12)) != Some(b"vide")
+        {
+            continue;
+        }
+        let Some(t) = find(trak, &[b"tkhd"]) else {
+            continue;
+        };
+        let at = if t.first() == Some(&1) { 88 } else { 76 };
+        if let (Some(w), Some(h)) = (be32(t, at), be32(t, at + 4))
+            && w >> 16 > 0
+            && h >> 16 > 0
+        {
+            out.insert("width".into(), Val::Num(f64::from(w >> 16)));
+            out.insert("height".into(), Val::Num(f64::from(h >> 16)));
+            return;
+        }
     }
 }
 

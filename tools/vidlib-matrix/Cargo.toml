@@ -19,6 +19,7 @@ gstreamer-pbutils = "0.25"
 nom-exif = "3.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+vidlib-media = { path = "../../crates/vidlib-media" }
 walkdir = "2"
 
 [dev-dependencies]
