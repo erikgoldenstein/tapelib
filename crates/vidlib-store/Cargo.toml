@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.22"
 blake3 = "1"
+getrandom = "0.4"
 jiff = { version = "1", features = ["serde"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
@@ -19,9 +20,11 @@ vidlib-core = { path = "../vidlib-core" }
 vidlib-io = { path = "../vidlib-io" }
 vidlib-journal = { path = "../vidlib-journal" }
 vidlib-mhl = { path = "../vidlib-mhl" }
+vidlib-ingest = { path = "../vidlib-ingest" }
 vidlib-ports = { path = "../vidlib-ports" }
 
 [dev-dependencies]
+vidlib-ingest = { path = "../vidlib-ingest" }
 vidlib-source-folder = { path = "../../adapters/source-folder" }
 proptest = "1"
 tempfile = "3"

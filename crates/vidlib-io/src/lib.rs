@@ -27,7 +27,7 @@ use std::path::Path;
 pub mod digest;
 pub mod durable;
 
-pub use digest::{Digests, MultiHasher, hash_reader};
+pub use digest::{Digests, MultiHasher, digests_of, hash_reader};
 
 /// How a read avoided the page cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

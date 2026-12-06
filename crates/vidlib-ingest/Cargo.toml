@@ -1,0 +1,16 @@
+[package]
+name = "vidlib-ingest"
+description = "The agent side of an ingest: read a Source twice, drive one or more targets to seal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = "2"
+vidlib-core = { path = "../vidlib-core" }
+vidlib-io = { path = "../vidlib-io" }
+vidlib-ports = { path = "../vidlib-ports" }
+
+[lints]
+workspace = true

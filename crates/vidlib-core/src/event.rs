@@ -112,6 +112,8 @@ pub enum Method {
     Copy,
     /// Restore drill.
     Drill,
+    /// Unchanged since seal (stat baseline, snapshot present): renews currency, no re-hash.
+    SealCheck,
 }
 
 /// One batch of verification results at one location (spec §5 `Verification`).

@@ -5,25 +5,14 @@ use std::io::{self, Read};
 use vidlib_core::id::ContentId;
 use xxhash_rust::xxh64::Xxh64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct Digests {
-    pub id: ContentId,
-    /// XXH64, seed 0, as ASC MHL and `xxhsum` use it.
-    pub xxh64: u64,
-}
+pub use vidlib_core::id::Digests;
 
-impl Digests {
-    #[must_use]
-    pub fn of(bytes: &[u8]) -> Self {
-        let mut h = MultiHasher::new();
-        h.update(bytes);
-        h.finish()
-    }
-
-    #[must_use]
-    pub fn xxh64_hex(&self) -> String {
-        format!("{:016x}", self.xxh64)
-    }
+/// Both hashes of a byte slice.
+#[must_use]
+pub fn digests_of(bytes: &[u8]) -> Digests {
+    let mut h = MultiHasher::new();
+    h.update(bytes);
+    h.finish()
 }
 
 pub struct MultiHasher {

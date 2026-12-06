@@ -6,12 +6,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use jiff::SignedDuration;
+use vidlib_core::event::AgentClock;
 use vidlib_core::event::{Method, Verification};
 use vidlib_core::id::ContentId;
 use vidlib_core::protection::{FailureDomain, Level, Location, Policy};
 use vidlib_ports::{NoImmutability, SystemClock};
 use vidlib_source_folder_shim::FolderSource;
-use vidlib_store::{Archive, Config, Error, FAILPOINTS, local};
+use vidlib_store::{Archive, Config, Error, FAILPOINTS};
 
 mod vidlib_source_folder_shim {
     pub use vidlib_source_folder::FolderSource;
@@ -52,6 +53,13 @@ fn card(dir: &Path) -> FolderSource {
     FolderSource::new(dir, "card").assume_read_only()
 }
 
+fn ingest(
+    a: &mut Archive,
+    src: &dyn vidlib_ports::Source,
+) -> Result<vidlib_core::wire::Sealed, vidlib_ingest::Error> {
+    vidlib_ingest::ingest(&mut [a], src, &AgentClock::default()).map(|mut v| v.remove(0))
+}
+
 fn tool(args: &[&str], cwd: &Path) -> Option<std::process::Output> {
     Command::new(args[0])
         .args(&args[1..])
@@ -65,7 +73,7 @@ fn seal_writes_an_archive_standard_tools_can_check() {
     let t = tempfile::tempdir().unwrap();
     let src = card(&t.path().join("card"));
     let mut a = open(&t.path().join("archive"));
-    let s = local::ingest(&mut a, &src, "test").unwrap();
+    let s = ingest(&mut a, &src).unwrap();
     assert_eq!(s.level, Level::Ingested, "one copy is not enough to format");
     assert_eq!((s.report.files, s.report.new_files), (5, 5));
     let dir = a.originals().join(&s.dir);
@@ -98,7 +106,7 @@ fn seal_writes_an_archive_standard_tools_can_check() {
     }
 
     // Re-ingest the same card: nothing new is stored, and the manifest says where bytes are.
-    let s2 = local::ingest(&mut a, &src, "test").unwrap();
+    let s2 = ingest(&mut a, &src).unwrap();
     assert_eq!(s2.report.new_files, 0);
     assert_eq!(s2.report.already_archived_files, 5);
     assert!(
@@ -116,7 +124,7 @@ fn a_damaged_copy_is_not_had_and_gets_sent_again() {
     let t = tempfile::tempdir().unwrap();
     let src = card(&t.path().join("card"));
     let mut a = open(&t.path().join("archive"));
-    local::ingest(&mut a, &src, "test").unwrap();
+    ingest(&mut a, &src).unwrap();
     let c = ContentId::of(b"movie two");
     assert!(a.have(c).unwrap().is_some());
     a.record_verification(&Verification {
@@ -132,7 +140,7 @@ fn a_damaged_copy_is_not_had_and_gets_sent_again() {
         a.have(c).unwrap().is_none(),
         "S2.4: a failed check means not had"
     );
-    let s = local::ingest(&mut a, &src, "test").unwrap();
+    let s = ingest(&mut a, &src).unwrap();
     assert_eq!(
         s.report.new_files, 1,
         "only the damaged content travels again"
@@ -164,7 +172,7 @@ fn source_that_changes_between_reads_fails_verification() {
         fn reread_uncached(&self, p: &[u8]) -> std::io::Result<vidlib_io::UncachedRead> {
             let mut r = self.0.reread_uncached(p)?;
             if p.ends_with(b".MP4") {
-                r.digests = vidlib_io::Digests::of(b"bit flipped");
+                r.digests = vidlib_io::digests_of(b"bit flipped");
             }
             Ok(r)
         }
@@ -172,8 +180,10 @@ fn source_that_changes_between_reads_fails_verification() {
     let t = tempfile::tempdir().unwrap();
     let src = Flaky(card(&t.path().join("card")));
     let mut a = open(&t.path().join("archive"));
-    let e = local::ingest(&mut a, &src, "test").unwrap_err();
-    let Error::Failed(f) = e else { panic!("{e}") };
+    let e = ingest(&mut a, &src).unwrap_err();
+    let vidlib_ingest::Error::Failed(f) = e else {
+        panic!("{e}")
+    };
     assert_eq!(f.paths, vec![b"DCIM/100CANON/MVI_0002.MP4".to_vec()]);
     assert_eq!(a.catalog().ingests().unwrap()[0].state, "failed");
 }
@@ -184,7 +194,7 @@ fn writable_sources_are_refused() {
     card(&t.path().join("card"));
     let src = FolderSource::new(t.path().join("card"), "card");
     let mut a = open(&t.path().join("archive"));
-    assert!(local::ingest(&mut a, &src, "test").is_err());
+    assert!(ingest(&mut a, &src).is_err());
 }
 
 #[test]
@@ -219,13 +229,16 @@ fn crash_at_every_failpoint_seals_exactly_once_and_rebuild_matches() {
         {
             let mut a = open(&root);
             a.failpoints.arm(fp);
-            let r = local::ingest(&mut a, &src, "test");
-            assert!(matches!(r, Err(Error::Injected(_))), "{fp}: {r:?}");
+            let r = ingest(&mut a, &src);
+            assert!(
+                matches!(&r, Err(vidlib_ingest::Error::Target(m)) if m.contains("failpoint")),
+                "{fp}: {r:?}"
+            );
         } // the process "dies": nothing else runs
         let mut a = open(&root);
         // What the server could not finish alone, the agent continues (S2.3, S2.5).
         for (id, _) in a.open_ingests() {
-            local::resume(&mut a, id, &src).unwrap();
+            vidlib_ingest::resume(&mut a, id, &src).unwrap();
         }
         let rows = a.catalog().ingests().unwrap();
         assert_eq!(rows.len(), 1, "{fp}");

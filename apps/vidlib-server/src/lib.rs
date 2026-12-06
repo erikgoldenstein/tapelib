@@ -1,0 +1,664 @@
+//! vidlib-server: the archive behind the v1 API, over HTTPS with mutual TLS.
+//!
+//! Every archive call runs on a blocking thread. Uploads take a shared lock (they only touch
+//! their own staging object); everything else takes the exclusive one.
+
+pub mod config;
+pub mod fixity;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{Method as HttpMethod, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Extension, Json, Router};
+use futures_util::TryStreamExt as _;
+use jiff::SignedDuration;
+use serde::Deserialize;
+use tokio_util::io::{StreamReader, SyncIoBridge};
+use vidlib_api::{ApiError, Begin, Health, IngestStatus, Role, ScannedBody};
+use vidlib_core::event::Verification;
+use vidlib_core::id::{ContentId, IngestId};
+use vidlib_core::protection::{Location, Policy};
+use vidlib_core::wire::{Offered, SourceEvidence};
+use vidlib_ports::{Immutability, NoImmutability, SystemClock};
+use vidlib_store::{Archive, Config as StoreConfig, Error};
+
+pub use config::Config;
+
+/// Who is calling (from the client certificate).
+#[derive(Debug, Clone)]
+pub struct Peer {
+    pub role: Role,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub archive: Arc<Mutex<Archive>>,
+    pub staging: vidlib_store::Staging,
+    pub cfg: Arc<Config>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub struct ApiFailure(StatusCode, Box<ApiError>);
+
+impl IntoResponse for ApiFailure {
+    fn into_response(self) -> Response {
+        (self.0, Json(*self.1)).into_response()
+    }
+}
+
+fn api_err(status: StatusCode, code: &str, message: impl ToString) -> ApiFailure {
+    ApiFailure(
+        status,
+        Box::new(ApiError {
+            code: code.into(),
+            message: message.to_string(),
+            failure: None,
+            have: None,
+        }),
+    )
+}
+
+impl From<Error> for ApiFailure {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Failed(f) => ApiFailure(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Box::new(ApiError {
+                    code: "failed".into(),
+                    message: f.reason.clone(),
+                    failure: Some(f),
+                    have: None,
+                }),
+            ),
+            Error::Offset { have, .. } => ApiFailure(
+                StatusCode::CONFLICT,
+                Box::new(ApiError {
+                    code: "offset".into(),
+                    message: e.to_string(),
+                    failure: None,
+                    have: Some(have),
+                }),
+            ),
+            Error::WrongState { .. } => api_err(StatusCode::CONFLICT, "wrong-state", e),
+            Error::UnknownIngest(_) => api_err(StatusCode::NOT_FOUND, "not-found", e),
+            Error::BadPath(_) | Error::Mismatch { .. } => {
+                api_err(StatusCode::BAD_REQUEST, "bad-request", e)
+            }
+            Error::ReadOnly(_) => api_err(StatusCode::SERVICE_UNAVAILABLE, "read-only", e),
+            other => {
+                tracing::error!("{other}");
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", other)
+            }
+        }
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiFailure>;
+
+fn poisoned<T>(_: T) -> ApiFailure {
+    api_err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "archive lock poisoned",
+    )
+}
+
+/// Runs `f` with the archive locked exclusively on a blocking thread.
+async fn with_archive<T: Send + 'static>(
+    st: &AppState,
+    f: impl FnOnce(&mut Archive) -> Result<T, ApiFailure> + Send + 'static,
+) -> Result<T, ApiFailure> {
+    let a = st.archive.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut g = a.lock().map_err(poisoned)?;
+        f(&mut g)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
+}
+
+fn ingest_id(s: &str) -> Result<IngestId, ApiFailure> {
+    s.parse().map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "bad-request",
+            format!("bad ingest id {s}"),
+        )
+    })
+}
+
+fn content_id(s: &str) -> Result<ContentId, ApiFailure> {
+    s.parse().map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "bad-request",
+            format!("bad content id {s}"),
+        )
+    })
+}
+
+/// Opens the archive described by the configuration.
+pub fn open_archive(cfg: &Config) -> Result<Archive, Error> {
+    let immutability: Box<dyn Immutability> = match cfg.immutability.as_str() {
+        "zfs" => Box::new(
+            vidlib_immutability_zfs::Zfs::detect(&cfg.root.join("originals")).map_err(|e| {
+                Error::Io {
+                    path: cfg.root.clone(),
+                    source: e,
+                }
+            })?,
+        ),
+        _ => Box::new(NoImmutability),
+    };
+    let loc = |l: &config::LocationCfg| Location {
+        id: l.id.clone(),
+        device: l.device.clone(),
+        domain: l.domain,
+        max_age: SignedDuration::from_hours(24 * l.max_age_days),
+    };
+    let mut a = Archive::open(
+        StoreConfig {
+            root: cfg.root.clone(),
+            location: loc(&cfg.location),
+            store_kind: cfg.location.store.clone(),
+            actor: format!("vidlib-server@{}", cfg.location.device),
+            policy: Policy {
+                numcopies: cfg.numcopies,
+            },
+        },
+        immutability,
+        Arc::new(SystemClock),
+    )?;
+    for note in &a.recovery_notes {
+        tracing::warn!("recovery: {note}");
+    }
+    let known = a.catalog().locations()?;
+    for l in &cfg.locations {
+        let l2 = loc(l);
+        if !known.contains(&l2) {
+            a.declare(l2, &l.store)?;
+        }
+    }
+    Ok(a)
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/ingests", post(begin).get(list))
+        .route("/v1/ingests/{id}", get(status))
+        .route("/v1/ingests/{id}/scanned", post(scanned))
+        .route("/v1/ingests/{id}/offer", post(offer))
+        .route("/v1/ingests/{id}/staged", post(staged))
+        .route("/v1/ingests/{id}/verify", post(verify))
+        .route("/v1/ingests/{id}/seal", post(seal))
+        .route("/v1/ingests/{id}/fail", post(fail))
+        .route("/v1/ingests/{id}/manifest", get(manifest))
+        .route("/v1/ingests/{id}/override", post(override_format))
+        .route("/v1/contents/{cid}/staged", get(staged_len))
+        .route("/v1/contents/{cid}", put(upload).delete(delete_content))
+        .route("/v1/contents/{cid}/whereis", get(whereis))
+        .route("/v1/have", post(have))
+        .route("/v1/verifications", post(verifications))
+        .route("/v1/hashlist", get(hashlist))
+        .route("/v1/fixity/run", post(fixity_run))
+        .layer(middleware::from_fn(authorize))
+        .with_state(state)
+}
+
+/// Inv. 10: agents and verifiers can only add; reads need any role; the rest is admin.
+async fn authorize(req: Request<Body>, next: Next) -> Response {
+    let Some(peer) = req.extensions().get::<Peer>().cloned() else {
+        return api_err(
+            StatusCode::UNAUTHORIZED,
+            "forbidden",
+            "no client certificate",
+        )
+        .into_response();
+    };
+    let path = req.uri().path();
+    let m = req.method().clone();
+    let allowed = match peer.role {
+        Role::Admin => true,
+        Role::Reader => m == HttpMethod::GET,
+        Role::Verifier => {
+            m == HttpMethod::GET
+                || (m == HttpMethod::POST && (path == "/v1/verifications" || path == "/v1/have"))
+        }
+        Role::Agent => {
+            m == HttpMethod::GET
+                || (m == HttpMethod::POST
+                    && (path.starts_with("/v1/ingests")
+                        || path == "/v1/verifications"
+                        || path == "/v1/have"))
+                || (m == HttpMethod::PUT && path.starts_with("/v1/contents/"))
+        }
+    };
+    if !allowed {
+        tracing::warn!(
+            "refused {m} {path} for {}:{}",
+            serde_json::to_string(&peer.role).unwrap_or_default(),
+            peer.name
+        );
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("{m} {path} is not allowed for this role"),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+async fn health(State(st): State<AppState>, Extension(peer): Extension<Peer>) -> ApiResult<Health> {
+    let a = st.archive.lock().map_err(poisoned)?;
+    Ok(Json(Health {
+        version: env!("CARGO_PKG_VERSION").into(),
+        location: a.config().location.id.clone(),
+        journal_seq: a.journal_seq(),
+        read_only: a.read_only().map(str::to_owned),
+        open_ingests: a.open_ingests().len(),
+        you: format!(
+            "{}:{}",
+            serde_json::to_value(peer.role)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            peer.name
+        ),
+    }))
+}
+
+async fn begin(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Json(b): Json<Begin>,
+) -> ApiResult<serde_json::Value> {
+    let mut agent = b.agent;
+    // The authenticated name, not what the body claims.
+    agent.agent = peer.name;
+    let id = with_archive(&st, move |a| {
+        Ok(a.begin(&b.source_kind, b.carrier, agent, b.read_only)?)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "id": id.to_string() })))
+}
+
+async fn scanned(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(b): Json<ScannedBody>,
+) -> ApiResult<serde_json::Value> {
+    let id = ingest_id(&id)?;
+    with_archive(&st, move |a| Ok(a.scanned(id, b.walk, b.collisions)?)).await?;
+    Ok(Json(serde_json::json!({})))
+}
+
+async fn offer(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(files): Json<Vec<Offered>>,
+) -> ApiResult<Vec<ContentId>> {
+    let id = ingest_id(&id)?;
+    Ok(Json(
+        with_archive(&st, move |a| Ok(a.offer(id, files)?)).await?,
+    ))
+}
+
+async fn staged_len(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let c = content_id(&cid)?;
+    Ok(Json(serde_json::json!({ "len": st.staging.staged_len(c) })))
+}
+
+#[derive(Deserialize)]
+struct OffsetQ {
+    offset: u64,
+}
+
+async fn upload(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<OffsetQ>,
+    body: Body,
+) -> ApiResult<serde_json::Value> {
+    let c = content_id(&cid)?;
+    let stream = body.into_data_stream().map_err(std::io::Error::other);
+    let reader = SyncIoBridge::new(StreamReader::new(stream));
+    let staging = st.staging.clone();
+    let n = tokio::task::spawn_blocking(move || {
+        staging
+            .receive(c, q.offset, reader)
+            .map_err(ApiFailure::from)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+    Ok(Json(serde_json::json!({ "len": n })))
+}
+
+async fn staged(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let id = ingest_id(&id)?;
+    let m = with_archive(&st, move |a| Ok(a.staged(id)?)).await?;
+    Ok(Json(serde_json::json!({ "files": m.files.len() })))
+}
+
+async fn verify(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(ev): Json<SourceEvidence>,
+) -> ApiResult<serde_json::Value> {
+    let id = ingest_id(&id)?;
+    let r = with_archive(&st, move |a| Ok(a.verify(id, &ev)?)).await?;
+    Ok(Json(serde_json::json!({ "reduced_guarantee": r })))
+}
+
+async fn seal(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<vidlib_core::wire::Sealed> {
+    let id = ingest_id(&id)?;
+    let s = with_archive(&st, move |a| Ok(a.seal(id)?)).await?;
+    tracing::info!("sealed {} at {:?}: {}", s.ingest, s.level, s.dir);
+    Ok(Json(s))
+}
+
+async fn fail(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(f): Json<vidlib_core::ingest::Failure>,
+) -> ApiResult<serde_json::Value> {
+    let id = ingest_id(&id)?;
+    with_archive(&st, move |a| Ok(a.fail(id, &f)?)).await?;
+    Ok(Json(serde_json::json!({})))
+}
+
+fn status_of(a: &Archive, id: IngestId) -> Result<Option<IngestStatus>, ApiFailure> {
+    let open = a
+        .open_ingests()
+        .into_iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, s)| s.to_owned());
+    let Some(row) = a.catalog().ingest(id).map_err(Error::from)? else {
+        return Ok(None);
+    };
+    let level = if row.state == "sealed" {
+        Some(a.carrier_level(&a.catalog().manifest(id).map_err(Error::from)?)?)
+    } else {
+        None
+    };
+    Ok(Some(IngestStatus {
+        id: row.id,
+        state: open.unwrap_or(row.state),
+        source_kind: Some(row.source_kind),
+        dir: row.dir,
+        reason: row.reason,
+        level,
+        reduced_guarantee: row.reduced_guarantee,
+    }))
+}
+
+async fn status(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<IngestStatus> {
+    let id = ingest_id(&id)?;
+    let a = st.archive.lock().map_err(poisoned)?;
+    status_of(&a, id)?.map(Json).ok_or_else(|| {
+        api_err(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no ingest {id}"),
+        )
+    })
+}
+
+async fn list(State(st): State<AppState>) -> ApiResult<Vec<IngestStatus>> {
+    let a = st.archive.lock().map_err(poisoned)?;
+    let mut out = Vec::new();
+    for r in a.catalog().ingests().map_err(Error::from)? {
+        if let Ok(id) = r.id.parse() {
+            out.extend(status_of(&a, id)?);
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn manifest(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<vidlib_core::ingest::Manifest> {
+    let id = ingest_id(&id)?;
+    let a = st.archive.lock().map_err(poisoned)?;
+    Ok(Json(a.catalog().manifest(id).map_err(Error::from)?))
+}
+
+async fn override_format(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let id = ingest_id(&id)?;
+    let level = with_archive(&st, move |a| Ok(a.override_format(id, &peer.name)?)).await?;
+    Ok(Json(serde_json::json!({ "level_at_override": level })))
+}
+
+async fn whereis(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let c = content_id(&cid)?;
+    let a = st.archive.lock().map_err(poisoned)?;
+    let occ: Vec<_> = a
+        .catalog()
+        .occurrences_of(c)
+        .map_err(Error::from)?
+        .into_iter()
+        .map(|(i, p)| serde_json::json!({"ingest": i, "path": String::from_utf8_lossy(&p)}))
+        .collect();
+    let facts = a.catalog().facts(Some(&[c])).map_err(Error::from)?;
+    let copies: Vec<_> = facts
+        .current_copies(c, a.now())
+        .into_iter()
+        .map(|l| l.id.clone())
+        .collect();
+    let level = facts.level(c, a.config().policy, a.now());
+    Ok(Json(
+        serde_json::json!({ "occurrences": occ, "current_copies": copies, "level": level }),
+    ))
+}
+
+async fn have(
+    State(st): State<AppState>,
+    Json(ids): Json<Vec<ContentId>>,
+) -> ApiResult<Vec<ContentId>> {
+    let a = st.archive.lock().map_err(poisoned)?;
+    let mut out = Vec::new();
+    for c in ids {
+        if a.have(c)?.is_some() {
+            out.push(c);
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn verifications(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Json(v): Json<Verification>,
+) -> ApiResult<serde_json::Value> {
+    // Agents and verifiers report only for locations named after themselves (`<name>` or
+    // `<name>/…`), so one compromised agent cannot vouch for the NAS.
+    let own = v.location == peer.name || v.location.starts_with(&format!("{}/", peer.name));
+    if peer.role != Role::Admin && !own {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("{} may not report for location {}", peer.name, v.location),
+        ));
+    }
+    with_archive(&st, move |a| {
+        if !a
+            .catalog()
+            .locations()
+            .map_err(Error::from)?
+            .iter()
+            .any(|l| l.id == v.location)
+        {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "bad-request",
+                format!("unknown location {}", v.location),
+            ));
+        }
+        Ok(a.record_verification(&v)?)
+    })
+    .await?;
+    Ok(Json(serde_json::json!({})))
+}
+
+async fn hashlist(State(st): State<AppState>) -> Result<String, ApiFailure> {
+    let a = st.archive.lock().map_err(poisoned)?;
+    Ok(fixity::hash_list(&a)?)
+}
+
+async fn fixity_run(
+    State(st): State<AppState>,
+    Json(o): Json<fixity::RunOptions>,
+) -> ApiResult<fixity::RunReport> {
+    let budget = st.cfg.fixity.clone();
+    Ok(Json(
+        with_archive(&st, move |a| Ok(fixity::run(a, &budget, &o)?)).await?,
+    ))
+}
+
+async fn delete_content() -> ApiFailure {
+    // Admin deletion (tombstones, numcopies check) is not implemented: refuse loudly.
+    api_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "not-implemented",
+        "deleting originals is not supported",
+    )
+}
+
+fn load_certs(p: &Path) -> std::io::Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    use rustls::pki_types::pem::PemObject as _;
+    rustls::pki_types::CertificateDer::pem_file_iter(p)
+        .map_err(std::io::Error::other)?
+        .collect::<Result<_, _>>()
+        .map_err(std::io::Error::other)
+}
+
+#[allow(
+    deprecated,
+    reason = "ring keeps the build free of C toolchains; the link runs inside WireGuard"
+)]
+fn tls_config(
+    cfg: &Config,
+) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    for c in load_certs(&cfg.tls.ca)? {
+        roots.add(c)?;
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()?;
+    let key = {
+        use rustls::pki_types::pem::PemObject as _;
+        rustls::pki_types::PrivateKeyDer::from_pem_file(&cfg.tls.key)?
+    };
+    let mut sc = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(load_certs(&cfg.tls.cert)?, key)?;
+    sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(sc))
+}
+
+fn peer_of(certs: Option<&[rustls::pki_types::CertificateDer<'_>]>) -> Option<Peer> {
+    let der = certs?.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    let cn = cert.subject().iter_common_name().next()?.as_str().ok()?;
+    let (role, name) = Role::parse(cn)?;
+    Some(Peer { role, name })
+}
+
+/// Serves until `shutdown` resolves. Returns the bound address through `bound`.
+pub async fn serve(
+    cfg: Config,
+    archive: Archive,
+    bound: tokio::sync::oneshot::Sender<SocketAddr>,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tls = tokio_rustls::TlsAcceptor::from(tls_config(&cfg)?);
+    let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
+    let _ = bound.send(listener.local_addr()?);
+    let cfg = Arc::new(cfg);
+    let state = AppState {
+        staging: archive.staging(),
+        archive: Arc::new(Mutex::new(archive)),
+        cfg: cfg.clone(),
+    };
+    if cfg.fixity.interval_s > 0 {
+        tokio::spawn(fixity::scheduler(state.clone()));
+    }
+    let app = router(state);
+    tokio::pin!(shutdown);
+    loop {
+        let (tcp, addr) = tokio::select! {
+            r = listener.accept() => r?,
+            () = &mut shutdown => return Ok(()),
+        };
+        let tls = tls.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let stream = match tls.accept(tcp).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!("{addr}: TLS: {e}");
+                    return;
+                }
+            };
+            let Some(peer) = peer_of(stream.get_ref().1.peer_certificates()) else {
+                tracing::warn!("{addr}: client certificate without a vidlib role");
+                return;
+            };
+            let svc = tower::ServiceExt::map_request(
+                app,
+                move |mut r: Request<hyper::body::Incoming>| {
+                    r.extensions_mut().insert(peer.clone());
+                    r
+                },
+            );
+            let svc = hyper_util::service::TowerToHyperService::new(svc);
+            if let Err(e) =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await
+            {
+                tracing::debug!("{addr}: {e}");
+            }
+        });
+    }
+}

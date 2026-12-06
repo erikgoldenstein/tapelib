@@ -1,11 +1,39 @@
-//! Transfer report (spec §7): `report.json` and `report.txt`, written at seal.
+//! Types that cross process boundaries (agent ⇄ server API, reports on disk).
 
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
-use vidlib_core::ingest::{CarrierFacts, Manifest, Stored};
-use vidlib_core::protection::Level;
 
+use crate::id::{ContentId, Digests, IngestId};
+use crate::ingest::{CarrierFacts, Manifest, Stored};
+use crate::protection::Level;
+
+/// One file offered by the agent, with the hashes of its first read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offered {
+    pub path: Vec<u8>,
+    pub size: u64,
+    pub mtime_ns: Option<i128>,
+    pub digests: Option<Digests>,
+    pub error: Option<String>,
+}
+
+/// What the source side found on its second read (S2 `Verified` b, c).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceEvidence {
+    pub reread: Vec<(Vec<u8>, ContentId)>,
+    pub camera_checksums: Vec<(Vec<u8>, bool)>,
+    pub uncached: bool,
+}
+
+/// The outcome of a seal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sealed {
+    pub ingest: IngestId,
+    pub dir: String,
+    pub level: Level,
+    pub report: Report,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub ingest: String,

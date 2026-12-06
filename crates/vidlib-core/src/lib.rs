@@ -5,3 +5,4 @@ pub mod event;
 pub mod id;
 pub mod ingest;
 pub mod protection;
+pub mod wire;

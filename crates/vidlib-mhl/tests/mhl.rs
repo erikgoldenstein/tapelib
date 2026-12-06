@@ -5,7 +5,6 @@
 use std::process::Command;
 
 use jiff::Timestamp;
-use vidlib_io::Digests;
 use vidlib_mhl::{
     Action, Creator, Entry, b3sum_list, c4_id, read_chain, read_generation, write_generation,
 };
@@ -15,7 +14,7 @@ fn entry(path: &str, bytes: &[u8], action: Action) -> Entry {
         path: path.into(),
         size: bytes.len() as u64,
         mtime: Some(Timestamp::from_second(1_800_000_000).unwrap()),
-        xxh64: Digests::of(bytes).xxh64,
+        xxh64: vidlib_io::digests_of(bytes).xxh64,
         action,
         hashdate: Timestamp::from_second(1_800_000_100).unwrap(),
     }

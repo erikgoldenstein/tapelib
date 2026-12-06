@@ -154,3 +154,18 @@ impl From<IngestId> for String {
         id.to_string()
     }
 }
+
+/// Every hash vidlib keeps for one content: BLAKE3 (identity) and XXH64 (ASC MHL interchange).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Digests {
+    pub id: ContentId,
+    /// XXH64, seed 0, as ASC MHL and `xxhsum` use it.
+    pub xxh64: u64,
+}
+
+impl Digests {
+    #[must_use]
+    pub fn xxh64_hex(&self) -> String {
+        format!("{:016x}", self.xxh64)
+    }
+}

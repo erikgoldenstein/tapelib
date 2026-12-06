@@ -1,0 +1,225 @@
+//! A blocking client of the v1 API; implements [`vidlib_ingest::Target`].
+
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::blocking::{Body, Client as Http, Response};
+use reqwest::{Certificate, Identity, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use vidlib_core::event::{AgentClock, Verification};
+use vidlib_core::id::{ContentId, IngestId};
+use vidlib_core::ingest::{CarrierFacts, WalkAccounting};
+use vidlib_core::wire::{Offered, Sealed, SourceEvidence};
+use vidlib_ingest::{Error, Result, Target};
+
+use crate::{ApiError, Begin, Health, IngestStatus, ScannedBody};
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    base: String,
+    http: Http,
+}
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Target(e.to_string())
+}
+
+impl Client {
+    /// `base` like `https://nas.vidlib:7443`; PEM files for the CA and this client's identity.
+    pub fn new(base: &str, ca: &Path, cert: &Path, key: &Path) -> Result<Self> {
+        let read = |p: &Path| std::fs::read(p).map_err(|e| err(format!("{}: {e}", p.display())));
+        let ca = Certificate::from_pem(&read(ca)?).map_err(err)?;
+        let mut pem = read(cert)?;
+        pem.extend_from_slice(&read(key)?);
+        let id = Identity::from_pem(&pem).map_err(err)?;
+        let http = Http::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca)
+            .identity(id)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(None)
+            .build()
+            .map_err(err)?;
+        Ok(Self {
+            base: base.trim_end_matches('/').to_owned(),
+            http,
+        })
+    }
+
+    fn url(&self, p: &str) -> String {
+        format!("{}{p}", self.base)
+    }
+
+    fn check(r: Response) -> Result<Response> {
+        if r.status().is_success() {
+            return Ok(r);
+        }
+        let status = r.status();
+        let body: Option<ApiError> = r.json().ok();
+        Err(match body {
+            Some(ApiError {
+                failure: Some(f), ..
+            }) => Error::Failed(f),
+            Some(ApiError { have: Some(h), .. }) => Error::Offset(h),
+            Some(e) => Error::Target(format!("{status}: {} ({})", e.message, e.code)),
+            None => Error::Target(format!("{status}")),
+        })
+    }
+
+    fn post<B: Serialize + ?Sized, T: DeserializeOwned>(&self, p: &str, body: &B) -> Result<T> {
+        let r = self.http.post(self.url(p)).json(body).send().map_err(err)?;
+        Self::check(r)?.json().map_err(err)
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, p: &str) -> Result<T> {
+        let r = self.http.get(self.url(p)).send().map_err(err)?;
+        Self::check(r)?.json().map_err(err)
+    }
+
+    pub fn get_text(&self, p: &str) -> Result<String> {
+        let r = self.http.get(self.url(p)).send().map_err(err)?;
+        Self::check(r)?.text().map_err(err)
+    }
+
+    pub fn health(&self) -> Result<Health> {
+        self.get("/v1/health")
+    }
+
+    pub fn status(&self, id: IngestId) -> Result<IngestStatus> {
+        self.get(&format!("/v1/ingests/{id}"))
+    }
+
+    pub fn ingests(&self) -> Result<Vec<IngestStatus>> {
+        self.get("/v1/ingests")
+    }
+
+    /// Reports verification results of a location the caller checked (agent, verifier).
+    pub fn report_verification(&self, v: &Verification) -> Result<()> {
+        self.post::<_, serde_json::Value>("/v1/verifications", v)
+            .map(|_| ())
+    }
+
+    /// Generic POST for admin calls.
+    pub fn post_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        p: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.post(p, body)
+    }
+
+    /// `DELETE` (admin; refused for agents).
+    pub fn delete(&self, p: &str) -> Result<serde_json::Value> {
+        let r = self.http.delete(self.url(p)).send().map_err(err)?;
+        Self::check(r)?.json().map_err(err)
+    }
+}
+
+/// Streams a reader as the request body without buffering it all.
+struct ReadBody(Box<dyn Read + Send>);
+
+impl Read for ReadBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Target for Client {
+    fn name(&self) -> String {
+        self.base.clone()
+    }
+    fn begin(
+        &mut self,
+        source_kind: &str,
+        carrier: CarrierFacts,
+        agent: AgentClock,
+        read_only: bool,
+    ) -> Result<IngestId> {
+        let b = Begin {
+            source_kind: source_kind.to_owned(),
+            carrier,
+            agent,
+            read_only,
+        };
+        let v: serde_json::Value = self.post("/v1/ingests", &b)?;
+        v["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| err("no id in response"))
+    }
+    fn scanned(
+        &mut self,
+        id: IngestId,
+        walk: WalkAccounting,
+        collisions: Vec<Vec<Vec<u8>>>,
+    ) -> Result<()> {
+        self.post::<_, serde_json::Value>(
+            &format!("/v1/ingests/{id}/scanned"),
+            &ScannedBody { walk, collisions },
+        )
+        .map(|_| ())
+    }
+    fn offer(&mut self, id: IngestId, files: Vec<Offered>) -> Result<Vec<ContentId>> {
+        self.post(&format!("/v1/ingests/{id}/offer"), &files)
+    }
+    fn staged_len(&mut self, c: ContentId) -> Result<u64> {
+        let v: serde_json::Value = self.get(&format!("/v1/contents/{c}/staged"))?;
+        v["len"].as_u64().ok_or_else(|| err("no len"))
+    }
+    fn receive(&mut self, c: ContentId, offset: u64, body: &mut dyn Read) -> Result<u64> {
+        // The body must be 'static + Send: read it in chunks of up to 64 MiB per request.
+        const CHUNK: u64 = 64 << 20;
+        let mut off = offset;
+        loop {
+            let mut buf = Vec::new();
+            let n = Read::take(&mut *body, CHUNK)
+                .read_to_end(&mut buf)
+                .map_err(Error::Source)?;
+            if n == 0 && off >= c.size {
+                return Ok(off);
+            }
+            let len = buf.len() as u64;
+            let r = self
+                .http
+                .put(self.url(&format!("/v1/contents/{c}?offset={off}")))
+                .body(Body::sized(
+                    ReadBody(Box::new(std::io::Cursor::new(buf))),
+                    len,
+                ))
+                .send()
+                .map_err(err)?;
+            let v: serde_json::Value = Self::check(r)?.json().map_err(err)?;
+            off = v["len"].as_u64().ok_or_else(|| err("no len"))?;
+            if off >= c.size || n == 0 {
+                return Ok(off);
+            }
+        }
+    }
+    fn staged(&mut self, id: IngestId) -> Result<()> {
+        self.post::<_, serde_json::Value>(&format!("/v1/ingests/{id}/staged"), &())
+            .map(|_| ())
+    }
+    fn verify(&mut self, id: IngestId, ev: &SourceEvidence) -> Result<Option<String>> {
+        let v: serde_json::Value = self.post(&format!("/v1/ingests/{id}/verify"), ev)?;
+        Ok(v["reduced_guarantee"].as_str().map(str::to_owned))
+    }
+    fn seal(&mut self, id: IngestId) -> Result<Sealed> {
+        self.post(&format!("/v1/ingests/{id}/seal"), &())
+    }
+    fn state(&mut self, id: IngestId) -> Result<Option<String>> {
+        match self
+            .http
+            .get(self.url(&format!("/v1/ingests/{id}")))
+            .send()
+            .map_err(err)?
+        {
+            r if r.status() == StatusCode::NOT_FOUND => Ok(None),
+            r => Ok(Some(
+                Self::check(r)?.json::<IngestStatus>().map_err(err)?.state,
+            )),
+        }
+    }
+}

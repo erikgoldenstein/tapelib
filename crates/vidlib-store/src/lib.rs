@@ -15,8 +15,9 @@
 //! the compiler, and rebuilt from the journal on open (S2.3).
 
 mod failpoint;
-pub mod local;
-mod report;
+pub mod fixity;
+mod target;
+
 mod seal;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +26,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use vidlib_catalog::Catalog;
 use vidlib_core::event::{self, kind};
 use vidlib_core::id::{ContentId, IngestId};
@@ -35,13 +36,13 @@ use vidlib_core::ingest::{
 };
 use vidlib_core::protection::{Level, Location, Policy, carrier_level};
 use vidlib_io::durable::{create_dir_all_durable, fsync_dir, write_durable};
-use vidlib_io::{Digests, hash_reader, hash_uncached};
+use vidlib_io::{hash_reader, hash_uncached};
 use vidlib_journal::Journal;
 use vidlib_ports::{Clock, Immutability};
 
 pub use failpoint::{ALL as FAILPOINTS, Failpoints, failpoint};
-pub use report::Report;
 pub use seal::ingest_dir_name;
+pub use vidlib_core::wire::{Offered, Report, Sealed, SourceEvidence};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -103,33 +104,6 @@ pub struct Config {
     pub policy: Policy,
 }
 
-/// One file offered by the agent, with the hashes of its first read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Offered {
-    pub path: Vec<u8>,
-    pub size: u64,
-    pub mtime_ns: Option<i128>,
-    pub digests: Option<Digests>,
-    pub error: Option<String>,
-}
-
-/// What the source side found on its second read (S2 `Verified` b, c).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceEvidence {
-    pub reread: Vec<(Vec<u8>, ContentId)>,
-    pub camera_checksums: Vec<(Vec<u8>, bool)>,
-    pub uncached: bool,
-}
-
-/// The outcome of a seal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Sealed {
-    pub ingest: IngestId,
-    pub dir: String,
-    pub level: Level,
-    pub report: Report,
-}
-
 enum Open {
     Detected(Ingest<core_ingest::Detected>),
     Scanned(Ingest<core_ingest::Scanned>),
@@ -160,7 +134,8 @@ pub struct Archive {
     _lock: File,
     /// Notes from opening (recovered torn tail, resumed ingests).
     pub recovery_notes: Vec<String>,
-    pub failpoints: Failpoints,
+    pub failpoints: Arc<Failpoints>,
+    staging: Staging,
 }
 
 impl std::fmt::Debug for Archive {
@@ -261,6 +236,8 @@ impl Archive {
             }
             Err(e) => return Err(e.into()),
         }
+        let failpoints = Arc::new(Failpoints::default());
+        let cfg_objects = cfg.root.join("staging/objects");
         let mut a = Self {
             cfg,
             journal,
@@ -272,7 +249,11 @@ impl Archive {
             read_only,
             _lock: lock,
             recovery_notes: notes,
-            failpoints: Failpoints::default(),
+            failpoints: failpoints.clone(),
+            staging: Staging {
+                objects: cfg_objects,
+                failpoints,
+            },
         };
         if a.read_only.is_none() {
             a.declare_location()?;
@@ -453,12 +434,18 @@ impl Archive {
     }
 
     /// Bytes of `c` already in staging (complete or partial), for resumable uploads.
-    #[must_use]
     pub fn staged_len(&self, c: ContentId) -> u64 {
-        if self.object(c).exists() {
-            return c.size;
-        }
-        fs::metadata(self.objects().join(format!("{c}.part"))).map_or(0, |m| m.len())
+        self.staging.staged_len(c)
+    }
+
+    /// See [`Staging::receive`].
+    pub fn receive(&self, c: ContentId, offset: u64, body: impl Read) -> Result<u64> {
+        self.staging.receive(c, offset, body)
+    }
+
+    /// A handle for uploads that needs no lock on the archive.
+    pub fn staging(&self) -> Staging {
+        self.staging.clone()
     }
 
     /// The have-list exchange: records the offer and answers which contents must be sent.
@@ -491,70 +478,6 @@ impl Archive {
         .map_err(io_at(&d))?;
         self.offers.insert(id, files);
         Ok(missing.into_iter().collect())
-    }
-
-    /// Receives bytes of `c` at `offset` (resumable). Completes the object when all bytes are
-    /// there and they hash to `c`; a wrong result is discarded (torn or corrupted upload).
-    /// Takes `&self`: uploads run concurrently with other calls.
-    pub fn receive(&self, c: ContentId, offset: u64, mut body: impl Read) -> Result<u64> {
-        let fin = self.object(c);
-        if fin.exists() {
-            return Ok(c.size);
-        }
-        let part = self.objects().join(format!("{c}.part"));
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&part)
-            .map_err(io_at(&part))?;
-        let have = f.metadata().map_err(io_at(&part))?.len();
-        if offset != have {
-            return Err(Error::Offset {
-                content: c,
-                offset,
-                have,
-            });
-        }
-        f.seek(SeekFrom::Start(offset)).map_err(io_at(&part))?;
-        let mut buf = vec![0u8; 1 << 20];
-        let mut len = have;
-        loop {
-            let n = match body.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    // Keep what arrived (fsynced) for the next attempt.
-                    f.sync_data().map_err(io_at(&part))?;
-                    return Err(io_at(&part)(e));
-                }
-            };
-            let take = usize::try_from((c.size - len).min(n as u64)).unwrap_or(n);
-            f.write_all(&buf[..take]).map_err(io_at(&part))?;
-            len += take as u64;
-            if take < n {
-                break; // more bytes than the content has: the hash check below decides
-            }
-        }
-        f.sync_all().map_err(io_at(&part))?;
-        if len < c.size {
-            return Ok(len);
-        }
-        f.seek(SeekFrom::Start(0)).map_err(io_at(&part))?;
-        let got = hash_reader(&mut f).map_err(io_at(&part))?;
-        if got.id != c {
-            let _ = fs::remove_file(&part);
-            return Err(Error::Mismatch {
-                expected: c,
-                got: got.id,
-            });
-        }
-        self.failpoints.hit("receive.before_rename")?;
-        fs::rename(&part, &fin).map_err(io_at(&fin))?;
-        fsync_dir(&self.objects()).map_err(io_at(&fin))?;
-        Ok(len)
     }
 
     /// `ingest.staged`: every readable file is either held already or complete in staging.
@@ -844,5 +767,92 @@ impl Archive {
             .map_err(vidlib_catalog::Error::from)?;
         Ok(w.and_then(|w| serde_json::from_str(&w).ok())
             .unwrap_or_default())
+    }
+}
+
+/// Content-addressed staging: uploads touch only their own object, so they run without
+/// holding the archive (and its catalog connection).
+#[derive(Debug, Clone)]
+pub struct Staging {
+    objects: PathBuf,
+    failpoints: Arc<Failpoints>,
+}
+
+impl Staging {
+    fn object(&self, c: ContentId) -> PathBuf {
+        self.objects.join(c.to_string())
+    }
+
+    /// Bytes of `c` already in staging (complete or partial), for resumable uploads.
+    #[must_use]
+    pub fn staged_len(&self, c: ContentId) -> u64 {
+        if self.object(c).exists() {
+            return c.size;
+        }
+        fs::metadata(self.objects.clone().join(format!("{c}.part"))).map_or(0, |m| m.len())
+    }
+
+    /// Receives bytes of `c` at `offset` (resumable). Completes the object when all bytes are
+    /// there and they hash to `c`; a wrong result is discarded (torn or corrupted upload).
+    /// Takes `&self`: uploads run concurrently with other calls.
+    pub fn receive(&self, c: ContentId, offset: u64, mut body: impl Read) -> Result<u64> {
+        let fin = self.object(c);
+        if fin.exists() {
+            return Ok(c.size);
+        }
+        let part = self.objects.clone().join(format!("{c}.part"));
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&part)
+            .map_err(io_at(&part))?;
+        let have = f.metadata().map_err(io_at(&part))?.len();
+        if offset != have {
+            return Err(Error::Offset {
+                content: c,
+                offset,
+                have,
+            });
+        }
+        f.seek(SeekFrom::Start(offset)).map_err(io_at(&part))?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut len = have;
+        loop {
+            let n = match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    // Keep what arrived (fsynced) for the next attempt.
+                    f.sync_data().map_err(io_at(&part))?;
+                    return Err(io_at(&part)(e));
+                }
+            };
+            let take = usize::try_from((c.size - len).min(n as u64)).unwrap_or(n);
+            f.write_all(&buf[..take]).map_err(io_at(&part))?;
+            len += take as u64;
+            if take < n {
+                break; // more bytes than the content has: the hash check below decides
+            }
+        }
+        f.sync_all().map_err(io_at(&part))?;
+        if len < c.size {
+            return Ok(len);
+        }
+        f.seek(SeekFrom::Start(0)).map_err(io_at(&part))?;
+        let got = hash_reader(&mut f).map_err(io_at(&part))?;
+        if got.id != c {
+            let _ = fs::remove_file(&part);
+            return Err(Error::Mismatch {
+                expected: c,
+                got: got.id,
+            });
+        }
+        self.failpoints.hit("receive.before_rename")?;
+        fs::rename(&part, &fin).map_err(io_at(&fin))?;
+        fsync_dir(&self.objects.clone()).map_err(io_at(&fin))?;
+        Ok(len)
     }
 }

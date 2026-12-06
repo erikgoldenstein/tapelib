@@ -15,11 +15,11 @@ use vidlib_core::id::{ContentId, IngestId};
 use vidlib_core::ingest::{Manifest, Stored};
 use vidlib_core::protection::Verification;
 use vidlib_io::durable::{create_dir_all_durable, fsync_dir, write_durable};
-use vidlib_io::{Digests, hash_uncached};
+use vidlib_io::hash_uncached;
 use vidlib_mhl::{Action, Creator, Entry};
 
-use crate::report::{Report, next_level_hint};
 use crate::{Archive, Error, Open, Result, Sealed, io_at};
+use vidlib_core::wire::{Report, next_level_hint};
 
 /// Name of an ingest's directory: UTC time of its ID, then the ID.
 #[must_use]
@@ -219,7 +219,7 @@ impl Archive {
             path: "manifest.jsonl".into(),
             size: mj.len() as u64,
             mtime: None,
-            xxh64: Digests::of(&mj).xxh64,
+            xxh64: vidlib_io::digests_of(&mj).xxh64,
             action: Action::Original,
             hashdate: now,
         });
@@ -394,6 +394,8 @@ impl Archive {
         self.offers.remove(&id);
         self.failpoints.hit("seal.before_cleanup")?;
         self.cleanup_staging()?;
+        // After cleanup: dropping the staging hard link changes the inode's ctime.
+        self.write_baseline(rel_dir)?;
         let level = self.carrier_level(manifest)?;
         let mut report = match report {
             Some(r) => r,
