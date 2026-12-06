@@ -234,6 +234,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/health-reports", post(health_report))
         .route("/v1/shoots", get(shoots))
         .route("/v1/clock-periods", post(clock_period))
+        .route("/v1/shoot-decisions", post(shoot_decision))
         .route("/v1/metrics", get(metrics))
         .route("/v1/views", post(views))
         .route("/v1/checkout", get(checkout))
@@ -1059,4 +1060,13 @@ async fn views(
     })
     .await
     .map(Json)
+}
+
+/// Admin: a person's shoot decision (rename, merge, split), journaled and replayed.
+async fn shoot_decision(
+    State(st): State<AppState>,
+    Json(d): Json<vidlib_core::event::ShootDecision>,
+) -> ApiResult<serde_json::Value> {
+    with_archive(&st, move |a| Ok(a.add_shoot_decision(&d)?)).await?;
+    Ok(Json(serde_json::json!({})))
 }

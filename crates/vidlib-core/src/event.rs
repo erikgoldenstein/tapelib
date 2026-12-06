@@ -32,6 +32,8 @@ pub mod kind {
     pub const PROJECT: &str = "project.sent";
     /// A render of a project from originals, with lineage.
     pub const RENDER: &str = "render.created";
+    /// A person's decision about shoots (rename, merge, split); replayed over the automatic grouping.
+    pub const SHOOT: &str = "shoot.decision";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -51,6 +53,7 @@ pub mod kind {
         HEALTH,
         PROJECT,
         RENDER,
+        SHOOT,
     ];
 }
 
@@ -251,4 +254,23 @@ pub struct RenderCreated {
     pub path: String,
     pub made: serde_json::Value,
     pub tool: String,
+}
+
+/// Shoots are named by their first clip's content ID (stable while no earlier clip appears).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "kebab-case")]
+pub enum ShootDecision {
+    Rename {
+        shoot: ContentId,
+        name: String,
+    },
+    /// The listed shoots become one (named by the earliest).
+    Merge {
+        shoots: Vec<ContentId>,
+    },
+    /// Clips at or after `at` start a new shoot.
+    Split {
+        shoot: ContentId,
+        at: jiff::Timestamp,
+    },
 }

@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS capabilities (location TEXT PRIMARY KEY, body TEXT NO
 CREATE TABLE IF NOT EXISTS overrides (seq INTEGER PRIMARY KEY, ingest TEXT NOT NULL, by TEXT NOT NULL, level TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS probes (content TEXT PRIMARY KEY, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS clock_periods (seq INTEGER PRIMARY KEY, device TEXT NOT NULL, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS shoot_decisions (seq INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS derivatives (content TEXT NOT NULL, recipe TEXT NOT NULL, version INTEGER NOT NULL, derived TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (content, recipe)) STRICT;
 CREATE TABLE IF NOT EXISTS health (content TEXT PRIMARY KEY, ok INTEGER NOT NULL, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS projects (project TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
@@ -210,6 +211,7 @@ impl Catalog {
             ("overrides", "seq"),
             ("probes", "content"),
             ("clock_periods", "seq"),
+            ("shoot_decisions", "seq"),
             ("derivatives", "content, recipe"),
             ("health", "content"),
             ("projects", "project"),
@@ -547,6 +549,21 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Shoot decisions in journal order.
+    pub fn shoot_decisions(&self) -> Result<Vec<event::ShootDecision>> {
+        let mut st = self
+            .db
+            .prepare("SELECT body FROM shoot_decisions ORDER BY seq")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for b in rows {
+            if let Ok(d) = serde_json::from_str(&b?) {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
+
     /// Clock periods in journal order (a later period for the same range wins).
     pub fn clock_periods(&self) -> Result<Vec<event::ClockPeriod>> {
         let mut st = self
@@ -792,6 +809,13 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             tx.execute(
                 "INSERT OR REPLACE INTO renders(project, body) VALUES (?1, ?2)",
                 params![p.project.to_string(), json(&p)?],
+            )?;
+        }
+        kind::SHOOT => {
+            let d: event::ShootDecision = payload(e)?;
+            tx.execute(
+                "INSERT INTO shoot_decisions(seq, body) VALUES (?1, ?2)",
+                params![i64::try_from(e.seq).unwrap_or(i64::MAX), json(&d)?],
             )?;
         }
         kind::CLOCK => {

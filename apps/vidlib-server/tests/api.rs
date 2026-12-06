@@ -262,6 +262,25 @@ fn agent_ingests_over_mtls_and_roles_hold() {
         "{metrics}"
     );
     assert!(metrics.contains("vidlib_pool_fill_ratio "), "{metrics}");
+    // A rename is journaled and shown; agents cannot make shoot decisions.
+    let shoots: Vec<serde_json::Value> = admin.get("/v1/shoots").unwrap();
+    let id = shoots[0]["id"].clone();
+    let _: serde_json::Value = admin
+        .post_json(
+            "/v1/shoot-decisions",
+            &serde_json::json!({"decision": "rename", "shoot": id, "name": "Garden"}),
+        )
+        .unwrap();
+    let shoots: Vec<serde_json::Value> = admin.get("/v1/shoots").unwrap();
+    assert_eq!(shoots[0]["name"], "Garden");
+    assert!(
+        client(&pki, "laptop", &s)
+            .post_json::<_, serde_json::Value>(
+                "/v1/shoot-decisions",
+                &serde_json::json!({"decision": "rename", "shoot": id, "name": "x"})
+            )
+            .is_err()
+    );
 }
 #[test]
 fn certificates_from_another_ca_are_refused() {

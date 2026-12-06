@@ -98,6 +98,9 @@ pub struct Shoot {
     /// A name suggested by the clips' folder names (legacy imports: "2019-07-14 Wedding").
     #[serde(default)]
     pub suggested_name: Option<String>,
+    /// The name a person gave it (a rename decision).
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn split_name(path: &str) -> (&str, &str, Option<&str>) {
@@ -296,6 +299,7 @@ pub fn shoots(clips: &[Clip], s: &Settings) -> Vec<Shoot> {
                 devices: vec![dev],
                 rules: RULES_VERSION,
                 suggested_name: None,
+                name: None,
             }),
         }
     }
@@ -500,6 +504,190 @@ mod names {
                 ["DCIM/100CANON/IMG_1.JPG", "PRIVATE/M4ROOT/CLIP/C1.MP4"].into_iter()
             ),
             None
+        );
+    }
+}
+
+pub use vidlib_core::event::ShootDecision;
+
+/// Replays a person's decisions over the automatic grouping, in journal order. A decision
+/// about a shoot that no longer exists (its first clip changed) is skipped and returned, so
+/// it can be shown for review rather than silently applied elsewhere.
+#[must_use]
+pub fn apply(
+    mut shoots: Vec<Shoot>,
+    clips: &[Clip],
+    decisions: &[ShootDecision],
+) -> (Vec<Shoot>, Vec<ShootDecision>) {
+    let time_of: BTreeMap<ContentId, Timestamp> =
+        clips.iter().filter_map(|c| Some((c.id, c.time?))).collect();
+    let dur_of: BTreeMap<ContentId, f64> = clips
+        .iter()
+        .filter_map(|c| Some((c.id, c.duration_s?)))
+        .collect();
+    let dev_of: BTreeMap<ContentId, String> = clips
+        .iter()
+        .map(|c| (c.id, c.device.clone().unwrap_or_else(|| "unknown".into())))
+        .collect();
+    let rebuild = |id: ContentId, mut cs: Vec<ContentId>, base: &Shoot| {
+        cs.sort_by_key(|c| (time_of.get(c).copied(), *c));
+        let start = cs
+            .iter()
+            .filter_map(|c| time_of.get(c))
+            .min()
+            .copied()
+            .unwrap_or(base.start);
+        let end = cs
+            .iter()
+            .filter_map(|c| {
+                Some(
+                    *time_of.get(c)?
+                        + SignedDuration::from_secs_f64(
+                            dur_of.get(c).copied().unwrap_or(0.0).max(0.0),
+                        ),
+                )
+            })
+            .max()
+            .unwrap_or(base.end);
+        let mut devices: Vec<String> = Vec::new();
+        for c in &cs {
+            if let Some(d) = dev_of.get(c)
+                && !devices.contains(d)
+            {
+                devices.push(d.clone());
+            }
+        }
+        Shoot {
+            id,
+            start,
+            end,
+            clips: cs,
+            devices,
+            rules: base.rules,
+            suggested_name: base.suggested_name.clone(),
+            name: base.name.clone(),
+        }
+    };
+    let mut skipped = Vec::new();
+    for d in decisions {
+        match d {
+            ShootDecision::Rename { shoot, name } => {
+                match shoots.iter_mut().find(|s| s.id == *shoot) {
+                    Some(s) => s.name = Some(name.clone()),
+                    None => skipped.push(d.clone()),
+                }
+            }
+            ShootDecision::Merge { shoots: ids } => {
+                let parts: Vec<Shoot> = shoots
+                    .iter()
+                    .filter(|s| ids.contains(&s.id))
+                    .cloned()
+                    .collect();
+                if parts.len() < 2 || parts.len() != ids.len() {
+                    skipped.push(d.clone());
+                    continue;
+                }
+                shoots.retain(|s| !ids.contains(&s.id));
+                let first = parts
+                    .iter()
+                    .min_by_key(|s| (s.start, s.id))
+                    .cloned()
+                    .unwrap_or_else(|| parts[0].clone());
+                let all: Vec<ContentId> =
+                    parts.iter().flat_map(|s| s.clips.iter().copied()).collect();
+                let mut m = rebuild(
+                    first.clips.first().copied().unwrap_or(first.id),
+                    all,
+                    &first,
+                );
+                m.id = first.id;
+                m.name = parts.iter().find_map(|s| s.name.clone());
+                shoots.push(m);
+            }
+            ShootDecision::Split { shoot, at } => {
+                let Some(i) = shoots.iter().position(|s| s.id == *shoot) else {
+                    skipped.push(d.clone());
+                    continue;
+                };
+                let s = shoots.remove(i);
+                let (before, after): (Vec<ContentId>, Vec<ContentId>) = s
+                    .clips
+                    .iter()
+                    .partition(|c| time_of.get(c).is_none_or(|t| t < at));
+                if before.is_empty() || after.is_empty() {
+                    shoots.insert(i, s);
+                    skipped.push(d.clone());
+                    continue;
+                }
+                let a = rebuild(s.id, before, &s);
+                let mut b = rebuild(after[0], after, &s);
+                b.name = None;
+                shoots.push(a);
+                shoots.push(b);
+            }
+        }
+    }
+    shoots.sort_by_key(|s| (s.start, s.id));
+    (shoots, skipped)
+}
+
+#[cfg(test)]
+mod decisions {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::time::Confidence;
+
+    fn clip(n: u8, t: &str) -> Clip {
+        Clip {
+            id: ContentId::of(&[n]),
+            ingest: IngestId::new(Timestamp::UNIX_EPOCH),
+            primary: format!("DCIM/C{n:04}.MP4"),
+            sidecars: vec![],
+            device: Some("cam".into()),
+            raw_time: None,
+            time: Some(t.parse().unwrap()),
+            confidence: Confidence::Metadata,
+            duration_s: Some(10.0),
+        }
+    }
+
+    #[test]
+    fn rename_merge_split_replay() {
+        let clips = vec![
+            clip(1, "2026-07-01T10:00:00Z"),
+            clip(2, "2026-07-01T11:00:00Z"),
+            clip(3, "2026-07-01T20:00:00Z"),
+            clip(4, "2026-07-01T21:00:00Z"),
+        ];
+        let auto = shoots(&clips, &Settings::default());
+        assert_eq!(auto.len(), 2, "a 9 h gap splits");
+        let (a, b) = (auto[0].id, auto[1].id);
+        let ds = vec![
+            ShootDecision::Merge { shoots: vec![a, b] },
+            ShootDecision::Rename {
+                shoot: a,
+                name: "Wedding".into(),
+            },
+            ShootDecision::Split {
+                shoot: a,
+                at: "2026-07-01T10:30:00Z".parse().unwrap(),
+            },
+            ShootDecision::Rename {
+                shoot: ContentId::of(b"gone"),
+                name: "x".into(),
+            },
+        ];
+        let (out, skipped) = apply(auto, &clips, &ds);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].clips, vec![clips[0].id]);
+        assert_eq!(out[0].name.as_deref(), Some("Wedding"));
+        assert_eq!(out[1].id, clips[1].id);
+        assert_eq!(out[1].clips.len(), 3);
+        assert_eq!(out[1].name, None);
+        assert_eq!(
+            skipped.len(),
+            1,
+            "a decision about an unknown shoot is reported, not applied"
         );
     }
 }

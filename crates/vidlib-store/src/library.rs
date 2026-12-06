@@ -43,6 +43,11 @@ impl Archive {
         Ok(n)
     }
 
+    /// Journals a person's shoot decision (rename, merge, split).
+    pub fn add_shoot_decision(&mut self, d: &vidlib_core::event::ShootDecision) -> Result<()> {
+        self.record(kind::SHOOT, d).map(|_| ())
+    }
+
     /// Journals a clock period (a measurement or a user entry).
     pub fn add_clock_period(&mut self, p: &ClockPeriod) -> Result<()> {
         self.record(kind::CLOCK, p).map(|_| ())
@@ -89,7 +94,11 @@ pub fn organize_catalog(
             }
         }
         let clips = vidlib_organize::dedup(vidlib_organize::clips(&facts, &periods, s));
-        let shoots = vidlib_organize::shoots(&clips, s);
+        let (shoots, _) = vidlib_organize::apply(
+            vidlib_organize::shoots(&clips, s),
+            &clips,
+            &catalog.shoot_decisions()?,
+        );
         Ok((clips, shoots))
     }
 }

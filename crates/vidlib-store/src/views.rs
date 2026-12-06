@@ -132,7 +132,7 @@ impl Archive {
         };
         let shoot_dir = |sh: &Shoot| {
             let d = sh.start.strftime("%Y-%m-%d").to_string();
-            match &sh.suggested_name {
+            match sh.name.as_ref().or(sh.suggested_name.as_ref()) {
                 Some(n) if !n.contains(&d) => safe(&format!("{d} {n}")),
                 Some(n) => safe(n),
                 None => d,
