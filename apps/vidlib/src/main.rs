@@ -245,7 +245,9 @@ fn run(cli: Cli) -> R {
             )?;
             print(&r);
             if !r.failed.is_empty() {
-                return Err(format!("{} contents failed verification", r.failed.len()).into());
+                // One content can fail several checks (seal check and re-hash).
+                let n = r.failed.iter().map(|f| f.0).collect::<std::collections::BTreeSet<_>>().len();
+                return Err(format!("{n} contents failed verification").into());
             }
         }
         Cmd::Whereis { root, content } => {

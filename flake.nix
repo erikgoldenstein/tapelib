@@ -75,6 +75,11 @@
           inherit (self.packages.${system}) vidlib ascmhl;
           cardImages = self.packages.${system}.card-images;
         };
+        # Phase 2C: ZFS replica pulls with syncoid, verifies; repair from it.
+        replica-vm = import ./nix/tests/replica.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib;
+        };
         probe-samba-vm = import ./nix/tests/probe-samba.nix { inherit pkgs; };
         uncached-read-vm = import ./nix/tests/uncached-read.nix {
           inherit pkgs;
@@ -150,6 +155,7 @@
       nixosModules = {
         server = ./nix/modules/server.nix;
         agent = ./nix/modules/agent.nix;
+        replica = ./nix/modules/replica.nix;
       };
 
       formatter = forAllSystems (system: pkgs: pkgs.nixpkgs-fmt);
