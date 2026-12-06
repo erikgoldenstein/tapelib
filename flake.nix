@@ -146,7 +146,11 @@
               cargo-nextest
               pkg-config
               jq
+              # Web UI (apps/vidlib-web) and its Playwright e2e tests
+              nodejs_22
             ] ++ gstLibs ++ oracles;
+            PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+            PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
 
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           };

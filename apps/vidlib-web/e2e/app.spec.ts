@@ -1,0 +1,59 @@
+import { expect, test } from '@playwright/test';
+
+test('protection panel shows the archive state', async ({ page }) => {
+	await page.goto('/');
+	const p = page.getByTestId('protection');
+	await expect(p).toContainText('3 originals');
+	await expect(p).toContainText('One copy');
+	await expect(p).toContainText('not safe yet');
+});
+
+test('a shoot from an import is listed, renamed, and the rename sticks', async ({ page }) => {
+	await page.goto('/');
+	const shoot = page.getByTestId('shoot').first();
+	await expect(shoot).toContainText('3 clips');
+	await expect(shoot).toContainText('2019 Garden');
+	await shoot.getByRole('button', { name: 'Rename' }).click();
+	await page.getByLabel('Shoot name').fill('Summer garden');
+	await page.getByRole('button', { name: 'Save' }).click();
+	await expect(shoot).toContainText('Summer garden');
+	await page.reload();
+	await expect(page.getByTestId('shoot').first()).toContainText('Summer garden');
+});
+
+test('ingests list the sealed import', async ({ page }) => {
+	await page.goto('/ingests');
+	await expect(page.getByTestId('ingests')).toContainText('sealed');
+	await expect(page.getByTestId('ingests')).toContainText('import');
+});
+
+test('an edit with a foreign reference is refused with the reason', async ({ page }) => {
+	await page.goto('/edit');
+	const otio = JSON.stringify({
+		OTIO_SCHEMA: 'Timeline.1',
+		tracks: { children: [{ OTIO_SCHEMA: 'Track.1', kind: 'Video', children: [{
+			OTIO_SCHEMA: 'Clip.2', name: 'x',
+			source_range: { start_time: { value: 0, rate: 25 }, duration: { value: 25, rate: 25 } },
+			media_references: { DEFAULT_MEDIA: { OTIO_SCHEMA: 'ExternalReference.1', target_url: 'file:///Users/x/holiday.mov' } },
+			active_media_reference_key: 'DEFAULT_MEDIA'
+		}] }] }
+	});
+	await page.getByLabel('Project file').setInputFiles({ name: 'cut.otio', mimeType: 'application/json', buffer: Buffer.from(otio) });
+	await page.getByRole('button', { name: 'Send' }).click();
+	await expect(page.getByRole('alert')).toContainText('not a vidlib proxy');
+});
+
+test('a clock period is entered and listed', async ({ page }) => {
+	await page.goto('/devices');
+	await page.getByLabel('Device', { exact: true }).fill('cam-a');
+	await page.getByLabel('From (device time)').fill('2019-07-14T09:00');
+	await page.getByLabel('Clock ahead by (s)').fill('3600');
+	await page.getByLabel('Zone').fill('Europe/Berlin');
+	const [res] = await Promise.all([
+		page.waitForResponse((r) => r.url().endsWith('/v1/clock-periods') && r.request().method() === 'POST'),
+		page.getByRole('button', { name: 'Add' }).click()
+	]);
+	expect(res.status(), await res.text()).toBe(200);
+	await expect(page.locator('table')).toContainText('cam-a');
+	await expect(page.locator('table')).toContainText('+3600 s');
+});
