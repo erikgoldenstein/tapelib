@@ -15,11 +15,7 @@ pub fn parse_b3sum(list: &str) -> Vec<(String, String)> {
         .filter_map(|l| {
             let (esc, l) = l.strip_prefix('\\').map_or((false, l), |r| (true, r));
             let (hex, path) = l.split_once("  ")?;
-            let path = if esc {
-                path.replace("\\n", "\n").replace("\\\\", "\\")
-            } else {
-                path.to_owned()
-            };
+            let path = if esc { unescape(path) } else { path.to_owned() };
             Some((hex.to_owned(), path))
         })
         .collect()
@@ -75,4 +71,77 @@ pub fn restore_drill(
         }
     }
     Ok(r)
+}
+
+/// Verifies a copy of the archive tree in place (a replica's received dataset, an offline
+/// disk): every `sample`-th entry of `list` re-hashed with an uncached read.
+pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
+    let mut r = DrillReport {
+        source: tree.display().to_string(),
+        ..DrillReport::default()
+    };
+    for (i, (hex, path)) in parse_b3sum(list).into_iter().enumerate() {
+        if sample > 1 && i % sample != 0 {
+            continue;
+        }
+        match hash_uncached(&tree.join(&path)) {
+            Ok(u)
+                if blake3::Hash::from_bytes(u.digests.id.blake3)
+                    .to_hex()
+                    .as_str()
+                    == hex =>
+            {
+                r.restored += 1;
+                r.bytes += u.digests.id.size;
+                r.ok.push(u.digests.id);
+            }
+            Ok(_) => r.failed.push(format!("{path}: bytes differ")),
+            Err(e) => r.failed.push(format!("{path}: {e}")),
+        }
+    }
+    r
+}
+
+fn unescape(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    let mut it = p.chars();
+    while let Some(ch) = it.next() {
+        if ch == '\\' {
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some(o) => out.push(o),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// `fixity/hashlist.ids`: `<content-id>  <path>` per line, the same order as the b3sum list.
+/// Lets a verifier name failed contents exactly (the b3sum list has no sizes).
+#[must_use]
+pub fn parse_ids(ids: &str) -> Vec<(ContentId, String)> {
+    ids.lines()
+        .filter_map(|l| {
+            let (c, p) = l.split_once("  ")?;
+            Some((c.parse().ok()?, unescape(p)))
+        })
+        .collect()
+}
+
+/// Content IDs of the failed paths of a report.
+#[must_use]
+pub fn failed_ids(ids: &str, r: &DrillReport) -> Vec<ContentId> {
+    parse_ids(ids)
+        .into_iter()
+        .filter(|(_, p)| {
+            r.failed.iter().any(|f| {
+                f.strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+        })
+        .map(|(c, _)| c)
+        .collect()
 }

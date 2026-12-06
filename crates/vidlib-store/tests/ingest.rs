@@ -1,5 +1,9 @@
 //! The archive end to end, in process: seal, re-ingest, crash at every failpoint, rebuild.
-#![allow(clippy::unwrap_used, clippy::many_single_char_names, clippy::assert_is_empty)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::many_single_char_names,
+    clippy::assert_is_empty
+)]
 
 use std::path::Path;
 use std::process::Command;
@@ -346,4 +350,24 @@ fn restore_drill_from_a_copy_of_the_tree() {
     let r =
         vidlib_store::drill::restore_drill(&copy, &list, &t.path().join("scratch2"), 1).unwrap();
     assert_eq!(r.failed.len(), 1);
+}
+
+#[test]
+fn verify_tree_names_failed_contents_exactly() {
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let root = t.path().join("archive");
+    let mut a = open(&root);
+    ingest(&mut a, &src).unwrap();
+    a.export_hash_list().unwrap();
+    let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+    let ids = std::fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
+    let r = vidlib_store::drill::verify_tree(&root, &list, 1);
+    assert_eq!((r.restored, r.failed.len()), (4, 0));
+    let c = ContentId::of(b"movie two");
+    let p = a.content_path(c).unwrap().unwrap();
+    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    std::fs::write(&p, b"movie twO").unwrap();
+    let r = vidlib_store::drill::verify_tree(&root, &list, 1);
+    assert_eq!(vidlib_store::drill::failed_ids(&ids, &r), vec![c]);
 }

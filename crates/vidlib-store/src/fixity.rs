@@ -415,6 +415,23 @@ impl Archive {
         let list = self.hash_list()?;
         let dir = self.fixity_dir();
         write_durable(&dir, "hashlist.b3", list.as_bytes()).map_err(io_at(&dir))?;
+        let ids = self
+            .catalog
+            .sealed_contents()?
+            .iter()
+            .fold(String::new(), |mut s, (c, h)| {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    s,
+                    "{c}  originals/{}/files/{}",
+                    h.dir,
+                    String::from_utf8_lossy(&h.path)
+                        .replace('\\', "\\\\")
+                        .replace('\n', "\\n")
+                );
+                s
+            });
+        write_durable(&dir, "hashlist.ids", ids.as_bytes()).map_err(io_at(&dir))?;
         Ok(dir.join("hashlist.b3"))
     }
 
