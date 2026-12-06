@@ -69,6 +69,11 @@ pub struct RunReport {
     pub rehashed: usize,
     pub bytes: u64,
     pub failed: Vec<(ContentId, String)>,
+    /// Sealed files whose stat changed since the seal, whose baseline is missing, or whose
+    /// ZFS snapshot is gone: the seal was breached. Their bytes were re-hashed in the same run
+    /// (a bad copy is in `failed`); this list is the alarm either way.
+    #[serde(default)]
+    pub seal_changed: Vec<(ContentId, String)>,
     /// Contents never verified here or overdue for a full re-hash after this run.
     pub overdue: usize,
 }
@@ -142,6 +147,46 @@ impl Archive {
             &serde_json::to_vec(&out).map_err(vidlib_journal::Error::Payload)?,
         )
         .map_err(io_at(&b))
+    }
+
+    /// Finishes what a crash between the seal event and its follow-up skipped: the stat
+    /// baseline (staging cleanup and the hash list follow in recovery). The baseline is written
+    /// only after the files re-hash correctly, so it never vouches for bytes nobody read.
+    pub(crate) fn finish_sealed(&mut self, rel_dir: &str) -> Result<()> {
+        if self.baseline_path(rel_dir).exists() {
+            return Ok(());
+        }
+        let ids: Vec<ContentId> = self
+            .catalog
+            .sealed_contents()?
+            .into_iter()
+            .filter(|(_, h)| h.dir == rel_dir)
+            .map(|(c, _)| c)
+            .collect();
+        let (ok, failed, _, uncached) = self.rehash(&ids)?;
+        let good = failed.is_empty();
+        self.record_verification(&Verification {
+            location: self.cfg.location.id.clone(),
+            method: Method::Full,
+            ok,
+            failed: failed.iter().map(|f| f.0).collect(),
+            tool: format!("vidlib-store {} recovery", env!("CARGO_PKG_VERSION")),
+            uncached,
+        })?;
+        if good {
+            self.write_baseline(rel_dir)?;
+            if let Err(e) = self.export_hash_list() {
+                self.recovery_notes
+                    .push(format!("hash-list export after recovery: {e}"));
+            }
+            self.recovery_notes
+                .push(format!("{rel_dir}: finished an interrupted seal follow-up"));
+        } else {
+            self.recovery_notes.push(format!(
+                "{rel_dir}: files differ after an interrupted seal follow-up: {failed:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// Seal check of every sealed ingest: unchanged stat and, on ZFS, the snapshot is there.
@@ -250,28 +295,48 @@ impl Archive {
             .map(|(c, _)| (c, c.size))
             .collect();
 
+        // Contents re-hashed in this run are not re-hashed or sampled again in it.
+        let mut done: std::collections::BTreeSet<ContentId> = std::collections::BTreeSet::new();
         if o.seal_check {
-            let (ok, failed) = self.seal_check()?;
-            report.seal_checked = ok.len() + failed.len();
-            report.failed.extend(failed.iter().cloned());
-            // Seal-check results: unchanged files renew currency; changed ones fail.
+            let (ok, suspect) = self.seal_check()?;
+            report.seal_checked = ok.len() + suspect.len();
+            // Unchanged files renew currency without being read.
             self.record_verification(&Verification {
                 location: loc.clone(),
                 method: Method::SealCheck,
                 ok,
-                failed: failed.iter().map(|f| f.0).collect(),
+                failed: vec![],
                 tool: format!("{tool} seal-check"),
                 uncached: true,
             })?;
+            // A changed stat says nothing about the bytes: re-hash those files now and let
+            // the bytes decide (a failure recorded for the stat alone would also outvote the
+            // re-hash that proves the copy good). The breach itself is reported.
+            if !suspect.is_empty() {
+                let ids: Vec<ContentId> = suspect.iter().map(|s| s.0).collect();
+                let (ok, failed, bytes, uncached) = self.rehash(&ids)?;
+                report.rehashed += ok.len() + failed.len();
+                report.bytes += bytes;
+                report.failed.extend(failed.iter().cloned());
+                self.record_verification(&Verification {
+                    location: loc.clone(),
+                    method: Method::Full,
+                    ok,
+                    failed: failed.iter().map(|f| f.0).collect(),
+                    tool: format!("{tool} seal-check re-hash"),
+                    uncached,
+                })?;
+                done.extend(ids);
+                report.seal_changed = suspect;
+            }
         }
 
         // Last full re-hash per content (method full/sample/read-back count as a hash).
         let hashed: BTreeMap<ContentId, Timestamp> = self.last_rehash(&loc)?;
-        // Contents re-hashed by the full pass are not sampled again in the same run.
-        let mut done: std::collections::BTreeSet<ContentId> = std::collections::BTreeSet::new();
         if o.full || o.everything {
             let mut due: Vec<(Option<Timestamp>, ContentId)> = all
                 .iter()
+                .filter(|(c, _)| !done.contains(c))
                 .map(|(c, _)| (hashed.get(c).copied(), *c))
                 .collect();
             due.sort();

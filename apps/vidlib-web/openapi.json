@@ -2689,6 +2689,26 @@
             "type": "integer",
             "minimum": 0
           },
+          "seal_changed": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "string",
+                  "description": "Content ID: blake3-s<size>-<hex hash>",
+                  "examples": [
+                    "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "Sealed files whose stat changed since the seal, whose baseline is missing, or whose\nZFS snapshot is gone: the seal was breached. Their bytes were re-hashed in the same run\n(a bad copy is in `failed`); this list is the alarm either way."
+          },
           "seal_checked": {
             "type": "integer",
             "minimum": 0

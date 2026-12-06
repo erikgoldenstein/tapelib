@@ -493,7 +493,12 @@ impl Archive {
         for (id, group, name) in dirs {
             let base = self.originals().join(group);
             let state = self.catalog.ingest(id)?.map(|r| r.state);
-            if matches!(state.as_deref(), Some("sealed" | "reclaimed")) {
+            if state.as_deref() == Some("sealed") {
+                // Sealed before a crash that skipped the follow-up steps (S2.3).
+                self.finish_sealed(&format!("{group}/{name}"))?;
+                continue;
+            }
+            if state.as_deref() == Some("reclaimed") {
                 continue;
             }
             let dir = base.join(&name);

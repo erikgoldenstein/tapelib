@@ -819,6 +819,15 @@ export interface components {
             /** @description Contents never verified here or overdue for a full re-hash after this run. */
             overdue: number;
             rehashed: number;
+            /**
+             * @description Sealed files whose stat changed since the seal, whose baseline is missing, or whose
+             *     ZFS snapshot is gone: the seal was breached. Their bytes were re-hashed in the same run
+             *     (a bad copy is in `failed`); this list is the alarm either way.
+             */
+            seal_changed?: [
+                string,
+                string
+            ][];
             seal_checked: number;
         };
         /** @description `POST /v1/ingests/{id}/scanned` */

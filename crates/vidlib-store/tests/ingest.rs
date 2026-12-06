@@ -553,3 +553,69 @@ fn views_link_into_originals_and_xmp_carries_the_time() {
         assert!(got.trim().len() >= 19, "exiftool read {got:?}");
     }
 }
+
+#[test]
+fn crash_before_rename_of_the_last_upload_resumes() {
+    // A sequence-test find: the crash leaves a complete `.part`; the uploader must still ask the
+    // store to finish it instead of taking "all bytes there" for "uploaded".
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("card");
+    for (p, b) in [
+        ("A.JPG", &b"alpha"[..]),
+        ("B.MP4", b"bravo"),
+        ("copy-of-a", b"alpha"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(p), b).unwrap();
+    }
+    let src = FolderSource::new(&dir, "card").assume_read_only();
+    let root = t.path().join("archive");
+    {
+        let mut a = open(&root);
+        a.failpoints.arm("receive.before_rename");
+        assert!(ingest(&mut a, &src).is_err());
+    }
+    let mut a = open(&root);
+    for (id, _) in a.open_ingests() {
+        vidlib_ingest::resume(&mut a, id, &src).unwrap();
+    }
+    assert_eq!(a.catalog().sealed_contents().unwrap().len(), 2);
+}
+
+#[test]
+fn a_reingest_replaces_a_copy_that_failed_fixity() {
+    // A sequence-test find: the re-ingest stored a good copy, but reads, checks and restores
+    // kept going to the damaged first one.
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let root = t.path().join("archive");
+    let mut a = open(&root);
+    ingest(&mut a, &src).unwrap();
+    let c = ContentId::of(b"movie two");
+    let first = a.content_path(c).unwrap().unwrap();
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&first, b"movie twO").unwrap();
+    let all = vidlib_store::fixity::RunOptions {
+        seal_check: true,
+        full: true,
+        sample: false,
+        everything: true,
+    };
+    let policy = vidlib_store::fixity::Policy::default();
+    assert!(!a.fixity(&policy, &all).unwrap().failed.is_empty());
+    assert!(a.have(c).unwrap().is_none());
+
+    ingest(&mut a, &src).unwrap();
+    let second = a.content_path(c).unwrap().unwrap();
+    assert_ne!(first, second, "the new copy is the one tracked");
+    assert!(a.have(c).unwrap().is_some());
+    let r = a.fixity(&policy, &all).unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    // The journal says the same after a rebuild.
+    drop(a);
+    for f in ["catalog.db", "catalog.db-wal", "catalog.db-shm"] {
+        let _ = std::fs::remove_file(root.join("catalog").join(f));
+    }
+    assert_eq!(open(&root).content_path(c).unwrap().unwrap(), second);
+}

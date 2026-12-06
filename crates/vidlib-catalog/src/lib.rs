@@ -37,6 +37,11 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Bumped whenever the same journal would project to a different catalog. A catalog built by
+/// another version is emptied on open and rebuilt from the journal (the journal is the truth).
+/// 2: the latest sealed holder of a content wins (a re-ingest replaces a copy that failed).
+pub const PROJECTION: u32 = 2;
+
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS locations (
@@ -128,7 +133,41 @@ impl Catalog {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db })
+        let c = Self { db };
+        c.check_projection()?;
+        Ok(c)
+    }
+
+    /// Empties a catalog projected by another [`PROJECTION`]; the caller replays the journal.
+    fn check_projection(&self) -> Result<()> {
+        let v: Option<String> = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key='projection'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let want = PROJECTION.to_string();
+        if v.as_deref() == Some(want.as_str()) {
+            return Ok(());
+        }
+        // One transaction: a crash midway leaves the old catalog, which the next open redoes.
+        let tx = self.db.unchecked_transaction()?;
+        if v.is_some() || self.last_seq()? > 0 {
+            let tables: Vec<String> = tx
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for t in tables {
+                tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{t}\";"))?;
+            }
+            tx.execute_batch(SCHEMA)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('projection', ?1)",
+            [want],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -701,11 +740,15 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                 "UPDATE ingests SET dir = ?2, manifest_blake3 = ?3, mhl_blake3 = ?4, snapshot = ?5, reason = NULL, resumable = NULL WHERE id = ?1",
                 params![id, p.dir, p.manifest_blake3, p.mhl_blake3, p.snapshot],
             )?;
-            // The contents whose bytes this ingest holds (first holder wins).
+            // The contents whose bytes this ingest holds. The latest seal wins: an ingest
+            // stores a content already held only when that copy is no longer good (failed
+            // fixity, expired), so the new copy is the one to read, check and restore from.
             tx.execute(
-                "INSERT OR IGNORE INTO contents(id, size, xxh64, ingest, path)
+                "INSERT INTO contents(id, size, xxh64, ingest, path)
                  SELECT content, size, xxh64, ingest, MIN(path) FROM occurrences
-                 WHERE ingest = ?1 AND stored_in = ?1 AND content IS NOT NULL GROUP BY content",
+                 WHERE ingest = ?1 AND stored_in = ?1 AND content IS NOT NULL GROUP BY content
+                 ON CONFLICT(id) DO UPDATE SET size = excluded.size, xxh64 = excluded.xxh64,
+                   ingest = excluded.ingest, path = excluded.path",
                 [&id],
             )?;
         }

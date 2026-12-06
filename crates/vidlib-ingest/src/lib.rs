@@ -154,10 +154,10 @@ fn upload(
             continue;
         };
         for _attempt in 0..3 {
+            // Always ask the target, even when it already has every byte: a complete `.part`
+            // left by a crash before its rename is finished (hashed, renamed) only by a
+            // `receive` at its end; a finished object answers at once.
             let have = target.staged_len(*c)?;
-            if have >= c.size && c.size > 0 {
-                break;
-            }
             let mut r = source.open(path).map_err(Error::Source)?;
             io::copy(&mut Read::take(&mut r, have), &mut io::sink()).map_err(Error::Source)?;
             match target.receive(*c, have, &mut r) {
