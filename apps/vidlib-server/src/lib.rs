@@ -43,6 +43,8 @@ pub struct Peer {
 #[derive(Clone)]
 pub struct AppState {
     pub archive: Arc<Mutex<Archive>>,
+    /// Journal events as JSON lines, for `GET /v1/events` (SSE).
+    pub events: tokio::sync::broadcast::Sender<String>,
     pub staging: vidlib_store::Staging,
     pub incoming: vidlib_store::derived::Incoming,
     pub cfg: Arc<Config>,
@@ -236,6 +238,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/clock-periods", post(clock_period))
         .route("/v1/shoot-decisions", post(shoot_decision))
         .route("/v1/metrics", get(metrics))
+        .route("/v1/events", get(events))
         .route("/v1/views", post(views))
         .route("/v1/checkout", get(checkout))
         .route("/v1/projects", post(send_project).get(projects))
@@ -685,7 +688,7 @@ fn peer_of(certs: Option<&[rustls::pki_types::CertificateDer<'_>]>) -> Option<Pe
 /// Serves until `shutdown` resolves. Returns the bound address through `bound`.
 pub async fn serve(
     cfg: Config,
-    archive: Archive,
+    mut archive: Archive,
     bound: tokio::sync::oneshot::Sender<SocketAddr>,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -693,7 +696,14 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let _ = bound.send(listener.local_addr()?);
     let cfg = Arc::new(cfg);
+    let (events, _) = tokio::sync::broadcast::channel(1024);
+    let tx = events.clone();
+    archive.on_event(move |e| {
+        let v = serde_json::json!({ "seq": e.seq, "ts": e.ts, "actor": e.actor, "kind": e.kind, "payload": e.payload });
+        let _ = tx.send(v.to_string());
+    });
     let state = AppState {
+        events,
         staging: archive.staging(),
         incoming: archive.incoming(),
         archive: Arc::new(Mutex::new(archive)),
@@ -1069,4 +1079,26 @@ async fn shoot_decision(
 ) -> ApiResult<serde_json::Value> {
     with_archive(&st, move |a| Ok(a.add_shoot_decision(&d)?)).await?;
     Ok(Json(serde_json::json!({})))
+}
+
+/// Server-sent events: every journal event as it is appended (`event: journal`, data: JSON
+/// with seq, ts, actor, kind, payload). A client that falls behind gets `event: lagged` and
+/// should reload what it shows.
+async fn events(
+    State(st): State<AppState>,
+) -> axum::response::sse::Sse<
+    impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use tokio::sync::broadcast::error::RecvError;
+    let rx = st.events.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let ev = match rx.recv().await {
+            Ok(data) => Event::default().event("journal").data(data),
+            Err(RecvError::Lagged(n)) => Event::default().event("lagged").data(n.to_string()),
+            Err(RecvError::Closed) => return None,
+        };
+        Some((Ok(ev), rx))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }

@@ -253,3 +253,54 @@ impl Target for Client {
         }
     }
 }
+
+/// Server-sent events from `GET /v1/events`: (event name, data) pairs, blocking.
+pub struct Events(std::io::BufReader<reqwest::blocking::Response>);
+
+impl std::fmt::Debug for Events {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Events")
+    }
+}
+
+impl Iterator for Events {
+    type Item = (String, String);
+    fn next(&mut self) -> Option<Self::Item> {
+        use std::io::BufRead as _;
+        let (mut event, mut data) = (String::from("message"), String::new());
+        loop {
+            let mut line = String::new();
+            if self.0.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if data.is_empty() {
+                    continue;
+                }
+                return Some((event, data));
+            }
+            if let Some(v) = line.strip_prefix("event:") {
+                v.trim().clone_into(&mut event);
+            } else if let Some(v) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(v.strip_prefix(' ').unwrap_or(v));
+            }
+        }
+    }
+}
+
+impl Client {
+    /// Subscribes to journal events (no read timeout applies to the stream).
+    pub fn events(&self) -> Result<Events> {
+        let r = self
+            .http
+            .get(self.url("/v1/events"))
+            .timeout(std::time::Duration::from_hours(365 * 24))
+            .send()
+            .map_err(err)?;
+        Ok(Events(std::io::BufReader::new(Self::check(r)?)))
+    }
+}

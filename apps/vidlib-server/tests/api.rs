@@ -262,6 +262,8 @@ fn agent_ingests_over_mtls_and_roles_hold() {
         "{metrics}"
     );
     assert!(metrics.contains("vidlib_pool_fill_ratio "), "{metrics}");
+    // Every journaled event is streamed (SSE).
+    let mut ev = client(&pki, "tv", &s).events().unwrap();
     // A rename is journaled and shown; agents cannot make shoot decisions.
     let shoots: Vec<serde_json::Value> = admin.get("/v1/shoots").unwrap();
     let id = shoots[0]["id"].clone();
@@ -273,6 +275,11 @@ fn agent_ingests_over_mtls_and_roles_hold() {
         .unwrap();
     let shoots: Vec<serde_json::Value> = admin.get("/v1/shoots").unwrap();
     assert_eq!(shoots[0]["name"], "Garden");
+    let (name, data) = ev.next().unwrap();
+    assert_eq!(name, "journal");
+    let e: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(e["kind"], "shoot.decision");
+    assert_eq!(e["payload"]["name"], "Garden");
     assert!(
         client(&pki, "laptop", &s)
             .post_json::<_, serde_json::Value>(

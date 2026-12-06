@@ -148,6 +148,8 @@ pub struct Archive {
     staging: Staging,
     /// Hash-list signing key (outside the archive tree), if configured.
     signing_key: Option<PathBuf>,
+    /// Called after every journaled event (the server streams them as SSE).
+    on_event: Option<Box<dyn Fn(&vidlib_journal::Entry) + Send>>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -267,6 +269,7 @@ impl Archive {
                 failpoints,
             },
             signing_key: None,
+            on_event: None,
         };
         if a.read_only.is_none() {
             a.declare_location()?;
@@ -298,6 +301,9 @@ impl Archive {
             hash: appended.hash,
         };
         self.catalog.apply(&entry)?;
+        if let Some(f) = &self.on_event {
+            f(&entry);
+        }
         Ok(appended.seq)
     }
 
@@ -1031,5 +1037,12 @@ impl Archive {
 
     pub(crate) fn signing_key(&self) -> Option<&Path> {
         self.signing_key.as_deref()
+    }
+}
+
+impl Archive {
+    /// Observes every journaled event from now on (after it is durable and projected).
+    pub fn on_event(&mut self, f: impl Fn(&vidlib_journal::Entry) + Send + 'static) {
+        self.on_event = Some(Box::new(f));
     }
 }
