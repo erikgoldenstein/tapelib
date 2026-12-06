@@ -371,3 +371,45 @@ fn verify_tree_names_failed_contents_exactly() {
     let r = vidlib_store::drill::verify_tree(&root, &list, 1);
     assert_eq!(vidlib_store::drill::failed_ids(&ids, &r), vec![c]);
 }
+
+#[test]
+fn probes_are_journaled_and_the_organizer_runs_over_the_catalog() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let mut a = open(&root);
+    ingest(&mut a, &card(&t.path().join("card"))).unwrap();
+    assert_eq!(a.probe_new().unwrap(), 4);
+    assert_eq!(
+        a.probe_new().unwrap(),
+        0,
+        "the same reader does not probe twice"
+    );
+    // The same card again: the clip is found once.
+    ingest(&mut a, &card(&t.path().join("card"))).unwrap();
+    a.add_clock_period(&vidlib_store::ClockPeriod {
+        device: "carrier:none".into(),
+        from: "2000-01-01T00:00".parse().unwrap(),
+        to: None,
+        offset: jiff::SignedDuration::ZERO,
+        tz: "UTC".into(),
+        source: "user".into(),
+    })
+    .unwrap();
+    let (clips, shoots) = a.organize(&vidlib_organize::Settings::default()).unwrap();
+    let mut primaries: Vec<_> = clips.iter().map(|c| c.primary.as_str()).collect();
+    primaries.sort_unstable();
+    assert_eq!(
+        primaries,
+        ["DCIM/100CANON/IMG_0001.JPG", "DCIM/100CANON/MVI_0002.MP4"]
+    );
+    let mvi = clips.iter().find(|c| c.primary.ends_with("MP4")).unwrap();
+    assert_eq!(mvi.sidecars.len(), 1);
+    assert_eq!(shoots.len(), 1, "both files have mtimes seconds apart");
+    // Probes and clock periods are journal facts: the rebuilt catalog is identical.
+    let live = a.catalog().dump().unwrap();
+    drop(a);
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(root.join(format!("catalog/catalog.db{ext}")));
+    }
+    assert_eq!(live, open(&root).catalog().dump().unwrap());
+}

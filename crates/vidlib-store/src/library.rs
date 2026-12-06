@@ -1,0 +1,85 @@
+//! The library side of the archive: probes journaled after each seal, and the organizer run
+//! over the catalog (clips and shoots are derived, never stored as truth).
+
+use jiff::Timestamp;
+use vidlib_core::event::{self, ClockPeriod, kind};
+use vidlib_core::id::{ContentId, IngestId};
+use vidlib_organize::{Clip, FileFact, Settings, Shoot};
+
+use crate::{Archive, Result};
+
+/// Reader identity journaled with each probe.
+pub const PROBE_TOOL: &str = concat!("vidlib-media ", env!("CARGO_PKG_VERSION"));
+
+impl Archive {
+    /// Probes every content this archive holds that has no probe by the current reader yet
+    /// (header reads only; nothing is decoded). Returns how many were probed.
+    pub fn probe_new(&mut self) -> Result<usize> {
+        let have = self.catalog.probes()?;
+        let todo: Vec<ContentId> = self
+            .catalog
+            .sealed_contents()?
+            .into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| have.get(c).is_none_or(|(t, _)| t != PROBE_TOOL))
+            .collect();
+        let mut n = 0;
+        for c in todo {
+            let Some(p) = self.content_path(c)? else {
+                continue;
+            };
+            let probe = vidlib_media::probe(&p);
+            let probe = serde_json::to_value(&probe).unwrap_or_default();
+            self.record(
+                kind::PROBED,
+                &event::Probed {
+                    content: c,
+                    tool: PROBE_TOOL.into(),
+                    probe,
+                },
+            )?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Journals a clock period (a measurement or a user entry).
+    pub fn add_clock_period(&mut self, p: &ClockPeriod) -> Result<()> {
+        self.record(kind::CLOCK, p).map(|_| ())
+    }
+
+    /// Clips (deduplicated across re-ingests) and shoots, from the catalog's facts.
+    pub fn organize(&self, s: &Settings) -> Result<(Vec<Clip>, Vec<Shoot>)> {
+        let probes = self.catalog.probes()?;
+        let periods = self.catalog.clock_periods()?;
+        let mut facts = Vec::new();
+        for row in self.catalog.ingests()? {
+            if row.state != "sealed" {
+                continue;
+            }
+            let Ok(id) = row.id.parse::<IngestId>() else {
+                continue;
+            };
+            let ingested_at: Timestamp = row.detected_at.parse().unwrap_or_default();
+            let label = self.catalog.carrier(id)?.and_then(|c| c.label);
+            for f in self.catalog.manifest(id)?.files {
+                let Some(content) = f.content else { continue };
+                facts.push(FileFact {
+                    ingest: id,
+                    path: String::from_utf8_lossy(&f.path).into_owned(),
+                    content,
+                    size: f.size,
+                    mtime_ns: f.mtime_ns,
+                    ingested_at,
+                    probe: probes
+                        .get(&content)
+                        .and_then(|(_, v)| serde_json::from_value(v.clone()).ok()),
+                    carrier_label: label.clone(),
+                });
+            }
+        }
+        let clips = vidlib_organize::dedup(vidlib_organize::clips(&facts, &periods, s));
+        let shoots = vidlib_organize::shoots(&clips, s);
+        Ok((clips, shoots))
+    }
+}

@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS verification_latest (
   PRIMARY KEY (content, location)) STRICT;
 CREATE TABLE IF NOT EXISTS capabilities (location TEXT PRIMARY KEY, body TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS overrides (seq INTEGER PRIMARY KEY, ingest TEXT NOT NULL, by TEXT NOT NULL, level TEXT NOT NULL, at TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS probes (content TEXT PRIMARY KEY, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS clock_periods (seq INTEGER PRIMARY KEY, device TEXT NOT NULL, body TEXT NOT NULL) STRICT;
 ";
 
 #[derive(Debug)]
@@ -202,6 +204,8 @@ impl Catalog {
             ("verification_latest", "content, location"),
             ("capabilities", "location"),
             ("overrides", "seq"),
+            ("probes", "content"),
+            ("clock_periods", "seq"),
         ] {
             let _ = writeln!(out, "## {table}");
             let mut st = self
@@ -455,6 +459,56 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Every journaled probe: content → (tool, probe JSON).
+    pub fn probes(
+        &self,
+    ) -> Result<std::collections::BTreeMap<ContentId, (String, serde_json::Value)>> {
+        let mut st = self.db.prepare("SELECT content, tool, body FROM probes")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (c, tool, body) = row?;
+            if let (Ok(c), Ok(v)) = (c.parse(), serde_json::from_str(&body)) {
+                out.insert(c, (tool, v));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Clock periods in journal order (a later period for the same range wins).
+    pub fn clock_periods(&self) -> Result<Vec<event::ClockPeriod>> {
+        let mut st = self
+            .db
+            .prepare("SELECT body FROM clock_periods ORDER BY seq")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for b in rows {
+            if let Ok(p) = serde_json::from_str(&b?) {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The carrier facts recorded when an ingest was detected.
+    pub fn carrier(&self, id: IngestId) -> Result<Option<vidlib_core::ingest::CarrierFacts>> {
+        let s: Option<String> = self
+            .db
+            .query_row(
+                "SELECT carrier FROM ingests WHERE id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
     /// Read-only SQL access for reports and the API's list views.
     #[must_use]
     pub fn connection(&self) -> &Connection {
@@ -637,6 +691,24 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             tx.execute(
                 "DELETE FROM contents WHERE ingest = ?1",
                 [p.ingest.to_string()],
+            )?;
+        }
+        kind::PROBED => {
+            let p: event::Probed = payload(e)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO probes(content, tool, body) VALUES (?1, ?2, ?3)",
+                params![p.content.to_string(), p.tool, json(&p.probe)?],
+            )?;
+        }
+        kind::CLOCK => {
+            let p: event::ClockPeriod = payload(e)?;
+            tx.execute(
+                "INSERT INTO clock_periods(seq, device, body) VALUES (?1, ?2, ?3)",
+                params![
+                    i64::try_from(e.seq).unwrap_or(i64::MAX),
+                    p.device,
+                    json(&p)?
+                ],
             )?;
         }
         other => return Err(Error::UnknownKind(other.to_owned())),

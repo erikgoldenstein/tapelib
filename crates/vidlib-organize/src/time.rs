@@ -1,8 +1,8 @@
 //! Raw times with source and confidence, clock periods, corrected times (PLAN "Time model").
 
+use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::FileFact;
@@ -41,20 +41,7 @@ pub struct RawTime {
     pub source: Source,
 }
 
-/// A device clock's error over a validity range (measured with the QR clock, GPS, or entered).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClockPeriod {
-    pub device: String,
-    /// Device wall-clock range (inclusive start, exclusive end) the period covers.
-    pub from: DateTime,
-    pub to: Option<DateTime>,
-    /// True time = device time − offset (device ahead → positive).
-    pub offset: SignedDuration,
-    /// IANA zone the device clock was set to.
-    pub tz: String,
-    /// `qr`, `gps`, `user`, …
-    pub source: String,
-}
+pub use vidlib_core::event::ClockPeriod;
 
 fn civil_of(digits: &str) -> Option<DateTime> {
     digits.parse().ok()

@@ -20,6 +20,10 @@ pub mod kind {
     pub const OVERRIDE: &str = "override.format";
     /// A travel-store ingest whose bytes were removed after home reached `SafeToFormat`.
     pub const RECLAIMED: &str = "ingest.reclaimed";
+    /// What a content's own metadata says (derived from bytes; journaled so a rebuild needs no re-read).
+    pub const PROBED: &str = "asset.probed";
+    /// A device clock period (a measured or entered decision).
+    pub const CLOCK: &str = "clock.period";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -33,6 +37,8 @@ pub mod kind {
         CAPABILITIES,
         OVERRIDE,
         RECLAIMED,
+        PROBED,
+        CLOCK,
     ];
 }
 
@@ -162,4 +168,27 @@ pub struct Reclaimed {
     /// The ingest at home that holds the same contents.
     pub home_ingest: Option<IngestId>,
     pub level_at_home: crate::protection::Level,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Probed {
+    pub content: ContentId,
+    /// Reader and version (`vidlib-media 0.0.0`); a newer reader may probe again.
+    pub tool: String,
+    pub probe: serde_json::Value,
+}
+
+/// A device clock's error over a validity range (measured with the QR clock, GPS, or entered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockPeriod {
+    pub device: String,
+    /// Device wall-clock range (inclusive start, exclusive end) the period covers.
+    pub from: jiff::civil::DateTime,
+    pub to: Option<jiff::civil::DateTime>,
+    /// True time = device time − offset (device ahead → positive).
+    pub offset: jiff::SignedDuration,
+    /// IANA zone the device clock was set to.
+    pub tz: String,
+    /// `qr`, `gps`, `user`, …
+    pub source: String,
 }

@@ -3433,6 +3433,7 @@ dependencies = [
  "vidlib-immutability-zfs",
  "vidlib-ingest",
  "vidlib-mhl",
+ "vidlib-organize",
  "vidlib-ports",
  "vidlib-source-folder",
  "vidlib-store",
@@ -3478,7 +3479,9 @@ dependencies = [
  "vidlib-ingest",
  "vidlib-io",
  "vidlib-journal",
+ "vidlib-media",
  "vidlib-mhl",
+ "vidlib-organize",
  "vidlib-ports",
  "vidlib-source-folder",
 ]

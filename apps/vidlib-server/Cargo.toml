@@ -29,6 +29,7 @@ vidlib-core = { path = "../../crates/vidlib-core" }
 vidlib-mhl = { path = "../../crates/vidlib-mhl" }
 vidlib-ports = { path = "../../crates/vidlib-ports" }
 vidlib-immutability-zfs = { path = "../../adapters/immutability-zfs" }
+vidlib-organize = { path = "../../crates/vidlib-organize" }
 vidlib-store = { path = "../../crates/vidlib-store" }
 x509-parser = "0.18"
 

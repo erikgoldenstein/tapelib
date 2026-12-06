@@ -216,6 +216,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/verifications", post(verifications))
         .route("/v1/hashlist", get(hashlist))
         .route("/v1/fixity/run", post(fixity_run))
+        .route("/v1/clips", get(clips))
+        .route("/v1/shoots", get(shoots))
+        .route("/v1/clock-periods", post(clock_period))
         .layer(middleware::from_fn(authorize))
         .with_state(state)
 }
@@ -376,7 +379,15 @@ async fn seal(
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<vidlib_core::wire::Sealed> {
     let id = ingest_id(&id)?;
-    let s = with_archive(&st, move |a| Ok(a.seal(id)?)).await?;
+    let s = with_archive(&st, move |a| {
+        let s = a.seal(id)?;
+        // Library facts follow custody; a probe failure never fails the seal.
+        if let Err(e) = a.probe_new() {
+            tracing::warn!("probing after seal of {id}: {e}");
+        }
+        Ok(s)
+    })
+    .await?;
     tracing::info!("sealed {} at {:?}: {}", s.ingest, s.level, s.dir);
     Ok(Json(s))
 }
@@ -661,4 +672,29 @@ pub async fn serve(
             }
         });
     }
+}
+
+async fn clips(State(st): State<AppState>) -> ApiResult<Vec<vidlib_organize::Clip>> {
+    with_archive(&st, |a| {
+        Ok(a.organize(&vidlib_organize::Settings::default())?.0)
+    })
+    .await
+    .map(Json)
+}
+
+async fn shoots(State(st): State<AppState>) -> ApiResult<Vec<vidlib_organize::Shoot>> {
+    with_archive(&st, |a| {
+        Ok(a.organize(&vidlib_organize::Settings::default())?.1)
+    })
+    .await
+    .map(Json)
+}
+
+/// Admin: a measured or entered clock period; every derived time is recomputed from it.
+async fn clock_period(
+    State(st): State<AppState>,
+    Json(p): Json<vidlib_core::event::ClockPeriod>,
+) -> ApiResult<serde_json::Value> {
+    with_archive(&st, move |a| Ok(a.add_clock_period(&p)?)).await?;
+    Ok(Json(serde_json::json!({})))
 }
