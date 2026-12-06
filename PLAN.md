@@ -709,7 +709,7 @@ reconciliation. Every later phase deepens one part of this.
 
 Built from the shoot log (0.6). Thin client of the v1 API.
 
-- [~] **5.1** SvelteKit + TypeScript, generated API client, SSE; UI licence check in CI.
+- [x] **5.1** SvelteKit + TypeScript, generated API client, SSE; UI licence check in CI.
 - [~] **5.2 Views** (order from the shoot log):
   - **Shoots** (home screen): automatic shoots, rename/merge/split, review.
   - **Protection** (always visible): per card/shoot/asset level (`Ingested` → `Archived`),
@@ -720,7 +720,7 @@ Built from the shoot log (0.6). Thin client of the v1 API.
   - Edit: checkout, send project, render jobs and results.
   - Devices: clock periods with the QR measurement helper; time confidence per asset.
   - Deep links into Immich.
-- [ ] **5.3** Auth via Authelia (OIDC) over WireGuard.
+- [~] **5.3** Auth via Authelia (OIDC) over WireGuard.
 - [ ] **5.4** Tauri 2 desktop app embedding the agent; Android/iOS for review and monitoring.
 - [~] **5.5** Playwright e2e against the simulation, then real infrastructure.
 

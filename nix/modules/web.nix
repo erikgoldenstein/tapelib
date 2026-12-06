@@ -1,0 +1,94 @@
+# NixOS module: the web UI behind nginx. Every request (the page and /v1) first passes a
+# forward-auth check (nginx `auth_request`; Authelia's `/api/authz/auth-request` by default,
+# any compatible service works). /v1 is forwarded to vidlib-server with this host's client
+# certificate, so the certificate's role is what every signed-in person can do.
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.vidlib-web;
+  authz = "/internal/vidlib-authz";
+in
+{
+  options.services.vidlib-web = {
+    enable = lib.mkEnableOption "the vidlib web UI";
+    package = lib.mkOption { type = lib.types.package; description = "Static UI (vidlib-web)."; };
+    hostName = lib.mkOption { type = lib.types.str; example = "vidlib.home.arpa"; };
+    server = {
+      url = lib.mkOption { type = lib.types.str; default = "https://127.0.0.1:7443"; };
+      name = lib.mkOption {
+        type = lib.types.str;
+        default = "localhost";
+        description = "Name on the server's certificate (checked).";
+      };
+      ca = lib.mkOption { type = lib.types.path; description = "CA of the vidlib PKI."; };
+      certificate = lib.mkOption {
+        type = lib.types.str;
+        description = "Client certificate (`vidlib pki issue --role admin|reader`), readable by nginx.";
+      };
+      key = lib.mkOption { type = lib.types.str; description = "Its key, readable by nginx only."; };
+    };
+    auth = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Require the forward-auth check. Off only on a host nobody else can reach.";
+      };
+      url = lib.mkOption {
+        type = lib.types.str;
+        default = "http://127.0.0.1:9091/api/authz/auth-request";
+        description = "Forward-auth endpoint: 2xx lets the request through, 401 sends it to `portal`.";
+      };
+      portal = lib.mkOption {
+        type = lib.types.str;
+        example = "https://auth.home.arpa/";
+        description = "Sign-in page; gets `rd=<the requested URL>`.";
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    services.nginx = {
+      enable = true;
+      recommendedProxySettings = true;
+      virtualHosts.${cfg.hostName} = {
+        root = cfg.package;
+        extraConfig = lib.optionalString cfg.auth.enable ''
+          auth_request ${authz};
+          error_page 401 =302 ${cfg.auth.portal}?rd=$scheme://$http_host$request_uri;
+        '';
+        locations = {
+          # Single-page app: unknown paths are client routes.
+          "/".tryFiles = "$uri /index.html";
+          "/v1/" = {
+            proxyPass = cfg.server.url;
+            extraConfig = ''
+              proxy_ssl_certificate ${cfg.server.certificate};
+              proxy_ssl_certificate_key ${cfg.server.key};
+              proxy_ssl_trusted_certificate ${cfg.server.ca};
+              proxy_ssl_verify on;
+              proxy_ssl_verify_depth 2;
+              proxy_ssl_server_name on;
+              proxy_ssl_name ${cfg.server.name};
+              # Uploads (project files) stream through; SSE must not be buffered.
+              client_max_body_size 0;
+              proxy_request_buffering off;
+              proxy_buffering off;
+              proxy_read_timeout 1h;
+            '';
+          };
+          ${authz} = lib.mkIf cfg.auth.enable {
+            proxyPass = cfg.auth.url;
+            extraConfig = ''
+              internal;
+              proxy_pass_request_body off;
+              proxy_set_header Content-Length "";
+              proxy_set_header X-Original-Method $request_method;
+              proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+              proxy_set_header X-Forwarded-For $remote_addr;
+            '';
+          };
+        };
+      };
+    };
+  };
+}

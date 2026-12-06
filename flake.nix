@@ -20,6 +20,7 @@
         vidlib-proxybench = pkgs.callPackage ./nix/pkgs/vidlib-proxybench.nix { };
         vidlib-roundtrip = pkgs.callPackage ./nix/pkgs/vidlib-roundtrip.nix { };
         vidlib = pkgs.callPackage ./nix/pkgs/vidlib.nix { inherit (self.packages.${system}) ascmhl; };
+        vidlib-web = pkgs.callPackage ./nix/pkgs/vidlib-web.nix { };
         card-images = pkgs.callPackage ./nix/pkgs/card-images.nix {
           inherit (self.packages.${system}) vidlib-testkit;
           spec = ./crates/vidlib-testkit/cards/photo-video-recycled.toml;
@@ -74,6 +75,11 @@
           inherit pkgs;
           inherit (self.packages.${system}) vidlib ascmhl;
           cardImages = self.packages.${system}.card-images;
+        };
+        # Phase 5.3: web UI behind nginx + Authelia forward-auth, /v1 with a client certificate.
+        web-vm = import ./nix/tests/web.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib vidlib-web;
         };
         # Phase 2C: ZFS replica pulls with syncoid, verifies; repair from it.
         replica-vm = import ./nix/tests/replica.nix {
@@ -160,6 +166,7 @@
         server = ./nix/modules/server.nix;
         agent = ./nix/modules/agent.nix;
         replica = ./nix/modules/replica.nix;
+        web = ./nix/modules/web.nix;
       };
 
       formatter = forAllSystems (system: pkgs: pkgs.nixpkgs-fmt);

@@ -42,7 +42,7 @@ in
         Restart = "always";
         RestartSec = 2;
         ProtectSystem = "strict";
-        ReadWritePaths = [ (toString cfg.settings.root) "/dev/zfs" ];
+        ReadWritePaths = [ (toString cfg.settings.root) "-/dev/zfs" ];
         ProtectHome = true;
         PrivateTmp = true;
         NoNewPrivileges = true;
