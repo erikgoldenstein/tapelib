@@ -235,6 +235,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/shoots", get(shoots))
         .route("/v1/clock-periods", post(clock_period))
         .route("/v1/metrics", get(metrics))
+        .route("/v1/views", post(views))
         .route("/v1/checkout", get(checkout))
         .route("/v1/projects", post(send_project).get(projects))
         .route("/v1/projects/{id}/plan", get(project_plan))
@@ -1046,4 +1047,16 @@ async fn metrics(State(st): State<AppState>) -> Result<Response, ApiFailure> {
         text,
     )
         .into_response())
+}
+
+/// Admin: rebuild views and XMP sidecars.
+async fn views(
+    State(st): State<AppState>,
+    Json(v): Json<vidlib_store::views::ViewSettings>,
+) -> ApiResult<vidlib_store::views::Report> {
+    with_archive(&st, move |a| {
+        Ok(a.build_views(&vidlib_organize::Settings::default(), &v)?)
+    })
+    .await
+    .map(Json)
 }

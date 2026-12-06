@@ -3279,6 +3279,7 @@ dependencies = [
  "vidlib-ingest",
  "vidlib-io",
  "vidlib-mhl",
+ "vidlib-organize",
  "vidlib-ports",
  "vidlib-server",
  "vidlib-source-folder",

@@ -80,6 +80,18 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Rebuild views (by-shoot, by-date, by-device, by-type) and XMP sidecars (server stopped;
+    /// the server rebuilds them on `POST /v1/views`).
+    Views {
+        #[arg(long)]
+        config: PathBuf,
+        /// `links` (relative symlinks) or `clones` (block clones in another dataset).
+        #[arg(long, default_value = "links")]
+        mode: String,
+        /// XMP beside every by-shoot entry (an Immich external library reads them).
+        #[arg(long)]
+        sidecars: bool,
+    },
     /// Copy sealed ingests and hash lists to a non-ZFS target (USB/offline disk, SMB share).
     /// The target counts once `vidlib-verifier` (or `restore-drill --location`) has verified it.
     Replicate {
@@ -246,7 +258,12 @@ fn run(cli: Cli) -> R {
             print(&r);
             if !r.failed.is_empty() {
                 // One content can fail several checks (seal check and re-hash).
-                let n = r.failed.iter().map(|f| f.0).collect::<std::collections::BTreeSet<_>>().len();
+                let n = r
+                    .failed
+                    .iter()
+                    .map(|f| f.0)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
                 return Err(format!("{n} contents failed verification").into());
             }
         }
@@ -333,6 +350,19 @@ fn run(cli: Cli) -> R {
             println!(
                 "{checked} derivatives checked, {removed} removed; the workers make them again"
             );
+        }
+        Cmd::Views {
+            config,
+            mode,
+            sidecars,
+        } => {
+            let a = vidlib_server::open_archive(&server_cfg(&config)?)?;
+            let mode: vidlib_store::views::Mode =
+                serde_json::from_value(serde_json::Value::String(mode))?;
+            print(&a.build_views(
+                &vidlib_organize::Settings::default(),
+                &vidlib_store::views::ViewSettings { mode, sidecars },
+            )?);
         }
         Cmd::Replicate { root, to } => print(&vidlib_store::replicate::replicate(&root, &to)?),
         Cmd::Repair {

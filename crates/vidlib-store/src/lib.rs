@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod projects;
 pub mod replicate;
 pub mod sign;
+pub mod views;
 
 pub use vidlib_core::event::ClockPeriod;
 mod target;

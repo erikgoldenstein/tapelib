@@ -485,3 +485,71 @@ fn file_copy_replica_verifies_and_repairs_home() {
     a.repair(c, &disk.join(&rel)).unwrap();
     assert_eq!(std::fs::read(&home).unwrap(), b"movie two");
 }
+
+#[test]
+fn views_link_into_originals_and_xmp_carries_the_time() {
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let mut a = open(&t.path().join("archive"));
+    ingest(&mut a, &src).unwrap();
+    let _ = a.probe_new();
+    let s = vidlib_organize::Settings::default();
+    let v = vidlib_store::views::ViewSettings {
+        sidecars: true,
+        ..Default::default()
+    };
+    let r = a.build_views(&s, &v).unwrap();
+    assert_eq!(r.views.len(), 4);
+    let r2 = a.build_views(&s, &v).unwrap();
+    assert_eq!(r.entries, r2.entries, "rebuild is stable");
+    let views = a.config().root.join("views");
+    let find = |dir: &Path, name: &str| -> Vec<std::path::PathBuf> {
+        let mut out = vec![];
+        let mut stack = vec![dir.to_owned()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                    stack.push(p);
+                } else if p.file_name().unwrap() == name {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    };
+    for view in ["by-shoot", "by-date", "by-device", "by-type"] {
+        let hits = find(&views.join(view), "MVI_0002.MP4");
+        assert_eq!(hits.len(), 1, "{view}");
+        assert!(
+            std::fs::symlink_metadata(&hits[0])
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(std::fs::read_link(&hits[0]).unwrap().is_relative());
+        assert_eq!(
+            std::fs::read(&hits[0]).unwrap(),
+            b"movie two",
+            "{view} resolves into originals"
+        );
+    }
+    let side = find(&views.join("by-shoot"), "MVI_0002.MP4.xmp");
+    assert_eq!(side.len(), 1);
+    let c = ContentId::of(b"movie two");
+    let x = a.config().root.join(format!("derived/xmp/{c}.xmp"));
+    let body = std::fs::read_to_string(&x).unwrap();
+    assert!(body.contains(&c.to_string()));
+    if let Some(o) = tool(
+        &[
+            "exiftool",
+            "-s3",
+            "-XMP-exif:DateTimeOriginal",
+            x.to_str().unwrap(),
+        ],
+        t.path(),
+    ) {
+        let got = String::from_utf8_lossy(&o.stdout);
+        assert!(got.trim().len() >= 19, "exiftool read {got:?}");
+    }
+}

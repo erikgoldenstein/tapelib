@@ -17,6 +17,7 @@ toml = "1"
 vidlib-api = { path = "../../crates/vidlib-api" }
 vidlib-catalog = { path = "../../crates/vidlib-catalog" }
 vidlib-core = { path = "../../crates/vidlib-core" }
+vidlib-organize = { path = "../../crates/vidlib-organize" }
 vidlib-import = { path = "../../crates/vidlib-import" }
 vidlib-ingest = { path = "../../crates/vidlib-ingest" }
 vidlib-io = { path = "../../crates/vidlib-io" }
