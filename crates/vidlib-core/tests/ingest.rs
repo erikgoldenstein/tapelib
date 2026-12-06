@@ -15,6 +15,7 @@ fn file(path: &str, bytes: &[u8], stored: Option<Stored>) -> ManifestFile {
         size: bytes.len() as u64,
         mtime_ns: Some(0),
         content: Some(ContentId::of(bytes)),
+        xxh64: None,
         stored,
         error: None,
     }

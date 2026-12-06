@@ -146,8 +146,13 @@ imports block-cloned on the same pool (D1, VM-confirmed; real pool **provisional
 
 ```
 originals/ingests/<YYYYMMDD-HHMMSS>_<ingest-id>/
-  <new files in carrier layout>   manifest.jsonl   ascmhl/   report.json   report.txt   SEALED
+  files/<new files in carrier layout>   manifest.jsonl   ascmhl/   report.json   report.txt   SEALED
 ```
+
+Carrier files live under `files/` so a carrier that itself holds `ascmhl/`, `SEALED` or
+`manifest.jsonl` (a DIT offload, a copied archive) cannot collide with vidlib's own files.
+Staging is content-addressed (`staging/objects/<content-id>`): a reinserted carrier resumes by
+content (S2.5), and uploads resume at byte offsets.
 
 `manifest.jsonl`: one line per carrier entry — path (bytes, base64 when not UTF-8), kind,
 size, mtime, content ID, `stored` = this ingest or the ingest ID holding the bytes, error if
@@ -201,3 +206,4 @@ evidence. They record decisions already taken in PLAN.md and `docs/decisions.md`
 | 2026-12-06 | First version (1.1–1.9) | Phase 1 started by the user before Gate 0; evidence-dependent values provisional |
 | 2026-12-06 | §2.1: `TravelSafe` = none in `home` (was: all in `travel`, which left travel + offsite undefined); unreadable files, empty carriers and failed re-verifications spelled out | Found while implementing the level function |
 | 2026-12-06 | S1.1: `mincore` check dropped; memory, FUSE and network filesystems reported as reduced even with `O_DIRECT` | Found while implementing: tmpfs accepts `O_DIRECT`, FUSE/SMB pass it on to a layer that may cache |
+| 2026-12-06 | §6: carrier files under `files/`; staging content-addressed | Found while implementing the seal: carriers can contain `ascmhl/` or `SEALED` |

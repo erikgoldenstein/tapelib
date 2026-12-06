@@ -1,0 +1,848 @@
+//! The archive (spec §2, §4, §6): one directory tree holding the journal, staging, sealed
+//! originals and fixity records, plus the catalog projection.
+//!
+//! ```text
+//! <root>/journal/              append-only, hash-chained (truth)
+//! <root>/catalog/catalog.db    projection (rebuildable)
+//! <root>/staging/objects/      content-addressed: <content-id>[.part]
+//! <root>/staging/ingests/<id>/ offer.json, evidence.json (resume state)
+//! <root>/originals/ingests/<YYYYMMDD-HHMMSS>_<id>/{files/…, manifest.jsonl, ascmhl/, report.*, SEALED}
+//! <root>/fixity/               later MHL generations, hash lists, drill reports
+//! ```
+//!
+//! Every state change is: journal entry (fsynced) → catalog transaction (S2.1). The open
+//! ingests are held as `vidlib_core::ingest` typestates, so the order of checks is enforced by
+//! the compiler, and rebuilt from the journal on open (S2.3).
+
+mod failpoint;
+pub mod local;
+mod report;
+mod seal;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use vidlib_catalog::Catalog;
+use vidlib_core::event::{self, kind};
+use vidlib_core::id::{ContentId, IngestId};
+use vidlib_core::ingest::{
+    self as core_ingest, CarrierFacts, Evidence, Ingest, Manifest, ManifestFile, Stored,
+    WalkAccounting,
+};
+use vidlib_core::protection::{Level, Location, Policy, carrier_level};
+use vidlib_io::durable::{create_dir_all_durable, fsync_dir, write_durable};
+use vidlib_io::{Digests, hash_reader, hash_uncached};
+use vidlib_journal::Journal;
+use vidlib_ports::{Clock, Immutability};
+
+pub use failpoint::{ALL as FAILPOINTS, Failpoints, failpoint};
+pub use report::Report;
+pub use seal::ingest_dir_name;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("I/O at {path}: {source}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Journal(#[from] vidlib_journal::Error),
+    #[error(transparent)]
+    Catalog(#[from] vidlib_catalog::Error),
+    #[error(transparent)]
+    Mhl(#[from] vidlib_mhl::Error),
+    #[error("ingest {0} is not open")]
+    UnknownIngest(IngestId),
+    #[error("ingest {id} is {state}, expected {expected}")]
+    WrongState {
+        id: IngestId,
+        state: &'static str,
+        expected: &'static str,
+    },
+    #[error(transparent)]
+    Failed(#[from] core_ingest::Failure),
+    #[error("upload of {content} at offset {offset}, but {have} bytes are already staged")]
+    Offset {
+        content: ContentId,
+        offset: u64,
+        have: u64,
+    },
+    #[error("upload of {expected} produced {got}: discarded")]
+    Mismatch { expected: ContentId, got: ContentId },
+    #[error("invalid path {0:?}")]
+    BadPath(String),
+    #[error("the archive is read-only: {0}")]
+    ReadOnly(String),
+    #[error("another process holds the archive lock at {0}")]
+    Locked(PathBuf),
+    #[error("failpoint {0} triggered")]
+    Injected(&'static str),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
+    move |source| Error::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// The archive's own settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub root: PathBuf,
+    /// This store as a location (counts toward protection levels).
+    pub location: Location,
+    /// `local`, `smb`, `travel`, …
+    pub store_kind: String,
+    /// Journal actor (`vidlib-server@nas`).
+    pub actor: String,
+    pub policy: Policy,
+}
+
+/// One file offered by the agent, with the hashes of its first read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offered {
+    pub path: Vec<u8>,
+    pub size: u64,
+    pub mtime_ns: Option<i128>,
+    pub digests: Option<Digests>,
+    pub error: Option<String>,
+}
+
+/// What the source side found on its second read (S2 `Verified` b, c).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceEvidence {
+    pub reread: Vec<(Vec<u8>, ContentId)>,
+    pub camera_checksums: Vec<(Vec<u8>, bool)>,
+    pub uncached: bool,
+}
+
+/// The outcome of a seal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sealed {
+    pub ingest: IngestId,
+    pub dir: String,
+    pub level: Level,
+    pub report: Report,
+}
+
+enum Open {
+    Detected(Ingest<core_ingest::Detected>),
+    Scanned(Ingest<core_ingest::Scanned>),
+    Staged(Ingest<core_ingest::Staged>),
+    Verified(Ingest<core_ingest::Verified>),
+}
+
+impl Open {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Detected(_) => "detected",
+            Self::Scanned(_) => "scanned",
+            Self::Staged(_) => "staged",
+            Self::Verified(_) => "verified",
+        }
+    }
+}
+
+pub struct Archive {
+    cfg: Config,
+    journal: Journal,
+    catalog: Catalog,
+    immutability: Box<dyn Immutability>,
+    clock: Arc<dyn Clock>,
+    open: BTreeMap<IngestId, Open>,
+    offers: BTreeMap<IngestId, Vec<Offered>>,
+    read_only: Option<String>,
+    _lock: File,
+    /// Notes from opening (recovered torn tail, resumed ingests).
+    pub recovery_notes: Vec<String>,
+    pub failpoints: Failpoints,
+}
+
+impl std::fmt::Debug for Archive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Archive")
+            .field("root", &self.cfg.root)
+            .field("open", &self.open.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Paths from agents are untrusted: relative, `/`-separated, no `.`/`..`/empty components.
+pub fn check_path(p: &[u8]) -> Result<()> {
+    let bad = || Error::BadPath(String::from_utf8_lossy(p).into_owned());
+    if p.is_empty() || p[0] == b'/' || p.contains(&0) {
+        return Err(bad());
+    }
+    for c in p.split(|&b| b == b'/') {
+        if c.is_empty() || c == b"." || c == b".." {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
+impl Archive {
+    pub fn journal_dir(root: &Path) -> PathBuf {
+        root.join("journal")
+    }
+    fn objects(&self) -> PathBuf {
+        self.cfg.root.join("staging/objects")
+    }
+    fn ingest_state_dir(&self, id: IngestId) -> PathBuf {
+        self.cfg.root.join("staging/ingests").join(id.to_string())
+    }
+    #[must_use]
+    pub fn originals(&self) -> PathBuf {
+        self.cfg.root.join("originals")
+    }
+    #[must_use]
+    pub fn fixity_dir(&self) -> PathBuf {
+        self.cfg.root.join("fixity")
+    }
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+    #[must_use]
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+    #[must_use]
+    pub fn now(&self) -> jiff::Timestamp {
+        self.clock.now()
+    }
+
+    /// Opens (or creates) the archive: single-writer lock, journal recovery, catalog catch-up,
+    /// location declaration, and resume of every unfinished ingest (S2.3).
+    pub fn open(
+        cfg: Config,
+        immutability: Box<dyn Immutability>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
+        for d in [
+            "staging/objects",
+            "staging/ingests",
+            "originals/ingests",
+            "fixity",
+            "catalog",
+        ] {
+            let p = cfg.root.join(d);
+            create_dir_all_durable(&p).map_err(io_at(&p))?;
+        }
+        let lock_path = cfg.root.join("lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(io_at(&lock_path))?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| Error::Locked(lock_path.clone()))?;
+
+        let (journal, rec) = Journal::open(&Self::journal_dir(&cfg.root))?;
+        let mut notes = Vec::new();
+        if let Some(t) = &rec.torn {
+            notes.push(format!("journal: torn tail moved to {}", t.display()));
+        }
+        let mut read_only = rec.read_only.clone();
+        let db = cfg.root.join("catalog/catalog.db");
+        let mut catalog = Catalog::open(&db)?;
+        match catalog.catch_up(&Self::journal_dir(&cfg.root)) {
+            Ok(_) => {}
+            Err(vidlib_catalog::Error::UnknownKind(k)) => {
+                read_only = Some(format!(
+                    "journal has event kind {k:?} this version does not know (S3.4)"
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let mut a = Self {
+            cfg,
+            journal,
+            catalog,
+            immutability,
+            clock,
+            open: BTreeMap::new(),
+            offers: BTreeMap::new(),
+            read_only,
+            _lock: lock,
+            recovery_notes: notes,
+            failpoints: Failpoints::default(),
+        };
+        if a.read_only.is_none() {
+            a.declare_location()?;
+            a.resume()?;
+        }
+        Ok(a)
+    }
+
+    /// Appends to the journal, then applies to the catalog (S2.1).
+    fn record<P: Serialize>(&mut self, kind: &str, payload: &P) -> Result<u64> {
+        if let Some(why) = &self.read_only {
+            return Err(Error::ReadOnly(why.clone()));
+        }
+        let now = self.clock.now();
+        let appended = self
+            .journal
+            .append_at(now, &self.cfg.actor, kind, payload)?;
+        // Read the entry back as written (the catalog consumes journal entries only).
+        let raw =
+            serde_json::value::to_raw_value(payload).map_err(vidlib_journal::Error::Payload)?;
+        let entry = vidlib_journal::Entry {
+            v: vidlib_journal::VERSION,
+            seq: appended.seq,
+            ts: now,
+            actor: self.cfg.actor.clone(),
+            kind: kind.to_owned(),
+            payload: raw,
+            prev: String::new(),
+            hash: appended.hash,
+        };
+        self.catalog.apply(&entry)?;
+        Ok(appended.seq)
+    }
+
+    fn declare_location(&mut self) -> Result<()> {
+        let known = self
+            .catalog
+            .locations()?
+            .into_iter()
+            .find(|l| l.id == self.cfg.location.id);
+        if known.as_ref() != Some(&self.cfg.location) {
+            let p = event::LocationDeclared {
+                location: self.cfg.location.clone(),
+                store: self.cfg.store_kind.clone(),
+            };
+            self.record(kind::LOCATION, &p)?;
+        }
+        Ok(())
+    }
+
+    /// Declares another location (replica, offline disk, travel store) this archive counts.
+    pub fn declare(&mut self, location: Location, store: &str) -> Result<()> {
+        let p = event::LocationDeclared {
+            location,
+            store: store.to_owned(),
+        };
+        self.record(kind::LOCATION, &p)?;
+        Ok(())
+    }
+
+    /// Records a capability probe result (S4.1).
+    pub fn record_capabilities(&mut self, c: &event::Capabilities) -> Result<()> {
+        self.record(kind::CAPABILITIES, c)?;
+        Ok(())
+    }
+
+    /// Records verification results (seal read-back, fixity, verifier reports).
+    pub fn record_verification(&mut self, v: &event::Verification) -> Result<()> {
+        if v.ok.is_empty() && v.failed.is_empty() {
+            return Ok(());
+        }
+        self.record(kind::VERIFICATION, v)?;
+        Ok(())
+    }
+
+    /// `ingest.detected`. A writable source is refused here (S2 `Detected`).
+    pub fn begin(
+        &mut self,
+        source_kind: &str,
+        carrier: CarrierFacts,
+        agent: event::AgentClock,
+        read_only: bool,
+    ) -> Result<IngestId> {
+        let id = IngestId::new(self.clock.now());
+        let ing = Ingest::detect(id, carrier.clone(), read_only)?;
+        self.record(
+            kind::DETECTED,
+            &event::Detected {
+                ingest: id,
+                source_kind: source_kind.to_owned(),
+                carrier,
+                agent,
+            },
+        )?;
+        let d = self.ingest_state_dir(id);
+        create_dir_all_durable(&d).map_err(io_at(&d))?;
+        self.open.insert(id, Open::Detected(ing));
+        Ok(id)
+    }
+
+    fn take(&mut self, id: IngestId) -> Result<Open> {
+        self.open.remove(&id).ok_or(Error::UnknownIngest(id))
+    }
+
+    /// Records a failure (and closes the ingest).
+    pub fn fail(&mut self, id: IngestId, f: &core_ingest::Failure) -> Result<()> {
+        self.open.remove(&id);
+        self.offers.remove(&id);
+        self.record(
+            kind::FAILED,
+            &event::Failed {
+                ingest: id,
+                reason: f.reason.clone(),
+                resumable: f.resumable,
+                paths: f.paths.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn failing<T>(
+        &mut self,
+        id: IngestId,
+        r: std::result::Result<T, core_ingest::Failure>,
+    ) -> Result<T> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(f) => {
+                self.fail(id, &f)?;
+                Err(Error::Failed(f))
+            }
+        }
+    }
+
+    /// `ingest.scanned`.
+    pub fn scanned(
+        &mut self,
+        id: IngestId,
+        walk: WalkAccounting,
+        collisions: Vec<Vec<Vec<u8>>>,
+    ) -> Result<()> {
+        let Open::Detected(d) = self.take(id)? else {
+            return Err(Error::WrongState {
+                id,
+                state: "other",
+                expected: "detected",
+            });
+        };
+        let s = d.scanned(walk);
+        let s = self.failing(id, s)?;
+        self.record(
+            kind::SCANNED,
+            &event::Scanned {
+                ingest: id,
+                walk,
+                collisions,
+            },
+        )?;
+        self.open.insert(id, Open::Scanned(s));
+        Ok(())
+    }
+
+    /// Whether this store has `c` sealed and currently verified here (S2.4).
+    pub fn have(&self, c: ContentId) -> Result<Option<IngestId>> {
+        let Some(h) = self.catalog.holder(c)? else {
+            return Ok(None);
+        };
+        let facts = self.catalog.facts(Some(&[c]))?;
+        let here = facts
+            .current_copies(c, self.clock.now())
+            .iter()
+            .any(|l| l.id == self.cfg.location.id);
+        Ok(here.then_some(h.ingest))
+    }
+
+    fn object(&self, c: ContentId) -> PathBuf {
+        self.objects().join(c.to_string())
+    }
+
+    /// Bytes of `c` already in staging (complete or partial), for resumable uploads.
+    #[must_use]
+    pub fn staged_len(&self, c: ContentId) -> u64 {
+        if self.object(c).exists() {
+            return c.size;
+        }
+        fs::metadata(self.objects().join(format!("{c}.part"))).map_or(0, |m| m.len())
+    }
+
+    /// The have-list exchange: records the offer and answers which contents must be sent.
+    pub fn offer(&mut self, id: IngestId, files: Vec<Offered>) -> Result<Vec<ContentId>> {
+        if !matches!(self.open.get(&id), Some(Open::Scanned(_))) {
+            return Err(Error::WrongState {
+                id,
+                state: self.open.get(&id).map_or("closed", Open::name),
+                expected: "scanned",
+            });
+        }
+        for f in &files {
+            check_path(&f.path)?;
+        }
+        let mut missing = BTreeSet::new();
+        for f in &files {
+            if let Some(d) = f.digests
+                && self.have(d.id)?.is_none()
+                && !self.object(d.id).exists()
+            {
+                missing.insert(d.id);
+            }
+        }
+        let d = self.ingest_state_dir(id);
+        write_durable(
+            &d,
+            "offer.json",
+            &serde_json::to_vec(&files).map_err(vidlib_journal::Error::Payload)?,
+        )
+        .map_err(io_at(&d))?;
+        self.offers.insert(id, files);
+        Ok(missing.into_iter().collect())
+    }
+
+    /// Receives bytes of `c` at `offset` (resumable). Completes the object when all bytes are
+    /// there and they hash to `c`; a wrong result is discarded (torn or corrupted upload).
+    /// Takes `&self`: uploads run concurrently with other calls.
+    pub fn receive(&self, c: ContentId, offset: u64, mut body: impl Read) -> Result<u64> {
+        let fin = self.object(c);
+        if fin.exists() {
+            return Ok(c.size);
+        }
+        let part = self.objects().join(format!("{c}.part"));
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&part)
+            .map_err(io_at(&part))?;
+        let have = f.metadata().map_err(io_at(&part))?.len();
+        if offset != have {
+            return Err(Error::Offset {
+                content: c,
+                offset,
+                have,
+            });
+        }
+        f.seek(SeekFrom::Start(offset)).map_err(io_at(&part))?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut len = have;
+        loop {
+            let n = match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    // Keep what arrived (fsynced) for the next attempt.
+                    f.sync_data().map_err(io_at(&part))?;
+                    return Err(io_at(&part)(e));
+                }
+            };
+            let take = usize::try_from((c.size - len).min(n as u64)).unwrap_or(n);
+            f.write_all(&buf[..take]).map_err(io_at(&part))?;
+            len += take as u64;
+            if take < n {
+                break; // more bytes than the content has: the hash check below decides
+            }
+        }
+        f.sync_all().map_err(io_at(&part))?;
+        if len < c.size {
+            return Ok(len);
+        }
+        f.seek(SeekFrom::Start(0)).map_err(io_at(&part))?;
+        let got = hash_reader(&mut f).map_err(io_at(&part))?;
+        if got.id != c {
+            let _ = fs::remove_file(&part);
+            return Err(Error::Mismatch {
+                expected: c,
+                got: got.id,
+            });
+        }
+        self.failpoints.hit("receive.before_rename")?;
+        fs::rename(&part, &fin).map_err(io_at(&fin))?;
+        fsync_dir(&self.objects()).map_err(io_at(&fin))?;
+        Ok(len)
+    }
+
+    /// `ingest.staged`: every readable file is either held already or complete in staging.
+    pub fn staged(&mut self, id: IngestId) -> Result<Manifest> {
+        let Some(files) = self.offers.get(&id).cloned() else {
+            return Err(Error::WrongState {
+                id,
+                state: self.open.get(&id).map_or("closed", Open::name),
+                expected: "scanned with an offer",
+            });
+        };
+        let mut manifest = Manifest::default();
+        let mut not_there = Vec::new();
+        for f in files {
+            let stored = match f.digests {
+                None => None,
+                Some(d) => match self.have(d.id)? {
+                    Some(holder) if holder != id => Some(Stored::In(holder)),
+                    _ if self.object(d.id).exists() => Some(Stored::Here),
+                    _ => {
+                        not_there.push(f.path.clone());
+                        None
+                    }
+                },
+            };
+            manifest.files.push(ManifestFile {
+                path: f.path,
+                size: f.size,
+                mtime_ns: f.mtime_ns,
+                content: f.digests.map(|d| d.id),
+                xxh64: f.digests.map(|d| d.xxh64),
+                stored,
+                error: f.error,
+            });
+        }
+        if !not_there.is_empty() {
+            // Not a failure: the agent continues uploading and calls again.
+            return Err(Error::Failed(core_ingest::Failure {
+                reason: format!("{} contents not uploaded yet", not_there.len()),
+                resumable: true,
+                paths: not_there,
+            }));
+        }
+        let Open::Scanned(s) = self.take(id)? else {
+            return Err(Error::WrongState {
+                id,
+                state: "other",
+                expected: "scanned",
+            });
+        };
+        let st = s.staged(manifest.clone());
+        let st = self.failing(id, st)?;
+        self.record(
+            kind::STAGED,
+            &event::Staged {
+                ingest: id,
+                manifest: manifest.clone(),
+            },
+        )?;
+        self.open.insert(id, Open::Staged(st));
+        Ok(manifest)
+    }
+
+    /// `ingest.verified`: the store re-reads every staged content uncached (a), the source's
+    /// second read (b) and camera checksums (c) come from the agent.
+    pub fn verify(&mut self, id: IngestId, source: &SourceEvidence) -> Result<Option<String>> {
+        let Open::Staged(st) = self.take(id)? else {
+            return Err(Error::WrongState {
+                id,
+                state: "other",
+                expected: "staged",
+            });
+        };
+        let d = self.ingest_state_dir(id);
+        write_durable(
+            &d,
+            "evidence.json",
+            &serde_json::to_vec(source).map_err(vidlib_journal::Error::Payload)?,
+        )
+        .map_err(io_at(&d))?;
+        self.verify_staged(id, st, source)
+    }
+
+    fn verify_staged(
+        &mut self,
+        id: IngestId,
+        st: Ingest<core_ingest::Staged>,
+        source: &SourceEvidence,
+    ) -> Result<Option<String>> {
+        let mut ev = Evidence {
+            uncached: source.uncached,
+            ..Evidence::default()
+        };
+        let here: BTreeSet<ContentId> = st
+            .state()
+            .manifest
+            .files
+            .iter()
+            .filter(|f| f.stored == Some(Stored::Here))
+            .filter_map(|f| f.content)
+            .collect();
+        for c in &here {
+            // An unreadable object is missing from the evidence: verify fails for that file.
+            if let Ok(r) = hash_uncached(&self.object(*c)) {
+                ev.uncached &= r.is_guaranteed();
+                ev.store_reread.insert(*c, r.digests.id);
+            }
+        }
+        ev.source_reread = source.reread.iter().cloned().collect();
+        ev.camera_checksums = source.camera_checksums.iter().cloned().collect();
+        let store_reread = ev.store_reread.len();
+        let v = st.verify(&ev);
+        let v = self.failing(id, v)?;
+        let reduced = v.state().reduced_guarantee.clone();
+        self.record(
+            kind::VERIFIED,
+            &event::Verified {
+                ingest: id,
+                store_reread,
+                source_reread: source.reread.len(),
+                camera_checksums: source.camera_checksums.len(),
+                reduced_guarantee: reduced.clone(),
+            },
+        )?;
+        self.open.insert(id, Open::Verified(v));
+        Ok(reduced)
+    }
+
+    /// The level a carrier's manifest has reached now.
+    pub fn carrier_level(&self, manifest: &Manifest) -> Result<Level> {
+        let contents: Vec<ContentId> = manifest.files.iter().filter_map(|f| f.content).collect();
+        let facts = self.catalog.facts(Some(&contents))?;
+        Ok(carrier_level(
+            &facts,
+            &manifest.protection_entries(),
+            self.cfg.policy,
+            self.clock.now(),
+        ))
+    }
+
+    /// Open ingests and their states (status API).
+    #[must_use]
+    pub fn open_ingests(&self) -> Vec<(IngestId, &'static str)> {
+        self.open.iter().map(|(k, v)| (*k, v.name())).collect()
+    }
+
+    /// The journal's last sequence number.
+    #[must_use]
+    pub fn journal_seq(&self) -> u64 {
+        self.journal.last_seq()
+    }
+
+    #[must_use]
+    pub fn read_only(&self) -> Option<&str> {
+        self.read_only.as_deref()
+    }
+
+    /// Records a "format anyway" override (S2.9).
+    pub fn override_format(&mut self, id: IngestId, by: &str) -> Result<Level> {
+        let m = self.catalog.manifest(id)?;
+        let level = self.carrier_level(&m)?;
+        self.record(
+            kind::OVERRIDE,
+            &event::FormatOverride {
+                ingest: id,
+                by: by.to_owned(),
+                level_at_override: level,
+            },
+        )?;
+        Ok(level)
+    }
+
+    /// S2.3: rebuild open ingests from the catalog (a projection of the journal).
+    fn resume(&mut self) -> Result<()> {
+        let rows = self.catalog.ingests()?;
+        for row in rows
+            .into_iter()
+            .filter(|r| !matches!(r.state.as_str(), "sealed" | "failed"))
+        {
+            let Ok(id) = row.id.parse::<IngestId>() else {
+                continue;
+            };
+            let carrier = self.carrier_of(id)?;
+            let d = Ingest::detect(id, carrier, true).map_err(Error::Failed)?;
+            if row.state == "detected" {
+                self.open.insert(id, Open::Detected(d));
+                self.recovery_notes
+                    .push(format!("resumed {id} at detected"));
+                continue;
+            }
+            let walk = self.walk_of(id)?;
+            let s = d.scanned(walk).map_err(Error::Failed)?;
+            if row.state == "scanned" {
+                if let Ok(b) = fs::read(self.ingest_state_dir(id).join("offer.json"))
+                    && let Ok(o) = serde_json::from_slice(&b)
+                {
+                    self.offers.insert(id, o);
+                }
+                self.open.insert(id, Open::Scanned(s));
+                self.recovery_notes.push(format!("resumed {id} at scanned"));
+                continue;
+            }
+            let manifest = self.catalog.manifest(id)?;
+            let st = s.staged(manifest).map_err(Error::Failed)?;
+            if row.state == "staged" {
+                self.open.insert(id, Open::Staged(st));
+                self.recovery_notes.push(format!("resumed {id} at staged"));
+                continue;
+            }
+            // Verified: staged contents are re-read again before use (S2.3).
+            let ev: SourceEvidence = fs::read(self.ingest_state_dir(id).join("evidence.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            match self.verify_again(id, st, &ev) {
+                Ok(()) => self
+                    .recovery_notes
+                    .push(format!("resumed {id} at verified (re-verified)")),
+                Err(e) => self
+                    .recovery_notes
+                    .push(format!("{id}: re-verification on resume failed: {e}")),
+            }
+        }
+        self.finish_interrupted_seals()?;
+        Ok(())
+    }
+
+    fn verify_again(
+        &mut self,
+        id: IngestId,
+        st: Ingest<core_ingest::Staged>,
+        ev: &SourceEvidence,
+    ) -> Result<()> {
+        // Same checks as `verify`, without journaling a second `ingest.verified`.
+        let mut e = Evidence {
+            uncached: ev.uncached,
+            ..Evidence::default()
+        };
+        for f in st
+            .state()
+            .manifest
+            .files
+            .iter()
+            .filter(|f| f.stored == Some(Stored::Here))
+        {
+            let Some(c) = f.content else { continue };
+            let p = self.object(c);
+            let p = if p.exists() {
+                p
+            } else {
+                self.sealing_path(id, &f.path)
+            };
+            if let Ok(r) = hash_uncached(&p) {
+                e.store_reread.insert(c, r.digests.id);
+            }
+        }
+        e.source_reread = ev.reread.iter().cloned().collect();
+        e.camera_checksums = ev.camera_checksums.iter().cloned().collect();
+        let v = st.verify(&e);
+        let v = self.failing(id, v)?;
+        self.open.insert(id, Open::Verified(v));
+        Ok(())
+    }
+
+    fn carrier_of(&self, id: IngestId) -> Result<CarrierFacts> {
+        let c: String = self
+            .catalog
+            .connection()
+            .query_row(
+                "SELECT carrier FROM ingests WHERE id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(vidlib_catalog::Error::from)?;
+        Ok(serde_json::from_str(&c).unwrap_or_default())
+    }
+
+    fn walk_of(&self, id: IngestId) -> Result<WalkAccounting> {
+        let w: Option<String> = self
+            .catalog
+            .connection()
+            .query_row(
+                "SELECT walk FROM ingests WHERE id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(vidlib_catalog::Error::from)?;
+        Ok(w.and_then(|w| serde_json::from_str(&w).ok())
+            .unwrap_or_default())
+    }
+}

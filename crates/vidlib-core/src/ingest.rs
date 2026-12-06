@@ -86,6 +86,9 @@ pub struct ManifestFile {
     pub mtime_ns: Option<i128>,
     /// `None`: unreadable (the reason is in `error`).
     pub content: Option<ContentId>,
+    /// XXH64 of the same bytes (ASC MHL interchange).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xxh64: Option<u64>,
     pub stored: Option<Stored>,
     pub error: Option<String>,
 }

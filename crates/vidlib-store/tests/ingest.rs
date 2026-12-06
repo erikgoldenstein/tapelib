@@ -1,0 +1,264 @@
+//! The archive end to end, in process: seal, re-ingest, crash at every failpoint, rebuild.
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use jiff::SignedDuration;
+use vidlib_core::event::{Method, Verification};
+use vidlib_core::id::ContentId;
+use vidlib_core::protection::{FailureDomain, Level, Location, Policy};
+use vidlib_ports::{NoImmutability, SystemClock};
+use vidlib_source_folder_shim::FolderSource;
+use vidlib_store::{Archive, Config, Error, FAILPOINTS, local};
+
+mod vidlib_source_folder_shim {
+    pub use vidlib_source_folder::FolderSource;
+}
+
+fn cfg(root: &Path) -> Config {
+    Config {
+        root: root.to_owned(),
+        location: Location {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age: SignedDuration::from_hours(24 * 7),
+        },
+        store_kind: "local".into(),
+        actor: "test".into(),
+        policy: Policy::default(),
+    }
+}
+
+fn open(root: &Path) -> Archive {
+    Archive::open(cfg(root), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap()
+}
+
+fn card(dir: &Path) -> FolderSource {
+    let files: [(&str, &[u8]); 5] = [
+        ("DCIM/100CANON/IMG_0001.JPG", b"jpeg one"),
+        ("DCIM/100CANON/MVI_0002.MP4", b"movie two"),
+        ("DCIM/100CANON/MVI_0002.XML", b"<meta/>"),
+        ("PRIVATE/dup.bin", b"jpeg one"),
+        ("empty.txt", b""),
+    ];
+    for (p, b) in files {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b).unwrap();
+    }
+    FolderSource::new(dir, "card").assume_read_only()
+}
+
+fn tool(args: &[&str], cwd: &Path) -> Option<std::process::Output> {
+    Command::new(args[0])
+        .args(&args[1..])
+        .current_dir(cwd)
+        .output()
+        .ok()
+}
+
+#[test]
+fn seal_writes_an_archive_standard_tools_can_check() {
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let mut a = open(&t.path().join("archive"));
+    let s = local::ingest(&mut a, &src, "test").unwrap();
+    assert_eq!(s.level, Level::Ingested, "one copy is not enough to format");
+    assert_eq!((s.report.files, s.report.new_files), (5, 5));
+    let dir = a.originals().join(&s.dir);
+    for f in [
+        "SEALED",
+        "manifest.jsonl",
+        "report.json",
+        "report.txt",
+        "files/DCIM/100CANON/MVI_0002.XML",
+        "files/PRIVATE/dup.bin",
+        "files/empty.txt",
+    ] {
+        assert!(dir.join(f).exists(), "{f}");
+    }
+    assert_eq!(
+        std::fs::read_dir(t.path().join("archive/staging/objects"))
+            .unwrap()
+            .count(),
+        0,
+        "staging cleaned"
+    );
+    if let Some(o) = tool(&["ascmhl-debug", "verify", dir.to_str().unwrap()], t.path()) {
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        let o = tool(&["ascmhl", "diff", dir.to_str().unwrap()], t.path()).unwrap();
+        assert!(
+            o.status.success(),
+            "ascmhl diff: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+
+    // Re-ingest the same card: nothing new is stored, and the manifest says where bytes are.
+    let s2 = local::ingest(&mut a, &src, "test").unwrap();
+    assert_eq!(s2.report.new_files, 0);
+    assert_eq!(s2.report.already_archived_files, 5);
+    assert!(
+        !a.originals()
+            .join(&s2.dir)
+            .join("files")
+            .read_dir()
+            .unwrap()
+            .any(|_| true)
+    );
+}
+
+#[test]
+fn a_damaged_copy_is_not_had_and_gets_sent_again() {
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let mut a = open(&t.path().join("archive"));
+    local::ingest(&mut a, &src, "test").unwrap();
+    let c = ContentId::of(b"movie two");
+    assert!(a.have(c).unwrap().is_some());
+    a.record_verification(&Verification {
+        location: "nas".into(),
+        method: Method::Full,
+        ok: vec![],
+        failed: vec![c],
+        tool: "test".into(),
+        uncached: true,
+    })
+    .unwrap();
+    assert!(
+        a.have(c).unwrap().is_none(),
+        "S2.4: a failed check means not had"
+    );
+    let s = local::ingest(&mut a, &src, "test").unwrap();
+    assert_eq!(
+        s.report.new_files, 1,
+        "only the damaged content travels again"
+    );
+}
+
+#[test]
+fn source_that_changes_between_reads_fails_verification() {
+    struct Flaky(FolderSource);
+    impl vidlib_ports::Source for Flaky {
+        fn kind(&self) -> &str {
+            "card"
+        }
+        fn facts(&self) -> vidlib_core::ingest::CarrierFacts {
+            self.0.facts()
+        }
+        fn read_only(&self) -> bool {
+            true
+        }
+        fn present(&self) -> bool {
+            true
+        }
+        fn walk(&self) -> std::io::Result<vidlib_ports::Walk> {
+            self.0.walk()
+        }
+        fn open(&self, p: &[u8]) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+            self.0.open(p)
+        }
+        fn reread_uncached(&self, p: &[u8]) -> std::io::Result<vidlib_io::UncachedRead> {
+            let mut r = self.0.reread_uncached(p)?;
+            if p.ends_with(b".MP4") {
+                r.digests = vidlib_io::Digests::of(b"bit flipped");
+            }
+            Ok(r)
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    let src = Flaky(card(&t.path().join("card")));
+    let mut a = open(&t.path().join("archive"));
+    let e = local::ingest(&mut a, &src, "test").unwrap_err();
+    let Error::Failed(f) = e else { panic!("{e}") };
+    assert_eq!(f.paths, vec![b"DCIM/100CANON/MVI_0002.MP4".to_vec()]);
+    assert_eq!(a.catalog().ingests().unwrap()[0].state, "failed");
+}
+
+#[test]
+fn writable_sources_are_refused() {
+    let t = tempfile::tempdir().unwrap();
+    card(&t.path().join("card"));
+    let src = FolderSource::new(t.path().join("card"), "card");
+    let mut a = open(&t.path().join("archive"));
+    assert!(local::ingest(&mut a, &src, "test").is_err());
+}
+
+#[test]
+fn torn_and_corrupt_uploads_are_detected_and_resumable() {
+    let t = tempfile::tempdir().unwrap();
+    let a = open(&t.path().join("archive"));
+    let c = ContentId::of(b"0123456789");
+    assert_eq!(
+        a.receive(c, 0, &b"01234"[..]).unwrap(),
+        5,
+        "partial upload kept"
+    );
+    assert!(matches!(
+        a.receive(c, 0, &b"0123456789"[..]),
+        Err(Error::Offset { have: 5, .. })
+    ));
+    assert_eq!(a.receive(c, 5, &b"56789"[..]).unwrap(), 10);
+    let d = ContentId::of(b"abc");
+    assert!(matches!(
+        a.receive(d, 0, &b"abd"[..]),
+        Err(Error::Mismatch { .. })
+    ));
+    assert_eq!(a.staged_len(d), 0, "a wrong upload is discarded");
+}
+
+#[test]
+fn crash_at_every_failpoint_seals_exactly_once_and_rebuild_matches() {
+    for fp in FAILPOINTS {
+        let t = tempfile::tempdir().unwrap();
+        let src = card(&t.path().join("card"));
+        let root = t.path().join("archive");
+        {
+            let mut a = open(&root);
+            a.failpoints.arm(fp);
+            let r = local::ingest(&mut a, &src, "test");
+            assert!(matches!(r, Err(Error::Injected(_))), "{fp}: {r:?}");
+        } // the process "dies": nothing else runs
+        let mut a = open(&root);
+        // What the server could not finish alone, the agent continues (S2.3, S2.5).
+        for (id, _) in a.open_ingests() {
+            local::resume(&mut a, id, &src).unwrap();
+        }
+        let rows = a.catalog().ingests().unwrap();
+        assert_eq!(rows.len(), 1, "{fp}");
+        assert_eq!(
+            rows[0].state, "sealed",
+            "{fp}: resumed to sealed; notes {:?}",
+            a.recovery_notes
+        );
+        let sealed: Vec<_> = std::fs::read_dir(a.originals().join("ingests"))
+            .unwrap()
+            .collect();
+        assert_eq!(sealed.len(), 1, "{fp}: exactly one ingest directory");
+        assert_eq!(a.catalog().sealed_contents().unwrap().len(), 4, "{fp}");
+        let live = a.catalog().dump().unwrap();
+        drop(a);
+        std::fs::remove_file(root.join("catalog/catalog.db")).unwrap();
+        let _ = std::fs::remove_file(root.join("catalog/catalog.db-wal"));
+        let _ = std::fs::remove_file(root.join("catalog/catalog.db-shm"));
+        let rebuilt = open(&root).catalog().dump().unwrap();
+        assert_eq!(live, rebuilt, "{fp}: rebuild-catalog = live (S3.5)");
+    }
+}
+
+#[test]
+fn one_writer_at_a_time() {
+    let t = tempfile::tempdir().unwrap();
+    let _a = open(t.path());
+    assert!(matches!(
+        Archive::open(
+            cfg(t.path()),
+            Box::new(NoImmutability),
+            Arc::new(SystemClock)
+        ),
+        Err(Error::Locked(_))
+    ));
+}

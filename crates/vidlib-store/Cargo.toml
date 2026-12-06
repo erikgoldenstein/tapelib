@@ -1,0 +1,30 @@
+[package]
+name = "vidlib-store"
+description = "The archive: staging, have-list, verify, seal (spec §2, §4, §6), journal + catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+jiff = { version = "1", features = ["serde"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+vidlib-catalog = { path = "../vidlib-catalog" }
+vidlib-core = { path = "../vidlib-core" }
+vidlib-io = { path = "../vidlib-io" }
+vidlib-journal = { path = "../vidlib-journal" }
+vidlib-mhl = { path = "../vidlib-mhl" }
+vidlib-ports = { path = "../vidlib-ports" }
+
+[dev-dependencies]
+vidlib-source-folder = { path = "../../adapters/source-folder" }
+proptest = "1"
+tempfile = "3"
+
+[lints]
+workspace = true
