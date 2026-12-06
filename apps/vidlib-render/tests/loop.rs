@@ -5,7 +5,11 @@
 //! frame the OTIO states, and the independent ffmpeg reference render agrees. Unresolved and
 //! VFR-without-rule references are refused; a render killed after a partial upload leaves
 //! nothing in the library and is retried; a render of the proxies frames like the original.
-#![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

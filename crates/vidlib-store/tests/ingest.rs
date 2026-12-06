@@ -413,3 +413,75 @@ fn probes_are_journaled_and_the_organizer_runs_over_the_catalog() {
     }
     assert_eq!(live, open(&root).catalog().dump().unwrap());
 }
+
+#[test]
+fn hash_lists_are_signed_and_checked_by_minisign() {
+    let t = tempfile::tempdir().unwrap();
+    let keys = t.path().join("keys");
+    let key = vidlib_store::sign::generate(&keys).unwrap();
+    assert!(
+        vidlib_store::sign::generate(&keys).is_err(),
+        "never replaces a key"
+    );
+    let src = card(&t.path().join("card"));
+    let mut a = open(&t.path().join("archive"));
+    a.set_signing_key(key).unwrap();
+    ingest(&mut a, &src).unwrap();
+    let fx = a.config().root.join("fixity");
+    let public = std::fs::read_to_string(keys.join("hashlist.pub")).unwrap();
+    let comment = vidlib_store::sign::verify_file(&public, &fx.join("hashlist.b3")).unwrap();
+    assert!(comment.starts_with("hashlist.b3 journal-seq"), "{comment}");
+    vidlib_store::sign::verify_file(&public, &fx.join("hashlist.ids")).unwrap();
+    // The stock tool agrees, and a changed list fails.
+    let ok = std::process::Command::new("minisign")
+        .args(["-Vq", "-p"])
+        .arg(keys.join("hashlist.pub"))
+        .arg("-m")
+        .arg(fx.join("hashlist.b3"))
+        .status();
+    if let Ok(s) = ok {
+        assert!(s.success());
+    }
+    let mut list = std::fs::read_to_string(fx.join("hashlist.b3")).unwrap();
+    list.push_str("0000  originals/forged\n");
+    std::fs::write(fx.join("hashlist.b3"), list).unwrap();
+    assert!(vidlib_store::sign::verify_file(&public, &fx.join("hashlist.b3")).is_err());
+}
+
+#[test]
+fn file_copy_replica_verifies_and_repairs_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let mut a = open(&t.path().join("archive"));
+    ingest(&mut a, &src).unwrap();
+    let root = a.config().root.clone();
+    let disk = t.path().join("offline-1");
+    let r = vidlib_store::replicate::replicate(&root, &disk).unwrap();
+    assert_eq!(r.ingests, 1);
+    let again = vidlib_store::replicate::replicate(&root, &disk).unwrap();
+    assert_eq!(
+        (again.ingests, again.present),
+        (1, r.copied_files - 2),
+        "only hash lists recopied"
+    );
+    // The copy verifies against the hash list it carries, with b3sum too.
+    let list = std::fs::read_to_string(disk.join("fixity/hashlist.b3")).unwrap();
+    let v = vidlib_store::drill::verify_tree(&disk, &list, 1);
+    assert!(v.failed.is_empty() && v.restored == 4, "{:?}", v.failed);
+    if let Some(o) = tool(&["b3sum", "-c", "fixity/hashlist.b3"], &disk) {
+        assert!(o.status.success());
+    }
+    // Bit rot at home is repaired from the offline disk.
+    let c = ContentId::of(b"movie two");
+    let home = a.content_path(c).unwrap().unwrap();
+    let rel = home.strip_prefix(&root).unwrap().to_owned();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&home, b"movie twO").unwrap();
+    assert!(
+        a.repair(c, &home).is_err(),
+        "a damaged copy is never used as the source"
+    );
+    a.repair(c, &disk.join(&rel)).unwrap();
+    assert_eq!(std::fs::read(&home).unwrap(), b"movie two");
+}

@@ -187,6 +187,9 @@ pub fn open_archive(cfg: &Config) -> Result<Archive, Error> {
     for note in &a.recovery_notes {
         tracing::warn!("recovery: {note}");
     }
+    if let Some(k) = &cfg.fixity.signing_key {
+        a.set_signing_key(k.clone())?;
+    }
     let known = a.catalog().locations()?;
     for l in &cfg.locations {
         let l2 = loc(l);

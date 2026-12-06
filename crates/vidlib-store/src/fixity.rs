@@ -436,6 +436,17 @@ impl Archive {
                 s
             });
         write_durable(&dir, "hashlist.ids", ids.as_bytes()).map_err(io_at(&dir))?;
+        if let Some(key) = self.signing_key() {
+            let comment = format!(
+                "journal-seq {} location {}",
+                self.journal_seq(),
+                self.cfg.location.id
+            );
+            crate::sign::sign_file(key, &dir.join("hashlist.b3"), &comment)?;
+            crate::sign::sign_file(key, &dir.join("hashlist.ids"), &comment)?;
+            let public = crate::sign::public_of(key)?;
+            write_durable(&dir, "hashlist.pub", public.as_bytes()).map_err(io_at(&dir))?;
+        }
         Ok(dir.join("hashlist.b3"))
     }
 

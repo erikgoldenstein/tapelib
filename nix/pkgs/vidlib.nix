@@ -1,6 +1,6 @@
 # The vidlib programs (apps/): server, agent, verifier, worker, CLI. Tests of the custody crates
 # run with the external oracles they compare against (b3sum, ascmhl).
-{ lib, rustPlatform, pkg-config, makeWrapper, gst_all_1, b3sum, ascmhl, sqlite }:
+{ lib, rustPlatform, pkg-config, makeWrapper, gst_all_1, b3sum, ascmhl, sqlite, minisign }:
 
 let
   fs = lib.fileset;
@@ -32,7 +32,7 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkg-config makeWrapper ];
   # libsqlite3-sys links the system library in the sandbox despite `bundled`.
   buildInputs = [ sqlite ] ++ gstPlugins;
-  nativeCheckInputs = [ b3sum ascmhl ];
+  nativeCheckInputs = [ b3sum ascmhl minisign ];
 
   postInstall = lib.concatMapStrings (b: lib.optionalString (builtins.elem b present) ''
     wrapProgram $out/bin/${b} \

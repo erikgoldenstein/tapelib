@@ -72,6 +72,24 @@ enum Cmd {
         #[arg(long, requires = "server")]
         identity: Option<String>,
     },
+    /// Copy sealed ingests and hash lists to a non-ZFS target (USB/offline disk, SMB share).
+    /// The target counts once `vidlib-verifier` (or `restore-drill --location`) has verified it.
+    Replicate {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Replace a damaged original with a good copy from another location (server stopped):
+    /// the copy is hashed first, the result re-read and journaled.
+    Repair {
+        #[arg(long)]
+        config: PathBuf,
+        content: String,
+        /// The good copy (e.g. `<replica>/originals/…/files/…`).
+        #[arg(long)]
+        from: PathBuf,
+    },
     /// J0: inventory, import and release of an existing archive (Phase 3).
     Import {
         #[command(subcommand)]
@@ -110,6 +128,12 @@ enum Pki {
         dir: PathBuf,
         #[arg(long, default_value = "home")]
         name: String,
+    },
+    /// Hash-list signing key (`hashlist.key` + `hashlist.pub`); keep a copy of the `.pub`
+    /// with every replica's verifier and offline-disk instructions.
+    SigningKey {
+        #[arg(long)]
+        dir: PathBuf,
     },
     /// Server certificate (`--host` repeated) or client (`--role`).
     Issue {
@@ -175,6 +199,9 @@ fn run(cli: Cli) -> R {
         Cmd::Pki {
             cmd: Pki::Init { dir, name },
         } => vidlib_api::pki::init(&dir, &name)?,
+        Cmd::Pki {
+            cmd: Pki::SigningKey { dir },
+        } => println!("{}", vidlib_store::sign::generate(&dir)?.display()),
         Cmd::Pki {
             cmd:
                 Pki::Issue {
@@ -290,6 +317,17 @@ fn run(cli: Cli) -> R {
             }
         }
         Cmd::Import { cmd } => import(cmd)?,
+        Cmd::Replicate { root, to } => print(&vidlib_store::replicate::replicate(&root, &to)?),
+        Cmd::Repair {
+            config,
+            content,
+            from,
+        } => {
+            let cfg = server_cfg(&config)?;
+            let mut a = vidlib_server::open_archive(&cfg)?;
+            let p = a.repair(content.parse()?, &from)?;
+            println!("repaired {}", p.display());
+        }
         Cmd::Checkout {
             remote,
             out,

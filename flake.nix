@@ -120,6 +120,7 @@
             exiv2 # optional external fallback reader (`vidlib-matrix --exiv2`); GPL, never linked
             b3sum
             xxhash
+            minisign
             ddrescue
             zbar # QR decoding oracle for the clock-measurement helper
             fio # throughput baseline (Phase 0.7)

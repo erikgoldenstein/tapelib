@@ -404,6 +404,12 @@ impl Archive {
         self.cleanup_staging()?;
         // After cleanup: dropping the staging hard link changes the inode's ctime.
         self.write_baseline(rel_dir)?;
+        // The hash list follows every seal (replicated with the tree; signed when configured).
+        // The seal stands either way; a failed export is reported, and the next one catches up.
+        if let Err(e) = self.export_hash_list() {
+            self.recovery_notes
+                .push(format!("hash-list export after seal {id}: {e}"));
+        }
         let level = self.carrier_level(manifest)?;
         let mut report = match report {
             Some(r) => r,

@@ -61,6 +61,10 @@ pub struct Fixity {
     /// Maximum bytes re-hashed per wake-up (time-limited, incremental).
     #[serde(default = "default_budget")]
     pub budget_bytes: u64,
+    /// Hash-list signing key (minisign, outside the archive tree): every exported list is
+    /// signed. `vidlib pki signing-key` creates one.
+    #[serde(default)]
+    pub signing_key: Option<std::path::PathBuf>,
 }
 
 impl Default for Fixity {
@@ -70,6 +74,7 @@ impl Default for Fixity {
             sample_per_mille: default_sample(),
             interval_s: default_interval(),
             budget_bytes: default_budget(),
+            signing_key: None,
         }
     }
 }

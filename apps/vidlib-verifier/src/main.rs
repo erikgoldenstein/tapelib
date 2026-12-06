@@ -29,6 +29,10 @@ struct Cli {
     /// Restore into this scratch directory instead of verifying in place (a restore drill).
     #[arg(long)]
     drill: Option<PathBuf>,
+    /// The hash-list public key given at setup (minisign `.pub`). With it, unsigned or
+    /// altered lists are refused instead of trusted.
+    #[arg(long)]
+    public: Option<PathBuf>,
     #[arg(long)]
     server: String,
     #[arg(long)]
@@ -42,6 +46,13 @@ struct Cli {
 fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let list = std::fs::read_to_string(cli.tree.join("fixity/hashlist.b3"))?;
     let ids = std::fs::read_to_string(cli.tree.join("fixity/hashlist.ids"))?;
+    if let Some(p) = &cli.public {
+        let public = std::fs::read_to_string(p)?;
+        for f in ["hashlist.b3", "hashlist.ids"] {
+            vidlib_store::sign::verify_file(&public, &cli.tree.join("fixity").join(f))
+                .map_err(|e| format!("{f}: signature check failed: {e}"))?;
+        }
+    }
     let (r, method) = match &cli.drill {
         Some(scratch) => (
             restore_drill(&cli.tree, &list, scratch, cli.sample.max(1))?,

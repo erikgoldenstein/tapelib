@@ -25,6 +25,7 @@ vidlib-mhl = { path = "../vidlib-mhl" }
 vidlib-organize = { path = "../vidlib-organize" }
 vidlib-ingest = { path = "../vidlib-ingest" }
 vidlib-ports = { path = "../vidlib-ports" }
+minisign = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 vidlib-ingest = { path = "../vidlib-ingest" }

@@ -20,6 +20,8 @@ mod failpoint;
 pub mod fixity;
 pub mod library;
 pub mod projects;
+pub mod replicate;
+pub mod sign;
 
 pub use vidlib_core::event::ClockPeriod;
 mod target;
@@ -142,6 +144,8 @@ pub struct Archive {
     pub recovery_notes: Vec<String>,
     pub failpoints: Arc<Failpoints>,
     staging: Staging,
+    /// Hash-list signing key (outside the archive tree), if configured.
+    signing_key: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -260,6 +264,7 @@ impl Archive {
                 objects: cfg_objects,
                 failpoints,
             },
+            signing_key: None,
         };
         if a.read_only.is_none() {
             a.declare_location()?;
@@ -1011,5 +1016,18 @@ impl vidlib_ports::Source for SealedIngestSource {
             .find(|(f, _)| f.path == path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not in this ingest"))?;
         hash_uncached(p)
+    }
+}
+
+impl Archive {
+    /// Signs every hash list exported from now on (and exports + signs one now).
+    pub fn set_signing_key(&mut self, key: PathBuf) -> Result<()> {
+        sign::public_of(&key)?;
+        self.signing_key = Some(key);
+        self.export_hash_list().map(|_| ())
+    }
+
+    pub(crate) fn signing_key(&self) -> Option<&Path> {
+        self.signing_key.as_deref()
     }
 }
