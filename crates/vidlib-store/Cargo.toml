@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+utoipa = { version = "6", optional = true, features = ["macros"] }
 base64 = "0.22"
 blake3 = "1"
 getrandom = "0.4"
@@ -26,6 +27,9 @@ vidlib-organize = { path = "../vidlib-organize" }
 vidlib-ingest = { path = "../vidlib-ingest" }
 vidlib-ports = { path = "../vidlib-ports" }
 minisign = { version = "0.10", default-features = false }
+
+[features]
+openapi = ["dep:utoipa", "vidlib-core/openapi"]
 
 [dev-dependencies]
 vidlib-ingest = { path = "../vidlib-ingest" }

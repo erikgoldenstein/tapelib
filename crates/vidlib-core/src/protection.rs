@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::ContentId;
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FailureDomain {
@@ -18,6 +19,7 @@ pub enum FailureDomain {
 }
 
 /// What the user is told. Ordered: a higher level implies every lower one.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Level {
     /// No current verified copy anywhere.
@@ -28,6 +30,7 @@ pub enum Level {
     Archived,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
     pub id: String,
@@ -35,18 +38,23 @@ pub struct Location {
     pub device: String,
     pub domain: FailureDomain,
     /// How long a verification stays current (spec §3.2).
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub max_age: SignedDuration,
 }
 
 /// One verification event for one content at one location.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = ProtectionVerification))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
     pub location: String,
     pub content: ContentId,
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
     pub at: Timestamp,
     pub ok: bool,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     pub numcopies: usize,

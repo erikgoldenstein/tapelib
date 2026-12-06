@@ -13,6 +13,7 @@ use vidlib_core::ingest::{CarrierFacts, Failure, WalkAccounting};
 
 pub use client::Client;
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -41,6 +42,7 @@ impl Role {
 }
 
 /// `POST /v1/ingests`
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Begin {
     pub source_kind: String,
@@ -50,6 +52,7 @@ pub struct Begin {
 }
 
 /// `POST /v1/ingests/{id}/scanned`
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScannedBody {
     pub walk: WalkAccounting,
@@ -57,6 +60,7 @@ pub struct ScannedBody {
 }
 
 /// Every error body.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     /// `failed`, `offset`, `wrong-state`, `not-found`, `bad-request`, `forbidden`, `read-only`, `internal`
@@ -69,6 +73,7 @@ pub struct ApiError {
 }
 
 /// `GET /v1/ingests/{id}`
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestStatus {
     pub id: String,
@@ -81,6 +86,7 @@ pub struct IngestStatus {
 }
 
 /// `GET /v1/health`
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Health {
     pub version: String,

@@ -156,6 +156,7 @@ impl From<IngestId> for String {
 }
 
 /// Every hash vidlib keeps for one content: BLAKE3 (identity) and XXH64 (ASC MHL interchange).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Digests {
     pub id: ContentId,
@@ -168,4 +169,38 @@ impl Digests {
     pub fn xxh64_hex(&self) -> String {
         format!("{:016x}", self.xxh64)
     }
+}
+
+#[cfg(feature = "openapi")]
+mod openapi {
+    use utoipa::openapi::RefOr;
+    use utoipa::openapi::schema::{ObjectBuilder, Schema, Type};
+
+    fn string(description: &str, example: &str) -> RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .description(Some(description))
+            .examples([example])
+            .into()
+    }
+
+    impl utoipa::PartialSchema for super::ContentId {
+        fn schema() -> RefOr<Schema> {
+            string(
+                "Content ID: blake3-s<size>-<hex hash>",
+                "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f",
+            )
+        }
+    }
+    impl utoipa::ToSchema for super::ContentId {}
+
+    impl utoipa::PartialSchema for super::IngestId {
+        fn schema() -> RefOr<Schema> {
+            string(
+                "Ingest ID: time-sortable, 26 Crockford base32 characters",
+                "01JEQ4ZK3M9X0000000000000A",
+            )
+        }
+    }
+    impl utoipa::ToSchema for super::IngestId {}
 }

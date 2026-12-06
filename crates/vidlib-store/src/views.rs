@@ -18,6 +18,7 @@ use vidlib_organize::{Clip, Settings, Shoot};
 
 use crate::{Archive, Result, io_at};
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
@@ -26,6 +27,7 @@ pub enum Mode {
     Clones,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ViewSettings {
     #[serde(default)]
@@ -35,6 +37,8 @@ pub struct ViewSettings {
     pub sidecars: bool,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = ViewsReport))]
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Report {
     pub entries: usize,

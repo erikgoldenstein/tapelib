@@ -15,7 +15,7 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{Method as HttpMethod, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Extension, Json, Router};
 use futures_util::TryStreamExt as _;
 use jiff::SignedDuration;
@@ -204,49 +204,83 @@ pub fn open_archive(cfg: &Config) -> Result<Archive, Error> {
     Ok(a)
 }
 
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    info(
+        title = "vidlib v1",
+        description = "The vidlib archive API, served over HTTPS with mutual TLS. The client certificate's common name `<role>:<name>` decides what a caller may do (Inv. 10)."
+    ),
+    tags(
+        (name = "ingest", description = "Card ingests and imports (agents)"),
+        (name = "contents", description = "Originals by content ID"),
+        (name = "custody", description = "Verifications, fixity, hash lists"),
+        (name = "library", description = "Clips, shoots, clock periods, views"),
+        (name = "derived", description = "Proxies and decode health (workers)"),
+        (name = "edit", description = "Checkout, projects and renders"),
+        (name = "ops", description = "Health, metrics, events")
+    )
+)]
+struct ApiDoc;
+
+/// Every route with its OpenAPI description; one declaration keeps them in step.
+fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
+    use utoipa::OpenApi as _;
+    use utoipa_axum::router::OpenApiRouter;
+    use utoipa_axum::routes;
+    OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(health))
+        .routes(routes!(begin, list))
+        .routes(routes!(status))
+        .routes(routes!(scanned))
+        .routes(routes!(offer))
+        .routes(routes!(staged))
+        .routes(routes!(verify))
+        .routes(routes!(seal))
+        .routes(routes!(fail))
+        .routes(routes!(manifest))
+        .routes(routes!(override_format))
+        .routes(routes!(staged_len))
+        .routes(routes!(download, upload, delete_content))
+        .routes(routes!(whereis))
+        .routes(routes!(have))
+        .routes(routes!(verifications))
+        .routes(routes!(hashlist))
+        .routes(routes!(fixity_run))
+        .routes(routes!(clips))
+        .routes(routes!(proxy_jobs))
+        .routes(routes!(get_derived, put_derived, add_derived))
+        .routes(routes!(health_report))
+        .routes(routes!(shoots))
+        .routes(routes!(clock_period, clock_periods))
+        .routes(routes!(shoot_decision))
+        .routes(routes!(metrics))
+        .routes(routes!(events))
+        .routes(routes!(views))
+        .routes(routes!(checkout))
+        .routes(routes!(send_project, projects))
+        .routes(routes!(project_plan))
+        .routes(routes!(render_jobs))
+        .routes(routes!(get_render, put_render, add_render))
+        .split_for_parts()
+}
+
+/// The OpenAPI document of the v1 API (`GET /v1/openapi.json`; the web client is generated
+/// from it).
+#[must_use]
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    api().1
+}
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/v1/health", get(health))
-        .route("/v1/ingests", post(begin).get(list))
-        .route("/v1/ingests/{id}", get(status))
-        .route("/v1/ingests/{id}/scanned", post(scanned))
-        .route("/v1/ingests/{id}/offer", post(offer))
-        .route("/v1/ingests/{id}/staged", post(staged))
-        .route("/v1/ingests/{id}/verify", post(verify))
-        .route("/v1/ingests/{id}/seal", post(seal))
-        .route("/v1/ingests/{id}/fail", post(fail))
-        .route("/v1/ingests/{id}/manifest", get(manifest))
-        .route("/v1/ingests/{id}/override", post(override_format))
-        .route("/v1/contents/{cid}/staged", get(staged_len))
+    let (routes, doc) = api();
+    let doc = Arc::new(doc);
+    routes
         .route(
-            "/v1/contents/{cid}",
-            get(download).put(upload).delete(delete_content),
-        )
-        .route("/v1/contents/{cid}/whereis", get(whereis))
-        .route("/v1/have", post(have))
-        .route("/v1/verifications", post(verifications))
-        .route("/v1/hashlist", get(hashlist))
-        .route("/v1/fixity/run", post(fixity_run))
-        .route("/v1/clips", get(clips))
-        .route("/v1/jobs/proxies", get(proxy_jobs))
-        .route(
-            "/v1/derived/{cid}/{recipe}",
-            get(get_derived).put(put_derived).post(add_derived),
-        )
-        .route("/v1/health-reports", post(health_report))
-        .route("/v1/shoots", get(shoots))
-        .route("/v1/clock-periods", post(clock_period).get(clock_periods))
-        .route("/v1/shoot-decisions", post(shoot_decision))
-        .route("/v1/metrics", get(metrics))
-        .route("/v1/events", get(events))
-        .route("/v1/views", post(views))
-        .route("/v1/checkout", get(checkout))
-        .route("/v1/projects", post(send_project).get(projects))
-        .route("/v1/projects/{id}/plan", get(project_plan))
-        .route("/v1/jobs/renders", get(render_jobs))
-        .route(
-            "/v1/renders/{id}",
-            get(get_render).put(put_render).post(add_render),
+            "/v1/openapi.json",
+            get(move || {
+                let doc = doc.clone();
+                async move { Json((*doc).clone()) }
+            }),
         )
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
@@ -332,6 +366,7 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
     next.run(req).await
 }
 
+#[utoipa::path(get, path = "/v1/health", tag = "ops", responses((status = 200, body = Health), (status = "default", description = "Error", body = ApiError)))]
 async fn health(State(st): State<AppState>, Extension(peer): Extension<Peer>) -> ApiResult<Health> {
     let a = st.archive.lock().map_err(poisoned)?;
     Ok(Json(Health {
@@ -351,6 +386,7 @@ async fn health(State(st): State<AppState>, Extension(peer): Extension<Peer>) ->
     }))
 }
 
+#[utoipa::path(post, path = "/v1/ingests", tag = "ingest", request_body = Begin, responses((status = 200, description = "`{id}` of the new ingest", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn begin(
     State(st): State<AppState>,
     Extension(peer): Extension<Peer>,
@@ -366,6 +402,7 @@ async fn begin(
     Ok(Json(serde_json::json!({ "id": id.to_string() })))
 }
 
+#[utoipa::path(post, path = "/v1/ingests/{id}/scanned", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = ScannedBody, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn scanned(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -376,6 +413,7 @@ async fn scanned(
     Ok(Json(serde_json::json!({})))
 }
 
+#[utoipa::path(post, path = "/v1/ingests/{id}/offer", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = Vec<Offered>, responses((status = 200, description = "Contents the server still needs", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
 async fn offer(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -387,6 +425,7 @@ async fn offer(
     ))
 }
 
+#[utoipa::path(get, path = "/v1/contents/{cid}/staged", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, description = "`{len}` bytes staged so far", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn staged_len(
     State(st): State<AppState>,
     UrlPath(cid): UrlPath<String>,
@@ -395,11 +434,13 @@ async fn staged_len(
     Ok(Json(serde_json::json!({ "len": st.staging.staged_len(c) })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct OffsetQ {
     offset: u64,
 }
 
+#[utoipa::path(put, path = "/v1/contents/{cid}", tag = "contents", params(("cid" = String, Path, description = "Content ID"), OffsetQ), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 200, description = "`{len}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn upload(
     State(st): State<AppState>,
     UrlPath(cid): UrlPath<String>,
@@ -420,6 +461,7 @@ async fn upload(
     Ok(Json(serde_json::json!({ "len": n })))
 }
 
+#[utoipa::path(post, path = "/v1/ingests/{id}/staged", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, description = "`{files}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn staged(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -429,6 +471,7 @@ async fn staged(
     Ok(Json(serde_json::json!({ "files": m.files.len() })))
 }
 
+#[utoipa::path(post, path = "/v1/ingests/{id}/verify", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = SourceEvidence, responses((status = 200, description = "`{reduced_guarantee}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn verify(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -439,6 +482,7 @@ async fn verify(
     Ok(Json(serde_json::json!({ "reduced_guarantee": r })))
 }
 
+#[utoipa::path(post, path = "/v1/ingests/{id}/seal", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, body = vidlib_core::wire::Sealed), (status = "default", description = "Error", body = ApiError)))]
 async fn seal(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -457,6 +501,7 @@ async fn seal(
     Ok(Json(s))
 }
 
+#[utoipa::path(post, path = "/v1/ingests/{id}/fail", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = vidlib_core::ingest::Failure, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn fail(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -492,6 +537,7 @@ fn status_of(a: &Archive, id: IngestId) -> Result<Option<IngestStatus>, ApiFailu
     }))
 }
 
+#[utoipa::path(get, path = "/v1/ingests/{id}", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, body = IngestStatus), (status = "default", description = "Error", body = ApiError)))]
 async fn status(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -507,6 +553,7 @@ async fn status(
     })
 }
 
+#[utoipa::path(get, path = "/v1/ingests", tag = "ingest", responses((status = 200, body = Vec<IngestStatus>), (status = "default", description = "Error", body = ApiError)))]
 async fn list(State(st): State<AppState>) -> ApiResult<Vec<IngestStatus>> {
     let a = st.archive.lock().map_err(poisoned)?;
     let mut out = Vec::new();
@@ -518,6 +565,7 @@ async fn list(State(st): State<AppState>) -> ApiResult<Vec<IngestStatus>> {
     Ok(Json(out))
 }
 
+#[utoipa::path(get, path = "/v1/ingests/{id}/manifest", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, body = vidlib_core::ingest::Manifest), (status = "default", description = "Error", body = ApiError)))]
 async fn manifest(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -527,6 +575,7 @@ async fn manifest(
     Ok(Json(a.catalog().manifest(id).map_err(Error::from)?))
 }
 
+#[utoipa::path(post, path = "/v1/ingests/{id}/override", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, description = "`{level_at_override}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn override_format(
     State(st): State<AppState>,
     Extension(peer): Extension<Peer>,
@@ -537,6 +586,7 @@ async fn override_format(
     Ok(Json(serde_json::json!({ "level_at_override": level })))
 }
 
+#[utoipa::path(get, path = "/v1/contents/{cid}/whereis", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, description = "`{occurrences, current_copies, level}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn whereis(
     State(st): State<AppState>,
     UrlPath(cid): UrlPath<String>,
@@ -562,6 +612,7 @@ async fn whereis(
     ))
 }
 
+#[utoipa::path(post, path = "/v1/have", tag = "contents", request_body = Vec<ContentId>, responses((status = 200, description = "The listed contents held here", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
 async fn have(
     State(st): State<AppState>,
     Json(ids): Json<Vec<ContentId>>,
@@ -576,6 +627,7 @@ async fn have(
     Ok(Json(out))
 }
 
+#[utoipa::path(post, path = "/v1/verifications", tag = "custody", request_body = Verification, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn verifications(
     State(st): State<AppState>,
     Extension(peer): Extension<Peer>,
@@ -611,11 +663,13 @@ async fn verifications(
     Ok(Json(serde_json::json!({})))
 }
 
+#[utoipa::path(get, path = "/v1/hashlist", tag = "custody", responses((status = 200, description = "b3sum list of every original", content_type = "text/plain", body = String), (status = "default", description = "Error", body = ApiError)))]
 async fn hashlist(State(st): State<AppState>) -> Result<String, ApiFailure> {
     let a = st.archive.lock().map_err(poisoned)?;
     Ok(fixity::hash_list(&a)?)
 }
 
+#[utoipa::path(post, path = "/v1/fixity/run", tag = "custody", request_body = fixity::RunOptions, responses((status = 200, body = fixity::RunReport), (status = "default", description = "Error", body = ApiError)))]
 async fn fixity_run(
     State(st): State<AppState>,
     Json(o): Json<fixity::RunOptions>,
@@ -626,6 +680,7 @@ async fn fixity_run(
     ))
 }
 
+#[utoipa::path(delete, path = "/v1/contents/{cid}", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 501, description = "Deleting originals is not supported", body = ApiError)))]
 async fn delete_content() -> ApiFailure {
     // Admin deletion (tombstones, numcopies check) is not implemented: refuse loudly.
     api_err(
@@ -752,6 +807,7 @@ pub async fn serve(
     }
 }
 
+#[utoipa::path(get, path = "/v1/clips", tag = "library", responses((status = 200, body = Vec<vidlib_organize::Clip>), (status = "default", description = "Error", body = ApiError)))]
 async fn clips(State(st): State<AppState>) -> ApiResult<Vec<vidlib_organize::Clip>> {
     with_archive(&st, |a| {
         Ok(a.organize(&vidlib_organize::Settings::default())?.0)
@@ -760,6 +816,7 @@ async fn clips(State(st): State<AppState>) -> ApiResult<Vec<vidlib_organize::Cli
     .map(Json)
 }
 
+#[utoipa::path(get, path = "/v1/shoots", tag = "library", responses((status = 200, body = Vec<vidlib_organize::Shoot>), (status = "default", description = "Error", body = ApiError)))]
 async fn shoots(State(st): State<AppState>) -> ApiResult<Vec<vidlib_organize::Shoot>> {
     with_archive(&st, |a| {
         Ok(a.organize(&vidlib_organize::Settings::default())?.1)
@@ -769,6 +826,7 @@ async fn shoots(State(st): State<AppState>) -> ApiResult<Vec<vidlib_organize::Sh
 }
 
 /// Admin: a measured or entered clock period; every derived time is recomputed from it.
+#[utoipa::path(post, path = "/v1/clock-periods", tag = "library", request_body = vidlib_core::event::ClockPeriod, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn clock_period(
     State(st): State<AppState>,
     Json(p): Json<vidlib_core::event::ClockPeriod>,
@@ -803,6 +861,7 @@ async fn stream_file(p: std::path::PathBuf) -> Result<Response, ApiFailure> {
 
 /// `GET /v1/contents/{cid}`: the bytes of an original (readers, workers, admin; Inv. 10 never
 /// lets anyone change them).
+#[utoipa::path(get, path = "/v1/contents/{cid}", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, description = "The original's bytes", content_type = "application/octet-stream", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
 async fn download(
     State(st): State<AppState>,
     UrlPath(cid): UrlPath<String>,
@@ -821,13 +880,15 @@ async fn download(
     stream_file(p).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct JobsQ {
     recipe: String,
     version: u32,
     tool: String,
 }
 
+#[utoipa::path(get, path = "/v1/jobs/proxies", tag = "derived", params(JobsQ), responses((status = 200, description = "Originals lacking this proxy", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
 async fn proxy_jobs(
     State(st): State<AppState>,
     Query(q): Query<JobsQ>,
@@ -839,6 +900,7 @@ async fn proxy_jobs(
     .map(Json)
 }
 
+#[utoipa::path(get, path = "/v1/derived/{cid}/{recipe}", tag = "derived", params(("cid" = String, Path, description = "Content ID"), ("recipe" = String, Path, description = "Derivative recipe")), responses((status = 200, description = "The derivative's bytes", content_type = "application/octet-stream", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
 async fn get_derived(
     State(st): State<AppState>,
     UrlPath((cid, recipe)): UrlPath<(String, String)>,
@@ -852,6 +914,7 @@ async fn get_derived(
     stream_file(p).await
 }
 
+#[utoipa::path(put, path = "/v1/derived/{cid}/{recipe}", tag = "derived", params(("cid" = String, Path, description = "Content ID"), ("recipe" = String, Path, description = "Derivative recipe")), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 200, description = "`{len}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn put_derived(
     State(st): State<AppState>,
     UrlPath((cid, recipe)): UrlPath<(String, String)>,
@@ -872,7 +935,7 @@ async fn put_derived(
 }
 
 /// `POST /v1/derived/{cid}/{recipe}`: the upload is complete; hash, place, journal.
-#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DerivedDone {
     pub kind: String,
     pub recipes_version: u32,
@@ -881,6 +944,7 @@ pub struct DerivedDone {
     pub tool: String,
 }
 
+#[utoipa::path(post, path = "/v1/derived/{cid}/{recipe}", tag = "derived", params(("cid" = String, Path, description = "Content ID"), ("recipe" = String, Path, description = "Derivative recipe")), request_body = DerivedDone, responses((status = 200, body = vidlib_core::event::Derived), (status = "default", description = "Error", body = ApiError)))]
 async fn add_derived(
     State(st): State<AppState>,
     UrlPath((cid, recipe)): UrlPath<(String, String)>,
@@ -902,6 +966,7 @@ async fn add_derived(
     .map(Json)
 }
 
+#[utoipa::path(post, path = "/v1/health-reports", tag = "derived", request_body = vidlib_core::event::Health, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn health_report(
     State(st): State<AppState>,
     Json(h): Json<vidlib_core::event::Health>,
@@ -910,7 +975,8 @@ async fn health_report(
     Ok(Json(serde_json::json!({})))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct CheckoutQ {
     /// Comma-separated content IDs.
     contents: String,
@@ -918,6 +984,7 @@ struct CheckoutQ {
     recipes: Option<String>,
 }
 
+#[utoipa::path(get, path = "/v1/checkout", tag = "edit", params(CheckoutQ), responses((status = 200, body = vidlib_store::projects::Checkout), (status = "default", description = "Error", body = ApiError)))]
 async fn checkout(
     State(st): State<AppState>,
     Query(q): Query<CheckoutQ>,
@@ -937,8 +1004,10 @@ async fn checkout(
         .map(Json)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct SendQ {
+    /// `otio`, `fcp7`, or `edl:<fps>`
     format: String,
     name: String,
 }
@@ -956,6 +1025,7 @@ impl From<vidlib_store::projects::Refused> for ApiFailure {
 }
 
 /// J5 send: the project bytes; refused with every unresolved reference listed.
+#[utoipa::path(post, path = "/v1/projects", tag = "edit", params(SendQ), request_body(content = Vec<u8>, content_type = "application/octet-stream", description = "The project file as exported"), responses((status = 200, body = vidlib_core::event::ProjectSent), (status = 422, description = "Refused, with every unresolved reference", body = ApiError), (status = "default", description = "Error", body = ApiError)))]
 async fn send_project(
     State(st): State<AppState>,
     Extension(peer): Extension<Peer>,
@@ -969,6 +1039,7 @@ async fn send_project(
     .map(Json)
 }
 
+#[utoipa::path(get, path = "/v1/projects", tag = "edit", responses((status = 200, body = Vec<vidlib_core::event::ProjectSent>), (status = "default", description = "Error", body = ApiError)))]
 async fn projects(State(st): State<AppState>) -> ApiResult<Vec<vidlib_core::event::ProjectSent>> {
     with_archive(&st, |a| {
         Ok(a.catalog()
@@ -981,6 +1052,7 @@ async fn projects(State(st): State<AppState>) -> ApiResult<Vec<vidlib_core::even
     .map(Json)
 }
 
+#[utoipa::path(get, path = "/v1/projects/{id}/plan", tag = "edit", params(("id" = String, Path, description = "Project content ID")), responses((status = 200, body = vidlib_edit::Plan), (status = "default", description = "Error", body = ApiError)))]
 async fn project_plan(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -991,10 +1063,12 @@ async fn project_plan(
         .map(Json)
 }
 
+#[utoipa::path(get, path = "/v1/jobs/renders", tag = "edit", responses((status = 200, description = "Projects without a render", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
 async fn render_jobs(State(st): State<AppState>) -> ApiResult<Vec<ContentId>> {
     with_archive(&st, |a| Ok(a.render_jobs()?)).await.map(Json)
 }
 
+#[utoipa::path(get, path = "/v1/renders/{id}", tag = "edit", params(("id" = String, Path, description = "Project content ID")), responses((status = 200, description = "The render's bytes", content_type = "application/octet-stream", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
 async fn get_render(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -1009,6 +1083,7 @@ async fn get_render(
     stream_file(p).await
 }
 
+#[utoipa::path(put, path = "/v1/renders/{id}", tag = "edit", params(("id" = String, Path, description = "Project content ID")), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 200, description = "`{len}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn put_render(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -1029,13 +1104,14 @@ async fn put_render(
 }
 
 /// `POST /v1/renders/{project}`: the upload is complete; hash, place, journal with lineage.
-#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RenderDone {
     pub ext: String,
     pub made: serde_json::Value,
     pub tool: String,
 }
 
+#[utoipa::path(post, path = "/v1/renders/{id}", tag = "edit", params(("id" = String, Path, description = "Project content ID")), request_body = RenderDone, responses((status = 200, body = vidlib_core::event::RenderCreated), (status = "default", description = "Error", body = ApiError)))]
 async fn add_render(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -1048,6 +1124,7 @@ async fn add_render(
 }
 
 /// Prometheus text format (scrape with a reader certificate).
+#[utoipa::path(get, path = "/v1/metrics", tag = "ops", responses((status = 200, description = "Prometheus text format", content_type = "text/plain", body = String), (status = "default", description = "Error", body = ApiError)))]
 async fn metrics(State(st): State<AppState>) -> Result<Response, ApiFailure> {
     let text = with_archive(&st, |a| Ok(a.metrics()?)).await?;
     Ok((
@@ -1061,6 +1138,7 @@ async fn metrics(State(st): State<AppState>) -> Result<Response, ApiFailure> {
 }
 
 /// Admin: rebuild views and XMP sidecars.
+#[utoipa::path(post, path = "/v1/views", tag = "library", request_body = vidlib_store::views::ViewSettings, responses((status = 200, body = vidlib_store::views::Report), (status = "default", description = "Error", body = ApiError)))]
 async fn views(
     State(st): State<AppState>,
     Json(v): Json<vidlib_store::views::ViewSettings>,
@@ -1073,6 +1151,7 @@ async fn views(
 }
 
 /// Admin: a person's shoot decision (rename, merge, split), journaled and replayed.
+#[utoipa::path(post, path = "/v1/shoot-decisions", tag = "library", request_body = vidlib_core::event::ShootDecision, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn shoot_decision(
     State(st): State<AppState>,
     Json(d): Json<vidlib_core::event::ShootDecision>,
@@ -1084,6 +1163,7 @@ async fn shoot_decision(
 /// Server-sent events: every journal event as it is appended (`event: journal`, data: JSON
 /// with seq, ts, actor, kind, payload). A client that falls behind gets `event: lagged` and
 /// should reload what it shows.
+#[utoipa::path(get, path = "/v1/events", tag = "ops", responses((status = 200, description = "Server-sent events: `journal` (JSON: seq, ts, actor, kind, payload) and `lagged`", content_type = "text/event-stream", body = String)))]
 async fn events(
     State(st): State<AppState>,
 ) -> axum::response::sse::Sse<
@@ -1103,6 +1183,7 @@ async fn events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+#[utoipa::path(get, path = "/v1/clock-periods", tag = "library", responses((status = 200, body = Vec<vidlib_core::event::ClockPeriod>), (status = "default", description = "Error", body = ApiError)))]
 async fn clock_periods(
     State(st): State<AppState>,
 ) -> ApiResult<Vec<vidlib_core::event::ClockPeriod>> {

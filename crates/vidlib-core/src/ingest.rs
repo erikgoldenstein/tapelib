@@ -29,6 +29,7 @@ use crate::id::{ContentId, IngestId};
 use crate::protection::ManifestEntry;
 
 /// Why an ingest stopped. `resumable` failures continue from the last journaled state.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("{reason}")]
 pub struct Failure {
@@ -49,6 +50,7 @@ impl Failure {
 }
 
 /// Facts about the carrier: provenance only, never used for decisions (S1.2).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarrierFacts {
     pub source_kind: String,
@@ -59,6 +61,7 @@ pub struct CarrierFacts {
 }
 
 /// Every walked entry ends up as exactly one of these (S2 `Scanned`).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkAccounting {
     pub walked: u64,
@@ -72,6 +75,7 @@ pub struct WalkAccounting {
 }
 
 /// Where a content's bytes are kept.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stored {
@@ -81,11 +85,13 @@ pub enum Stored {
     In(IngestId),
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestFile {
     /// Path on the carrier, as bytes.
     pub path: Vec<u8>,
     pub size: u64,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
     pub mtime_ns: Option<i128>,
     /// `None`: unreadable (the reason is in `error`).
     pub content: Option<ContentId>,
@@ -96,6 +102,7 @@ pub struct ManifestFile {
     pub error: Option<String>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub files: Vec<ManifestFile>,
@@ -127,6 +134,7 @@ pub struct Evidence {
     pub uncached: bool,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealRecord {
     pub manifest_blake3: String,

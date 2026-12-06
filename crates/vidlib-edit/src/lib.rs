@@ -90,6 +90,7 @@ impl std::fmt::Display for RefError {
 }
 
 /// One render step of the first video track, in output frames.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Segment {
@@ -104,6 +105,7 @@ pub enum Segment {
     },
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     /// Output rate (the track's).

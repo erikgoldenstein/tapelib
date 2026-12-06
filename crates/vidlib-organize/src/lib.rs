@@ -72,6 +72,7 @@ impl Default for Settings {
     }
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     /// The primary file's content ID identifies the clip (re-ingest finds the same clip).
@@ -81,16 +82,20 @@ pub struct Clip {
     pub sidecars: Vec<(String, ContentId)>,
     pub device: Option<String>,
     pub raw_time: Option<RawTime>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
     pub time: Option<Timestamp>,
     pub confidence: Confidence,
     pub duration_s: Option<f64>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Shoot {
     /// First clip's ID (stable while earlier clips do not appear).
     pub id: ContentId,
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
     pub start: Timestamp,
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
     pub end: Timestamp,
     pub clips: Vec<ContentId>,
     pub devices: Vec<String>,

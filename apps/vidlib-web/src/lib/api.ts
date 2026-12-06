@@ -1,68 +1,19 @@
-// Thin client of the vidlib v1 API (same origin; the proxy adds the client certificate).
+// Client of the vidlib v1 API (same origin; the proxy adds the client certificate). Types and
+// paths come from the server's OpenAPI document (`npm run gen` writes api.gen.ts).
+import createClient from 'openapi-fetch';
+import type { components, paths } from './api.gen.ts';
 
-export type Level = 'None' | 'Ingested' | 'TravelSafe' | 'SafeToFormat' | 'Archived';
+type S = components['schemas'];
+export type Level = S['Level'];
+export type Shoot = S['Shoot'];
+export type Clip = S['Clip'];
+export type Ingest = S['IngestStatus'];
+export type ClockPeriod = S['ClockPeriod'];
+export type Project = S['ProjectSent'];
+export type Checkout = S['Checkout'];
+export type ShootDecision = S['ShootDecision'];
+
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
-
-export interface Shoot {
-	id: string;
-	start: string;
-	end: string;
-	clips: string[];
-	devices: string[];
-	rules: number;
-	suggested_name?: string | null;
-	name?: string | null;
-}
-
-export interface Clip {
-	id: string;
-	ingest: string;
-	primary: string;
-	sidecars: [string, string][];
-	device?: string | null;
-	time?: string | null;
-	confidence: 'UpperBound' | 'Inferred' | 'Metadata' | 'Measured';
-	duration_s?: number | null;
-}
-
-export interface Ingest {
-	id: string;
-	state: string;
-	source_kind?: string | null;
-	dir?: string | null;
-	reason?: string | null;
-	level?: Level | null;
-	reduced_guarantee?: string | null;
-}
-
-export interface ClockPeriod {
-	device: string;
-	from: string;
-	to?: string | null;
-	offset: string;
-	tz: string;
-	source: string;
-}
-
-export interface Project {
-	project: string;
-	format: string;
-	name: string;
-	path: string;
-	assets: string[];
-	by: string;
-}
-
-export interface Checkout {
-	v: number;
-	items: { content: string; original: string; recipe: string; file_name: string }[];
-	missing: string[];
-}
-
-export type ShootDecision =
-	| { decision: 'rename'; shoot: string; name: string }
-	| { decision: 'merge'; shoots: string[] }
-	| { decision: 'split'; shoot: string; at: string };
 
 export class ApiError extends Error {
 	constructor(
@@ -74,58 +25,43 @@ export class ApiError extends Error {
 	}
 }
 
-async function check(r: Response): Promise<Response> {
-	if (r.ok) return r;
-	let code = 'error';
-	let message = `${r.status} ${r.statusText}`;
-	try {
-		const e = await r.json();
-		code = e.code ?? code;
-		message = e.message ?? message;
-	} catch {
-		/* not JSON */
-	}
-	throw new ApiError(r.status, code, message);
-}
+const client = createClient<paths>({ baseUrl: '' });
 
-export async function get<T>(path: string): Promise<T> {
-	return (await check(await fetch(path))).json();
-}
-
-export async function post<T>(path: string, body: unknown): Promise<T> {
-	const r = await fetch(path, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(body)
-	});
-	return (await check(r)).json();
-}
-
-export async function postBytes<T>(path: string, body: Blob): Promise<T> {
-	const r = await fetch(path, {
-		method: 'POST',
-		headers: { 'content-type': 'application/octet-stream' },
-		body
-	});
-	return (await check(r)).json();
+/** The data of a typed call, or an ApiError with the server's code and message. */
+async function ok<T>(p: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
+	const { data, error, response } = await p;
+	if (response.ok) return data as T;
+	const e = (error ?? {}) as Partial<S['ApiError']>;
+	throw new ApiError(response.status, e.code ?? 'error', e.message ?? `${response.status} ${response.statusText}`);
 }
 
 export const api = {
-	shoots: () => get<Shoot[]>('/v1/shoots'),
-	clips: () => get<Clip[]>('/v1/clips'),
-	ingests: () => get<Ingest[]>('/v1/ingests'),
-	clockPeriods: () => get<ClockPeriod[]>('/v1/clock-periods'),
-	addClockPeriod: (p: ClockPeriod) => post<unknown>('/v1/clock-periods', p),
-	projects: () => get<Project[]>('/v1/projects'),
-	renderJobs: () => get<string[]>('/v1/jobs/renders'),
-	decide: (d: ShootDecision) => post<unknown>('/v1/shoot-decisions', d),
-	checkout: (contents: string[]) => get<Checkout>(`/v1/checkout?contents=${contents.join(',')}`),
+	shoots: () => ok(client.GET('/v1/shoots')),
+	// openapi-fetch widens the sidecar tuples to arrays; the schema says [path, content].
+	clips: () => ok(client.GET('/v1/clips')) as Promise<Clip[]>,
+	ingests: () => ok(client.GET('/v1/ingests')),
+	clockPeriods: () => ok(client.GET('/v1/clock-periods')),
+	addClockPeriod: (p: ClockPeriod) => ok(client.POST('/v1/clock-periods', { body: p })),
+	projects: () => ok(client.GET('/v1/projects')),
+	renderJobs: () => ok(client.GET('/v1/jobs/renders')),
+	decide: (d: ShootDecision) => ok(client.POST('/v1/shoot-decisions', { body: d })),
+	checkout: (contents: string[]) =>
+		ok(client.GET('/v1/checkout', { params: { query: { contents: contents.join(',') } } })),
 	send: (file: File, format: string) =>
-		postBytes<Project>(
-			`/v1/projects?format=${encodeURIComponent(format)}&name=${encodeURIComponent(file.name.replace(/\.[^.]+$/, ''))}`,
-			file
+		ok(
+			client.POST('/v1/projects', {
+				params: { query: { format, name: file.name.replace(/\.[^.]+$/, '') } },
+				// Raw project bytes, not JSON.
+				body: file as unknown as number[],
+				bodySerializer: (b) => b as unknown as BodyInit,
+				headers: { 'content-type': 'application/octet-stream' }
+			})
 		),
-	metrics: async () => parseMetrics(await (await check(await fetch('/v1/metrics'))).text())
+	metrics: async () => {
+		const { data, response } = await client.GET('/v1/metrics', { parseAs: 'text' });
+		if (!response.ok) throw new ApiError(response.status, 'error', `${response.status} ${response.statusText}`);
+		return parseMetrics(data ?? '');
+	}
 };
 
 /** A proxy's URL (playback in the browser). */

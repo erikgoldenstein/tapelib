@@ -1,0 +1,3289 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "vidlib v1",
+    "description": "The vidlib archive API, served over HTTPS with mutual TLS. The client certificate's common name `<role>:<name>` decides what a caller may do (Inv. 10).",
+    "license": {
+      "name": ""
+    },
+    "version": "0.0.0"
+  },
+  "paths": {
+    "/v1/checkout": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "checkout",
+        "parameters": [
+          {
+            "name": "contents",
+            "in": "query",
+            "description": "Comma-separated content IDs.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipes",
+            "in": "query",
+            "description": "Comma-separated recipes in preference order.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkout"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/clips": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "clips",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Clip"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/clock-periods": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "clock_periods",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ClockPeriod"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Admin: a measured or entered clock period; every derived time is recomputed from it.",
+        "operationId": "clock_period",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClockPeriod"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`GET /v1/contents/{cid}`: the bytes of an original (readers, workers, admin; Inv. 10 never\nlets anyone change them).",
+        "operationId": "download",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The original's bytes",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "upload",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`{len}`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "delete_content",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "501": {
+            "description": "Deleting originals is not supported",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/staged": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "staged_len",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{len}` bytes staged so far",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/whereis": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "whereis",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{occurrences, current_copies, level}`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/derived/{cid}/{recipe}": {
+      "get": {
+        "tags": [
+          "derived"
+        ],
+        "operationId": "get_derived",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipe",
+            "in": "path",
+            "description": "Derivative recipe",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The derivative's bytes",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "derived"
+        ],
+        "operationId": "put_derived",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipe",
+            "in": "path",
+            "description": "Derivative recipe",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`{len}`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "derived"
+        ],
+        "operationId": "add_derived",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipe",
+            "in": "path",
+            "description": "Derivative recipe",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DerivedDone"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Derived"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "tags": [
+          "ops"
+        ],
+        "summary": "Server-sent events: every journal event as it is appended (`event: journal`, data: JSON\nwith seq, ts, actor, kind, payload). A client that falls behind gets `event: lagged` and\nshould reload what it shows.",
+        "operationId": "events",
+        "responses": {
+          "200": {
+            "description": "Server-sent events: `journal` (JSON: seq, ts, actor, kind, payload) and `lagged`",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/fixity/run": {
+      "post": {
+        "tags": [
+          "custody"
+        ],
+        "operationId": "fixity_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunOptions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/hashlist": {
+      "get": {
+        "tags": [
+          "custody"
+        ],
+        "operationId": "hashlist",
+        "responses": {
+          "200": {
+            "description": "b3sum list of every original",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/have": {
+      "post": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "have",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ContentId"
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The listed contents held here",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ContentId"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "tags": [
+          "ops"
+        ],
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/health-reports": {
+      "post": {
+        "tags": [
+          "derived"
+        ],
+        "operationId": "health_report",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HealthReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IngestStatus"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "begin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Begin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`{id}` of the new ingest",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/fail": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "fail",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Failure"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/manifest": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "manifest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Manifest"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/offer": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "offer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Offered"
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Contents the server still needs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ContentId"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/override": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "override_format",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{level_at_override}`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/scanned": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "scanned",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScannedBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/seal": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "seal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sealed"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/staged": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "staged",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{files}`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingests/{id}/verify": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "verify",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Ingest ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceEvidence"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`{reduced_guarantee}`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/proxies": {
+      "get": {
+        "tags": [
+          "derived"
+        ],
+        "operationId": "proxy_jobs",
+        "parameters": [
+          {
+            "name": "recipe",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Originals lacking this proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ContentId"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/renders": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "render_jobs",
+        "responses": {
+          "200": {
+            "description": "Projects without a render",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ContentId"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/metrics": {
+      "get": {
+        "tags": [
+          "ops"
+        ],
+        "summary": "Prometheus text format (scrape with a reader certificate).",
+        "operationId": "metrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus text format",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "projects",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectSent"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "edit"
+        ],
+        "summary": "J5 send: the project bytes; refused with every unresolved reference listed.",
+        "operationId": "send_project",
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`otio`, `fcp7`, or `edl:<fps>`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The project file as exported",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSent"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused, with every unresolved reference",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/plan": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "project_plan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Plan"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/renders/{id}": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "get_render",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The render's bytes",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "put_render",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`{len}`",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "add_render",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenderDone"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenderCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shoot-decisions": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Admin: a person's shoot decision (rename, merge, split), journaled and replayed.",
+        "operationId": "shoot_decision",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShootDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shoots": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "shoots",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Shoot"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/verifications": {
+      "post": {
+        "tags": [
+          "custody"
+        ],
+        "operationId": "verifications",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Verification"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/views": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Admin: rebuild views and XMP sidecars.",
+        "operationId": "views",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ViewSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ViewsReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AgentClock": {
+        "type": "object",
+        "description": "The agent's view of its clock at detection (T13).",
+        "required": [
+          "agent"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "offset_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "synchronized": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "ApiError": {
+        "type": "object",
+        "description": "Every error body.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`failed`, `offset`, `wrong-state`, `not-found`, `bad-request`, `forbidden`, `read-only`, `internal`"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Failure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "have": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Begin": {
+        "type": "object",
+        "description": "`POST /v1/ingests`",
+        "required": [
+          "source_kind",
+          "carrier",
+          "agent",
+          "read_only"
+        ],
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/AgentClock"
+          },
+          "carrier": {
+            "$ref": "#/components/schemas/CarrierFacts"
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "source_kind": {
+            "type": "string"
+          }
+        }
+      },
+      "CarrierFacts": {
+        "type": "object",
+        "description": "Facts about the carrier: provenance only, never used for decisions (S1.2).",
+        "required": [
+          "source_kind"
+        ],
+        "properties": {
+          "filesystem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sd_cid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "volume_serial": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Checkout": {
+        "type": "object",
+        "description": "A checkout: every item, and the selected contents without a proxy yet (not silently dropped).",
+        "required": [
+          "v",
+          "items",
+          "missing"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CheckoutItem"
+            }
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            }
+          },
+          "v": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "CheckoutItem": {
+        "type": "object",
+        "description": "One file of a checkout (J4): which proxy to fetch and the name it gets in the working folder.",
+        "required": [
+          "content",
+          "original",
+          "recipe",
+          "file_name",
+          "made"
+        ],
+        "properties": {
+          "content": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "file_name": {
+            "type": "string",
+            "description": "`<stem>__vl-<tag>.<ext>`: the asset tag survives relinks in any editor."
+          },
+          "made": {},
+          "original": {
+            "type": "string",
+            "description": "The original's path on its carrier."
+          },
+          "recipe": {
+            "type": "string"
+          }
+        }
+      },
+      "Clip": {
+        "type": "object",
+        "required": [
+          "id",
+          "ingest",
+          "primary",
+          "sidecars",
+          "confidence"
+        ],
+        "properties": {
+          "confidence": {
+            "$ref": "#/components/schemas/Confidence"
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_s": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ContentId",
+            "description": "The primary file's content ID identifies the clip (re-ingest finds the same clip)."
+          },
+          "ingest": {
+            "$ref": "#/components/schemas/IngestId"
+          },
+          "primary": {
+            "type": "string"
+          },
+          "raw_time": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RawTime"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sidecars": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string",
+                  "description": "Content ID: blake3-s<size>-<hex hash>",
+                  "examples": [
+                    "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f"
+                  ]
+                }
+              ]
+            }
+          },
+          "time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "ClockPeriod": {
+        "type": "object",
+        "description": "A device clock's error over a validity range (measured with the QR clock, GPS, or entered).",
+        "required": [
+          "device",
+          "from",
+          "offset",
+          "tz",
+          "source"
+        ],
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string",
+            "description": "Device wall-clock range (inclusive start, exclusive end) the period covers.",
+            "example": "2026-07-14T09:00:00"
+          },
+          "offset": {
+            "type": "string",
+            "description": "True time = device time − offset (device ahead → positive).",
+            "example": "PT3600S"
+          },
+          "source": {
+            "type": "string",
+            "description": "`qr`, `gps`, `user`, …"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tz": {
+            "type": "string",
+            "description": "IANA zone the device clock was set to."
+          }
+        }
+      },
+      "Confidence": {
+        "type": "string",
+        "description": "Ordered worst → best.",
+        "enum": [
+          "upper-bound",
+          "inferred",
+          "metadata",
+          "measured"
+        ]
+      },
+      "ContentId": {
+        "type": "string",
+        "description": "Content ID: blake3-s<size>-<hex hash>",
+        "examples": [
+          "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f"
+        ]
+      },
+      "Derived": {
+        "type": "object",
+        "required": [
+          "content",
+          "kind",
+          "recipe",
+          "recipes_version",
+          "derived",
+          "path",
+          "made",
+          "tool"
+        ],
+        "properties": {
+          "content": {
+            "$ref": "#/components/schemas/ContentId",
+            "description": "The original it was made from."
+          },
+          "derived": {
+            "$ref": "#/components/schemas/ContentId",
+            "description": "The derivative's own content ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`proxy`, `thumbnail`, …"
+          },
+          "made": {
+            "description": "The maker's report (contract facts: frames, timebase, size)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path under the archive root."
+          },
+          "recipe": {
+            "type": "string"
+          },
+          "recipes_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "DerivedDone": {
+        "type": "object",
+        "description": "`POST /v1/derived/{cid}/{recipe}`: the upload is complete; hash, place, journal.",
+        "required": [
+          "kind",
+          "recipes_version",
+          "ext",
+          "made",
+          "tool"
+        ],
+        "properties": {
+          "ext": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "made": {},
+          "recipes_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "Digests": {
+        "type": "object",
+        "description": "Every hash vidlib keeps for one content: BLAKE3 (identity) and XXH64 (ASC MHL interchange).",
+        "required": [
+          "id",
+          "xxh64"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "xxh64": {
+            "type": "integer",
+            "format": "int64",
+            "description": "XXH64, seed 0, as ASC MHL and `xxhsum` use it.",
+            "minimum": 0
+          }
+        }
+      },
+      "Failure": {
+        "type": "object",
+        "description": "Why an ingest stopped. `resumable` failures continue from the last journaled state.",
+        "required": [
+          "reason",
+          "resumable",
+          "paths"
+        ],
+        "properties": {
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            },
+            "description": "Carrier paths concerned (bytes)."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "resumable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "description": "`GET /v1/health`",
+        "required": [
+          "version",
+          "location",
+          "journal_seq",
+          "open_ingests",
+          "you"
+        ],
+        "properties": {
+          "journal_seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "location": {
+            "type": "string"
+          },
+          "open_ingests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "read_only": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          },
+          "you": {
+            "type": "string",
+            "description": "The caller as the server sees it."
+          }
+        }
+      },
+      "HealthReport": {
+        "type": "object",
+        "required": [
+          "content",
+          "ok",
+          "frames",
+          "tool"
+        ],
+        "properties": {
+          "content": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "frames": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "IngestId": {
+        "type": "string",
+        "description": "Ingest ID: time-sortable, 26 Crockford base32 characters",
+        "examples": [
+          "01JEQ4ZK3M9X0000000000000A"
+        ]
+      },
+      "IngestStatus": {
+        "type": "object",
+        "description": "`GET /v1/ingests/{id}`",
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Level"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reduced_guarantee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "Level": {
+        "type": "string",
+        "description": "What the user is told. Ordered: a higher level implies every lower one.",
+        "enum": [
+          "None",
+          "Ingested",
+          "TravelSafe",
+          "SafeToFormat",
+          "Archived"
+        ]
+      },
+      "Manifest": {
+        "type": "object",
+        "required": [
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManifestFile"
+            }
+          }
+        }
+      },
+      "ManifestFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "size"
+        ],
+        "properties": {
+          "content": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ContentId",
+                "description": "`None`: unreadable (the reason is in `error`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mtime_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Path on the carrier, as bytes."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stored": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Stored"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "xxh64": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "XXH64 of the same bytes (ASC MHL interchange).",
+            "minimum": 0
+          }
+        }
+      },
+      "Method": {
+        "type": "string",
+        "enum": [
+          "read-back",
+          "sample",
+          "full",
+          "copy",
+          "drill",
+          "seal-check"
+        ]
+      },
+      "Mode": {
+        "type": "string",
+        "enum": [
+          "links",
+          "clones"
+        ]
+      },
+      "Offered": {
+        "type": "object",
+        "description": "One file offered by the agent, with the hashes of its first read.",
+        "required": [
+          "path",
+          "size"
+        ],
+        "properties": {
+          "digests": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Digests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mtime_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "Plan": {
+        "type": "object",
+        "required": [
+          "rate",
+          "segments",
+          "assets"
+        ],
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            },
+            "description": "Every asset the edit uses (lineage)."
+          },
+          "rate": {
+            "type": "number",
+            "format": "double",
+            "description": "Output rate (the track's)."
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Segment"
+            }
+          }
+        }
+      },
+      "ProjectSent": {
+        "type": "object",
+        "required": [
+          "project",
+          "format",
+          "name",
+          "path",
+          "assets",
+          "by"
+        ],
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            },
+            "description": "Every asset the edit uses."
+          },
+          "by": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Path under the archive root."
+          },
+          "project": {
+            "$ref": "#/components/schemas/ContentId",
+            "description": "Content ID of the project file as sent."
+          }
+        }
+      },
+      "RawTime": {
+        "type": "object",
+        "required": [
+          "civil",
+          "source"
+        ],
+        "properties": {
+          "civil": {
+            "type": "string",
+            "description": "Wall-clock digits as the device wrote them."
+          },
+          "offset_min": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Minutes east of UTC if the source states it."
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          }
+        }
+      },
+      "RenderCreated": {
+        "type": "object",
+        "required": [
+          "project",
+          "derived",
+          "path",
+          "made",
+          "tool"
+        ],
+        "properties": {
+          "derived": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "made": {},
+          "path": {
+            "type": "string"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "RenderDone": {
+        "type": "object",
+        "description": "`POST /v1/renders/{project}`: the upload is complete; hash, place, journal with lineage.",
+        "required": [
+          "ext",
+          "made",
+          "tool"
+        ],
+        "properties": {
+          "ext": {
+            "type": "string"
+          },
+          "made": {},
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "RunOptions": {
+        "type": "object",
+        "properties": {
+          "everything": {
+            "type": "boolean",
+            "description": "Re-hash everything now, ignoring pacing and budget (drills, `vidlib verify --all`)."
+          },
+          "full": {
+            "type": "boolean"
+          },
+          "sample": {
+            "type": "boolean"
+          },
+          "seal_check": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RunReport": {
+        "type": "object",
+        "required": [
+          "at",
+          "seal_checked",
+          "rehashed",
+          "bytes",
+          "failed",
+          "overdue"
+        ],
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "string",
+                  "description": "Content ID: blake3-s<size>-<hex hash>",
+                  "examples": [
+                    "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "overdue": {
+            "type": "integer",
+            "description": "Contents never verified here or overdue for a full re-hash after this run.",
+            "minimum": 0
+          },
+          "rehashed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "seal_checked": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ScannedBody": {
+        "type": "object",
+        "description": "`POST /v1/ingests/{id}/scanned`",
+        "required": [
+          "walk",
+          "collisions"
+        ],
+        "properties": {
+          "collisions": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "walk": {
+            "$ref": "#/components/schemas/WalkAccounting"
+          }
+        }
+      },
+      "Sealed": {
+        "type": "object",
+        "description": "The outcome of a seal.",
+        "required": [
+          "ingest",
+          "dir",
+          "level",
+          "report"
+        ],
+        "properties": {
+          "dir": {
+            "type": "string"
+          },
+          "ingest": {
+            "$ref": "#/components/schemas/IngestId"
+          },
+          "level": {
+            "$ref": "#/components/schemas/Level"
+          },
+          "report": {
+            "$ref": "#/components/schemas/TransferReport"
+          }
+        }
+      },
+      "Segment": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "frames",
+              "kind"
+            ],
+            "properties": {
+              "frames": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "gap"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "content",
+              "start_s",
+              "frames",
+              "speed",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              "frames": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "clip"
+                ]
+              },
+              "speed": {
+                "type": "number",
+                "format": "double"
+              },
+              "start_s": {
+                "type": "number",
+                "format": "double"
+              }
+            }
+          }
+        ],
+        "description": "One render step of the first video track, in output frames."
+      },
+      "Shoot": {
+        "type": "object",
+        "required": [
+          "id",
+          "start",
+          "end",
+          "clips",
+          "devices",
+          "rules"
+        ],
+        "properties": {
+          "clips": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            }
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ContentId",
+            "description": "First clip's ID (stable while earlier clips do not appear)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name a person gave it (a rename decision)."
+          },
+          "rules": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "suggested_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A name suggested by the clips' folder names (legacy imports: \"2019-07-14 Wedding\")."
+          }
+        }
+      },
+      "ShootDecision": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "shoot",
+              "name",
+              "decision"
+            ],
+            "properties": {
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "rename"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "shoot": {
+                "$ref": "#/components/schemas/ContentId"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The listed shoots become one (named by the earliest).",
+            "required": [
+              "shoots",
+              "decision"
+            ],
+            "properties": {
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "merge"
+                ]
+              },
+              "shoots": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ContentId"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Clips at or after `at` start a new shoot.",
+            "required": [
+              "shoot",
+              "at",
+              "decision"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "split"
+                ]
+              },
+              "shoot": {
+                "$ref": "#/components/schemas/ContentId"
+              }
+            }
+          }
+        ],
+        "description": "Shoots are named by their first clip's content ID (stable while no earlier clip appears)."
+      },
+      "Source": {
+        "type": "string",
+        "enum": [
+          "metadata",
+          "filename",
+          "mtime"
+        ]
+      },
+      "SourceEvidence": {
+        "type": "object",
+        "description": "What the source side found on its second read (S2 `Verified` b, c).",
+        "required": [
+          "reread",
+          "camera_checksums",
+          "uncached"
+        ],
+        "properties": {
+          "camera_checksums": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "reread": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                },
+                {
+                  "type": "string",
+                  "description": "Content ID: blake3-s<size>-<hex hash>",
+                  "examples": [
+                    "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f"
+                  ]
+                }
+              ]
+            }
+          },
+          "uncached": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Stored": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "Sent and stored by this ingest.",
+            "enum": [
+              "here"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "Already held, verified, by an earlier ingest (have-list, S2.4).",
+            "required": [
+              "in"
+            ],
+            "properties": {
+              "in": {
+                "$ref": "#/components/schemas/IngestId",
+                "description": "Already held, verified, by an earlier ingest (have-list, S2.4)."
+              }
+            }
+          }
+        ],
+        "description": "Where a content's bytes are kept."
+      },
+      "TransferReport": {
+        "type": "object",
+        "required": [
+          "ingest",
+          "source_kind",
+          "carrier",
+          "detected_at",
+          "sealed_at",
+          "files",
+          "bytes",
+          "new_files",
+          "new_bytes",
+          "already_archived_files",
+          "unreadable",
+          "not_in_mhl",
+          "zero_length",
+          "verification",
+          "immutability",
+          "level",
+          "missing_for_next_level"
+        ],
+        "properties": {
+          "already_archived_files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "carrier": {
+            "$ref": "#/components/schemas/CarrierFacts"
+          },
+          "detected_at": {
+            "type": "string"
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "immutability": {
+            "type": "string"
+          },
+          "ingest": {
+            "type": "string"
+          },
+          "level": {
+            "$ref": "#/components/schemas/Level"
+          },
+          "missing_for_next_level": {
+            "type": "string"
+          },
+          "new_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "new_files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "not_in_mhl": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Paths ASC MHL cannot carry (not UTF-8); still archived and in `manifest.jsonl`."
+          },
+          "reduced_guarantee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sealed_at": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "unreadable": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "verification": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "zero_length": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Verification": {
+        "type": "object",
+        "description": "One batch of verification results at one location (spec §5 `Verification`).",
+        "required": [
+          "location",
+          "method",
+          "ok",
+          "tool",
+          "uncached"
+        ],
+        "properties": {
+          "failed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            }
+          },
+          "location": {
+            "type": "string"
+          },
+          "method": {
+            "$ref": "#/components/schemas/Method"
+          },
+          "ok": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            }
+          },
+          "tool": {
+            "type": "string",
+            "description": "Tool and version that did the check."
+          },
+          "uncached": {
+            "type": "boolean",
+            "description": "Whether every read bypassed caches (S1.1)."
+          }
+        }
+      },
+      "ViewSettings": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/Mode"
+          },
+          "sidecars": {
+            "type": "boolean",
+            "description": "XMP sidecars beside every `by-shoot` entry (Immich view)."
+          }
+        }
+      },
+      "ViewsReport": {
+        "type": "object",
+        "required": [
+          "entries",
+          "xmp",
+          "views"
+        ],
+        "properties": {
+          "entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "views": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "xmp": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "WalkAccounting": {
+        "type": "object",
+        "description": "Every walked entry ends up as exactly one of these (S2 `Scanned`).",
+        "required": [
+          "walked",
+          "files",
+          "dirs",
+          "symlinks",
+          "errors"
+        ],
+        "properties": {
+          "dirs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "excluded": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Left out by an explicit, reported rule (J0 imports: system files, caches).",
+            "minimum": 0
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "symlinks": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "walked": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "ingest",
+      "description": "Card ingests and imports (agents)"
+    },
+    {
+      "name": "contents",
+      "description": "Originals by content ID"
+    },
+    {
+      "name": "custody",
+      "description": "Verifications, fixity, hash lists"
+    },
+    {
+      "name": "library",
+      "description": "Clips, shoots, clock periods, views"
+    },
+    {
+      "name": "derived",
+      "description": "Proxies and decode health (workers)"
+    },
+    {
+      "name": "edit",
+      "description": "Checkout, projects and renders"
+    },
+    {
+      "name": "ops",
+      "description": "Health, metrics, events"
+    }
+  ]
+}

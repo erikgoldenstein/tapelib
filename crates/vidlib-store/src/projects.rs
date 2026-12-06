@@ -159,6 +159,7 @@ impl Archive {
 }
 
 /// One file of a checkout (J4): which proxy to fetch and the name it gets in the working folder.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CheckoutItem {
     pub content: ContentId,
@@ -171,6 +172,7 @@ pub struct CheckoutItem {
 }
 
 /// A checkout: every item, and the selected contents without a proxy yet (not silently dropped).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Checkout {
     pub v: u32,

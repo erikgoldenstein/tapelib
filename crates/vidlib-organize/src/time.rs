@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::FileFact;
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
@@ -19,6 +20,7 @@ pub enum Source {
 }
 
 /// Ordered worst → best.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Confidence {
@@ -32,9 +34,11 @@ pub enum Confidence {
     Measured,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawTime {
     /// Wall-clock digits as the device wrote them.
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub civil: DateTime,
     /// Minutes east of UTC if the source states it.
     pub offset_min: Option<i32>,

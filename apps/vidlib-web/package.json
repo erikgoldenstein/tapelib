@@ -13,6 +13,8 @@
 		"build": "vite build",
 		"preview": "vite preview",
 		"prepare": "svelte-kit sync || echo ''",
+		"licenses": "node scripts/licenses.mjs",
+		"gen": "npx -y openapi-typescript@7.13.0 openapi.json -o src/lib/api.gen.ts",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"test": "playwright test"
 	},
@@ -22,6 +24,7 @@
 		"@sveltejs/kit": "^3.2.0",
 		"@sveltejs/vite-plugin-svelte": "^7.3.1",
 		"@types/node": "^22.20.7",
+		"openapi-fetch": "^0.17.0",
 		"svelte": "^5.57.3",
 		"svelte-check": "^4.7.8",
 		"typescript": "^6.0.3",

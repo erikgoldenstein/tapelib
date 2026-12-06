@@ -9,16 +9,19 @@ use crate::ingest::{CarrierFacts, Manifest, Stored};
 use crate::protection::Level;
 
 /// One file offered by the agent, with the hashes of its first read.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offered {
     pub path: Vec<u8>,
     pub size: u64,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
     pub mtime_ns: Option<i128>,
     pub digests: Option<Digests>,
     pub error: Option<String>,
 }
 
 /// What the source side found on its second read (S2 `Verified` b, c).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceEvidence {
     pub reread: Vec<(Vec<u8>, ContentId)>,
@@ -27,6 +30,7 @@ pub struct SourceEvidence {
 }
 
 /// The outcome of a seal.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sealed {
     pub ingest: IngestId,
@@ -34,6 +38,8 @@ pub struct Sealed {
     pub level: Level,
     pub report: Report,
 }
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = TransferReport))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub ingest: String,

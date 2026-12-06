@@ -57,6 +57,7 @@ pub mod kind {
     ];
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocationDeclared {
     pub location: Location,
@@ -65,6 +66,7 @@ pub struct LocationDeclared {
 }
 
 /// The agent's view of its clock at detection (T13).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentClock {
     pub agent: String,
@@ -72,6 +74,7 @@ pub struct AgentClock {
     pub offset_ms: Option<i64>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Detected {
     pub ingest: IngestId,
@@ -80,6 +83,8 @@ pub struct Detected {
     pub agent: AgentClock,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = ScannedEvent))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scanned {
     pub ingest: IngestId,
@@ -89,12 +94,14 @@ pub struct Scanned {
     pub collisions: Vec<Vec<Vec<u8>>>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Staged {
     pub ingest: IngestId,
     pub manifest: Manifest,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verified {
     pub ingest: IngestId,
@@ -104,6 +111,7 @@ pub struct Verified {
     pub reduced_guarantee: Option<String>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seal {
     pub ingest: IngestId,
@@ -114,6 +122,7 @@ pub struct Seal {
     pub snapshot: Option<String>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failed {
     pub ingest: IngestId,
@@ -123,6 +132,7 @@ pub struct Failed {
     pub paths: Vec<Vec<u8>>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Method {
@@ -141,6 +151,7 @@ pub enum Method {
 }
 
 /// One batch of verification results at one location (spec §5 `Verification`).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
     pub location: String,
@@ -158,6 +169,7 @@ pub struct Verification {
     clippy::struct_excessive_bools,
     reason = "each flag is one probed capability"
 )]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub location: String,
@@ -169,6 +181,7 @@ pub struct Capabilities {
 }
 
 /// "Format anyway" (S2.9).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatOverride {
     pub ingest: IngestId,
@@ -177,6 +190,7 @@ pub struct FormatOverride {
 }
 
 /// Bytes of a sealed ingest removed from a store that is not the archive of record (travel).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reclaimed {
     pub ingest: IngestId,
@@ -185,6 +199,7 @@ pub struct Reclaimed {
     pub level_at_home: crate::protection::Level,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Probed {
     pub content: ContentId,
@@ -194,13 +209,17 @@ pub struct Probed {
 }
 
 /// A device clock's error over a validity range (measured with the QR clock, GPS, or entered).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClockPeriod {
     pub device: String,
     /// Device wall-clock range (inclusive start, exclusive end) the period covers.
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "2026-07-14T09:00:00"))]
     pub from: jiff::civil::DateTime,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
     pub to: Option<jiff::civil::DateTime>,
     /// True time = device time − offset (device ahead → positive).
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "PT3600S"))]
     pub offset: jiff::SignedDuration,
     /// IANA zone the device clock was set to.
     pub tz: String,
@@ -208,6 +227,7 @@ pub struct ClockPeriod {
     pub source: String,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Derived {
     /// The original it was made from.
@@ -225,6 +245,8 @@ pub struct Derived {
     pub tool: String,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = HealthReport))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
     pub content: ContentId,
@@ -234,6 +256,7 @@ pub struct Health {
     pub tool: String,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSent {
     /// Content ID of the project file as sent.
@@ -247,6 +270,7 @@ pub struct ProjectSent {
     pub by: String,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderCreated {
     pub project: ContentId,
@@ -257,6 +281,7 @@ pub struct RenderCreated {
 }
 
 /// Shoots are named by their first clip's content ID (stable while no earlier clip appears).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "kebab-case")]
 pub enum ShootDecision {
@@ -271,6 +296,7 @@ pub enum ShootDecision {
     /// Clips at or after `at` start a new shoot.
     Split {
         shoot: ContentId,
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
         at: jiff::Timestamp,
     },
 }
