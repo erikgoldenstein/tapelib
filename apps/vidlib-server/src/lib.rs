@@ -36,6 +36,8 @@ pub use config::Config;
 pub struct Peer {
     pub role: Role,
     pub name: String,
+    /// Certificate serial, lowercase hex without separators.
+    pub serial: String,
 }
 
 #[derive(Clone)]
@@ -241,12 +243,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/renders/{id}",
             get(get_render).put(put_render).post(add_render),
         )
-        .layer(middleware::from_fn(authorize))
+        .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
 
 /// Inv. 10: agents and verifiers can only add; reads need any role; the rest is admin.
-async fn authorize(req: Request<Body>, next: Next) -> Response {
+async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -> Response {
     let Some(peer) = req.extensions().get::<Peer>().cloned() else {
         return api_err(
             StatusCode::UNAUTHORIZED,
@@ -255,6 +257,33 @@ async fn authorize(req: Request<Body>, next: Next) -> Response {
         )
         .into_response();
     };
+    let norm = |s: &str| {
+        s.chars()
+            .filter(char::is_ascii_hexdigit)
+            .collect::<String>()
+            .to_ascii_lowercase()
+            .trim_start_matches('0')
+            .to_owned()
+    };
+    if st
+        .cfg
+        .tls
+        .revoked
+        .iter()
+        .any(|r| norm(r) == norm(&peer.serial))
+    {
+        tracing::warn!(
+            "refused revoked certificate {} ({})",
+            peer.serial,
+            peer.name
+        );
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "revoked",
+            "this certificate is revoked",
+        )
+        .into_response();
+    }
     let path = req.uri().path();
     let m = req.method().clone();
     let allowed = match peer.role {
@@ -643,7 +672,12 @@ fn peer_of(certs: Option<&[rustls::pki_types::CertificateDer<'_>]>) -> Option<Pe
     let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
     let cn = cert.subject().iter_common_name().next()?.as_str().ok()?;
     let (role, name) = Role::parse(cn)?;
-    Some(Peer { role, name })
+    let serial = cert.raw_serial().iter().fold(String::new(), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    Some(Peer { role, name, serial })
 }
 
 /// Serves until `shutdown` resolves. Returns the bound address through `bound`.

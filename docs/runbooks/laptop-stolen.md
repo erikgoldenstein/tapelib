@@ -5,8 +5,8 @@ needs both; with the laptop gone, the SSD copy is the only one). The cards, if n
 formatted, are the other copy.
 
 1. Keep every card from the trip. Do not format.
-2. Revoke the laptop's client certificate: remove it from the server's trust (issue a new CA
-   or add it to the deny list) so a thief cannot add data. Agents can only add, never delete
+2. Revoke the laptop's client certificate: add its serial (`openssl x509 -serial -noout -in
+   laptop.pem`) to `tls.revoked` in the server config and restart, so a thief cannot add data. Agents can only add, never delete
    (Invariant 10), so the archive itself is not at risk.
 3. The travel SSD is encrypted (gocryptfs); if it was stolen too, the data is unreadable
    without the passphrase. If it is still with you: on a new or borrowed machine with the

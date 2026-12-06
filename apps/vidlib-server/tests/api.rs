@@ -53,6 +53,10 @@ fn pki_dir(dir: &Path) -> PathBuf {
 }
 
 fn start(dir: &Path, pki: &Path) -> Server {
+    start_with(dir, pki, vec![])
+}
+
+fn start_with(dir: &Path, pki: &Path, revoked: Vec<String>) -> Server {
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
         root: dir.join("archive"),
@@ -68,6 +72,7 @@ fn start(dir: &Path, pki: &Path) -> Server {
             ca: pki.join("ca.pem"),
             cert: pki.join("server.pem"),
             key: pki.join("server.key"),
+            revoked,
         },
         immutability: "none".into(),
         fixity: Fixity {
@@ -281,4 +286,17 @@ fn certificates_from_another_ca_are_refused() {
     )
     .unwrap();
     assert!(c.health().is_err());
+}
+
+#[test]
+fn revoked_certificates_are_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let pki = pki_dir(t.path());
+    let pem = std::fs::read(pki.join("laptop.pem")).unwrap();
+    let (_, p) = x509_parser::pem::parse_x509_pem(&pem).unwrap();
+    let serial = p.parse_x509().unwrap().raw_serial_as_string(); // "0a:1b:…"
+    let s = start_with(t.path(), &pki, vec![serial]);
+    let e = client(&pki, "laptop", &s).health().unwrap_err().to_string();
+    assert!(e.contains("revoked"), "{e}");
+    client(&pki, "me", &s).health().unwrap();
 }

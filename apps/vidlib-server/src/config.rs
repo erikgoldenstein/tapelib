@@ -45,6 +45,10 @@ pub struct Tls {
     pub ca: PathBuf,
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// Revoked client certificates by serial (hex, as `openssl x509 -serial` prints it),
+    /// e.g. a stolen laptop's. Refused before any route runs.
+    #[serde(default)]
+    pub revoked: Vec<String>,
 }
 
 /// Fixity scheduling (D5): full pass period and daily sample.

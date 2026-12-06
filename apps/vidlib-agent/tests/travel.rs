@@ -95,6 +95,7 @@ fn travel_then_sync_then_reclaim() {
             ca: p.join("ca.pem"),
             cert: p.join("server.pem"),
             key: p.join("server.key"),
+            revoked: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {

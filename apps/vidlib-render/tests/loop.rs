@@ -117,6 +117,7 @@ fn checkout_send_render_is_frame_accurate() {
             ca: p.join("ca.pem"),
             cert: p.join("server.pem"),
             key: p.join("server.key"),
+            revoked: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {
