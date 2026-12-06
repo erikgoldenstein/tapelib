@@ -1,5 +1,5 @@
 //! The archive end to end, in process: seal, re-ingest, crash at every failpoint, rebuild.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::many_single_char_names, clippy::assert_is_empty)]
 
 use std::path::Path;
 use std::process::Command;
@@ -274,4 +274,76 @@ fn one_writer_at_a_time() {
         ),
         Err(Error::Locked(_))
     ));
+}
+
+#[test]
+fn fixity_finds_a_flipped_bit_and_repair_restores_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let mut a = open(&t.path().join("archive"));
+    ingest(&mut a, &src).unwrap();
+    let policy = vidlib_store::fixity::Policy::default();
+    let all = vidlib_store::fixity::RunOptions {
+        seal_check: true,
+        full: true,
+        sample: true,
+        everything: true,
+    };
+    assert!(a.fixity(&policy, &all).unwrap().failed.is_empty());
+
+    // Bit rot in one original (same size, same mtime: only a re-hash sees it).
+    let c = ContentId::of(b"movie two");
+    let p = a.content_path(c).unwrap().unwrap();
+    let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut b = std::fs::read(&p).unwrap();
+    b[0] ^= 1;
+    std::fs::write(&p, &b).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let r = a.fixity(&policy, &all).unwrap();
+    assert_eq!(r.failed.iter().filter(|f| f.0 == c).count(), 1, "{r:?}");
+    assert!(a.have(c).unwrap().is_none(), "a failed check is not a copy");
+
+    // Repair from a good copy elsewhere (the replica, an offline disk).
+    let good = t.path().join("good.mp4");
+    std::fs::write(&good, b"movie two").unwrap();
+    a.repair(c, &good).unwrap();
+    assert!(a.have(c).unwrap().is_some());
+    assert!(a.fixity(&policy, &all).unwrap().failed.is_empty());
+}
+
+#[test]
+fn restore_drill_from_a_copy_of_the_tree() {
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let root = t.path().join("archive");
+    let mut a = open(&root);
+    ingest(&mut a, &src).unwrap();
+    a.export_hash_list().unwrap();
+    let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+    let r = vidlib_store::drill::restore_drill(&root, &list, &t.path().join("scratch"), 1).unwrap();
+    assert_eq!((r.restored, r.failed.len()), (4, 0));
+    // A damaged copy elsewhere fails the drill.
+    let copy = t.path().join("replica");
+    let o = Command::new("cp")
+        .args(["-a", root.to_str().unwrap(), copy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let line = list.lines().find(|l| l.contains("MVI_0002.MP4")).unwrap();
+    let rel = line.split_once("  ").unwrap().1;
+    let f = copy.join(rel);
+    let mut perm = std::fs::metadata(&f).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o644);
+    std::fs::set_permissions(&f, perm).unwrap();
+    std::fs::write(&f, b"movie twO").unwrap();
+    let r =
+        vidlib_store::drill::restore_drill(&copy, &list, &t.path().join("scratch2"), 1).unwrap();
+    assert_eq!(r.failed.len(), 1);
 }
