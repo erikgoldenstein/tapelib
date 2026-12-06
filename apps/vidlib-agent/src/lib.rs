@@ -1,0 +1,357 @@
+//! vidlib-agent: one carrier in, protection level out (J1, J2).
+//!
+//! - **Home**: the server is reachable → ingest there (source re-read, have-list, seal).
+//! - **Travel**: it is not → ingest into every travel store (laptop disk, encrypted SSD), each
+//!   verified and sealed; `TravelSafe` once copies on `numcopies` devices are sealed.
+//! - **Sync**: sealed travel ingests go home oldest first (only missing contents travel),
+//!   and the travel copies are reported as verifications of the agent's own locations.
+//! - **Reclaim**: a travel ingest is removed only after home reports `SafeToFormat`.
+
+pub mod config;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use jiff::SignedDuration;
+use serde::{Deserialize, Serialize};
+use vidlib_api::Client;
+use vidlib_core::event::{AgentClock, Method, Verification};
+use vidlib_core::id::{ContentId, IngestId};
+use vidlib_core::protection::{FailureDomain, Level, Location, Policy};
+use vidlib_ingest::Target;
+use vidlib_ports::{NoImmutability, Source, SystemClock};
+use vidlib_store::{Archive, Config as StoreConfig};
+
+pub use config::Config;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Ingest(#[from] vidlib_ingest::Error),
+    #[error(transparent)]
+    Store(#[from] vidlib_store::Error),
+    #[error(transparent)]
+    Catalog(#[from] vidlib_catalog::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What happened to one carrier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Outcome {
+    pub mode: String,
+    pub level: Level,
+    /// Where it was sealed: `home` or the travel store IDs.
+    pub sealed_at: Vec<String>,
+    pub ingests: Vec<String>,
+    pub new_files: u64,
+    pub files: u64,
+    pub problems: Vec<String>,
+}
+
+/// Synced travel ingests: travel ingest → home ingest.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SyncMap {
+    synced: BTreeMap<String, String>,
+    /// Manifest key (paths and contents) → home ingest: the same carrier sealed in two
+    /// travel stores goes home once.
+    #[serde(default)]
+    by_manifest: BTreeMap<String, String>,
+}
+
+fn manifest_key(m: &vidlib_core::ingest::Manifest) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut files: Vec<_> = m
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.content.map(|c| c.to_string())))
+        .collect();
+    files.sort();
+    for (p, c) in files {
+        h.update(&(p.len() as u64).to_le_bytes());
+        h.update(&p);
+        h.update(c.unwrap_or_default().as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().to_hex().to_string()
+}
+
+pub struct Agent {
+    pub cfg: Config,
+}
+
+impl std::fmt::Debug for Agent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agent")
+            .field("name", &self.cfg.name)
+            .finish()
+    }
+}
+
+/// Whether `root` lives inside a mounted gocryptfs vault (D6).
+pub fn inside_gocryptfs(root: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(m) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    m.lines().any(|l| {
+        let mut parts = l.split(" - ");
+        let left = parts.next().unwrap_or("");
+        let fstype = parts.next().and_then(|r| r.split(' ').next()).unwrap_or("");
+        let mp = left.split(' ').nth(4).unwrap_or("");
+        fstype == "fuse.gocryptfs" && root.starts_with(mp)
+    })
+}
+
+impl Agent {
+    #[must_use]
+    pub fn new(cfg: Config) -> Self {
+        Self { cfg }
+    }
+
+    fn agent_clock(&self) -> AgentClock {
+        AgentClock {
+            agent: self.cfg.name.clone(),
+            synchronized: None,
+            offset_ms: None,
+        }
+    }
+
+    /// The server client, if configured and reachable now.
+    pub fn home(&self) -> Option<Client> {
+        let s = self.cfg.server.as_ref()?;
+        let c = Client::new(&s.url, &s.ca, &s.cert, &s.key).ok()?;
+        c.health().ok().map(|_| c)
+    }
+
+    fn travel_archive(&self, t: &config::TravelStore) -> Result<Archive> {
+        if t.encryption == "gocryptfs" && !inside_gocryptfs(&t.root) {
+            return Err(Error::Other(format!(
+                "travel store {} must be inside a mounted gocryptfs vault (D6)",
+                t.id
+            )));
+        }
+        Ok(Archive::open(
+            StoreConfig {
+                root: t.root.clone(),
+                location: Location {
+                    id: t.id.clone(),
+                    device: t.device.clone(),
+                    domain: FailureDomain::Travel,
+                    max_age: SignedDuration::from_hours(24 * t.max_age_days),
+                },
+                store_kind: "travel".into(),
+                actor: format!("vidlib-agent@{}", self.cfg.name),
+                policy: Policy {
+                    numcopies: self.cfg.numcopies,
+                },
+            },
+            Box::new(NoImmutability),
+            Arc::new(SystemClock),
+        )?)
+    }
+
+    /// Ingests one carrier: home if reachable, else travel.
+    pub fn ingest(&self, source: &dyn Source) -> Result<Outcome> {
+        if let Some(mut c) = self.home() {
+            let s = vidlib_ingest::ingest(
+                &mut [&mut c as &mut dyn Target],
+                source,
+                &self.agent_clock(),
+            )?
+            .remove(0);
+            return Ok(Outcome {
+                mode: "home".into(),
+                level: s.level,
+                sealed_at: vec!["home".into()],
+                ingests: vec![s.ingest.to_string()],
+                new_files: s.report.new_files,
+                files: s.report.files,
+                problems: s.report.unreadable.clone(),
+            });
+        }
+        self.ingest_travel(source)
+    }
+
+    /// Travel mode: every available travel store gets its own verified, sealed copy.
+    pub fn ingest_travel(&self, source: &dyn Source) -> Result<Outcome> {
+        let mut problems = Vec::new();
+        let mut archives = Vec::new();
+        for t in &self.cfg.travel {
+            match self.travel_archive(t) {
+                Ok(a) => archives.push((t.clone(), a)),
+                Err(e) => problems.push(format!("{}: {e}", t.id)),
+            }
+        }
+        if archives.is_empty() {
+            return Err(Error::Other(format!(
+                "home unreachable and no travel store available: {problems:?}"
+            )));
+        }
+        let mut targets: Vec<&mut dyn Target> = archives
+            .iter_mut()
+            .map(|(_, a)| a as &mut dyn Target)
+            .collect();
+        let sealed = vidlib_ingest::ingest(&mut targets, source, &self.agent_clock())?;
+        let devices: std::collections::BTreeSet<&str> =
+            archives.iter().map(|(t, _)| t.device.as_str()).collect();
+        let level = if devices.len() >= self.cfg.numcopies.max(1) {
+            Level::TravelSafe
+        } else {
+            Level::Ingested
+        };
+        Ok(Outcome {
+            mode: "travel".into(),
+            level,
+            sealed_at: archives.iter().map(|(t, _)| t.id.clone()).collect(),
+            ingests: sealed.iter().map(|s| s.ingest.to_string()).collect(),
+            new_files: sealed.first().map_or(0, |s| s.report.new_files),
+            files: sealed.first().map_or(0, |s| s.report.files),
+            problems,
+        })
+    }
+
+    fn sync_map(&self) -> SyncMap {
+        std::fs::read(self.cfg.state_dir.join("sync.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_sync_map(&self, m: &SyncMap) -> Result<()> {
+        vidlib_io::durable::create_dir_all_durable(&self.cfg.state_dir)
+            .map_err(|e| Error::Other(e.to_string()))?;
+        vidlib_io::durable::write_durable(
+            &self.cfg.state_dir,
+            "sync.json",
+            &serde_json::to_vec_pretty(m).map_err(|e| Error::Other(e.to_string()))?,
+        )
+        .map_err(|e| Error::Other(e.to_string()))
+    }
+
+    /// Sends every sealed travel ingest home that is not there yet, oldest first, and reports
+    /// the travel copies. Returns the home ingests created.
+    pub fn sync(&self) -> Result<Vec<String>> {
+        let mut home = self
+            .home()
+            .ok_or_else(|| Error::Other("home is not reachable".into()))?;
+        let mut map = self.sync_map();
+        let mut done = Vec::new();
+        for t in &self.cfg.travel {
+            let Ok(a) = self.travel_archive(t) else {
+                continue;
+            };
+            let mut rows: Vec<_> = a
+                .catalog()
+                .ingests()?
+                .into_iter()
+                .filter(|r| r.state == "sealed")
+                .collect();
+            rows.sort_by(|x, y| x.id.cmp(&y.id));
+            for r in rows {
+                let id: IngestId =
+                    r.id.parse()
+                        .map_err(|_| Error::Other(format!("bad ingest id {}", r.id)))?;
+                let manifest = a.catalog().manifest(id)?;
+                let contents: Vec<ContentId> =
+                    manifest.files.iter().filter_map(|f| f.content).collect();
+                let key = manifest_key(&manifest);
+                if !map.synced.contains_key(&r.id)
+                    && let Some(h) = map.by_manifest.get(&key).cloned()
+                {
+                    map.synced.insert(r.id.clone(), h);
+                    self.save_sync_map(&map)?;
+                }
+                if !map.synced.contains_key(&r.id) {
+                    let src = a.sealed_source(id, "travel")?;
+                    let s = vidlib_ingest::ingest(
+                        &mut [&mut home as &mut dyn Target],
+                        &src,
+                        &self.agent_clock(),
+                    )?
+                    .remove(0);
+                    map.synced.insert(r.id.clone(), s.ingest.to_string());
+                    map.by_manifest.insert(key.clone(), s.ingest.to_string());
+                    self.save_sync_map(&map)?;
+                    done.push(s.ingest.to_string());
+                }
+                // The travel copy is a verified copy on the agent's device (renewed every sync).
+                let verified: Vec<ContentId> = a
+                    .catalog()
+                    .last_verified(&t.id)?
+                    .into_iter()
+                    .filter(|(c, _, ok)| *ok && contents.contains(c))
+                    .map(|(c, _, _)| c)
+                    .collect();
+                if !verified.is_empty() {
+                    let _ = home.report_verification(&Verification {
+                        location: t.id.clone(),
+                        method: Method::Copy,
+                        ok: verified,
+                        failed: vec![],
+                        tool: format!("vidlib-agent {}", env!("CARGO_PKG_VERSION")),
+                        uncached: true,
+                    });
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Removes travel ingests whose home copy is at `SafeToFormat` or better.
+    pub fn reclaim(&self) -> Result<Vec<String>> {
+        let home = self
+            .home()
+            .ok_or_else(|| Error::Other("home is not reachable: nothing is reclaimed".into()))?;
+        let map = self.sync_map();
+        let mut out = Vec::new();
+        for t in &self.cfg.travel {
+            let Ok(mut a) = self.travel_archive(t) else {
+                continue;
+            };
+            let rows: Vec<_> = a
+                .catalog()
+                .ingests()?
+                .into_iter()
+                .filter(|r| r.state == "sealed")
+                .collect();
+            for r in rows {
+                let Some(h) = map.synced.get(&r.id) else {
+                    continue;
+                };
+                let Ok(hid) = h.parse::<IngestId>() else {
+                    continue;
+                };
+                let level = home.status(hid)?.level.unwrap_or(Level::None);
+                if level < Level::SafeToFormat {
+                    continue;
+                }
+                let id: IngestId = r.id.parse().map_err(|_| Error::Other("bad id".into()))?;
+                let contents: Vec<ContentId> = a
+                    .catalog()
+                    .manifest(id)?
+                    .files
+                    .iter()
+                    .filter_map(|f| f.content)
+                    .collect();
+                a.reclaim(id, Some(hid), level)?;
+                // Home must stop counting the travel copy.
+                let _ = home.report_verification(&Verification {
+                    location: t.id.clone(),
+                    method: Method::Copy,
+                    ok: vec![],
+                    failed: contents,
+                    tool: format!("vidlib-agent {} reclaim", env!("CARGO_PKG_VERSION")),
+                    uncached: true,
+                });
+                out.push(format!("{}: {}", t.id, r.id));
+            }
+        }
+        Ok(out)
+    }
+}

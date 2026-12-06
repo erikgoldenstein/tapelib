@@ -18,6 +18,8 @@ pub mod kind {
     pub const VERIFICATION: &str = "verification";
     pub const CAPABILITIES: &str = "store.capabilities";
     pub const OVERRIDE: &str = "override.format";
+    /// A travel-store ingest whose bytes were removed after home reached `SafeToFormat`.
+    pub const RECLAIMED: &str = "ingest.reclaimed";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -30,6 +32,7 @@ pub mod kind {
         VERIFICATION,
         CAPABILITIES,
         OVERRIDE,
+        RECLAIMED,
     ];
 }
 
@@ -150,4 +153,13 @@ pub struct FormatOverride {
     pub ingest: IngestId,
     pub by: String,
     pub level_at_override: crate::protection::Level,
+}
+
+/// Bytes of a sealed ingest removed from a store that is not the archive of record (travel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reclaimed {
+    pub ingest: IngestId,
+    /// The ingest at home that holds the same contents.
+    pub home_ingest: Option<IngestId>,
+    pub level_at_home: crate::protection::Level,
 }

@@ -473,7 +473,7 @@ impl Archive {
         }
         for (id, name) in dirs {
             let state = self.catalog.ingest(id)?.map(|r| r.state);
-            if state.as_deref() == Some("sealed") {
+            if matches!(state.as_deref(), Some("sealed" | "reclaimed")) {
                 continue;
             }
             let dir = base.join(&name);
@@ -550,6 +550,12 @@ fn make_read_only(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Removes a sealed tree (modes made writable first).
+pub(crate) fn remove_tree(dir: &Path) -> io::Result<()> {
+    make_writable(dir)?;
+    fs::remove_dir_all(dir)
 }
 
 fn make_writable(dir: &Path) -> io::Result<()> {

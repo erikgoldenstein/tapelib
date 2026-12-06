@@ -26,6 +26,7 @@ too_many_lines = "allow"
 struct_excessive_bools = "allow"
 type_complexity = "allow"
 needless_pass_by_value = "allow"
+doc_markdown = "allow"
 
 [profile.release]
 debug = "line-tables-only"

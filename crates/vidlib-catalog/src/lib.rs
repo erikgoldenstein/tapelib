@@ -631,6 +631,14 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                 ],
             )?;
         }
+        kind::RECLAIMED => {
+            let p: event::Reclaimed = payload(e)?;
+            set_state(tx, p.ingest, "reclaimed", e.ts)?;
+            tx.execute(
+                "DELETE FROM contents WHERE ingest = ?1",
+                [p.ingest.to_string()],
+            )?;
+        }
         other => return Err(Error::UnknownKind(other.to_owned())),
     }
     Ok(())

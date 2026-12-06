@@ -655,7 +655,7 @@ impl Archive {
         let rows = self.catalog.ingests()?;
         for row in rows
             .into_iter()
-            .filter(|r| !matches!(r.state.as_str(), "sealed" | "failed"))
+            .filter(|r| !matches!(r.state.as_str(), "sealed" | "failed" | "reclaimed"))
         {
             let Ok(id) = row.id.parse::<IngestId>() else {
                 continue;
@@ -854,5 +854,155 @@ impl Staging {
         fs::rename(&part, &fin).map_err(io_at(&fin))?;
         fsync_dir(&self.objects.clone()).map_err(io_at(&fin))?;
         Ok(len)
+    }
+}
+
+/// A sealed ingest of an archive, read back as a [`vidlib_ports::Source`]: original carrier
+/// paths, sizes and mtimes; bytes from wherever this archive holds them. Used to sync travel
+/// ingests home and for restore drills.
+#[derive(Debug, Clone)]
+pub struct SealedIngestSource {
+    pub ingest: IngestId,
+    kind: String,
+    facts: CarrierFacts,
+    files: Vec<(vidlib_ports::WalkFile, PathBuf)>,
+    unreadable: Vec<(Vec<u8>, String)>,
+}
+
+impl Archive {
+    /// A sealed ingest as a source.
+    pub fn sealed_source(&self, id: IngestId, kind: &str) -> Result<SealedIngestSource> {
+        let row = self.catalog.ingest(id)?.ok_or(Error::UnknownIngest(id))?;
+        if row.state != "sealed" {
+            return Err(Error::WrongState {
+                id,
+                state: "not sealed",
+                expected: "sealed",
+            });
+        }
+        let m = self.catalog.manifest(id)?;
+        let mut files = Vec::new();
+        let mut unreadable = Vec::new();
+        for f in m.files {
+            match f.content {
+                Some(c) => {
+                    let p = self
+                        .content_path(c)?
+                        .ok_or_else(|| Error::BadPath(format!("{c} has no holder")))?;
+                    files.push((
+                        vidlib_ports::WalkFile {
+                            path: f.path,
+                            size: f.size,
+                            mtime_ns: f.mtime_ns,
+                        },
+                        p,
+                    ));
+                }
+                None => unreadable.push((f.path, f.error.unwrap_or_default())),
+            }
+        }
+        Ok(SealedIngestSource {
+            ingest: id,
+            kind: kind.to_owned(),
+            facts: self.carrier_of(id)?,
+            files,
+            unreadable,
+        })
+    }
+
+    /// Removes a sealed ingest's bytes from this store (travel stores only: the caller checked
+    /// that home holds every content at `SafeToFormat` or better). Journaled.
+    pub fn reclaim(
+        &mut self,
+        id: IngestId,
+        home_ingest: Option<IngestId>,
+        level_at_home: vidlib_core::protection::Level,
+    ) -> Result<()> {
+        let row = self.catalog.ingest(id)?.ok_or(Error::UnknownIngest(id))?;
+        let dir = row.dir.ok_or(Error::WrongState {
+            id,
+            state: "not sealed",
+            expected: "sealed",
+        })?;
+        // Contents other ingests of this store still point to must stay.
+        let here = self.catalog.manifest(id)?;
+        let others_need = here.files.iter().filter_map(|f| f.content).any(|c| {
+            self.catalog
+                .occurrences_of(c)
+                .unwrap_or_default()
+                .iter()
+                .any(|(i, _)| {
+                    *i != id.to_string()
+                        && self
+                            .catalog
+                            .ingest(i.parse().unwrap_or(id))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.state == "sealed")
+                })
+        });
+        if others_need {
+            return Err(Error::BadPath(format!(
+                "{id}: other ingests in this store refer to its contents; reclaim them first"
+            )));
+        }
+        self.record(
+            kind::RECLAIMED,
+            &event::Reclaimed {
+                ingest: id,
+                home_ingest,
+                level_at_home,
+            },
+        )?;
+        let p = self.originals().join(&dir);
+        seal::remove_tree(&p).map_err(io_at(&p))?;
+        Ok(())
+    }
+}
+
+impl vidlib_ports::Source for SealedIngestSource {
+    fn kind(&self) -> &str {
+        &self.kind
+    }
+    fn facts(&self) -> CarrierFacts {
+        self.facts.clone()
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    fn present(&self) -> bool {
+        self.files.iter().all(|(_, p)| p.exists())
+    }
+    fn walk(&self) -> io::Result<vidlib_ports::Walk> {
+        let mut w = vidlib_ports::Walk::default();
+        for (f, _) in &self.files {
+            w.files.push(f.clone());
+        }
+        w.errors.clone_from(&self.unreadable);
+        // Directories are implied by paths; account for files and errors only.
+        w.accounting = WalkAccounting {
+            walked: (w.files.len() + w.errors.len()) as u64,
+            files: w.files.len() as u64,
+            dirs: 0,
+            symlinks: 0,
+            errors: w.errors.len() as u64,
+        };
+        Ok(w)
+    }
+    fn open(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
+        let (_, p) = self
+            .files
+            .iter()
+            .find(|(f, _)| f.path == path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not in this ingest"))?;
+        Ok(Box::new(File::open(p)?))
+    }
+    fn reread_uncached(&self, path: &[u8]) -> io::Result<vidlib_io::UncachedRead> {
+        let (_, p) = self
+            .files
+            .iter()
+            .find(|(f, _)| f.path == path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not in this ingest"))?;
+        hash_uncached(p)
     }
 }
