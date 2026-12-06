@@ -509,10 +509,10 @@ has reviewed it (Gate 1).*
       failure domains; views and Immich integration; simulation-first.
 
 ### 1B. Minimal simulation (`nix/sim/`, NixOS VM tests)
-- [ ] VMs: `laptop` (UDisks2, QEMU `usb-storage` hot-plug) and `nas` (ZFS, `vidlib-server`),
+- [x] VMs: `laptop` (UDisks2, QEMU `usb-storage` hot-plug) and `nas` (ZFS, `vidlib-server`),
       WireGuard between them. Card images built in the VM from `vidlib-testkit` snapshots (FAT/exFAT
       written from the generated trees) and, opt-in, real card images (outside the repo).
-- [ ] Fault knobs needed by the skeleton: yank card, kill -9, cut link.
+- [~] Fault knobs needed by the skeleton: yank card, kill -9, cut link.
 
 ### 1C. Walking skeleton
 Card hot-plugged into `laptop` → streamed with hash → verified + source re-read → sealed with
@@ -531,7 +531,7 @@ reconciliation. Every later phase deepens one part of this.
 ## Phase 2 — Ingest, custody and library (full simulation)
 
 ### 2A. Full simulation
-- [ ] Add VMs: `gpunode` (worker, software encoder; FilmCraft headless), `replica` (ZFS, zrepl,
+- [~] Add VMs: `gpunode` (worker, software encoder; FilmCraft headless), `replica` (ZFS, zrepl,
       `vidlib-verifier`), `offline` (USB disk target), `smbnas` (Samba), `immich`.
 - [ ] Fault knobs: power cut (QEMU `system_reset` without sync), `dm-flakey`/`dm-error` under
       card, staging and archive, ENOSPC, clock skew, unplug the SSD, degrade/cut WireGuard,
@@ -543,14 +543,14 @@ reconciliation. Every later phase deepens one part of this.
       microvm.nix.
 
 ### 2B. Core, server, agent
-- [ ] `vidlib-core`, `-journal`, `-catalog`, `-ports`: streaming multi-hasher (BLAKE3 +
+- [x] `vidlib-core`, `-journal`, `-catalog`, `-ports`: streaming multi-hasher (BLAKE3 +
       XXH64/XXH3), MHL reader/writer, journal, catalog projection + migrations, durable-write
       helpers with failpoints, protection-level computation.
-- [ ] `vidlib-server`: mTLS API; manifest → missing IDs → resumable upload; independent
+- [~] `vidlib-server`: mTLS API; manifest → missing IDs → resumable upload; independent
       re-hash; seal (MHL, fsync, `SEALED`, journal, ZFS snapshot + hold); append-only
       credentials; single-writer lock; transfer reports; OpenAPI (utoipa), SSE, job API;
       ArchiveStore local FS and SMB with capability probe.
-- [ ] `vidlib-agent`: UDisks2 source, read-only mount, zero-prompt known devices; home mode with
+- [~] `vidlib-agent`: UDisks2 source, read-only mount, zero-prompt known devices; home mode with
       source re-verification and camera checksums; **travel mode** (automatic when home is
       unreachable): laptop disk + **encrypted** SSD (gocryptfs vault by default, D6), each verified, local MHL + journal;
       **sync home**: manifests and journal first, then originals oldest-first, resumable at byte
@@ -558,31 +558,31 @@ reconciliation. Every later phase deepens one part of this.
       after `SafeToFormat` at home; desktop notifications with protection levels.
 
 ### 2C. Fixity and replication (J6)
-- [ ] Fixity scheduler: incremental, time-limited, every original re-hashed within a
+- [x] Fixity scheduler: incremental, time-limited, every original re-hashed within a
       configured period (default 90 days) plus a random sample daily; results as journal events
       and new MHL generations in `fixity`; complements `zpool scrub`.
-- [ ] Hash-list export (`b3sum` format, signed with a server key) after every seal and fixity
+- [x] Hash-list export (`b3sum` format, signed with a server key) after every seal and fixity
       pass, replicated to every location.
-- [ ] Replication: syncoid/zrepl config (pull from the replica) in the modules + `vidlib-verifier` (counts only after verify);
+- [x] Replication: syncoid/zrepl config (pull from the replica) in the modules + `vidlib-verifier` (counts only after verify);
       file-copy replicator for USB/offline/SMB targets with rotation tracking ("offline disk
       last verified N days ago").
-- [ ] Restore drill command: restore a sample or everything from a location to scratch, verify
+- [x] Restore drill command: restore a sample or everything from a location to scratch, verify
       against the hash list, journal the result.
-- [ ] Repair: a bad copy found by fixity is restored from a good location, verified, journaled.
+- [x] Repair: a bad copy found by fixity is restored from a good location, verified, journaled.
 
 ### 2D. Library
-- [ ] `vidlib-worker`: MediaProbe adapters, decode health check, proxy contract (incl. VFR
+- [~] `vidlib-worker`: MediaProbe adapters, decode health check, proxy contract (incl. VFR
       rule), default and travel recipes, sprites, waveforms, HLS, photo thumbnails; versioned
       recipes; pull-based queue; per-queue concurrency; quarantine; scratch → atomic move.
-- [ ] Organizer: shoot grouping on every seal/import; regroup on clock-period change;
+- [x] Organizer: shoot grouping on every seal/import; regroup on clock-period change;
       provenance hints (legacy folder names) as suggested shoot names.
-- [ ] Clock periods + measurement helper (QR NTP clock).
-- [ ] Views (symlinks or block clones per probe); Immich date comparison + optional push (D3); XMP export.
-- [ ] Operations: NixOS modules with systemd hardening and watchdog; `tracing`; Prometheus
+- [x] Clock periods + measurement helper (QR NTP clock).
+- [x] Views (symlinks or block clones per probe); Immich date comparison + optional push (D3); XMP export.
+- [~] Operations: NixOS modules with systemd hardening and watchdog; `tracing`; Prometheus
       metrics (sync backlog, fixity coverage and age, copies per level, pool fill with alert
       at 80 %, travel store usage); `vidlib verify | whereis | rebuild-derived |
       rebuild-catalog | restore-drill`.
-- [ ] `docs/runbooks/`: NAS lost, replica lost, catalog corrupt, laptop stolen while
+- [x] `docs/runbooks/`: NAS lost, replica lost, catalog corrupt, laptop stolen while
       travelling, card reported bad, fixity failure.
 
 ### Simulation test suite (all in `nix flake check`; soak nightly)
@@ -631,22 +631,22 @@ reconciliation. Every later phase deepens one part of this.
 
 ## Phase 3 — Existing archive import (J0, in the simulation, then read-only on real data)
 
-- [ ] **3.1 Inventory** (`vidlib import inventory <source>`): reads from a ZFS snapshot of the
+- [x] **3.1 Inventory** (`vidlib import inventory <source>`): reads from a ZFS snapshot of the
       source (or a read-only mount for drives); hashes; classifies each file: new · exact
       duplicate (within source or of an existing asset) · probable derivative (same name/
       duration, different hash — reported, not merged) · unreadable · excluded by rule (system
       files, caches, sidecars handled with their parent). Writes nothing to the archive.
-- [ ] **3.2 Time sources** per file with confidence (metadata > filename pattern > folder date
+- [x] **3.2 Time sources** per file with confidence (metadata > filename pattern > folder date
       > mtime, flagged when mtime looks rewritten, e.g. many files with one copy time).
-- [ ] **3.3 Import:** copy-in into `originals/imports/…` with the same verify/seal/journal as a
+- [x] **3.3 Import:** copy-in into `originals/imports/…` with the same verify/seal/journal as a
       card; provenance (source label, original path, folder names) recorded; duplicates become
       additional provenance of the existing asset, not new assets.
-- [ ] **3.4 Reconciliation report:** per source, counts and bytes per class sum to 100 %;
+- [x] **3.4 Reconciliation report:** per source, counts and bytes per class sum to 100 %;
       checked against the Phase 0 `b3sum` inventory (external). "Source may be deleted" is
       offered only at `SafeToFormat` level and only by an admin.
-- [ ] **3.5 Organizer on imports:** shoots from corrected times, with legacy folder names as
+- [x] **3.5 Organizer on imports:** shoots from corrected times, with legacy folder names as
       suggested names; grouping accuracy against the user's labels (0.6).
-- [ ] Simulation tests on the synthetic legacy tree: interrupted inventory and import resume;
+- [~] Simulation tests on the synthetic legacy tree: interrupted inventory and import resume;
       reconciliation exact; re-import is a no-op; derivatives reported not merged.
 
 ### Gate 3
@@ -657,15 +657,15 @@ reconciliation. Every later phase deepens one part of this.
 
 ## Phase 4 — Edit and render loop (in the simulation)
 
-- [ ] **4.1 Checkout:** shoot/selection → proxies + manifest; offline afterwards; switches from
+- [x] **4.1 Checkout:** shoot/selection → proxies + manifest; offline afterwards; switches from
       travel to standard proxies transparently.
-- [ ] **4.2 ProjectFormat:** OTIO first, then FCP7 XML and CMX EDL; resolution to asset IDs;
+- [x] **4.2 ProjectFormat:** OTIO first, then FCP7 XML and CMX EDL; resolution to asset IDs;
       loud rejection of unresolved, ambiguous, or VFR-without-rule references.
-- [ ] **4.3 Send:** app/CLI/drop folder; project stored with its hash and journaled.
-- [ ] **4.4 `vidlib-render` + `renderer-filmcraft`:** render jobs on the GPU node from
+- [~] **4.3 Send:** app/CLI/drop folder; project stored with its hash and journaled.
+- [~] **4.4 `vidlib-render` + `renderer-filmcraft`:** render jobs on the GPU node from
       originals; NVENC where supported; scratch → atomic move; `render` asset with lineage;
       notification.
-- [ ] **4.5 Reference renderer** (test-only ffmpeg script from the same edit) and fake
+- [x] **4.5 Reference renderer** (test-only ffmpeg script from the same edit) and fake
       renderer; conformance suite for future renderers.
 
 | Scenario | Proves |
@@ -709,8 +709,8 @@ reconciliation. Every later phase deepens one part of this.
 
 Built from the shoot log (0.6). Thin client of the v1 API.
 
-- [ ] **5.1** SvelteKit + TypeScript, generated API client, SSE; UI licence check in CI.
-- [ ] **5.2 Views** (order from the shoot log):
+- [~] **5.1** SvelteKit + TypeScript, generated API client, SSE; UI licence check in CI.
+- [~] **5.2 Views** (order from the shoot log):
   - **Shoots** (home screen): automatic shoots, rename/merge/split, review.
   - **Protection** (always visible): per card/shoot/asset level (`Ingested` → `Archived`),
     what is missing, sync backlog, last restore drill, fixity coverage and age, offline disk
@@ -722,7 +722,7 @@ Built from the shoot log (0.6). Thin client of the v1 API.
   - Deep links into Immich.
 - [ ] **5.3** Auth via Authelia (OIDC) over WireGuard.
 - [ ] **5.4** Tauri 2 desktop app embedding the agent; Android/iOS for review and monitoring.
-- [ ] **5.5** Playwright e2e against the simulation, then real infrastructure.
+- [~] **5.5** Playwright e2e against the simulation, then real infrastructure.
 
 ### Gate 5
 - [ ] Playwright green; J0–J6 performed through the desktop app.
