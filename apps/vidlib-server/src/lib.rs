@@ -229,6 +229,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/health-reports", post(health_report))
         .route("/v1/shoots", get(shoots))
         .route("/v1/clock-periods", post(clock_period))
+        .route("/v1/checkout", get(checkout))
+        .route("/v1/projects", post(send_project).get(projects))
+        .route("/v1/projects/{id}/plan", get(project_plan))
+        .route("/v1/jobs/renders", get(render_jobs))
+        .route(
+            "/v1/renders/{id}",
+            get(get_render).put(put_render).post(add_render),
+        )
         .layer(middleware::from_fn(authorize))
         .with_state(state)
 }
@@ -257,13 +265,16 @@ async fn authorize(req: Request<Body>, next: Next) -> Response {
                 || ((m == HttpMethod::PUT || m == HttpMethod::POST)
                     && path.starts_with("/v1/derived/"))
                 || (m == HttpMethod::POST && path == "/v1/health-reports")
+                || ((m == HttpMethod::PUT || m == HttpMethod::POST)
+                    && path.starts_with("/v1/renders/"))
         }
         Role::Agent => {
             m == HttpMethod::GET
                 || (m == HttpMethod::POST
                     && (path.starts_with("/v1/ingests")
                         || path == "/v1/verifications"
-                        || path == "/v1/have"))
+                        || path == "/v1/have"
+                        || path == "/v1/projects"))
                 || (m == HttpMethod::PUT && path.starts_with("/v1/contents/"))
         }
     };
@@ -847,4 +858,141 @@ async fn health_report(
 ) -> ApiResult<serde_json::Value> {
     with_archive(&st, move |a| Ok(a.record_health(&h)?)).await?;
     Ok(Json(serde_json::json!({})))
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckoutQ {
+    /// Comma-separated content IDs.
+    contents: String,
+    /// Comma-separated recipes in preference order.
+    recipes: Option<String>,
+}
+
+async fn checkout(
+    State(st): State<AppState>,
+    Query(q): Query<CheckoutQ>,
+) -> ApiResult<vidlib_store::projects::Checkout> {
+    let contents = q
+        .contents
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(content_id)
+        .collect::<Result<Vec<_>, _>>()?;
+    let recipes: Vec<String> = q.recipes.map_or_else(
+        || vec!["h264-gop12-half".into(), "h264-gop12-quarter".into()],
+        |r| r.split(',').map(str::to_owned).collect(),
+    );
+    with_archive(&st, move |a| Ok(a.checkout(&contents, &recipes)?))
+        .await
+        .map(Json)
+}
+
+#[derive(Debug, Deserialize)]
+struct SendQ {
+    format: String,
+    name: String,
+}
+
+impl From<vidlib_store::projects::Refused> for ApiFailure {
+    fn from(e: vidlib_store::projects::Refused) -> Self {
+        use vidlib_store::projects::Refused;
+        match e {
+            Refused::Store(e) => e.into(),
+            e @ (Refused::References(_) | Refused::Format(_)) => {
+                api_err(StatusCode::UNPROCESSABLE_ENTITY, "project_refused", e)
+            }
+        }
+    }
+}
+
+/// J5 send: the project bytes; refused with every unresolved reference listed.
+async fn send_project(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Query(q): Query<SendQ>,
+    body: axum::body::Bytes,
+) -> ApiResult<vidlib_core::event::ProjectSent> {
+    with_archive(&st, move |a| {
+        Ok(a.add_project(&q.format, &q.name, &body, &peer.name)?)
+    })
+    .await
+    .map(Json)
+}
+
+async fn projects(State(st): State<AppState>) -> ApiResult<Vec<vidlib_core::event::ProjectSent>> {
+    with_archive(&st, |a| {
+        Ok(a.catalog()
+            .projects()
+            .map_err(Error::from)?
+            .into_values()
+            .collect())
+    })
+    .await
+    .map(Json)
+}
+
+async fn project_plan(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<vidlib_edit::Plan> {
+    let id = content_id(&id)?;
+    with_archive(&st, move |a| Ok(a.project_plan(id)?))
+        .await
+        .map(Json)
+}
+
+async fn render_jobs(State(st): State<AppState>) -> ApiResult<Vec<ContentId>> {
+    with_archive(&st, |a| Ok(a.render_jobs()?)).await.map(Json)
+}
+
+async fn get_render(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Response, ApiFailure> {
+    let id = content_id(&id)?;
+    let p = with_archive(&st, move |a| {
+        let r = a.catalog().renders().map_err(Error::from)?.remove(&id);
+        r.map(|r| a.config().root.join(r.path))
+            .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "no render"))
+    })
+    .await?;
+    stream_file(p).await
+}
+
+async fn put_render(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    body: Body,
+) -> ApiResult<serde_json::Value> {
+    let c = content_id(&id)?;
+    let stream = body.into_data_stream().map_err(std::io::Error::other);
+    let reader = SyncIoBridge::new(StreamReader::new(stream));
+    let incoming = st.incoming.clone();
+    let n = tokio::task::spawn_blocking(move || {
+        incoming
+            .receive(c, "render", reader)
+            .map_err(ApiFailure::from)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+    Ok(Json(serde_json::json!({ "len": n })))
+}
+
+/// `POST /v1/renders/{project}`: the upload is complete; hash, place, journal with lineage.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct RenderDone {
+    pub ext: String,
+    pub made: serde_json::Value,
+    pub tool: String,
+}
+
+async fn add_render(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(d): Json<RenderDone>,
+) -> ApiResult<vidlib_core::event::RenderCreated> {
+    let c = content_id(&id)?;
+    with_archive(&st, move |a| Ok(a.add_render(c, &d.ext, d.made, &d.tool)?))
+        .await
+        .map(Json)
 }

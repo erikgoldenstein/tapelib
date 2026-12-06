@@ -77,6 +77,30 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ImportCmd,
     },
+    /// J4: proxies of a shoot or selection into a working folder, with manifest.json; works
+    /// offline afterwards. Run again to switch travel proxies for standard ones in place.
+    Checkout {
+        #[command(flatten)]
+        remote: Remote,
+        out: PathBuf,
+        /// Shoot ID (from `/v1/shoots`).
+        #[arg(long, conflicts_with = "contents")]
+        shoot: Option<String>,
+        /// Content IDs, comma-separated.
+        #[arg(long)]
+        contents: Option<String>,
+        /// Recipes in preference order.
+        #[arg(long, default_value = "h264-gop12-half,h264-gop12-quarter")]
+        recipes: String,
+    },
+    /// J5: send an edit (OTIO) for rendering; refused with every unresolved reference.
+    Send {
+        #[command(flatten)]
+        remote: Remote,
+        project: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -266,6 +290,38 @@ fn run(cli: Cli) -> R {
             }
         }
         Cmd::Import { cmd } => import(cmd)?,
+        Cmd::Checkout {
+            remote,
+            out,
+            shoot,
+            contents,
+            recipes,
+        } => checkout(&remote.client()?, &out, shoot, contents, &recipes)?,
+        Cmd::Send {
+            remote,
+            project,
+            name,
+        } => {
+            let format = match project.extension().and_then(|e| e.to_str()) {
+                Some("otio") => "otio",
+                e => return Err(format!("unsupported project format {e:?} (OTIO first)").into()),
+            };
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&project)?)?;
+            let name = name.unwrap_or_else(|| {
+                project
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let sent: serde_json::Value = remote.client()?.post_json(
+                &format!(
+                    "/v1/projects?format={format}&name={}",
+                    name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
+                ),
+                &v,
+            )?;
+            print(&sent);
+        }
     }
     Ok(())
 }
@@ -443,6 +499,88 @@ fn import(cmd: ImportCmd) -> R {
                 return Err("not releasable".into());
             }
         }
+    }
+    Ok(())
+}
+
+/// The server and this client's identity (`<tls-dir>/<identity>.pem|.key`, `ca.pem`).
+#[derive(clap::Args)]
+struct Remote {
+    #[arg(long)]
+    server: String,
+    #[arg(long)]
+    tls_dir: PathBuf,
+    #[arg(long)]
+    identity: String,
+}
+
+impl Remote {
+    fn client(&self) -> Result<Client, Box<dyn std::error::Error>> {
+        let t = &self.tls_dir;
+        Ok(Client::new(
+            &self.server,
+            &t.join("ca.pem"),
+            &t.join(format!("{}.pem", self.identity)),
+            &t.join(format!("{}.key", self.identity)),
+        )?)
+    }
+}
+
+fn checkout(
+    c: &Client,
+    out: &Path,
+    shoot: Option<String>,
+    contents: Option<String>,
+    recipes: &str,
+) -> R {
+    let contents = match (shoot, contents) {
+        (Some(s), _) => {
+            let shoots: Vec<serde_json::Value> = c.get("/v1/shoots")?;
+            let sh = shoots
+                .iter()
+                .find(|x| x["id"].as_str() == Some(s.as_str()))
+                .ok_or_else(|| format!("no shoot {s}"))?;
+            sh["clips"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+        (None, Some(cs)) => cs,
+        (None, None) => return Err("--shoot or --contents".into()),
+    };
+    let co: vidlib_store::projects::Checkout = c.get(&format!(
+        "/v1/checkout?contents={contents}&recipes={recipes}"
+    ))?;
+    std::fs::create_dir_all(out)?;
+    let old: Option<vidlib_store::projects::Checkout> = std::fs::read(out.join("manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    for i in &co.items {
+        let have = old.as_ref().is_some_and(|o| {
+            o.items
+                .iter()
+                .any(|x| x.content == i.content && x.recipe == i.recipe)
+        });
+        let target = out.join(&i.file_name);
+        if have && target.exists() {
+            continue;
+        }
+        // Download beside, then replace: an editor holding the old proxy sees one file change.
+        let part = out.join(format!(".{}.part", i.file_name));
+        c.download(&format!("/v1/derived/{}/{}", i.content, i.recipe), &part)?;
+        std::fs::rename(&part, &target)?;
+    }
+    vidlib_io::durable::write_durable(out, "manifest.json", &serde_json::to_vec_pretty(&co)?)?;
+    println!("{} proxies in {}", co.items.len(), out.display());
+    if !co.missing.is_empty() {
+        println!(
+            "{} selected clips have no proxy yet: {:?}",
+            co.missing.len(),
+            co.missing
+        );
     }
     Ok(())
 }

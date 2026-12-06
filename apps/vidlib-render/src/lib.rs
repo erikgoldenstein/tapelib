@@ -1,0 +1,287 @@
+//! vidlib-render: pull-based render jobs (PLAN 4.4). Asks the server for projects without a
+//! render, fetches the resolved plan and the originals it uses into scratch, renders with the
+//! configured [`Renderer`], and uploads; the server hashes, moves into place and journals the
+//! render with its lineage. A worker killed mid-job leaves only a partial upload in
+//! `derived/.incoming/`, which the next pass overwrites: no partial render reaches the library.
+//!
+//! Renderers are a port. `native` (GStreamer, frame-accurate cuts, trims, speed and gaps) and
+//! `fake` (writes the expanded plan: the reference for the conformance suite and the cheapest
+//! end-to-end check) ship here; an editor-specific renderer is an adapter behind the same trait.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use vidlib_api::Client;
+use vidlib_core::id::ContentId;
+use vidlib_edit::{Plan, Segment};
+
+pub const TOOL: &str = concat!("vidlib-render ", env!("CARGO_PKG_VERSION"));
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// A renderer: the plan over local originals into `out`. Returns its report (lineage facts).
+pub trait Renderer: Send + Sync {
+    fn name(&self) -> String;
+    fn ext(&self) -> &'static str;
+    fn render(
+        &self,
+        plan: &Plan,
+        originals: &BTreeMap<ContentId, PathBuf>,
+        out: &Path,
+    ) -> Res<serde_json::Value>;
+}
+
+/// Writes the expanded plan: per output frame, the content and the source time it shows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fake;
+
+/// One output frame of a plan: `None` is black (a gap).
+pub type FrameRef = Option<(ContentId, f64)>;
+
+/// Every output frame of a plan with the source time the OTIO rule selects (before snapping to
+/// a real source frame, which needs the file).
+#[must_use]
+pub fn expand(plan: &Plan) -> Vec<FrameRef> {
+    let mut v = Vec::new();
+    for s in &plan.segments {
+        match s {
+            Segment::Gap { frames } => v.extend((0..*frames).map(|_| None)),
+            Segment::Clip {
+                content,
+                start_s,
+                frames,
+                speed,
+            } => {
+                #[allow(clippy::cast_precision_loss)]
+                v.extend(
+                    (0..*frames).map(|i| Some((*content, start_s + i as f64 * speed / plan.rate))),
+                );
+            }
+        }
+    }
+    v
+}
+
+impl Renderer for Fake {
+    fn name(&self) -> String {
+        format!("fake {}", env!("CARGO_PKG_VERSION"))
+    }
+    fn ext(&self) -> &'static str {
+        "json"
+    }
+    fn render(
+        &self,
+        plan: &Plan,
+        originals: &BTreeMap<ContentId, PathBuf>,
+        out: &Path,
+    ) -> Res<serde_json::Value> {
+        for c in &plan.assets {
+            if !originals.contains_key(c) {
+                return Err(format!("original {c} missing").into());
+            }
+        }
+        let frames = expand(plan);
+        std::fs::write(
+            out,
+            serde_json::to_vec(&serde_json::json!({ "rate": plan.rate, "frames": frames }))?,
+        )?;
+        Ok(serde_json::json!({ "frames": frames.len(), "rate": plan.rate }))
+    }
+}
+
+/// Frame-accurate render with GStreamer: codec and container of `recipe`, at `width`×`height`.
+#[derive(Debug, Clone)]
+pub struct Native {
+    pub recipe: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Renderer for Native {
+    fn name(&self) -> String {
+        format!(
+            "native-gstreamer {} {}",
+            env!("CARGO_PKG_VERSION"),
+            self.recipe
+        )
+    }
+    fn ext(&self) -> &'static str {
+        vidlib_media_gstreamer::proxy::Recipe::find(&self.recipe).map_or("mov", |r| r.container().1)
+    }
+    fn render(
+        &self,
+        plan: &Plan,
+        originals: &BTreeMap<ContentId, PathBuf>,
+        out: &Path,
+    ) -> Res<serde_json::Value> {
+        use vidlib_media_gstreamer::render::{Step, render};
+        let recipe = vidlib_media_gstreamer::proxy::Recipe::find(&self.recipe)
+            .ok_or_else(|| format!("unknown recipe {}", self.recipe))?;
+        let mut steps = Vec::new();
+        for s in &plan.segments {
+            steps.push(match s {
+                Segment::Gap { frames } => Step::Gap(*frames),
+                Segment::Clip {
+                    content,
+                    start_s,
+                    frames,
+                    speed,
+                } => Step::Clip {
+                    path: originals
+                        .get(content)
+                        .ok_or_else(|| format!("original {content} missing"))?,
+                    start_s: *start_s,
+                    frames: *frames,
+                    speed: *speed,
+                },
+            });
+        }
+        let n = render(&steps, plan.rate, self.width, self.height, &recipe, out)?;
+        Ok(
+            serde_json::json!({ "frames": n, "rate": plan.rate, "width": self.width, "height": self.height, "recipe": self.recipe, "timebase_rule": "last source frame at or before start + i·speed/rate" }),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: Server,
+    pub scratch: PathBuf,
+    /// `native` or `fake`.
+    #[serde(default = "default_renderer")]
+    pub renderer: String,
+    #[serde(default = "default_recipe")]
+    pub recipe: String,
+    #[serde(default = "default_w")]
+    pub width: u32,
+    #[serde(default = "default_h")]
+    pub height: u32,
+    #[serde(default = "default_interval")]
+    pub interval_s: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Server {
+    pub url: String,
+    pub ca: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+fn default_renderer() -> String {
+    "native".into()
+}
+fn default_recipe() -> String {
+    "h264-intra-half".into()
+}
+fn default_w() -> u32 {
+    1920
+}
+fn default_h() -> u32 {
+    1080
+}
+fn default_interval() -> u64 {
+    30
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct Pass {
+    pub rendered: usize,
+    pub errors: Vec<String>,
+}
+
+pub struct Worker {
+    cfg: Config,
+    client: Client,
+    renderer: Box<dyn Renderer>,
+}
+
+impl std::fmt::Debug for Worker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worker")
+            .field("server", &self.cfg.server.url)
+            .field("renderer", &self.renderer.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Worker {
+    pub fn new(cfg: Config) -> Res<Self> {
+        let renderer: Box<dyn Renderer> = match cfg.renderer.as_str() {
+            "fake" => Box::new(Fake),
+            "native" => {
+                vidlib_media_gstreamer::init()?;
+                Box::new(Native {
+                    recipe: cfg.recipe.clone(),
+                    width: cfg.width,
+                    height: cfg.height,
+                })
+            }
+            r => return Err(format!("unknown renderer {r:?} (native, fake)").into()),
+        };
+        let s = &cfg.server;
+        let client = Client::new(&s.url, &s.ca, &s.cert, &s.key)?;
+        std::fs::create_dir_all(&cfg.scratch)?;
+        Ok(Self {
+            cfg,
+            client,
+            renderer,
+        })
+    }
+
+    pub fn pass(&self) -> Res<Pass> {
+        let mut p = Pass::default();
+        let jobs: Vec<ContentId> = self.client.get("/v1/jobs/renders")?;
+        for id in jobs {
+            match self.job(id) {
+                Ok(()) => p.rendered += 1,
+                Err(e) => p.errors.push(format!("{id}: {e}")),
+            }
+        }
+        Ok(p)
+    }
+
+    fn job(&self, id: ContentId) -> Res<()> {
+        let plan: Plan = self.client.get(&format!("/v1/projects/{id}/plan"))?;
+        let dir = self.cfg.scratch.join(id.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let mut originals = BTreeMap::new();
+        for c in &plan.assets {
+            let p = dir.join(c.to_string());
+            self.client.download(&format!("/v1/contents/{c}"), &p)?;
+            originals.insert(*c, p);
+        }
+        let out = dir.join(format!("render.{}", self.renderer.ext()));
+        let mut made = self.renderer.render(&plan, &originals, &out)?;
+        made["project"] = serde_json::json!(id);
+        made["assets"] = serde_json::json!(plan.assets);
+        self.client.put_file(&format!("/v1/renders/{id}"), &out)?;
+        self.client.post_json::<_, serde_json::Value>(&format!("/v1/renders/{id}"), &serde_json::json!({ "ext": self.renderer.ext(), "made": made, "tool": format!("{TOOL} / {}", self.renderer.name()) }))?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    pub fn run(&self, max_passes: Option<usize>) -> Res<()> {
+        let mut n = 0;
+        loop {
+            match self.pass() {
+                Ok(p) if p.rendered + p.errors.len() > 0 => eprintln!(
+                    "vidlib-render: {}",
+                    serde_json::to_string(&p).unwrap_or_default()
+                ),
+                Ok(_) => {}
+                Err(e) => eprintln!("vidlib-render: {e}"),
+            }
+            n += 1;
+            if max_passes.is_some_and(|m| n >= m) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(self.cfg.interval_s));
+        }
+    }
+}

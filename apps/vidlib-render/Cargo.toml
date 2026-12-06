@@ -1,0 +1,30 @@
+[package]
+name = "vidlib-render"
+description = "Pulls render jobs: conforms a sent project to originals and renders it (renderer port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+vidlib-api = { path = "../../crates/vidlib-api" }
+vidlib-core = { path = "../../crates/vidlib-core" }
+vidlib-edit = { path = "../../crates/vidlib-edit" }
+vidlib-media-gstreamer = { path = "../../adapters/media-gstreamer" }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+vidlib-ingest = { path = "../../crates/vidlib-ingest" }
+vidlib-roundtrip = { path = "../../tools/vidlib-roundtrip" }
+vidlib-server = { path = "../vidlib-server" }
+vidlib-source-folder = { path = "../../adapters/source-folder" }
+vidlib-store = { path = "../../crates/vidlib-store" }
+vidlib-worker = { path = "../vidlib-worker" }
+
+[lints]
+workspace = true

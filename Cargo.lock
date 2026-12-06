@@ -3254,6 +3254,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vidlib-edit"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "vidlib-core",
+]
+
+[[package]]
 name = "vidlib-fixtures"
 version = "0.0.0"
 dependencies = [
@@ -3374,6 +3384,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "vidlib-roundtrip",
 ]
 
 [[package]]
@@ -3427,6 +3438,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "vidlib-render"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "vidlib-api",
+ "vidlib-core",
+ "vidlib-edit",
+ "vidlib-ingest",
+ "vidlib-media-gstreamer",
+ "vidlib-roundtrip",
+ "vidlib-server",
+ "vidlib-source-folder",
+ "vidlib-store",
+ "vidlib-worker",
+]
+
+[[package]]
 name = "vidlib-roundtrip"
 version = "0.0.0"
 dependencies = [
@@ -3436,6 +3469,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "vidlib-edit",
 ]
 
 [[package]]
@@ -3462,6 +3496,7 @@ dependencies = [
  "vidlib-api",
  "vidlib-catalog",
  "vidlib-core",
+ "vidlib-edit",
  "vidlib-immutability-zfs",
  "vidlib-ingest",
  "vidlib-mhl",
@@ -3508,6 +3543,7 @@ dependencies = [
  "thiserror",
  "vidlib-catalog",
  "vidlib-core",
+ "vidlib-edit",
  "vidlib-ingest",
  "vidlib-io",
  "vidlib-journal",

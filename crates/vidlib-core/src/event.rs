@@ -28,6 +28,10 @@ pub mod kind {
     pub const DERIVED: &str = "derivative.created";
     /// Decode health of an original (a library fact; never a custody failure, Inv. 4).
     pub const HEALTH: &str = "asset.health";
+    /// An edit sent back (J5): stored by hash, every reference resolved to an asset.
+    pub const PROJECT: &str = "project.sent";
+    /// A render of a project from originals, with lineage.
+    pub const RENDER: &str = "render.created";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -45,6 +49,8 @@ pub mod kind {
         CLOCK,
         DERIVED,
         HEALTH,
+        PROJECT,
+        RENDER,
     ];
 }
 
@@ -222,5 +228,27 @@ pub struct Health {
     pub ok: bool,
     pub frames: u64,
     pub error: Option<String>,
+    pub tool: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSent {
+    /// Content ID of the project file as sent.
+    pub project: ContentId,
+    pub format: String,
+    pub name: String,
+    /// Path under the archive root.
+    pub path: String,
+    /// Every asset the edit uses.
+    pub assets: Vec<ContentId>,
+    pub by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderCreated {
+    pub project: ContentId,
+    pub derived: ContentId,
+    pub path: String,
+    pub made: serde_json::Value,
     pub tool: String,
 }

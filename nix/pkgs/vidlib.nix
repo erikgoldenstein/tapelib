@@ -34,10 +34,10 @@ rustPlatform.buildRustPackage {
   buildInputs = [ sqlite ] ++ gstPlugins;
   nativeCheckInputs = [ b3sum ascmhl ];
 
-  postInstall = lib.optionalString (builtins.elem "vidlib-worker" present) ''
-    wrapProgram $out/bin/vidlib-worker \
+  postInstall = lib.concatMapStrings (b: lib.optionalString (builtins.elem b present) ''
+    wrapProgram $out/bin/${b} \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins}
-  '';
+  '') [ "vidlib-worker" "vidlib-render" ];
 
   meta.mainProgram = "vidlib";
 }

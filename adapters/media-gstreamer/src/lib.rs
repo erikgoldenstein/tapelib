@@ -5,6 +5,7 @@
 //! job, never custody (Risks: worker isolation, quarantine).
 
 pub mod proxy;
+pub mod render;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -237,29 +238,40 @@ pub fn health(path: &Path, timeout: Duration) -> Health {
             .ok_or_else(|| anyhow!("no sink"))?
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow!("not an appsink"))?;
-        let n = Arc::new(Mutex::new(0u64));
+        // (frames, end of the last frame in ns)
+        let n = Arc::new(Mutex::new((0u64, 0u64)));
         let c = Arc::clone(&n);
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
-                    s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    *c.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                    let s = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let end = s.buffer().and_then(|b| {
+                        Some(b.pts()?.nseconds() + b.duration().map_or(0, gst::ClockTime::nseconds))
+                    });
+                    let mut g = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.0 += 1;
+                    g.1 = g.1.max(end.unwrap_or(0));
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
         );
         run_to_eos(&pipeline, timeout)?;
-        let frames = *n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (frames, end_ns) = *n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if frames == 0 {
             bail!("no frames decoded");
         }
-        // A file that stops early (truncated, damaged tail) decodes fewer frames than its
-        // container declares.
+        // A file that stops early (truncated, damaged tail) decodes less time than its container
+        // declares. Time, not a frame count: variable-rate files have fewer frames than
+        // duration × peak rate.
         if let Ok(s) = discover(path) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let expected = (s.duration_s * s.fps).round() as u64;
-            if expected > 0 && frames + 1 < expected {
-                bail!("decoded {frames} of {expected} frames");
+            #[allow(clippy::cast_precision_loss)]
+            let decoded = end_ns as f64 / 1e9;
+            let slack = (2.0 / s.fps.max(1.0)).max(0.1);
+            if s.duration_s > 0.0 && decoded + slack < s.duration_s {
+                bail!(
+                    "decoded {decoded:.2} s of {:.2} s ({frames} frames)",
+                    s.duration_s
+                );
             }
         }
         Ok(frames)

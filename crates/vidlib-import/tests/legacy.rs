@@ -1,7 +1,11 @@
 //! Phase 3 simulation on a synthetic legacy tree: classes, times, interrupted inventory,
 //! reconciliation against an external b3sum listing, import into originals/imports, re-import
 //! as a no-op, derivatives reported but not merged.
-#![allow(clippy::unwrap_used, clippy::many_single_char_names, clippy::format_collect)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::many_single_char_names,
+    clippy::format_collect
+)]
 
 use std::path::Path;
 use std::process::Command;

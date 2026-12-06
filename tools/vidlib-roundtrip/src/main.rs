@@ -2,9 +2,7 @@
 //! frame-numbered originals and proxies, inspection of the OTIO an editor exports, conform
 //! (proxy → original by embedded asset ID), and a frame-by-frame check of a render.
 
-mod fixtures;
-mod otio;
-mod strip;
+use vidlib_roundtrip::{fixtures, otio, strip};
 
 use std::path::PathBuf;
 

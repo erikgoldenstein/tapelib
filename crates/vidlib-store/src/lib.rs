@@ -19,6 +19,7 @@ pub mod drill;
 mod failpoint;
 pub mod fixity;
 pub mod library;
+pub mod projects;
 
 pub use vidlib_core::event::ClockPeriod;
 mod target;

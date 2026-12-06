@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS probes (content TEXT PRIMARY KEY, tool TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS clock_periods (seq INTEGER PRIMARY KEY, device TEXT NOT NULL, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS derivatives (content TEXT NOT NULL, recipe TEXT NOT NULL, version INTEGER NOT NULL, derived TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (content, recipe)) STRICT;
 CREATE TABLE IF NOT EXISTS health (content TEXT PRIMARY KEY, ok INTEGER NOT NULL, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS projects (project TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS renders (project TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
 ";
 
 #[derive(Debug)]
@@ -210,6 +212,8 @@ impl Catalog {
             ("clock_periods", "seq"),
             ("derivatives", "content, recipe"),
             ("health", "content"),
+            ("projects", "project"),
+            ("renders", "project"),
         ] {
             let _ = writeln!(out, "## {table}");
             let mut st = self
@@ -513,6 +517,36 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Projects sent, by project ID.
+    pub fn projects(&self) -> Result<std::collections::BTreeMap<ContentId, event::ProjectSent>> {
+        self.bodies("SELECT body FROM projects", |p: &event::ProjectSent| {
+            p.project
+        })
+    }
+
+    /// Renders, by project ID.
+    pub fn renders(&self) -> Result<std::collections::BTreeMap<ContentId, event::RenderCreated>> {
+        self.bodies("SELECT body FROM renders", |r: &event::RenderCreated| {
+            r.project
+        })
+    }
+
+    fn bodies<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        key: impl Fn(&T) -> ContentId,
+    ) -> Result<std::collections::BTreeMap<ContentId, T>> {
+        let mut st = self.db.prepare(sql)?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeMap::new();
+        for b in rows {
+            if let Ok(v) = serde_json::from_str::<T>(&b?) {
+                out.insert(key(&v), v);
+            }
+        }
+        Ok(out)
+    }
+
     /// Clock periods in journal order (a later period for the same range wins).
     pub fn clock_periods(&self) -> Result<Vec<event::ClockPeriod>> {
         let mut st = self
@@ -744,6 +778,20 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             tx.execute(
                 "INSERT OR REPLACE INTO health(content, ok, tool, body) VALUES (?1, ?2, ?3, ?4)",
                 params![p.content.to_string(), p.ok, p.tool, json(&p)?],
+            )?;
+        }
+        kind::PROJECT => {
+            let p: event::ProjectSent = payload(e)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO projects(project, body) VALUES (?1, ?2)",
+                params![p.project.to_string(), json(&p)?],
+            )?;
+        }
+        kind::RENDER => {
+            let p: event::RenderCreated = payload(e)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO renders(project, body) VALUES (?1, ?2)",
+                params![p.project.to_string(), json(&p)?],
             )?;
         }
         kind::CLOCK => {

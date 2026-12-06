@@ -19,6 +19,7 @@ vidlib-catalog = { path = "../vidlib-catalog" }
 vidlib-core = { path = "../vidlib-core" }
 vidlib-io = { path = "../vidlib-io" }
 vidlib-journal = { path = "../vidlib-journal" }
+vidlib-edit = { path = "../vidlib-edit" }
 vidlib-media = { path = "../vidlib-media" }
 vidlib-mhl = { path = "../vidlib-mhl" }
 vidlib-organize = { path = "../vidlib-organize" }
