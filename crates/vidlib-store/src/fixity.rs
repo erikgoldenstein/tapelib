@@ -265,6 +265,8 @@ impl Archive {
 
         // Last full re-hash per content (method full/sample/read-back count as a hash).
         let hashed: BTreeMap<ContentId, Timestamp> = self.last_rehash(&loc)?;
+        // Contents re-hashed by the full pass are not sampled again in the same run.
+        let mut done: std::collections::BTreeSet<ContentId> = std::collections::BTreeSet::new();
         if o.full || o.everything {
             let mut due: Vec<(Option<Timestamp>, ContentId)> = all
                 .iter()
@@ -299,6 +301,7 @@ impl Archive {
                 pick.push(c);
                 sum += c.size;
             }
+            done.extend(pick.iter().copied());
             let (ok, failed, bytes, uncached) = self.rehash(&pick)?;
             report.rehashed += ok.len() + failed.len();
             report.bytes += bytes;
@@ -312,7 +315,8 @@ impl Archive {
                 uncached,
             })?;
         }
-        if o.sample && !all.is_empty() {
+        let rest: Vec<_> = all.iter().filter(|(c, ..)| !done.contains(c)).collect();
+        if o.sample && !rest.is_empty() {
             let n = (all.len() * policy.sample_per_mille as usize)
                 .div_ceil(1000)
                 .max(1);
@@ -328,7 +332,7 @@ impl Archive {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                pick.push(all[usize::try_from(x % all.len() as u64).unwrap_or(0)].0);
+                pick.push(rest[usize::try_from(x % rest.len() as u64).unwrap_or(0)].0);
             }
             pick.sort();
             pick.dedup();
