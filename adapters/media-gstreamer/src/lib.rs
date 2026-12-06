@@ -289,3 +289,60 @@ pub fn health(path: &Path, timeout: Duration) -> Health {
         },
     }
 }
+
+/// Grey frames of the first video stream (or the one picture of an image file), every
+/// `every`-th, at most `max`: (seconds from the first frame, width, height, pixels).
+#[allow(clippy::many_single_char_names)]
+pub fn gray_frames(
+    path: &Path,
+    every: usize,
+    max: usize,
+) -> Result<Vec<(f64, usize, usize, Vec<u8>)>> {
+    let desc = "filesrc name=src ! decodebin ! videoconvert ! video/x-raw,format=GRAY8 ! appsink name=sink sync=false max-buffers=4";
+    let pipeline = gst::parse::launch(desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+    pipeline
+        .by_name("src")
+        .ok_or_else(|| anyhow!("no src"))?
+        .set_property("location", path);
+    let sink = pipeline
+        .by_name("sink")
+        .ok_or_else(|| anyhow!("no sink"))?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| anyhow!("not an appsink"))?;
+    pipeline.set_state(gst::State::Playing)?;
+    let mut out = Vec::new();
+    let mut first = None;
+    let mut i = 0usize;
+    while out.len() < max {
+        let Some(s) = sink.try_pull_sample(gst::ClockTime::from_seconds(30)) else {
+            break;
+        };
+        i += 1;
+        if !(i - 1).is_multiple_of(every.max(1)) {
+            continue;
+        }
+        let (Some(b), Some(caps)) = (s.buffer(), s.caps()) else {
+            continue;
+        };
+        let st = caps.structure(0).ok_or_else(|| anyhow!("caps"))?;
+        let (w, h) = (
+            usize::try_from(st.get::<i32>("width")?)?,
+            usize::try_from(st.get::<i32>("height")?)?,
+        );
+        let m = b.map_readable()?;
+        // Rows may be padded to a 4-byte stride.
+        let stride = m.len() / h.max(1);
+        let mut px = Vec::with_capacity(w * h);
+        for row in m.chunks(stride).take(h) {
+            px.extend_from_slice(&row[..w.min(row.len())]);
+        }
+        let pts = b.pts().map_or(0, gst::ClockTime::nseconds);
+        let f0 = *first.get_or_insert(pts);
+        #[allow(clippy::cast_precision_loss)]
+        out.push((pts.saturating_sub(f0) as f64 / 1e9, w, h, px));
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(out)
+}

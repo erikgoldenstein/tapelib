@@ -19,6 +19,9 @@ vidlib-catalog = { path = "../../crates/vidlib-catalog" }
 vidlib-core = { path = "../../crates/vidlib-core" }
 vidlib-library-immich = { path = "../../adapters/library-immich" }
 vidlib-organize = { path = "../../crates/vidlib-organize" }
+vidlib-clock = { path = "../../crates/vidlib-clock" }
+vidlib-media = { path = "../../crates/vidlib-media" }
+vidlib-media-gstreamer = { path = "../../adapters/media-gstreamer" }
 vidlib-import = { path = "../../crates/vidlib-import" }
 vidlib-ingest = { path = "../../crates/vidlib-ingest" }
 vidlib-io = { path = "../../crates/vidlib-io" }
@@ -29,3 +32,4 @@ vidlib-store = { path = "../../crates/vidlib-store" }
 
 [lints]
 workspace = true
+

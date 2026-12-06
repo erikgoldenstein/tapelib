@@ -10,6 +10,9 @@ use vidlib_catalog::Catalog;
 use vidlib_core::event::{Method, Verification};
 use vidlib_store::drill::restore_drill;
 
+mod clock;
+use clock::ClockCmd;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -101,6 +104,11 @@ enum Cmd {
         /// immich-to-vidlib), tolerance_s.
         #[arg(long)]
         immich: PathBuf,
+    },
+    /// Device clocks: the QR clock page and measurement from a photo or video of it.
+    Clock {
+        #[command(subcommand)]
+        cmd: ClockCmd,
     },
     /// Copy sealed ingests and hash lists to a non-ZFS target (USB/offline disk, SMB share).
     /// The target counts once `vidlib-verifier` (or `restore-drill --location`) has verified it.
@@ -375,6 +383,7 @@ fn run(cli: Cli) -> R {
             )?);
         }
         Cmd::Immich { root, immich } => immich_dates(&root, &immich)?,
+        Cmd::Clock { cmd } => clock::run(cmd)?,
         Cmd::Replicate { root, to } => print(&vidlib_store::replicate::replicate(&root, &to)?),
         Cmd::Repair {
             config,
@@ -600,8 +609,8 @@ fn import(cmd: ImportCmd) -> R {
 }
 
 /// The server and this client's identity (`<tls-dir>/<identity>.pem|.key`, `ca.pem`).
-#[derive(clap::Args)]
-struct Remote {
+#[derive(clap::Args, Debug)]
+pub struct Remote {
     #[arg(long)]
     server: String,
     #[arg(long)]
@@ -611,7 +620,7 @@ struct Remote {
 }
 
 impl Remote {
-    fn client(&self) -> Result<Client, Box<dyn std::error::Error>> {
+    pub fn client(&self) -> Result<Client, Box<dyn std::error::Error>> {
         let t = &self.tls_dir;
         Ok(Client::new(
             &self.server,

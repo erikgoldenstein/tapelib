@@ -3336,11 +3336,14 @@ dependencies = [
  "toml",
  "vidlib-api",
  "vidlib-catalog",
+ "vidlib-clock",
  "vidlib-core",
  "vidlib-import",
  "vidlib-ingest",
  "vidlib-io",
  "vidlib-library-immich",
+ "vidlib-media",
+ "vidlib-media-gstreamer",
  "vidlib-mhl",
  "vidlib-organize",
  "vidlib-ports",
@@ -3400,6 +3403,18 @@ dependencies = [
  "thiserror",
  "vidlib-core",
  "vidlib-journal",
+]
+
+[[package]]
+name = "vidlib-clock"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "qrcode",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "vidlib-core",
 ]
 
 [[package]]
