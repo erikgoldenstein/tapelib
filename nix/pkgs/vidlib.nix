@@ -1,12 +1,14 @@
-# The vidlib programs (apps/): server, agent, CLI. Tests of the custody crates run with the
-# external oracles they compare against (b3sum, ascmhl).
-{ lib, rustPlatform, b3sum, ascmhl, sqlite }:
+# The vidlib programs (apps/): server, agent, verifier, worker, CLI. Tests of the custody crates
+# run with the external oracles they compare against (b3sum, ascmhl).
+{ lib, rustPlatform, pkg-config, makeWrapper, gst_all_1, b3sum, ascmhl, sqlite }:
 
 let
   fs = lib.fileset;
   apps = [ "vidlib" "vidlib-server" "vidlib-agent" "vidlib-verifier" "vidlib-worker" "vidlib-render" ];
   tested = [ "vidlib-core" "vidlib-journal" "vidlib-io" "vidlib-mhl" "vidlib-catalog" "vidlib-store" "vidlib-ingest" "vidlib-server" "vidlib-agent" "vidlib-source-folder" ];
   present = builtins.filter (a: builtins.pathExists (../../apps + "/${a}")) apps;
+  # The worker's media stack (LGPL GStreamer; gst-libav for ProRes/DNxHR, openh264 in -bad).
+  gstPlugins = with gst_all_1; [ gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ];
 in
 rustPlatform.buildRustPackage {
   pname = "vidlib";
@@ -27,11 +29,15 @@ rustPlatform.buildRustPackage {
 
   cargoBuildFlags = lib.concatMap (a: [ "-p" a ]) present;
   cargoTestFlags = lib.concatMap (a: [ "-p" a ]) tested;
+  nativeBuildInputs = [ pkg-config makeWrapper ];
   # libsqlite3-sys links the system library in the sandbox despite `bundled`.
-  buildInputs = [ sqlite ];
+  buildInputs = [ sqlite ] ++ gstPlugins;
   nativeCheckInputs = [ b3sum ascmhl ];
-  # The tests bind 127.0.0.1 ports and use /dev/shm.
-  __darwinAllowLocalNetworking = true;
+
+  postInstall = lib.optionalString (builtins.elem "vidlib-worker" present) ''
+    wrapProgram $out/bin/vidlib-worker \
+      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins}
+  '';
 
   meta.mainProgram = "vidlib";
 }

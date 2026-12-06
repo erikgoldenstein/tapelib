@@ -5,7 +5,6 @@
 //! step on the proxies this tool leaves behind. Sources are only read.
 
 mod bench;
-mod recipe;
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -17,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
-use recipe::{ALL, Recipe};
+use vidlib_media_gstreamer::proxy::{ALL, Recipe};
 
 #[derive(Parser)]
 #[command(

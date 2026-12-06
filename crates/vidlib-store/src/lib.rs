@@ -14,6 +14,7 @@
 //! ingests are held as `vidlib_core::ingest` typestates, so the order of checks is enforced by
 //! the compiler, and rebuilt from the journal on open (S2.3).
 
+pub mod derived;
 pub mod drill;
 mod failpoint;
 pub mod fixity;

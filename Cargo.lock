@@ -3345,6 +3345,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vidlib-media-gstreamer"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-pbutils",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "vidlib-mhl"
 version = "0.0.0"
 dependencies = [
@@ -3388,10 +3401,10 @@ dependencies = [
  "clap",
  "gstreamer",
  "gstreamer-app",
- "gstreamer-pbutils",
  "serde",
  "serde_json",
  "tempfile",
+ "vidlib-media-gstreamer",
 ]
 
 [[package]]
@@ -3510,6 +3523,24 @@ dependencies = [
  "vidlib-api",
  "vidlib-core",
  "vidlib-store",
+]
+
+[[package]]
+name = "vidlib-worker"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "vidlib-api",
+ "vidlib-core",
+ "vidlib-ingest",
+ "vidlib-media-gstreamer",
+ "vidlib-server",
+ "vidlib-source-folder",
 ]
 
 [[package]]

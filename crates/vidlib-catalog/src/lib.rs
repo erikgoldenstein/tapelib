@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS capabilities (location TEXT PRIMARY KEY, body TEXT NO
 CREATE TABLE IF NOT EXISTS overrides (seq INTEGER PRIMARY KEY, ingest TEXT NOT NULL, by TEXT NOT NULL, level TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS probes (content TEXT PRIMARY KEY, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS clock_periods (seq INTEGER PRIMARY KEY, device TEXT NOT NULL, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS derivatives (content TEXT NOT NULL, recipe TEXT NOT NULL, version INTEGER NOT NULL, derived TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (content, recipe)) STRICT;
+CREATE TABLE IF NOT EXISTS health (content TEXT PRIMARY KEY, ok INTEGER NOT NULL, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
 ";
 
 #[derive(Debug)]
@@ -206,6 +208,8 @@ impl Catalog {
             ("overrides", "seq"),
             ("probes", "content"),
             ("clock_periods", "seq"),
+            ("derivatives", "content, recipe"),
+            ("health", "content"),
         ] {
             let _ = writeln!(out, "## {table}");
             let mut st = self
@@ -481,6 +485,34 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Every derivative, keyed by (original, recipe).
+    pub fn derivatives(
+        &self,
+    ) -> Result<std::collections::BTreeMap<(ContentId, String), event::Derived>> {
+        let mut st = self.db.prepare("SELECT body FROM derivatives")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeMap::new();
+        for b in rows {
+            if let Ok(d) = serde_json::from_str::<event::Derived>(&b?) {
+                out.insert((d.content, d.recipe.clone()), d);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Latest decode health per original.
+    pub fn health(&self) -> Result<std::collections::BTreeMap<ContentId, event::Health>> {
+        let mut st = self.db.prepare("SELECT body FROM health")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeMap::new();
+        for b in rows {
+            if let Ok(h) = serde_json::from_str::<event::Health>(&b?) {
+                out.insert(h.content, h);
+            }
+        }
+        Ok(out)
+    }
+
     /// Clock periods in journal order (a later period for the same range wins).
     pub fn clock_periods(&self) -> Result<Vec<event::ClockPeriod>> {
         let mut st = self
@@ -698,6 +730,20 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             tx.execute(
                 "INSERT OR REPLACE INTO probes(content, tool, body) VALUES (?1, ?2, ?3)",
                 params![p.content.to_string(), p.tool, json(&p.probe)?],
+            )?;
+        }
+        kind::DERIVED => {
+            let p: event::Derived = payload(e)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO derivatives(content, recipe, version, derived, path, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![p.content.to_string(), p.recipe, p.recipes_version, p.derived.to_string(), p.path, json(&p)?],
+            )?;
+        }
+        kind::HEALTH => {
+            let p: event::Health = payload(e)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO health(content, ok, tool, body) VALUES (?1, ?2, ?3, ?4)",
+                params![p.content.to_string(), p.ok, p.tool, json(&p)?],
             )?;
         }
         kind::CLOCK => {

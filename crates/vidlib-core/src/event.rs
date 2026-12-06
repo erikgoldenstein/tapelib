@@ -24,6 +24,10 @@ pub mod kind {
     pub const PROBED: &str = "asset.probed";
     /// A device clock period (a measured or entered decision).
     pub const CLOCK: &str = "clock.period";
+    /// A derivative (proxy, thumbnail) made from an original and stored under `derived/`.
+    pub const DERIVED: &str = "derivative.created";
+    /// Decode health of an original (a library fact; never a custody failure, Inv. 4).
+    pub const HEALTH: &str = "asset.health";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -39,6 +43,8 @@ pub mod kind {
         RECLAIMED,
         PROBED,
         CLOCK,
+        DERIVED,
+        HEALTH,
     ];
 }
 
@@ -191,4 +197,30 @@ pub struct ClockPeriod {
     pub tz: String,
     /// `qr`, `gps`, `user`, …
     pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Derived {
+    /// The original it was made from.
+    pub content: ContentId,
+    /// `proxy`, `thumbnail`, …
+    pub kind: String,
+    pub recipe: String,
+    pub recipes_version: u32,
+    /// The derivative's own content ID.
+    pub derived: ContentId,
+    /// Path under the archive root.
+    pub path: String,
+    /// The maker's report (contract facts: frames, timebase, size).
+    pub made: serde_json::Value,
+    pub tool: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub content: ContentId,
+    pub ok: bool,
+    pub frames: u64,
+    pub error: Option<String>,
+    pub tool: String,
 }

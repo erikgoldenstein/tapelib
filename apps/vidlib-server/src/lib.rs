@@ -15,7 +15,7 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{Method as HttpMethod, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use futures_util::TryStreamExt as _;
 use jiff::SignedDuration;
@@ -42,6 +42,7 @@ pub struct Peer {
 pub struct AppState {
     pub archive: Arc<Mutex<Archive>>,
     pub staging: vidlib_store::Staging,
+    pub incoming: vidlib_store::derived::Incoming,
     pub cfg: Arc<Config>,
 }
 
@@ -210,13 +211,22 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/ingests/{id}/manifest", get(manifest))
         .route("/v1/ingests/{id}/override", post(override_format))
         .route("/v1/contents/{cid}/staged", get(staged_len))
-        .route("/v1/contents/{cid}", put(upload).delete(delete_content))
+        .route(
+            "/v1/contents/{cid}",
+            get(download).put(upload).delete(delete_content),
+        )
         .route("/v1/contents/{cid}/whereis", get(whereis))
         .route("/v1/have", post(have))
         .route("/v1/verifications", post(verifications))
         .route("/v1/hashlist", get(hashlist))
         .route("/v1/fixity/run", post(fixity_run))
         .route("/v1/clips", get(clips))
+        .route("/v1/jobs/proxies", get(proxy_jobs))
+        .route(
+            "/v1/derived/{cid}/{recipe}",
+            get(get_derived).put(put_derived).post(add_derived),
+        )
+        .route("/v1/health-reports", post(health_report))
         .route("/v1/shoots", get(shoots))
         .route("/v1/clock-periods", post(clock_period))
         .layer(middleware::from_fn(authorize))
@@ -241,6 +251,12 @@ async fn authorize(req: Request<Body>, next: Next) -> Response {
         Role::Verifier => {
             m == HttpMethod::GET
                 || (m == HttpMethod::POST && (path == "/v1/verifications" || path == "/v1/have"))
+        }
+        Role::Worker => {
+            m == HttpMethod::GET
+                || ((m == HttpMethod::PUT || m == HttpMethod::POST)
+                    && path.starts_with("/v1/derived/"))
+                || (m == HttpMethod::POST && path == "/v1/health-reports")
         }
         Role::Agent => {
             m == HttpMethod::GET
@@ -628,6 +644,7 @@ pub async fn serve(
     let cfg = Arc::new(cfg);
     let state = AppState {
         staging: archive.staging(),
+        incoming: archive.incoming(),
         archive: Arc::new(Mutex::new(archive)),
         cfg: cfg.clone(),
     };
@@ -696,5 +713,138 @@ async fn clock_period(
     Json(p): Json<vidlib_core::event::ClockPeriod>,
 ) -> ApiResult<serde_json::Value> {
     with_archive(&st, move |a| Ok(a.add_clock_period(&p)?)).await?;
+    Ok(Json(serde_json::json!({})))
+}
+
+/// Streams a file to the client (an original or a derivative), read on a blocking thread.
+async fn stream_file(p: std::path::PathBuf) -> Result<Response, ApiFailure> {
+    let f = tokio::fs::File::open(&p)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, "not_found", e))?;
+    let len = f
+        .metadata()
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
+        .len();
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(f));
+    Ok((
+        [
+            (axum::http::header::CONTENT_LENGTH, len.to_string()),
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_owned(),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// `GET /v1/contents/{cid}`: the bytes of an original (readers, workers, admin; Inv. 10 never
+/// lets anyone change them).
+async fn download(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let p = with_archive(&st, move |a| {
+        a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("{c} is not held here"),
+            )
+        })
+    })
+    .await?;
+    stream_file(p).await
+}
+
+#[derive(Deserialize)]
+struct JobsQ {
+    recipe: String,
+    version: u32,
+    tool: String,
+}
+
+async fn proxy_jobs(
+    State(st): State<AppState>,
+    Query(q): Query<JobsQ>,
+) -> ApiResult<Vec<ContentId>> {
+    with_archive(&st, move |a| {
+        Ok(a.proxy_jobs(&q.recipe, q.version, &q.tool)?)
+    })
+    .await
+    .map(Json)
+}
+
+async fn get_derived(
+    State(st): State<AppState>,
+    UrlPath((cid, recipe)): UrlPath<(String, String)>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let p = with_archive(&st, move |a| {
+        a.derivative_path(c, &recipe)?
+            .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "no such derivative"))
+    })
+    .await?;
+    stream_file(p).await
+}
+
+async fn put_derived(
+    State(st): State<AppState>,
+    UrlPath((cid, recipe)): UrlPath<(String, String)>,
+    body: Body,
+) -> ApiResult<serde_json::Value> {
+    let c = content_id(&cid)?;
+    let stream = body.into_data_stream().map_err(std::io::Error::other);
+    let reader = SyncIoBridge::new(StreamReader::new(stream));
+    let incoming = st.incoming.clone();
+    let n = tokio::task::spawn_blocking(move || {
+        incoming
+            .receive(c, &recipe, reader)
+            .map_err(ApiFailure::from)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+    Ok(Json(serde_json::json!({ "len": n })))
+}
+
+/// `POST /v1/derived/{cid}/{recipe}`: the upload is complete; hash, place, journal.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct DerivedDone {
+    pub kind: String,
+    pub recipes_version: u32,
+    pub ext: String,
+    pub made: serde_json::Value,
+    pub tool: String,
+}
+
+async fn add_derived(
+    State(st): State<AppState>,
+    UrlPath((cid, recipe)): UrlPath<(String, String)>,
+    Json(d): Json<DerivedDone>,
+) -> ApiResult<vidlib_core::event::Derived> {
+    let c = content_id(&cid)?;
+    with_archive(&st, move |a| {
+        Ok(a.add_derivative(
+            c,
+            &d.kind,
+            &recipe,
+            d.recipes_version,
+            &d.ext,
+            d.made,
+            &d.tool,
+        )?)
+    })
+    .await
+    .map(Json)
+}
+
+async fn health_report(
+    State(st): State<AppState>,
+    Json(h): Json<vidlib_core::event::Health>,
+) -> ApiResult<serde_json::Value> {
+    with_archive(&st, move |a| Ok(a.record_health(&h)?)).await?;
     Ok(Json(serde_json::json!({})))
 }

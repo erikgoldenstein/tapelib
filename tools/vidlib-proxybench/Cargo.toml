@@ -15,9 +15,9 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
-gstreamer-pbutils = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+vidlib-media-gstreamer = { path = "../../adapters/media-gstreamer" }
 
 [dev-dependencies]
 tempfile = "3"

@@ -111,6 +111,24 @@ impl Client {
         self.post(p, body)
     }
 
+    /// Downloads a resource to a file (synced), e.g. `/v1/contents/{id}`.
+    pub fn download(&self, p: &str, out: &Path) -> Result<u64> {
+        let mut r = Self::check(self.http.get(self.url(p)).send().map_err(err)?)?;
+        let mut f = std::fs::File::create(out).map_err(err)?;
+        let n = std::io::copy(&mut r, &mut f).map_err(err)?;
+        f.sync_all().map_err(err)?;
+        Ok(n)
+    }
+
+    /// `PUT`s a file as the request body (streamed).
+    pub fn put_file(&self, p: &str, file: &Path) -> Result<serde_json::Value> {
+        let f = std::fs::File::open(file).map_err(err)?;
+        let len = f.metadata().map_err(err)?.len();
+        let body = Body::sized(ReadBody(Box::new(f)), len);
+        let r = self.http.put(self.url(p)).body(body).send().map_err(err)?;
+        Self::check(r)?.json().map_err(err)
+    }
+
     /// `DELETE` (admin; refused for agents).
     pub fn delete(&self, p: &str) -> Result<serde_json::Value> {
         let r = self.http.delete(self.url(p)).send().map_err(err)?;

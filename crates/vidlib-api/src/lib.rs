@@ -20,6 +20,8 @@ pub enum Role {
     Verifier,
     Reader,
     Admin,
+    /// Makes derivatives: reads originals, adds derivatives and health facts only.
+    Worker,
 }
 
 impl Role {
@@ -31,6 +33,7 @@ impl Role {
             "verifier" => Self::Verifier,
             "reader" => Self::Reader,
             "admin" => Self::Admin,
+            "worker" => Self::Worker,
             _ => return None,
         };
         Some((role, name.to_owned()))
