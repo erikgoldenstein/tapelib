@@ -19,6 +19,11 @@
         vidlib-matrix = pkgs.callPackage ./nix/pkgs/vidlib-matrix.nix { };
         vidlib-proxybench = pkgs.callPackage ./nix/pkgs/vidlib-proxybench.nix { };
         vidlib-roundtrip = pkgs.callPackage ./nix/pkgs/vidlib-roundtrip.nix { };
+        vidlib = pkgs.callPackage ./nix/pkgs/vidlib.nix { inherit (self.packages.${system}) ascmhl; };
+        card-images = pkgs.callPackage ./nix/pkgs/card-images.nix {
+          inherit (self.packages.${system}) vidlib-testkit;
+          spec = ./crates/vidlib-testkit/cards/photo-video-recycled.toml;
+        };
 
         # Phase 0 evidence scripts (run by the user on real hardware, read-only on sources).
         image-card = pkgs.writeShellApplication {
@@ -59,10 +64,16 @@
         }));
 
       checks = forAllSystems (system: pkgs: {
-        inherit (self.packages.${system}) vidlib-fixtures vidlib-testkit vidlib-matrix vidlib-proxybench vidlib-roundtrip image-card;
+        inherit (self.packages.${system}) vidlib-fixtures vidlib-testkit vidlib card-images vidlib-matrix vidlib-proxybench vidlib-roundtrip image-card;
         image-card-vm = import ./nix/tests/image-card.nix {
           inherit pkgs;
           imageCard = self.packages.${system}.image-card;
+        };
+        # Phase 1B/1C walking skeleton: laptop + NAS, USB hot-plug, WireGuard, mTLS, ZFS.
+        skeleton-vm = import ./nix/tests/skeleton.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib ascmhl;
+          cardImages = self.packages.${system}.card-images;
         };
         probe-samba-vm = import ./nix/tests/probe-samba.nix { inherit pkgs; };
         uncached-read-vm = import ./nix/tests/uncached-read.nix {
@@ -134,6 +145,11 @@
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           };
         });
+
+      nixosModules = {
+        server = ./nix/modules/server.nix;
+        agent = ./nix/modules/agent.nix;
+      };
 
       formatter = forAllSystems (system: pkgs: pkgs.nixpkgs-fmt);
     };

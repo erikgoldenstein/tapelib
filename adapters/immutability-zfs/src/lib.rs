@@ -59,13 +59,8 @@ impl Zfs {
     /// Loads `libzfs_core` and finds the dataset holding `path`.
     pub fn detect(path: &Path) -> io::Result<Self> {
         let dataset = dataset_of(path)?;
-        // SAFETY: loading the system's libzfs_core/libnvpair runs their initializers only.
-        let core =
-            unsafe { Library::new("libzfs_core.so.3").or_else(|_| Library::new("libzfs_core.so")) }
-                .map_err(other)?;
-        let nvpair =
-            unsafe { Library::new("libnvpair.so.3").or_else(|_| Library::new("libnvpair.so")) }
-                .map_err(other)?;
+        let core = load("libzfs_core")?;
+        let nvpair = load("libnvpair")?;
         // SAFETY: `int libzfs_core_init(void)`.
         let rc = unsafe {
             let init: Symbol<'_, unsafe extern "C" fn() -> c_int> =
@@ -152,4 +147,24 @@ impl Immutability for Zfs {
     fn effective(&self) -> bool {
         true
     }
+}
+
+/// Loads `<name>.so.3` (or `.so`) from `VIDLIB_LIBZFS_DIR` when set (NixOS keeps it out of
+/// the default search path), else from the system's library path.
+fn load(name: &str) -> io::Result<Library> {
+    let dir = std::env::var_os("VIDLIB_LIBZFS_DIR").map(std::path::PathBuf::from);
+    let mut last = None;
+    for file in [format!("{name}.so.3"), format!("{name}.so")] {
+        let path = dir
+            .as_ref()
+            .map_or_else(|| std::path::PathBuf::from(&file), |d| d.join(&file));
+        // SAFETY: loading the system's libzfs_core/libnvpair runs their initializers only.
+        match unsafe { Library::new(&path) } {
+            Ok(l) => return Ok(l),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(other(
+        last.map_or_else(|| "not found".to_owned(), |e| e.to_string()),
+    ))
 }
