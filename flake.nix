@@ -86,6 +86,11 @@
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
         };
+        # File-copy targets without ZFS: Samba share and offline USB disk, with their faults.
+        targets-vm = import ./nix/tests/targets.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib;
+        };
         gpunode-vm = import ./nix/tests/gpunode.nix {
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
