@@ -32,15 +32,18 @@ fn copy_file(from: &Path, to: &Path, r: &mut Report) -> Result<()> {
         ".{}.part",
         to.file_name().and_then(|n| n.to_str()).unwrap_or("x")
     ));
-    fs::copy(from, &part).map_err(io_at(&part))?;
-    let f = fs::File::open(&part).map_err(io_at(&part))?;
-    if let Ok(m) = fs::metadata(from).and_then(|m| m.modified()) {
-        let _ = fs::File::options()
-            .write(true)
-            .open(&part)
-            .and_then(|w| w.set_modified(m));
+    // Not `fs::copy`: it gives the `.part` the original's read-only mode, and an interrupted
+    // copy then leaves a `.part` the next run cannot overwrite (a Samba share enforces that
+    // even for root). Our own handle stays writable and also sets the mtime.
+    let _ = fs::remove_file(&part);
+    let mut src = fs::File::open(from).map_err(io_at(from))?;
+    let mut f = fs::File::create(&part).map_err(io_at(&part))?;
+    std::io::copy(&mut src, &mut f).map_err(io_at(&part))?;
+    if let Ok(m) = src.metadata().and_then(|m| m.modified()) {
+        let _ = f.set_modified(m);
     }
     f.sync_all().map_err(io_at(&part))?;
+    drop(f);
     fs::rename(&part, to).map_err(io_at(to))?;
     fsync_dir(dir).map_err(io_at(dir))?;
     r.copied_files += 1;

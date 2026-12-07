@@ -449,6 +449,38 @@ fn hash_lists_are_signed_and_checked_by_minisign() {
 }
 
 #[test]
+fn interrupted_file_copy_completes_on_the_next_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let mut a = open(&t.path().join("archive"));
+    ingest(&mut a, &src).unwrap();
+    let root = a.config().root.clone();
+    let disk = t.path().join("offline-1");
+    vidlib_store::replicate::replicate(&root, &disk).unwrap();
+    // Pulled mid-file: the file never got its name, a short `.part` is left over, read-only as
+    // an earlier copier left it (a Samba share refuses to overwrite that).
+    let c = ContentId::of(b"movie two");
+    let rel = a.content_path(c).unwrap().unwrap();
+    let rel = rel.strip_prefix(&root).unwrap();
+    let copy = disk.join(rel);
+    std::fs::remove_file(&copy).unwrap();
+    let part = copy.with_file_name(format!(
+        ".{}.part",
+        copy.file_name().unwrap().to_str().unwrap()
+    ));
+    std::fs::write(&part, b"mov").unwrap();
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let r = vidlib_store::replicate::replicate(&root, &disk).unwrap();
+    assert!(r.copied_files >= 1, "{r:?}");
+    assert!(!part.exists());
+    let list = std::fs::read_to_string(disk.join("fixity/hashlist.b3")).unwrap();
+    let v = vidlib_store::drill::verify_tree(&disk, &list, 1);
+    assert!(v.failed.is_empty() && v.restored == 4, "{:?}", v.failed);
+}
+
+#[test]
 fn file_copy_replica_verifies_and_repairs_home() {
     use std::os::unix::fs::PermissionsExt;
     let t = tempfile::tempdir().unwrap();
