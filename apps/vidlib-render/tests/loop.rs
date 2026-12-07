@@ -160,6 +160,7 @@ fn checkout_send_render_is_frame_accurate() {
             scratch: t.path().join("wscratch"),
             recipes: vec![recipe.into()],
             interval_s: 0,
+            concurrency: vidlib_worker::Concurrency::default(),
         })
         .unwrap();
         let pass = w.pass().unwrap();
@@ -269,10 +270,39 @@ fn checkout_send_render_is_frame_accurate() {
     let ps: Vec<Value> = laptop.get("/v1/projects").unwrap();
     assert_eq!(ps, Vec::<Value>::new());
 
-    // Send. With the rule (the declared timebase) the VFR edit is accepted too.
-    let sent: Value = laptop
-        .post_json("/v1/projects?format=otio&name=edit", &edit)
-        .unwrap();
+    // Send through the laptop's drop folder (J5): the edit goes, the foreign one is set aside
+    // with the reason. With the rule (the declared timebase) the VFR edit is accepted too.
+    let drop = vidlib_agent::config::Send {
+        drop: t.path().join("send"),
+        edl_rate: None,
+        settle_s: 0,
+    };
+    std::fs::create_dir_all(&drop.drop).unwrap();
+    std::fs::write(
+        drop.drop.join("edit.otio"),
+        serde_json::to_vec(&edit).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        drop.drop.join("holiday.otio"),
+        serde_json::to_vec(&foreign).unwrap(),
+    )
+    .unwrap();
+    let r = vidlib_agent::send::scan(&drop, Some(&laptop)).unwrap();
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert!(
+        matches!(&r[0], vidlib_agent::send::Dropped::Sent { file, .. } if file == "edit.otio"),
+        "{r:?}"
+    );
+    let why = std::fs::read_to_string(drop.drop.join("rejected/holiday.otio.txt")).unwrap();
+    assert!(why.contains("not a vidlib proxy"), "{why}");
+    assert_eq!(
+        vidlib_agent::send::scan(&drop, Some(&laptop)).unwrap(),
+        vec![]
+    );
+    let sent: Value =
+        serde_json::from_slice(&std::fs::read(drop.drop.join("sent/edit.otio.json")).unwrap())
+            .unwrap();
     let project: ContentId = serde_json::from_value(sent["project"].clone()).unwrap();
     assert_eq!(sent["assets"], json!([a, b]));
     let vfr_ok: Value = laptop

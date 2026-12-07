@@ -154,6 +154,7 @@ fn a_card_that_breaks_off_resumes_the_same_ingest() {
         }),
         travel: vec![],
         numcopies: 2,
+        send: None,
     });
     let admin = Client::new(
         &format!("https://localhost:{port}"),

@@ -3773,6 +3773,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "vidlib-agent",
  "vidlib-api",
  "vidlib-core",
  "vidlib-edit",

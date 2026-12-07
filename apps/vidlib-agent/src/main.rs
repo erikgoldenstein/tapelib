@@ -130,6 +130,23 @@ fn main() -> ExitCode {
                         }
                         let _ = vols.unmount(&v);
                     }
+                    if let Some(s) = &agent.cfg.send {
+                        match vidlib_agent::send::scan(s, agent.home().as_ref()) {
+                            Ok(r) => {
+                                for d in r {
+                                    match d {
+                                        vidlib_agent::send::Dropped::Sent { file, .. } => {
+                                            eprintln!("vidlib-agent: sent {file} for rendering");
+                                        }
+                                        vidlib_agent::send::Dropped::Rejected { file, why } => {
+                                            eprintln!("vidlib-agent: NOT sent {file}: {why}");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => eprintln!("vidlib-agent: send folder: {e}"),
+                        }
+                    }
                     if max.is_some_and(|m| n >= m) {
                         return Ok(());
                     }

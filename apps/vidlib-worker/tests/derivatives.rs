@@ -125,6 +125,7 @@ fn every_kind_is_made_and_served() {
         scratch: t.path().join("scratch"),
         recipes: vidlib_worker::default_recipes(),
         interval_s: 0,
+        concurrency: vidlib_worker::Concurrency::default(),
     })
     .unwrap();
     let pass = w.pass().unwrap();

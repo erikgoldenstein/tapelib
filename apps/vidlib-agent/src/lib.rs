@@ -8,6 +8,7 @@
 //! - **Reclaim**: a travel ingest is removed only after home reports `SafeToFormat`.
 
 pub mod config;
+pub mod send;
 
 use std::collections::BTreeMap;
 use std::path::Path;

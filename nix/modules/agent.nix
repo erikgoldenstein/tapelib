@@ -42,7 +42,8 @@ in
         RestartSec = 2;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
-        ReadWritePaths = [ "/var/lib/vidlib-agent" ];
+        # The send drop folder (projects are moved to sent/ or rejected/ after sending).
+        ReadWritePaths = [ "/var/lib/vidlib-agent" ] ++ lib.optional (cfg.settings ? send) cfg.settings.send.drop;
         PrivateTmp = true;
       };
     };

@@ -119,6 +119,7 @@ fn proxies_are_made_and_broken_files_quarantined() {
         scratch: t.path().join("scratch"),
         recipes: vec!["h264-gop12-half".into()],
         interval_s: 0,
+        concurrency: vidlib_worker::Concurrency::default(),
     })
     .unwrap();
     let pass = w.pass().unwrap();

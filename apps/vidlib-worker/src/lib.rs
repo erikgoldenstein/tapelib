@@ -9,6 +9,7 @@ pub mod thumb;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -30,6 +31,23 @@ pub struct Config {
     pub recipes: Vec<String>,
     #[serde(default = "default_interval")]
     pub interval_s: u64,
+    #[serde(default)]
+    pub concurrency: Concurrency,
+}
+
+/// Originals worked on at once, per queue: `video` (decode and encode: heavy on the GPU and
+/// CPU) and `light` (photo thumbnails, audio waveforms).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Concurrency {
+    pub video: usize,
+    pub light: usize,
+}
+
+impl Default for Concurrency {
+    fn default() -> Self {
+        Self { video: 1, light: 4 }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,7 +158,6 @@ impl Worker {
 
     /// One pass: every recipe's queue, grouped per original (fetched and checked once).
     pub fn pass(&self) -> Res<Pass> {
-        let mut p = Pass::default();
         let mut todo: BTreeMap<ContentId, Vec<Job>> = BTreeMap::new();
         for name in &self.cfg.recipes {
             let job = Job::find(name).ok_or_else(|| format!("unknown recipe {name}"))?;
@@ -153,11 +170,40 @@ impl Worker {
                 todo.entry(c).or_default().push(job);
             }
         }
-        for (c, jobs) in todo {
-            if let Err(e) = self.original(c, &jobs, &mut p) {
-                p.errors.push(format!("{c}: {e}"));
+        let (video, light): (Vec<_>, Vec<_>) = todo
+            .into_iter()
+            .partition(|(_, j)| j.iter().any(Job::video));
+        let k = self.cfg.concurrency;
+        let queues = [
+            (Mutex::new(video.into_iter()), k.video.max(1)),
+            (Mutex::new(light.into_iter()), k.light.max(1)),
+        ];
+        let total = Mutex::new(Pass::default());
+        std::thread::scope(|s| {
+            for (q, n) in &queues {
+                for _ in 0..*n {
+                    s.spawn(|| {
+                        loop {
+                            let Some((c, jobs)) = lock(q).next() else {
+                                break;
+                            };
+                            let mut mine = Pass::default();
+                            if let Err(e) = self.original(c, &jobs, &mut mine) {
+                                mine.errors.push(format!("{c}: {e}"));
+                            }
+                            let mut t = lock(&total);
+                            t.made += mine.made;
+                            t.quarantined += mine.quarantined;
+                            t.errors.extend(mine.errors);
+                        }
+                    });
+                }
             }
-        }
+        });
+        let mut p = total
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        p.errors.sort();
         Ok(p)
     }
 
@@ -245,4 +291,8 @@ fn tempfile_dir(scratch: &std::path::Path, c: &ContentId) -> std::io::Result<Pat
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d)?;
     Ok(d)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

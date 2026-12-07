@@ -19,6 +19,7 @@ vidlib-media-gstreamer = { path = "../../adapters/media-gstreamer" }
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+vidlib-agent = { path = "../vidlib-agent" }
 vidlib-ingest = { path = "../../crates/vidlib-ingest" }
 vidlib-roundtrip = { path = "../../tools/vidlib-roundtrip" }
 vidlib-server = { path = "../vidlib-server" }

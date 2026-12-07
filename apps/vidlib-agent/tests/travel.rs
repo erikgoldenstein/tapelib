@@ -50,6 +50,7 @@ fn agent_cfg(t: &Path, port: u16) -> Config {
             },
         ],
         numcopies: 2,
+        send: None,
     }
 }
 
