@@ -125,6 +125,7 @@
           part = "nas";
         };
         probe-samba-vm = import ./nix/tests/probe-samba.nix { inherit pkgs; };
+        layout-bench-vm = import ./nix/tests/layout-bench.nix { inherit pkgs; };
         uncached-read-vm = import ./nix/tests/uncached-read.nix {
           inherit pkgs;
           vidlibIo = self.packages.${system}.vidlib-io;
@@ -133,6 +134,36 @@
           inherit pkgs;
           probeZfs = self.packages.${system}.probe-zfs;
         };
+
+        # Exit test (FMEA A14, docs/layout-assessment.md): an archive made by vidlib from every
+        # synthetic card snapshot, then checked and every carrier rebuilt byte for byte with
+        # standard tools only (bash, coreutils, jq, b3sum, ascmhl) and no vidlib on PATH.
+        exit-test = pkgs.runCommand "vidlib-exit-test"
+          { nativeBuildInputs = [ self.packages.${system}.vidlib self.packages.${system}.vidlib-testkit ]; } ''
+          vidlib-testkit card --out cards ${./crates/vidlib-testkit/cards}/*.toml > /dev/null
+          cat > server.toml <<EOF
+          root = "$PWD/archive"
+          numcopies = 2
+          immutability = "none"
+          listen = "127.0.0.1:7443"
+          [location]
+          id = "nas"
+          device = "nas"
+          domain = "home"
+          max_age_days = 7
+          [tls]
+          ca = "/nonexistent"
+          cert = "/nonexistent"
+          key = "/nonexistent"
+          EOF
+          for d in $(find cards -mindepth 2 -maxdepth 2 -type d -name '[0-9]*' | sort); do
+            vidlib import run --config server.toml --assume-read-only \
+              --label "$(basename "$(dirname "$d")")-$(basename "$d")" "$d/card" > /dev/null
+          done
+          env -i PATH=${pkgs.lib.makeBinPath (with pkgs; [ bash coreutils findutils diffutils gnugrep jq b3sum self.packages.${system}.ascmhl ])} \
+            bash ${./nix/scripts/exit-test.sh} "$PWD/archive" "$PWD/cards" "$PWD/work" > $out || { cat $out; exit 1; }
+          cat $out
+        '';
 
         # The oracle behaves as the plan relies on: `ascmhl-debug verify` checks a read-only
         # tree without writing to it, and fails (exit 11) on a single changed byte.

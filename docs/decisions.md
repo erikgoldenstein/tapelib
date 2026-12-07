@@ -63,7 +63,7 @@ immutable (Inv. 1) and plain files (Inv. 11). No doubling of space for a large a
 
 | Option | How | For | Against |
 |---|---|---|---|
-| A. Copy in | Copy into `originals/imports/<time>_<source>/`, verify, seal | One layout and one immutability mechanism; source stays as an extra copy | Double space until the source is deleted; reads and writes everything |
+| A. Copy in | Copy into `originals/imports/<time>_<import-id>/` (label in the report, ADR 0012), verify, seal | One layout and one immutability mechanism; source stays as an extra copy | Double space until the source is deleted; reads and writes everything |
 | **B. Clone in** | As A, but `copy_file_range` makes a ZFS block clone: same layout, almost no space or time | A's uniformity at near-zero cost; the 0.8 VM probe shows cross-dataset clones work on OpenZFS 2.4 | Same pool only; a clone shares blocks with the source, so it is never counted as an extra copy (it doesn't claim to be); needs block cloning enabled and trusted on the real pool (probe 0.8) |
 | C. Adopt in place | Snapshot + `readonly`, register as a location | No space, no time | Two layouts forever; immutability rests on a reversible setting (A10) |
 | D. Index only | Catalog, no custody | Cheapest | No guarantees — rejected |

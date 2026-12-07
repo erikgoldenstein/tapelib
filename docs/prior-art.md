@@ -136,6 +136,40 @@ versions were used: everything here is what the vendors document.
 - **Disk failure rates** ([Backblaze 2024][backblaze]): "The 2024 AFR for all drives listed was
   1.57%"; lifetime 1.31 %. Used for FMEA likelihoods.
 
+## Storage layout standards (read 2026-12-07 for `docs/layout-assessment.md`)
+
+- **OCFL 1.1** ([spec][ocfl]): an *object* is a folder with `0=ocfl_object_1.1`, version
+  folders `v1…` with a `content` folder, and `inventory.json` mapping digests to content paths
+  (`manifest`) and to logical paths per version (`state`).
+  - Digests: "OCFL Objects MUST use either `sha512` or `sha256`" (§3.4). BLAKE3 is not in the
+    fixity vocabulary either (`md5`, `sha1`, `sha256`, `sha512`, `blake2b-512`), except through
+    the digest-algorithms extension.
+  - Deduplication is *within one object* across versions; content paths are "relative to the
+    OCFL Object Root", so an object cannot use bytes stored in another (§3.5.2).
+  - "Hard and soft links MUST NOT be used within OCFL Storage hierarchies" (§4.6).
+  - Immutability of versions is "expected", not a MUST (§3.3).
+  - Design goal: "rebuildability of a repository from an OCFL Storage Root without additional
+    information resources" (§3).
+  - Validator `ocfl-py` 2.1 (`ocfl-validate.py`): given a storage root it checks the root's
+    structure and **exits 0 without validating the objects in it**; objects must be validated
+    one by one or with `ocfl-root.py validate --validate-objects` (found by a negative control,
+    `docs/layout-assessment.md`).
+- **BagIt, RFC 8493** ([rfc][bagit]): a *bag* is `bagit.txt`, payload under `data/`, a
+  `manifest-<alg>.txt` for every payload file, optional tag files and `fetch.txt`.
+  - Tools "MUST support the SHA-256 and SHA-512 algorithms" and "SHOULD enable SHA-512 by
+    default"; other algorithms SHOULD be in IANA's Named Information registry (§2.4).
+  - `fetch.txt` lists payload files held elsewhere ("holes", §2.2.3); a bag is *complete* only
+    when every manifested file is present (§3), so a holey bag is invalid until fetched.
+  - The manifest "MUST NOT reference files outside the payload directory"; it lists no
+    directories, so empty folders are not preserved.
+  - Validator `bagit-python` 1.9 (`bagit.py --validate`).
+- **ASC MHL v1.0** ([spec][mhl-spec]): an MHL history (`ascmhl/` + `ascmhl_chain.xml`) sits at
+  the root of its scope; "An ASC MHL Manifest shall not contain hashes for files or directories
+  outside of its scope" (§5.2). Manifests are immutable once written; *verify* "shall" append a
+  new generation (§5.6.4), which is why vidlib uses `ascmhl-debug verify` on originals. Nested
+  histories are referenced from the parent (§5.3.2). Hash formats: MD5, SHA1, C4, XXH64, XXH3,
+  XXH128; no BLAKE3.
+
 ## Feature table → vidlib report requirements
 
 PLAN.md §Acceptance: every item these tools report, vidlib reports or explicitly declines.
@@ -231,3 +265,6 @@ they are silent, the table says "—" and vidlib does not assume either way.
 [fclones]: https://docs.rs/crate/fclones/latest/source/README.md
 [backblaze]: https://www.backblaze.com/blog/backblaze-drive-stats-for-2024/
 [pomfort-offload]: https://kb.pomfort.com/silverstack/offloadandbackup/
+[ocfl]: https://ocfl.io/1.1/spec/
+[bagit]: https://www.rfc-editor.org/rfc/rfc8493.html
+[mhl-spec]: https://github.com/ascmitc/mhl-specification/blob/main/Specification/ASCMHL_Specification_v1.0.pdf

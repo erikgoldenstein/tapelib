@@ -260,7 +260,7 @@ inferred from folders or names:
 ```
 tank/vidlib/originals   # only vidlib-server writes; exported read-only (SMB, NFS)
 │ ├── ingests/<YYYYMMDD-HHMMSS>_<ingest-id>/{new files in card layout, manifest.jsonl, ascmhl/, report.*, SEALED}
-│ └── imports/<YYYYMMDD-HHMMSS>_<source-label>/{source tree…, ascmhl/, report.*, SEALED}
+│ └── imports/<YYYYMMDD-HHMMSS>_<import-id>/{files/<source tree…>, manifest.jsonl, ascmhl/, report.*, SEALED}  (label in report.*, ADR 0012)
 tank/vidlib/renders     # render outputs, sealed like originals
 tank/vidlib/journal     # append-only journal (Invariant 5)
 tank/vidlib/fixity      # later MHL generations, verification reports, exported hash lists

@@ -158,6 +158,11 @@ content (S2.5), and uploads resume at byte offsets.
 size, mtime, content ID, `stored` = this ingest or the ingest ID holding the bytes, error if
 unreadable.
 
+The layout was assessed against a flat content-addressed store, OCFL 1.1 and BagIt
+(`docs/layout-assessment.md`, ADR 0012): kept, with sealing by rename (T16) and a `README.txt`
+at the archive root (A19) still to do. `stored` always names the ingest holding the bytes, so a
+restore closure is one level deep (A18).
+
 ## 7. Transfer report (1.7)
 
 Human-readable (`report.txt`) and JSON (`report.json`), written at seal and on failure:
