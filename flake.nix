@@ -86,6 +86,10 @@
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
         };
+        gpunode-vm = import ./nix/tests/gpunode.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib;
+        };
         # Phase 2A fault knobs: link (netem, cut, yank, kill -9, clock skew) and nas (power cut,
         # ENOSPC, bit rot + repair, zinject read errors).
         faults-link-vm = import ./nix/tests/faults.nix {
@@ -183,6 +187,7 @@
         server = ./nix/modules/server.nix;
         agent = ./nix/modules/agent.nix;
         replica = ./nix/modules/replica.nix;
+        worker = ./nix/modules/worker.nix;
         web = ./nix/modules/web.nix;
       };
 
