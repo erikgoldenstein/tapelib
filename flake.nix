@@ -151,6 +151,7 @@
               cargo-deny
               cargo-fuzz
               cargo-nextest
+              cargo-sweep # prune stale artifacts: target/ otherwise only grows
               pkg-config
               jq
               dbus # dbus-daemon for the desktop-notification test

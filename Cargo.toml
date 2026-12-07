@@ -29,5 +29,14 @@ type_complexity = "allow"
 needless_pass_by_value = "allow"
 doc_markdown = "allow"
 
+# Full debug info in ~80 test/app binaries made a clean build 7.8 GB; this is
+# 3.3 GB and faster. Our code keeps file:line in backtraces; dependencies keep
+# symbol names only. Need a debugger on a dependency? Override it locally.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 debug = "line-tables-only"
