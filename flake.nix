@@ -101,6 +101,11 @@
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
         };
+        # D3: a real Immich indexing the originals; three-way dates, push never over a hand edit.
+        immich-vm = import ./nix/tests/immich.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib;
+        };
         gpunode-vm = import ./nix/tests/gpunode.nix {
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
