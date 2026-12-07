@@ -86,6 +86,20 @@
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
         };
+        # Phase 2A fault knobs: link (netem, cut, yank, kill -9, clock skew) and nas (power cut,
+        # ENOSPC, bit rot + repair, zinject read errors).
+        faults-link-vm = import ./nix/tests/faults.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib ascmhl;
+          cardImages = self.packages.${system}.card-images;
+          part = "link";
+        };
+        faults-nas-vm = import ./nix/tests/faults.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib ascmhl;
+          cardImages = self.packages.${system}.card-images;
+          part = "nas";
+        };
         probe-samba-vm = import ./nix/tests/probe-samba.nix { inherit pkgs; };
         uncached-read-vm = import ./nix/tests/uncached-read.nix {
           inherit pkgs;
