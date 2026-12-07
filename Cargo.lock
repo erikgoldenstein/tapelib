@@ -3462,6 +3462,7 @@ dependencies = [
  "vidlib-media",
  "vidlib-media-gstreamer",
  "vidlib-mhl",
+ "vidlib-notify-desktop",
  "vidlib-organize",
  "vidlib-ports",
  "vidlib-server",
@@ -3724,6 +3725,15 @@ dependencies = [
  "thiserror",
  "vidlib-core",
  "vidlib-io",
+]
+
+[[package]]
+name = "vidlib-notify-desktop"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "vidlib-ports",
+ "zbus",
 ]
 
 [[package]]

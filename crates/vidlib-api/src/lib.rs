@@ -5,6 +5,7 @@
 //! verifications), `admin` (everything), `reader` (read-only views).
 
 pub mod client;
+pub mod notify;
 pub mod pki;
 
 use serde::{Deserialize, Serialize};

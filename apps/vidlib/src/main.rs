@@ -11,6 +11,7 @@ use vidlib_core::event::{Method, Verification};
 use vidlib_store::drill::restore_drill;
 
 mod clock;
+mod notify;
 use clock::ClockCmd;
 
 #[derive(Parser)]
@@ -160,6 +161,19 @@ enum Cmd {
         /// Frame rate of an EDL (25, 29.97, …).
         #[arg(long)]
         edl_rate: Option<f64>,
+    },
+    /// Tell the person what happens to their footage (sealed, safe to format, failed, fixity
+    /// failure, render ready): desktop notifications and/or webhooks. Runs until stopped; meant
+    /// as a user service with a reader certificate.
+    Notify {
+        #[command(flatten)]
+        remote: Remote,
+        /// POST each notification as JSON to this URL (repeatable).
+        #[arg(long)]
+        webhook: Vec<String>,
+        /// Webhooks only.
+        #[arg(long)]
+        no_desktop: bool,
     },
 }
 
@@ -449,6 +463,11 @@ fn run(cli: Cli) -> R {
             )?;
             print(&sent);
         }
+        Cmd::Notify {
+            remote,
+            webhook,
+            no_desktop,
+        } => notify::run(&remote.client()?, !no_desktop, &webhook)?,
     }
     Ok(())
 }

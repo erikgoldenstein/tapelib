@@ -153,6 +153,7 @@
               cargo-nextest
               pkg-config
               jq
+              dbus # dbus-daemon for the desktop-notification test
               # Web UI (apps/vidlib-web) and its Playwright e2e tests
               nodejs_22
             ] ++ gstLibs ++ oracles;
