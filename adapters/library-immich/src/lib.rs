@@ -35,10 +35,31 @@ pub struct Config {
     /// Differences up to this many seconds count as equal (sub-second and rounding).
     #[serde(default = "one")]
     pub tolerance_s: i64,
+    /// What Immich's external library indexes: `originals`, or `by-shoot` (the views with
+    /// vidlib's XMP sidecars, recommended: Immich keeps a date edit only by writing a sidecar
+    /// beside the file, which a read-only archive refuses, so it reverts every edit).
+    #[serde(default)]
+    pub library: Library,
+    /// Push mode re-reads what it pushed after this many seconds; a date Immich did not keep
+    /// is reported as reverted, never as pushed.
+    #[serde(default = "ten")]
+    pub verify_after_s: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Library {
+    #[default]
+    Originals,
+    ByShoot,
 }
 
 fn one() -> i64 {
     1
+}
+
+fn ten() -> u64 {
+    10
 }
 
 /// One original as vidlib sees it.
@@ -61,8 +82,11 @@ pub enum Outcome {
         immich: Timestamp,
         edited_in_immich: bool,
     },
-    /// vidlib's date was pushed.
+    /// vidlib's date was pushed, and Immich still showed it when re-read.
     Pushed { from: Timestamp, to: Timestamp },
+    /// vidlib's date was pushed, but Immich went back to `shown` (it could not write its
+    /// sidecar: a read-only library). Not remembered as pushed.
+    Reverted { to: Timestamp, shown: Timestamp },
     /// An Immich edit offered as a correction (immich-to-vidlib).
     Suggested { immich: Timestamp },
     /// Immich does not know the file (not indexed yet, other prefix).
@@ -193,6 +217,7 @@ impl Immich {
         pushed: &mut BTreeMap<String, Timestamp>,
     ) -> Result<Vec<(String, Outcome)>, Error> {
         let mut out = Vec::new();
+        let mut written = Vec::new();
         for it in items {
             let found = self.find(&it.path)?;
             let o = decide(
@@ -205,8 +230,23 @@ impl Immich {
             if let (Outcome::Pushed { to, .. }, Some((id, _))) = (&o, &found) {
                 self.set_date(id, *to)?;
                 pushed.insert(it.content.clone(), *to);
+                written.push((out.len(), it, *to));
             }
             out.push((it.content.clone(), o));
+        }
+        // Immich applies an edit, then re-reads the file and its sidecar: a date it could not
+        // store comes back a moment later. Only what is still there counts as pushed.
+        if !written.is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(self.cfg.verify_after_s));
+            for (i, it, to) in written {
+                let shown = self.find(&it.path)?.map(|f| f.1);
+                if let Some(shown) =
+                    shown.filter(|s| s.duration_since(to).as_secs().abs() > self.cfg.tolerance_s)
+                {
+                    pushed.remove(&it.content);
+                    out[i].1 = Outcome::Reverted { to, shown };
+                }
+            }
         }
         Ok(out)
     }

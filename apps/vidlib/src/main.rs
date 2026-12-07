@@ -731,6 +731,61 @@ fn checkout(
     Ok(())
 }
 
+/// Content → its `views/by-shoot` entry (relative to the root), from the XMP beside each entry.
+fn by_shoot_entries(
+    root: &Path,
+) -> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            if e.file_type()?.is_dir() {
+                walk(&e.path(), out)?;
+            } else if e.path().extension().is_some_and(|x| x == "xmp") {
+                out.push(e.path());
+            }
+        }
+        Ok(())
+    }
+    let base = root.join("views/by-shoot");
+    let mut xmps = Vec::new();
+    walk(&base, &mut xmps).map_err(|e| {
+        format!(
+            "{}: {e} (build the views with sidecars first: `vidlib views --sidecars`)",
+            base.display()
+        )
+    })?;
+    let mut links = 0;
+    let mut map = std::collections::BTreeMap::new();
+    for x in xmps {
+        let text = std::fs::read_to_string(&x)?;
+        let Some(id) = text
+            .split("vidlib:ContentId=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+        else {
+            continue;
+        };
+        let entry = x.with_extension("");
+        if entry
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            links += 1;
+        }
+        if let Ok(rel) = entry.strip_prefix(root) {
+            map.insert(id.to_owned(), rel.to_string_lossy().into_owned());
+        }
+    }
+    if links > 0 {
+        eprintln!(
+            "vidlib: {links} by-shoot entries are symlinks, and Immich does not follow symlinks (its \
+             scan finds nothing there): build the views as clones (`vidlib views --mode clones \
+             --sidecars`)"
+        );
+    }
+    Ok(map)
+}
+
 fn immich_dates(root: &Path, cfg: &Path) -> R {
     use vidlib_library_immich::{Immich, Item, Outcome};
     let cfg: vidlib_library_immich::Config = toml::from_str(&std::fs::read_to_string(cfg)?)?;
@@ -738,10 +793,26 @@ fn immich_dates(root: &Path, cfg: &Path) -> R {
     let settings = vidlib_organize::Settings::default();
     let (clips, _) = vidlib_store::library::organize_catalog(&catalog, &settings)?;
     let tz = jiff::tz::TimeZone::get(&settings.default_tz)?;
+    // Immich indexing the by-shoot views: each entry's XMP names its content.
+    let views = match cfg.library {
+        vidlib_library_immich::Library::Originals => None,
+        vidlib_library_immich::Library::ByShoot => Some(by_shoot_entries(root)?),
+    };
     let mut items = Vec::new();
     for c in &clips {
         let Some(h) = catalog.holder(c.id)? else {
             continue;
+        };
+        let path = match &views {
+            None => format!(
+                "originals/{}/files/{}",
+                h.dir,
+                String::from_utf8_lossy(&h.path)
+            ),
+            Some(v) => match v.get(&c.id.to_string()) {
+                Some(p) => p.clone(),
+                None => continue,
+            },
         };
         let base = c.raw_time.as_ref().and_then(|r| match r.offset_min {
             Some(m) => jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(m * 60).ok()?)
@@ -752,11 +823,7 @@ fn immich_dates(root: &Path, cfg: &Path) -> R {
         });
         items.push(Item {
             content: c.id.to_string(),
-            path: format!(
-                "originals/{}/files/{}",
-                h.dir,
-                String::from_utf8_lossy(&h.path)
-            ),
+            path,
             base,
             vidlib: c.time,
         });
@@ -792,8 +859,17 @@ fn immich_dates(root: &Path, cfg: &Path) -> R {
             }
             Outcome::NotInImmich => "not in Immich",
             Outcome::NoDate => "no vidlib date",
+            Outcome::Reverted { .. } => "reverted by Immich",
         };
         *counts.entry(k).or_default() += 1;
+    }
+    if counts.contains_key("reverted by Immich") {
+        eprintln!(
+            "vidlib: Immich did not keep the pushed dates: it stores a date edit as a sidecar \
+             beside the file, and this library is read-only to it. Index the by-shoot views \
+             instead (`vidlib views --sidecars`, `library = \"by-shoot\"`): Immich then reads \
+             vidlib's dates from vidlib's own sidecars."
+        );
     }
     print(&counts);
     Ok(())

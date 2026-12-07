@@ -28,6 +28,10 @@ async fn search(State(db): State<Db>, h: HeaderMap, Json(q): Json<Value>) -> Jso
 }
 
 async fn update(State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Value>) -> Json<Value> {
+    // "R…" assets live in a library Immich cannot write a sidecar to: the edit does not stick.
+    if id.starts_with('R') {
+        return Json(json!({}));
+    }
     for v in db.lock().unwrap().values_mut() {
         if v.0 == id {
             b["dateTimeOriginal"].as_str().unwrap().clone_into(&mut v.1);
@@ -46,6 +50,10 @@ fn compares_and_pushes_only_untouched() {
     db.lock().unwrap().insert(
         "/mnt/vidlib/originals/b.mov".into(),
         ("B".into(), "2020-05-05T05:05:05Z".into()),
+    );
+    db.lock().unwrap().insert(
+        "/mnt/vidlib/originals/ro/d.mov".into(),
+        ("R1".into(), "2024-03-03T10:00:00Z".into()),
     );
     let rt = tokio::runtime::Runtime::new().unwrap();
     let l = rt
@@ -77,6 +85,12 @@ fn compares_and_pushes_only_untouched() {
             base: None,
             vidlib: None,
         },
+        Item {
+            content: "d".into(),
+            path: "originals/ro/d.mov".into(),
+            base: Some("2024-03-03T10:00:00Z".parse().unwrap()),
+            vidlib: Some("2024-03-03T09:00:00Z".parse().unwrap()),
+        },
     ];
     let cfg = |mode| Config {
         url: format!("http://127.0.0.1:{port}"),
@@ -84,6 +98,8 @@ fn compares_and_pushes_only_untouched() {
         path_prefix: "/mnt/vidlib".into(),
         mode,
         tolerance_s: 1,
+        library: vidlib_library_immich::Library::Originals,
+        verify_after_s: 0,
     };
     let mut pushed = BTreeMap::new();
     let r = Immich::new(cfg(Mode::Independent))
@@ -132,9 +148,16 @@ fn compares_and_pushes_only_untouched() {
         "2020-05-05T05:05:05Z",
         "an Immich edit is left alone"
     );
+    assert!(
+        matches!(r[3].1, Outcome::Reverted { .. }),
+        "a push Immich did not keep is reported, not counted: {:?}",
+        r[3].1
+    );
+    assert!(!pushed.contains_key("d"), "and not remembered as pushed");
     let again = Immich::new(cfg(Mode::VidlibToImmich))
         .unwrap()
         .run(&items, &mut pushed)
         .unwrap();
     assert_eq!(again[0].1, Outcome::Same);
+    assert!(matches!(again[3].1, Outcome::Reverted { .. }));
 }

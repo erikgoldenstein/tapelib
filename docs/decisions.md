@@ -180,6 +180,18 @@ outside custody — rejected).
 **What would change it:** probe 0.8 — whether Immich keeps API-set dates for external-library
 assets across rescans (needed only for `vidlib-to-immich`).
 
+**Update (2026-12-07, `immich-vm`, Immich 3.4.2):** Immich does **not** keep a date set through
+the API (or by hand) on a read-only external library: it stores the edit as an XMP sidecar
+beside the file, that write fails, and it re-reads the file and shows the camera date again
+within seconds. It also does not follow symlinks (a links view is empty to it). Your decision:
+- `independent` stays the default; push mode re-reads what it pushed (`verify_after_s`) and
+  reports dates Immich did not keep as *reverted*, never as pushed, and does not remember them;
+- corrected dates reach Immich through vidlib's own sidecars: Immich indexes
+  `views/by-shoot` built as **clones** with sidecars (`vidlib views --mode clones --sidecars`,
+  adapter `library = "by-shoot"`); a correction reaches Immich when the views are rebuilt and
+  Immich rescans. On ZFS, clones cost no space with block cloning; elsewhere they are copies.
+- Edits made in Immich cannot persist on the read-only library in any mode.
+
 ---
 
 ## D4 — How the library appears as folders (views)
@@ -378,6 +390,7 @@ ambiguous layout only lowers the time-correction confidence.
 | 2026-12-05 | D6 | LUKS → **gocryptfs vault folder** (setting: gocryptfs / luks / none); laptop FDE not required | User: "an encrypted folder … keeps the drive very normal"; "do not necessitate disk encryption" |
 | 2026-12-05 | D1 | Legacy sources after import: **retire → grace period (90 days, setting) → delete**, never automatic; an old drive may instead be registered as an offline location | Open question closed; pros and cons in §D1 |
 | 2026-12-05 | D5 | Originals datasets get `atime=off`; seal check = empty `zfs diff` **and** `written@` = 0 | `probe-zfs-vm`: with `atime=on`, reads make `written@` non-zero |
+| 2026-12-07 | D3 | Push alone → **reverted-check on push; corrected dates via by-shoot clone views with vidlib sidecars** | `immich-vm`: Immich reverts edits on a read-only library and does not follow symlinks; user chose "read-only + vidlib XMP" |
 | 2026-12-05 | D4 | Server-side link resolution confirmed in a VM (smbclient and kernel cifs); only real client apps remain to check | `probe-samba-vm` |
 | 2026-12-05 | D7 | Added: carriers are anonymous; custody per file content; device identity from content; host-OS artifacts copied and protected, hidden from the library | User: "do you need to remember if a data carrier is the same?" |
 | 2026-12-05 | D7 | Layout fingerprints may only group and hide files, never skip them | User asked whether common card layouts could be fingerprinted to skip XML sidecars |
