@@ -533,9 +533,14 @@ reconciliation. Every later phase deepens one part of this.
 ### 2A. Full simulation
 - [~] Add VMs: `gpunode` (worker, software encoder; FilmCraft headless), `replica` (ZFS, zrepl,
       `vidlib-verifier`), `offline` (USB disk target), `smbnas` (Samba), `immich`.
-- [ ] Fault knobs: power cut (QEMU `system_reset` without sync), `dm-flakey`/`dm-error` under
+      *Simulated 2026-12-07:* `gpunode-vm` (worker module), `replica-vm` (syncoid per D2),
+      `targets-vm` (smbnas + offline USB disk), `travel-vm`, `immich-vm` (real Immich; found the
+      D3 update). Open: FilmCraft headless on the gpunode.
+- [x] Fault knobs: power cut (QEMU `system_reset` without sync), `dm-flakey`/`dm-error` under
       card, staging and archive, ENOSPC, clock skew, unplug the SSD, degrade/cut WireGuard,
       Samba restart, single-bit corruption in an archived file (bit-rot simulation).
+      *Simulated 2026-12-07:* `faults-link-vm`, `faults-nas-vm`, `dmfaults-vm`, `targets-vm`,
+      `travel-vm` (power cut = `crash()`, an immediate VM kill).
 - [ ] Synthetic media with frame-number + timecode encoding; multi-day trip images; reformat
       scenario; a synthetic **legacy tree** shaped like the 0.3 inventory (duplicates, renamed
       copies, missing metadata, rewritten mtimes).
