@@ -96,6 +96,11 @@
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
         };
+        # J2: travel stores (laptop disk + gocryptfs vault on a USB SSD), SSD pulled, sync, reclaim.
+        travel-vm = import ./nix/tests/travel.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib;
+        };
         gpunode-vm = import ./nix/tests/gpunode.nix {
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
