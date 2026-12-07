@@ -67,7 +67,11 @@ fn main() -> ExitCode {
                 let vols = vidlib_source_udisks::Volumes::system()
                     .map_err(|e| vidlib_agent::Error::Other(e.to_string()))?;
                 // Ingested volumes (until removed) and failed ones with their next attempt:
-                // a card that stays in is retried (the ingest resumes), with backoff.
+                // a card that stays in is retried (the ingest resumes), with backoff. Keyed by the
+                // volume, not the device node: a card swapped between two polls reuses the node.
+                let key = |v: &vidlib_source_udisks::Volume| {
+                    format!("{}\0{:?}\0{:?}\0{:?}", v.object, v.uuid, v.label, v.fs_type)
+                };
                 let mut done = std::collections::BTreeSet::new();
                 let mut retry: std::collections::BTreeMap<String, (std::time::Instant, u32)> =
                     std::collections::BTreeMap::new();
@@ -76,19 +80,19 @@ fn main() -> ExitCode {
                     let now = vols
                         .poll()
                         .map_err(|e| vidlib_agent::Error::Other(e.to_string()))?;
-                    done.retain(|o: &String| now.iter().any(|v| &v.object == o));
-                    retry.retain(|o, _| now.iter().any(|v| &v.object == o));
+                    done.retain(|o: &String| now.iter().any(|v| &key(v) == o));
+                    retry.retain(|o, _| now.iter().any(|v| &key(v) == o));
                     for v in now {
-                        if done.contains(&v.object)
+                        if done.contains(&key(&v))
                             || retry
-                                .get(&v.object)
+                                .get(&key(&v))
                                 .is_some_and(|(at, _)| std::time::Instant::now() < *at)
                         {
                             continue;
                         }
                         let mut failed = |why: String| {
                             let r = retry
-                                .entry(v.object.clone())
+                                .entry(key(&v))
                                 .or_insert((std::time::Instant::now(), 0));
                             r.1 += 1;
                             let wait = Duration::from_secs((5u64 << r.1.min(4)).min(60));
@@ -118,8 +122,8 @@ fn main() -> ExitCode {
                                     v.device, o.level, o.files, o.new_files
                                 );
                                 print(&o);
-                                done.insert(v.object.clone());
-                                retry.remove(&v.object);
+                                done.insert(key(&v));
+                                retry.remove(&key(&v));
                                 n += 1;
                             }
                             Err(e) => failed(e.to_string()),
