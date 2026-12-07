@@ -75,10 +75,15 @@ fn travel_then_sync_then_reclaim() {
     let dead_port = dead.local_addr().unwrap().port();
     drop(dead);
     let trip = Agent::new(agent_cfg(t.path(), dead_port));
-    let o1 = trip.ingest(&card(&t.path().join("card1"), 1)).unwrap();
+    let card1 = card(&t.path().join("card1"), 1);
+    let o1 = trip.ingest(&card1).unwrap();
     assert_eq!((o1.mode.as_str(), o1.level), ("travel", Level::TravelSafe));
     let o2 = trip.ingest(&card(&t.path().join("card2"), 2)).unwrap();
     assert_eq!(o2.sealed_at.len(), 2);
+    // The same card plugged in again: a second ingest per store that refers to the first's
+    // contents (reclaim must take it first, or nothing is reclaimed).
+    let again = trip.ingest(&card1).unwrap();
+    assert_eq!((again.new_files, again.sealed_at.len()), (0, 2));
 
     // Home again.
     let cfg = ServerCfg {
@@ -141,7 +146,7 @@ fn travel_then_sync_then_reclaim() {
     let port = rx.blocking_recv().unwrap().port();
     let home = Agent::new(agent_cfg(t.path(), port));
     let synced = home.sync().unwrap();
-    assert_eq!(synced.len(), 2, "both travel ingests went home");
+    assert_eq!(synced.len(), 2, "both cards went home, card 1 once");
     assert!(home.sync().unwrap().is_empty(), "sync is idempotent");
 
     // The travel copies count at home: the NAS + the laptop = SafeToFormat already.
@@ -181,8 +186,8 @@ fn travel_then_sync_then_reclaim() {
     let reclaimed = home.reclaim().unwrap();
     assert_eq!(
         reclaimed.len(),
-        4,
-        "two ingests in two stores: {reclaimed:?}"
+        6,
+        "three ingests in two stores: {reclaimed:?}"
     );
     assert!(
         c.ingests()
@@ -198,4 +203,67 @@ fn travel_then_sync_then_reclaim() {
 
     let _ = stop.send(());
     th.join().unwrap();
+}
+
+fn open_store(t: &TravelStore) -> vidlib_store::Archive {
+    vidlib_store::Archive::open(
+        vidlib_store::Config {
+            root: t.root.clone(),
+            location: vidlib_core::protection::Location {
+                id: t.id.clone(),
+                device: t.device.clone(),
+                domain: FailureDomain::Travel,
+                max_age: jiff::SignedDuration::from_hours(24 * t.max_age_days),
+            },
+            store_kind: "travel".into(),
+            actor: "test".into(),
+            policy: vidlib_core::protection::Policy { numcopies: 2 },
+        },
+        Box::new(vidlib_ports::NoImmutability),
+        std::sync::Arc::new(vidlib_ports::SystemClock),
+    )
+    .unwrap()
+}
+
+/// The SSD pulled mid-upload leaves an open ingest with staged bytes on it. The next ingest of
+/// the same card resumes it there instead of leaving it (and its staging) behind for good.
+#[test]
+fn a_travel_ingest_cut_short_is_resumed_not_left_behind() {
+    let t = tempfile::tempdir().unwrap();
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let ssd = agent_cfg(t.path(), dead_port).travel[1].clone();
+    let src = card(&t.path().join("card1"), 1);
+    {
+        let mut a = open_store(&ssd);
+        a.failpoints.arm("receive.before_rename");
+        let r = vidlib_ingest::ingest(
+            &mut [&mut a as &mut dyn vidlib_ingest::Target],
+            &src,
+            &vidlib_core::event::AgentClock::default(),
+        );
+        assert!(r.is_err());
+        assert_eq!(a.open_ingests().len(), 1, "the cut-short ingest stays open");
+    }
+    let o = Agent::new(agent_cfg(t.path(), dead_port))
+        .ingest(&src)
+        .unwrap();
+    assert_eq!(
+        (o.level, o.sealed_at.len()),
+        (Level::TravelSafe, 2),
+        "{o:?}"
+    );
+    let a = open_store(&ssd);
+    assert!(a.open_ingests().is_empty(), "{:?}", a.open_ingests());
+    let sealed = a
+        .catalog()
+        .ingests()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state == "sealed")
+        .count();
+    assert_eq!(sealed, 1, "resumed, not a second ingest beside an orphan");
+    let staged = std::fs::read_dir(ssd.root.join("staging/objects")).map_or(0, Iterator::count);
+    assert_eq!(staged, 0, "no staged bytes left behind");
 }

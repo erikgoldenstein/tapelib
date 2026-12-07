@@ -84,6 +84,8 @@ pub enum Error {
     Mismatch { expected: ContentId, got: ContentId },
     #[error("invalid path {0:?}")]
     BadPath(String),
+    #[error("{0}: other ingests in this store refer to its contents; reclaim them first")]
+    StillReferenced(IngestId),
     #[error("the archive is read-only: {0}")]
     ReadOnly(String),
     #[error("another process holds the archive lock at {0}")]
@@ -761,7 +763,8 @@ impl Archive {
         Ok(())
     }
 
-    fn carrier_of(&self, id: IngestId) -> Result<CarrierFacts> {
+    /// The carrier an ingest was begun for.
+    pub fn carrier_of(&self, id: IngestId) -> Result<CarrierFacts> {
         let c: String = self
             .catalog
             .connection()
@@ -943,27 +946,39 @@ impl Archive {
             state: "not sealed",
             expected: "sealed",
         })?;
-        // Contents other ingests of this store still point to must stay.
+        // Copies held here that other sealed ingests of this store still point to must stay.
+        // Contents this ingest only refers to (held by an earlier ingest) do not hold it back:
+        // the same card ingested twice is reclaimed newest first.
         let here = self.catalog.manifest(id)?;
-        let others_need = here.files.iter().filter_map(|f| f.content).any(|c| {
+        let held_here = |c: &ContentId| {
             self.catalog
-                .occurrences_of(c)
-                .unwrap_or_default()
-                .iter()
-                .any(|(i, _)| {
-                    *i != id.to_string()
-                        && self
-                            .catalog
-                            .ingest(i.parse().unwrap_or(id))
-                            .ok()
-                            .flatten()
-                            .is_some_and(|r| r.state == "sealed")
-                })
-        });
+                .holder(*c)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.ingest == id)
+        };
+        let others_need = here
+            .files
+            .iter()
+            .filter_map(|f| f.content)
+            .filter(held_here)
+            .any(|c| {
+                self.catalog
+                    .occurrences_of(c)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|(i, _)| {
+                        *i != id.to_string()
+                            && self
+                                .catalog
+                                .ingest(i.parse().unwrap_or(id))
+                                .ok()
+                                .flatten()
+                                .is_some_and(|r| r.state == "sealed")
+                    })
+            });
         if others_need {
-            return Err(Error::BadPath(format!(
-                "{id}: other ingests in this store refer to its contents; reclaim them first"
-            )));
+            return Err(Error::StillReferenced(id));
         }
         self.record(
             kind::RECLAIMED,

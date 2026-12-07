@@ -92,21 +92,65 @@ impl std::fmt::Debug for Agent {
     }
 }
 
-/// Whether `root` lives inside a mounted gocryptfs vault (D6).
+/// Whether `root` lives inside a mounted gocryptfs vault (D6). The store's folder need not
+/// exist yet (a fresh vault): its nearest existing ancestor decides.
 pub fn inside_gocryptfs(root: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(root) else {
-        return false;
+    let mut p = root;
+    let resolved = loop {
+        match std::fs::canonicalize(p) {
+            Ok(r) => break r,
+            Err(_) => match p.parent() {
+                Some(up) if !up.as_os_str().is_empty() => p = up,
+                _ => return false,
+            },
+        }
     };
-    let Ok(m) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    m.lines().any(|l| {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .is_ok_and(|m| holding_fstype(&m, &resolved).as_deref() == Some("fuse.gocryptfs"))
+}
+
+/// The filesystem type of the mount that holds `path` (an absolute, resolved path): the one
+/// with the longest mountpoint above it, the later one where a mount covers another.
+fn holding_fstype(mountinfo: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for l in mountinfo.lines() {
         let mut parts = l.split(" - ");
         let left = parts.next().unwrap_or("");
-        let fstype = parts.next().and_then(|r| r.split(' ').next()).unwrap_or("");
-        let mp = left.split(' ').nth(4).unwrap_or("");
-        fstype == "fuse.gocryptfs" && root.starts_with(mp)
-    })
+        let Some(fstype) = parts.next().and_then(|r| r.split(' ').next()) else {
+            continue;
+        };
+        let Some(mp) = left.split(' ').nth(4) else {
+            continue;
+        };
+        let mp = unescape_mountinfo(mp);
+        if path.starts_with(&mp) {
+            let depth = Path::new(&mp).components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
+                best = Some((depth, fstype.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// mountinfo writes space, tab, newline and backslash as `\ooo` octal escapes.
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Agent {
@@ -252,13 +296,67 @@ impl Agent {
                 "home unreachable and no travel store available: {problems:?}"
             )));
         }
-        let mut targets: Vec<&mut dyn Target> = archives
-            .iter_mut()
-            .map(|(_, a)| a as &mut dyn Target)
-            .collect();
-        let sealed = vidlib_ingest::ingest(&mut targets, source, &self.agent_clock())?;
+        // An earlier attempt at this carrier that never sealed (a store pulled mid-ingest):
+        // resume it on that store, as home mode does. One that cannot be resumed (another card
+        // with the same facts) is closed, so its staged objects are freed at the next seal.
+        let facts = source.facts();
+        let mut sealed = Vec::new();
+        let mut done = Vec::new();
+        let mut fresh = Vec::new();
+        for (t, mut a) in archives {
+            let stale: Vec<IngestId> = a
+                .open_ingests()
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| a.carrier_of(*id).is_ok_and(|c| c == facts))
+                .collect();
+            let mut resumed = None;
+            for id in stale {
+                if resumed.is_none() {
+                    match vidlib_ingest::resume(&mut a, id, source) {
+                        Ok(s) => {
+                            resumed = Some(s);
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "vidlib-agent: {}: cannot resume {id}: {e}; beginning anew",
+                                t.id
+                            );
+                        }
+                    }
+                }
+                let _ = a.fail(
+                    id,
+                    &vidlib_core::ingest::Failure {
+                        reason: "superseded by a new ingest of the same carrier".into(),
+                        resumable: false,
+                        paths: vec![],
+                    },
+                );
+            }
+            match resumed {
+                Some(s) => {
+                    sealed.push(s);
+                    done.push(t);
+                }
+                None => fresh.push((t, a)),
+            }
+        }
+        if !fresh.is_empty() {
+            let mut targets: Vec<&mut dyn Target> = fresh
+                .iter_mut()
+                .map(|(_, a)| a as &mut dyn Target)
+                .collect();
+            sealed.extend(vidlib_ingest::ingest(
+                &mut targets,
+                source,
+                &self.agent_clock(),
+            )?);
+            done.extend(fresh.into_iter().map(|(t, _)| t));
+        }
         let devices: std::collections::BTreeSet<&str> =
-            archives.iter().map(|(t, _)| t.device.as_str()).collect();
+            done.iter().map(|t| t.device.as_str()).collect();
         let level = if devices.len() >= self.cfg.numcopies.max(1) {
             Level::TravelSafe
         } else {
@@ -267,7 +365,7 @@ impl Agent {
         Ok(Outcome {
             mode: "travel".into(),
             level,
-            sealed_at: archives.iter().map(|(t, _)| t.id.clone()).collect(),
+            sealed_at: done.iter().map(|t| t.id.clone()).collect(),
             ingests: sealed.iter().map(|s| s.ingest.to_string()).collect(),
             new_files: sealed.first().map_or(0, |s| s.report.new_files),
             files: sealed.first().map_or(0, |s| s.report.files),
@@ -373,12 +471,15 @@ impl Agent {
             let Ok(mut a) = self.travel_archive(t) else {
                 continue;
             };
-            let rows: Vec<_> = a
+            let mut rows: Vec<_> = a
                 .catalog()
                 .ingests()?
                 .into_iter()
                 .filter(|r| r.state == "sealed")
                 .collect();
+            // Newest first: a later ingest of the same card refers to the earlier one's contents
+            // (IDs are time-ordered), so it has to go before the earlier one can.
+            rows.sort_by(|x, y| y.id.cmp(&x.id));
             for r in rows {
                 let Some(h) = map.synced.get(&r.id) else {
                     continue;
@@ -398,7 +499,16 @@ impl Agent {
                     .iter()
                     .filter_map(|f| f.content)
                     .collect();
-                a.reclaim(id, Some(hid), level)?;
+                match a.reclaim(id, Some(hid), level) {
+                    Ok(()) => {}
+                    // A later ingest that is not safe yet still needs these contents: keep this one
+                    // for the next reclaim, and go on with the rest.
+                    Err(e @ vidlib_store::Error::StillReferenced(_)) => {
+                        eprintln!("vidlib-agent: kept {}: {e}", r.id);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
                 // Home must stop counting the travel copy.
                 let _ = home.report_verification(&Verification {
                     location: t.id.clone(),
@@ -412,5 +522,38 @@ impl Agent {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::holding_fstype;
+    use std::path::Path;
+
+    const M: &str = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+40 22 0:50 / /mnt/vault rw,nosuid,nodev shared:20 - fuse.gocryptfs /mnt/ssd/vault rw,user_id=0
+41 40 0:51 / /mnt/vault/plain rw shared:21 - tmpfs tmpfs rw
+42 22 0:52 / /mnt/my\\040vault rw shared:22 - fuse.gocryptfs /mnt/ssd/v2 rw,user_id=0
+";
+
+    fn t(p: &str) -> Option<String> {
+        holding_fstype(M, Path::new(p))
+    }
+
+    #[test]
+    fn the_deepest_mount_decides() {
+        assert_eq!(t("/mnt/vault/vidlib").as_deref(), Some("fuse.gocryptfs"));
+        assert_eq!(t("/mnt/vault").as_deref(), Some("fuse.gocryptfs"));
+        // Another filesystem mounted inside the vault is not encrypted by it.
+        assert_eq!(t("/mnt/vault/plain/vidlib").as_deref(), Some("tmpfs"));
+        // A sibling whose name merely starts the same is not inside.
+        assert_eq!(t("/mnt/vaultx/vidlib").as_deref(), Some("ext4"));
+        assert_eq!(t("/home").as_deref(), Some("ext4"));
+    }
+
+    #[test]
+    fn escaped_mountpoints_are_matched() {
+        assert_eq!(t("/mnt/my vault/vidlib").as_deref(), Some("fuse.gocryptfs"));
     }
 }
