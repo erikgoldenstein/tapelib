@@ -91,6 +91,11 @@
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
         };
+        # Block-layer faults (dm-error, dm-flakey drop_writes) under card, staging and archive.
+        dmfaults-vm = import ./nix/tests/dmfaults.nix {
+          inherit pkgs;
+          inherit (self.packages.${system}) vidlib;
+        };
         gpunode-vm = import ./nix/tests/gpunode.nix {
           inherit pkgs;
           inherit (self.packages.${system}) vidlib;
