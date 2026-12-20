@@ -7,49 +7,49 @@ logged at the end; nothing is changed silently.
 
 The constraints that recur:
 - **Invariants** (PLAN.md): originals immutable (1), nothing counts until verified (2), content
-  identity (4), the archive is the truth (5), every claim checkable without vidlib (7),
+  identity (4), the archive is the truth (5), every claim checkable without tapelib (7),
   protection levels computed (9), clients can only add (10), plain files (11).
 - **Protection levels:** `SafeToFormat` = ≥ `numcopies` (2) verified copies on independent
   devices, at least one at home; `Archived` = that plus a verified copy in a second failure
   domain.
 - **FMEA rows** referenced as C…, T…, A… (`docs/fmea.md`).
 
-## The boundary: what vidlib does and what it leaves to other tools
+## The boundary: what tapelib does and what it leaves to other tools
 
-(Added 2026-12-05 after the D2 discussion: "where is the line between vidlib and the fs?")
+(Added 2026-12-05 after the D2 discussion: "where is the line between tapelib and the fs?")
 
-**vidlib moves bytes only where no standard tool does it with the guarantees custody needs.
+**tapelib moves bytes only where no standard tool does it with the guarantees custody needs.
 Everywhere else it observes, verifies and counts.**
 
 | Job | Who | Why there |
 |---|---|---|
-| Card → server, travel store → server, legacy import | **vidlib** | Needs uncached re-reads (T11), recycled-name handling (C4), resumable verified transfer and the computed "safe to format" — no standard tool does all of it |
-| Pool → home replica, nightly | **ZFS tools** (syncoid/sanoid or zrepl) | Block-level, incremental, checksummed on receive, far better tested than anything vidlib would write |
-| Copy to an offline disk, S3, another server | **standard tools** first (syncoid, `rclone`, `restic`); a vidlib replicator only where none fits | Same reason; vidlib adds no value by re-implementing sync |
-| "Is this copy really there and intact?" | **vidlib verifier** at each location | The protection level must rest on reads vidlib made, not on another tool's exit code (Inv. 2) |
-| Snapshots, holds, scrub, `readonly` | **ZFS**, configured by the NixOS module | Filesystem features; vidlib checks they are in place (A10) |
+| Card → server, travel store → server, legacy import | **tapelib** | Needs uncached re-reads (T11), recycled-name handling (C4), resumable verified transfer and the computed "safe to format" — no standard tool does all of it |
+| Pool → home replica, nightly | **ZFS tools** (syncoid/sanoid or zrepl) | Block-level, incremental, checksummed on receive, far better tested than anything tapelib would write |
+| Copy to an offline disk, S3, another server | **standard tools** first (syncoid, `rclone`, `restic`); a tapelib replicator only where none fits | Same reason; tapelib adds no value by re-implementing sync |
+| "Is this copy really there and intact?" | **tapelib verifier** at each location | The protection level must rest on reads tapelib made, not on another tool's exit code (Inv. 2) |
+| Snapshots, holds, scrub, `readonly` | **ZFS**, configured by the NixOS module | Filesystem features; tapelib checks they are in place (A10) |
 
-So a nightly syncoid replica *counts as a copy* as soon as the vidlib verifier on that machine
-has read and hashed the files; vidlib does not need to run the replication. A location is a
+So a nightly syncoid replica *counts as a copy* as soon as the tapelib verifier on that machine
+has read and hashed the files; tapelib does not need to run the replication. A location is a
 configured entry (path or endpoint, failure domain, verifier); replication is just how bytes
 arrive there.
 
 ---
 
-## D1 — How footage that already exists enters vidlib (J0)
+## D1 — How footage that already exists enters tapelib (J0)
 
 **The question, sharpened** (2026-12-05). Two situations look alike but are different:
 
 1. *A client has files, the server may already have them* (card ingest, travel sync, an old
    drive plugged into the laptop). Your model is exactly right here: the client sends the
    hashes, the server answers which contents it already holds **verified**, only the missing
-   bytes travel. This is not a D1 option — it is how every vidlib transfer works (content IDs,
+   bytes travel. This is not a D1 option — it is how every tapelib transfer works (content IDs,
    Inv. 4), now written down as the **have-list exchange** below.
 2. *The files are already on the server*, in some folder on the pool (e.g. `/tank/videos/2019`),
-   outside vidlib's archive. Nothing has to travel — but those files are not sealed, not
-   immutable and not in vidlib's layout. **D1 is only about this case:** how they get into
+   outside tapelib's archive. Nothing has to travel — but those files are not sealed, not
+   immutable and not in tapelib's layout. **D1 is only about this case:** how they get into
    custody. "Files that grow" play no part: the issue is not change over time but that they sit
-   in a folder vidlib does not control.
+   in a folder tapelib does not control.
 
 **Have-list exchange (decided, from your answer).** The client hashes each file from an
 uncached read (T11), sends the list of content IDs, and the server answers with the IDs it holds
@@ -82,21 +82,21 @@ back to A for sources that fit in free space, C for the rest.
 
 | | Keep it | Delete it |
 |---|---|---|
-| Same-pool folder (cloned in) | Pro: a fallback if the import had a bug. Con: it is **not** an extra copy (same blocks, same pool), so it protects only against vidlib mistakes, not against disk or pool loss; it stays writable and shared, so people keep using and sorting the old tree; Immich and other tools index the footage twice | Pro: one tree, no duplicates in Immich, nothing to confuse. Con: frees almost no space (the clone still references the blocks); an import bug found later has no fallback |
+| Same-pool folder (cloned in) | Pro: a fallback if the import had a bug. Con: it is **not** an extra copy (same blocks, same pool), so it protects only against tapelib mistakes, not against disk or pool loss; it stays writable and shared, so people keep using and sorting the old tree; Immich and other tools index the footage twice | Pro: one tree, no duplicates in Immich, nothing to confuse. Con: frees almost no space (the clone still references the blocks); an import bug found later has no fallback |
 | Old drive (copied in) | Pro: a real extra copy on separate hardware. Con: an old, unmonitored drive of unknown health; it counts for nothing unless registered and verified | Pro: the drive can be reused. Con: one fewer physical copy |
 
-**Decision:** vidlib never deletes a source by itself (J0). Once every content of a source is
+**Decision:** tapelib never deletes a source by itself (J0). Once every content of a source is
 `SafeToFormat`, it offers a three-step **retirement**:
 1. **Retire:** the source is unshared and set read-only, so nobody keeps working in the old
    tree (a same-pool folder is snapshotted first).
-2. **Grace period:** default 90 days (setting). The user works only with the vidlib library; an
+2. **Grace period:** default 90 days (setting). The user works only with the tapelib library; an
    import bug found now can still be repaired from the snapshot.
 3. **Delete:** offered after the grace period, admin-confirmed, journaled. Same-pool: destroy
    the folder and its snapshot. Old drive: "may be wiped or reused" — or, if the user prefers,
    register it as an *offline location*: then it counts as a copy, but only while it passes
    verification at each rotation like any offline disk.
 
-**Why:** keeping a same-pool folder only protects against vidlib's own import bugs, and the
+**Why:** keeping a same-pool folder only protects against tapelib's own import bugs, and the
 snapshot during the grace period buys exactly that without two live trees. The VM probe
 confirms a clone stays intact when its source is deleted (`clone_survives_source_delete`). An
 old drive is worth keeping only if it is verified, so it becomes a location by choice, not by
@@ -121,11 +121,11 @@ Disk failure ≈ 1.5 % per drive and year (Backblaze 2024).
 | Cloud object storage (S3-compatible, object lock, client-side encryption) | Site loss, ransomware (lock), automatic | Cost, restore speed, vendor |
 | Offline disks only | Site loss, ransomware | No automatic second copy |
 
-**Decision (2026-12-05, from your answer):** these are **all options, not one choice**. vidlib
+**Decision (2026-12-05, from your answer):** these are **all options, not one choice**. tapelib
 knows *locations*, each with a type, a failure domain and a verifier, and computes protection
 levels from what is verified where (see §The boundary). Replication is done by standard tools —
 your nightly syncoid replica is simply a location. Built first: ZFS replica locations (verified
-by `vidlib-verifier` on the replica) and file-copy locations (offline disk). **Later:** an
+by `tapelib-verifier` on the replica) and file-copy locations (offline disk). **Later:** an
 S3-compatible location type (a second endpoint as cloud backup); its verifier needs a read-back
 strategy that respects egress costs, designed when it is built.
 
@@ -135,39 +135,39 @@ strategy that respects egress costs, designed when it is built.
   outside the house).
 - Offline disk rotation reminder: 30 days.
 
-**Recommendation for your syncoid setup** (not enforced by vidlib, but checked): run it as a
+**Recommendation for your syncoid setup** (not enforced by tapelib, but checked): run it as a
 **pull** from the replica (`syncoid` on the replica host), with the replica's own sanoid
-retention, so the NAS has no rights to delete there (A11). vidlib warns when a replica's
+retention, so the NAS has no rights to delete there (A11). tapelib warns when a replica's
 snapshots disappear faster than its retention allows.
 
 **What would change it:** a second site or an S3 provider becoming the main off-site copy.
 
 ---
 
-## D3 — Dates in Immich vs dates in vidlib
+## D3 — Dates in Immich vs dates in tapelib
 
-**Your requirement (2026-12-05):** if vidlib and Immich disagree, Immich shows its date and
-vidlib shows its own; the behaviour is a user setting.
+**Your requirement (2026-12-05):** if tapelib and Immich disagree, Immich shows its date and
+tapelib shows its own; the behaviour is a user setting.
 
 **Design.** Treat it as a three-way comparison, the way version control merges:
 - **base** — the date in the file's own metadata (what Immich reads when indexing),
-- **vidlib** — the corrected date (clock periods, user decisions),
+- **tapelib** — the corrected date (clock periods, user decisions),
 - **Immich** — what Immich currently shows.
 
 From these, each side's change is visible: Immich ≠ base means someone edited in Immich;
-vidlib ≠ base means vidlib corrected it. Nothing is ever overwritten that the other side's user
+tapelib ≠ base means tapelib corrected it. Nothing is ever overwritten that the other side's user
 edited.
 
 Setting `immich.dates`, per library:
 
 | Value | Behaviour | Writes to Immich |
 |---|---|---|
-| **`independent`** (default, your choice) | Each shows its own date. vidlib reads Immich's date (read-only API) and shows "Immich shows a different date" where they differ | Never |
-| `vidlib-to-immich` | vidlib pushes its corrected date — only where Immich still shows the base date (or the date vidlib pushed last); an Immich edit is left alone and reported | Dates only, never files |
-| `immich-to-vidlib` | An Immich edit becomes a *suggested* correction in vidlib; accepting it journals a decision | Never |
+| **`independent`** (default, your choice) | Each shows its own date. tapelib reads Immich's date (read-only API) and shows "Immich shows a different date" where they differ | Never |
+| `tapelib-to-immich` | tapelib pushes its corrected date — only where Immich still shows the base date (or the date tapelib pushed last); an Immich edit is left alone and reported | Dates only, never files |
+| `immich-to-tapelib` | An Immich edit becomes a *suggested* correction in tapelib; accepting it journals a decision | Never |
 
 Immich indexes the originals as a read-only external library in every mode (J6). In the default
-mode vidlib needs only a read-only Immich token, so a changed Immich API cannot damage anything
+mode tapelib needs only a read-only Immich token, so a changed Immich API cannot damage anything
 — at worst the "differs" hint disappears until the adapter is updated.
 
 **Options considered and why they lost:** pushing always (overwrites Immich edits — rejected);
@@ -178,7 +178,7 @@ outside custody — rejected).
 **Decision (2026-12-05):** as above, default `independent`.
 
 **What would change it:** probe 0.8 — whether Immich keeps API-set dates for external-library
-assets across rescans (needed only for `vidlib-to-immich`).
+assets across rescans (needed only for `tapelib-to-immich`).
 
 **Update (2026-12-07, `immich-vm`, Immich 3.4.2):** Immich does **not** keep a date set through
 the API (or by hand) on a read-only external library: it stores the edit as an XMP sidecar
@@ -186,8 +186,8 @@ beside the file, that write fails, and it re-reads the file and shows the camera
 within seconds. It also does not follow symlinks (a links view is empty to it). Your decision:
 - `independent` stays the default; push mode re-reads what it pushed (`verify_after_s`) and
   reports dates Immich did not keep as *reverted*, never as pushed, and does not remember them;
-- corrected dates reach Immich through vidlib's own sidecars: Immich indexes
-  `views/by-shoot` built as **clones** with sidecars (`vidlib views --mode clones --sidecars`,
+- corrected dates reach Immich through tapelib's own sidecars: Immich indexes
+  `views/by-shoot` built as **clones** with sidecars (`tapelib views --mode clones --sidecars`,
   adapter `library = "by-shoot"`); a correction reaches Immich when the views are rebuilt and
   Immich rescans. On ZFS, clones cost no space with block cloning; elsewhere they are copies.
 - Edits made in Immich cannot persist on the read-only library in any mode.
@@ -214,7 +214,7 @@ resolve correctly whenever the share root is mounted.
 | **A. Relative symlinks in one SMB share** | No space; instant rebuild; cannot be mistaken for copies (X2) | Clients that resolve links themselves need the share root mounted; some tools (backup, Immich) may follow or skip links — probe 0.8 |
 | **B. ZFS block clones** | Real files for every client and tool | Look exactly like independent copies (X2 — someone may believe they have a backup, or delete "duplicates"); a rebuild rewrites every file |
 | C. Hardlinks | — | Impossible across datasets — rejected |
-| D. Virtual filesystem (FUSE / Samba VFS) | No files, always current | A vidlib service in every client's read path — rejected for now |
+| D. Virtual filesystem (FUSE / Samba VFS) | No files, always current | A tapelib service in every client's read path — rejected for now |
 
 **Decision (2026-12-05):** both, as a **per-view setting**: `views.<name>.materialize =
 symlink` (default) or `clone`. Clone views live in a separate, clearly named dataset
@@ -237,7 +237,7 @@ apps; Windows when it arrives): do in-share links open, play and stay read-only?
 hash recorded at ingest — yes, re-checking all hashes. Your question "is it necessary, with
 ZFS?" is the right one. What ZFS already does, and what it cannot:
 
-| Damage | `zpool scrub` | vidlib fixity |
+| Damage | `zpool scrub` | tapelib fixity |
 |---|---|---|
 | Bits rot on a disk of the pool | finds and repairs (if redundant) | finds |
 | Wrong bytes written in the first place (bad RAM before write, a bug, an app writing through a share before it was read-only) | **no** — ZFS checksums whatever it was given | finds: the reference is the hash taken from the card |
@@ -294,14 +294,14 @@ file is encrypted on its own and stored as an ordinary file in a folder. Compare
 | Hides file count, approximate sizes, folder shape, timestamps | no | yes |
 | Corruption detected on read | yes (authenticated encryption: a damaged file gives a read error, never wrong bytes) | no (ZFS/ext4 above would have to) |
 | Speed | FUSE overhead; well above a USB SSD's needs | native |
-| Licence / how vidlib uses it | MIT, run as an external program (as with exiv2) | kernel |
+| Licence / how tapelib uses it | MIT, run as an external program (as with exiv2) | kernel |
 
 What leaks — how many clips, roughly how big, when written — does not matter for footage. The
 read-time integrity check is a bonus for custody.
 
 **The real risk is the filesystem underneath, not the encryption.** "A normal drive" usually
 means **exFAT**, which has no journal: unplugging during a write can damage the directory
-structure, not just the file being written (FMEA S8). Mitigations: vidlib never counts a travel
+structure, not just the file being written (FMEA S8). Mitigations: tapelib never counts a travel
 copy before it has been read back (Inv. 2), and the travel store is re-verified after every
 reconnect. Recommendation: **ext4** if the drive is only used with Linux machines, exFAT only if
 it must be read on macOS/Windows without extra software.
@@ -325,7 +325,7 @@ Windows without cppcryptfs.
 
 ---
 
-## D7 — Does vidlib need to know which card (data carrier) it is?
+## D7 — Does tapelib need to know which card (data carrier) it is?
 
 **Question** (user, 2026-12-05): is it enough to check whether every file is already backed
 up, and which files matter, instead of remembering carriers?
@@ -340,7 +340,7 @@ up, and which files matter, instead of remembering carriers?
 | History ("this card was ingested before") | **No.** Derived from content: "all 120 files already archived, first on …". |
 | Provenance | Kept, not used: volume serial, label and SD CID (when the reader exposes it) are journaled with each ingest as facts, never as a decision input. |
 
-**Which files matter:** all of them by default — vidlib copies the whole tree byte for byte
+**Which files matter:** all of them by default — tapelib copies the whole tree byte for byte
 (C13); it cannot know which bytes a device or a person will need. One generic exception: files
 written by *host operating systems*, not by the device (`.DS_Store`, `._*`, `.Trashes`,
 `.Spotlight-V100`, `.fseventsd`, `System Volume Information`, `$RECYCLE.BIN`, …). They are
@@ -381,16 +381,16 @@ ambiguous layout only lowers the time-correction confidence.
 |---|---|---|---|
 | 2026-12-05 | D1–D6 | Taken (PLAN.md §Decisions) | Plan rewrite |
 | 2026-12-05 | D1–D6 | Options and trade-offs written up; refinements proposed | First-principles review, new FMEA rows |
-| 2026-12-05 | — | §The boundary added: vidlib moves bytes only where no standard tool gives custody's guarantees; elsewhere it verifies and counts | User's D2 question |
+| 2026-12-05 | — | §The boundary added: tapelib moves bytes only where no standard tool gives custody's guarantees; elsewhere it verifies and counts | User's D2 question |
 | 2026-12-05 | D1 | Copy in → **clone in** (same pool), copy in otherwise, adopt as last resort; **have-list exchange** written down for all transfers | User: "only send the files that are not on the server yet" |
 | 2026-12-05 | D2 | One placement → **locations as options**; replication by standard tools (syncoid); S3 location later; format level a setting | User: "they should be options … add a second S3 endpoint later" |
-| 2026-12-05 | D3 | API push → **`immich.dates` setting, default `independent`** (each shows its own date, differences shown in vidlib); three-way comparison for the push/pull modes | User: "show the immich date in immich and the vidlib date in vidlib … a setting" |
+| 2026-12-05 | D3 | API push → **`immich.dates` setting, default `independent`** (each shows its own date, differences shown in tapelib); three-way comparison for the push/pull modes | User: "show the immich date in immich and the tapelib date in tapelib … a setting" |
 | 2026-12-05 | D4 | Symlinks with clones as fallback → **per-view setting**, symlinks default | User: all platforms, both options reasonable |
 | 2026-12-05 | D5 | 90-day full pass → **tiered**: daily ZFS seal check + daily sample; full re-hash yearly on ZFS, 90 days elsewhere and at rotation; all intervals settings | User asked whether a full re-hash is needed on ZFS; `zfs diff` against the held seal snapshot proves "no logical change" cheaply |
 | 2026-12-05 | D6 | LUKS → **gocryptfs vault folder** (setting: gocryptfs / luks / none); laptop FDE not required | User: "an encrypted folder … keeps the drive very normal"; "do not necessitate disk encryption" |
 | 2026-12-05 | D1 | Legacy sources after import: **retire → grace period (90 days, setting) → delete**, never automatic; an old drive may instead be registered as an offline location | Open question closed; pros and cons in §D1 |
 | 2026-12-05 | D5 | Originals datasets get `atime=off`; seal check = empty `zfs diff` **and** `written@` = 0 | `probe-zfs-vm`: with `atime=on`, reads make `written@` non-zero |
-| 2026-12-07 | D3 | Push alone → **reverted-check on push; corrected dates via by-shoot clone views with vidlib sidecars** | `immich-vm`: Immich reverts edits on a read-only library and does not follow symlinks; user chose "read-only + vidlib XMP" |
+| 2026-12-07 | D3 | Push alone → **reverted-check on push; corrected dates via by-shoot clone views with tapelib sidecars** | `immich-vm`: Immich reverts edits on a read-only library and does not follow symlinks; user chose "read-only + tapelib XMP" |
 | 2026-12-05 | D4 | Server-side link resolution confirmed in a VM (smbclient and kernel cifs); only real client apps remain to check | `probe-samba-vm` |
 | 2026-12-05 | D7 | Added: carriers are anonymous; custody per file content; device identity from content; host-OS artifacts copied and protected, hidden from the library | User: "do you need to remember if a data carrier is the same?" |
 | 2026-12-05 | D7 | Layout fingerprints may only group and hide files, never skip them | User asked whether common card layouts could be fingerprinted to skip XML sidecars |

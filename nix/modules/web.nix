@@ -1,18 +1,18 @@
 # NixOS module: the web UI behind nginx. Every request (the page and /v1) first passes a
 # forward-auth check (nginx `auth_request`; Authelia's `/api/authz/auth-request` by default,
-# any compatible service works). /v1 is forwarded to vidlib-server with this host's client
+# any compatible service works). /v1 is forwarded to tapelib-server with this host's client
 # certificate, so the certificate's role is what every signed-in person can do.
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.services.vidlib-web;
-  authz = "/internal/vidlib-authz";
+  cfg = config.services.tapelib-web;
+  authz = "/internal/tapelib-authz";
 in
 {
-  options.services.vidlib-web = {
-    enable = lib.mkEnableOption "the vidlib web UI";
-    package = lib.mkOption { type = lib.types.package; description = "Static UI (vidlib-web)."; };
-    hostName = lib.mkOption { type = lib.types.str; example = "vidlib.home.arpa"; };
+  options.services.tapelib-web = {
+    enable = lib.mkEnableOption "the tapelib web UI";
+    package = lib.mkOption { type = lib.types.package; description = "Static UI (tapelib-web)."; };
+    hostName = lib.mkOption { type = lib.types.str; example = "tapelib.home.arpa"; };
     server = {
       url = lib.mkOption { type = lib.types.str; default = "https://127.0.0.1:7443"; };
       name = lib.mkOption {
@@ -20,10 +20,10 @@ in
         default = "localhost";
         description = "Name on the server's certificate (checked).";
       };
-      ca = lib.mkOption { type = lib.types.path; description = "CA of the vidlib PKI."; };
+      ca = lib.mkOption { type = lib.types.path; description = "CA of the tapelib PKI."; };
       certificate = lib.mkOption {
         type = lib.types.str;
-        description = "Client certificate (`vidlib pki issue --role admin|reader`), readable by nginx.";
+        description = "Client certificate (`tapelib pki issue --role admin|reader`), readable by nginx.";
       };
       key = lib.mkOption { type = lib.types.str; description = "Its key, readable by nginx only."; };
     };

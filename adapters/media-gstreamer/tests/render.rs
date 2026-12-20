@@ -4,9 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::many_single_char_names)]
 
 use serde_json::{Value, json};
-use vidlib_media_gstreamer::proxy::Recipe;
-use vidlib_media_gstreamer::render::{Step, render};
-use vidlib_roundtrip::{fixtures, otio, strip};
+use tapelib_media_gstreamer::proxy::Recipe;
+use tapelib_media_gstreamer::render::{Step, render};
+use tapelib_roundtrip::{fixtures, otio, strip};
 
 fn rt(v: f64) -> Value {
     json!({"OTIO_SCHEMA": "RationalTime.1", "rate": 25.0, "value": v})
@@ -29,7 +29,7 @@ fn clip(url: &str, start: f64, dur: f64, avail: f64, speed: Option<f64>) -> Valu
 
 #[test]
 fn native_render_matches_the_otio_frame_by_frame() {
-    vidlib_media_gstreamer::init().unwrap();
+    tapelib_media_gstreamer::init().unwrap();
     let t = tempfile::tempdir().unwrap();
     let m = fixtures::generate(&t.path().join("fx"), 4).unwrap();
     let (a, b) = (&m.assets[0], &m.assets[1]);

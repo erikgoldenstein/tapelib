@@ -1,6 +1,6 @@
 [package]
-name = "vidlib-fuzz-targets"
-description = "libFuzzer targets over vidlib-fuzz's bodies (cargo fuzz; nightly or RUSTC_BOOTSTRAP=1)"
+name = "tapelib-fuzz-targets"
+description = "libFuzzer targets over tapelib-fuzz's bodies (cargo fuzz; nightly or RUSTC_BOOTSTRAP=1)"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-vidlib-fuzz = { path = "../tools/vidlib-fuzz" }
+tapelib-fuzz = { path = "../tools/tapelib-fuzz" }
 
 # Not part of the main workspace: it needs instrumented builds.
 [workspace]

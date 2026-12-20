@@ -1,5 +1,5 @@
 [package]
-name = "vidlib-media-gstreamer"
+name = "tapelib-media-gstreamer"
 description = "MediaProbe/derivative adapter over GStreamer: decode health, frame scan, proxies"
 version.workspace = true
 edition.workspace = true
@@ -13,11 +13,11 @@ gstreamer-app = "0.25"
 gstreamer-pbutils = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-vidlib-core = { path = "../../crates/vidlib-core" }
+tapelib-core = { path = "../../crates/tapelib-core" }
 
 [dev-dependencies]
 tempfile = "3"
-vidlib-roundtrip = { path = "../../tools/vidlib-roundtrip" }
+tapelib-roundtrip = { path = "../../tools/tapelib-roundtrip" }
 
 [lints]
 workspace = true

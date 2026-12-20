@@ -1,0 +1,44 @@
+name = "data-logger"
+description = """A non-media data collector: a CSV log and an opaque binary per session, no
+embedded metadata at all — only names, sizes and file times. tapelib must take custody of
+any bytes, not only media (FMEA C13). A later session gets a zero-filled region."""
+start = "2026-06-04T06:00:00Z"
+seed = "logger"
+skeleton = ["LOG"]
+
+[storage]
+filesystem = "fat32"
+
+[clock]
+offset_s = 0
+utc_offset = "+00:00"
+metadata_time = "absent"
+
+[naming]
+dir = "LOG"
+file = "LOG{n:05}"
+
+[takes.session]
+duration_s = 2.0
+files = [
+  { kind = "text", ext = "CSV" },
+  { kind = "opaque", ext = "BIN", bytes = 8192 },
+]
+
+[[steps]]
+action = "record"
+take = "session"
+count = 3
+gap_s = 600
+[[steps]]
+action = "snapshot"
+name = "1-asis"
+[[steps]]
+action = "format"
+[[steps]]
+action = "record"
+take = "session"
+fault = "zero-fill"
+[[steps]]
+action = "snapshot"
+name = "3-recorded"

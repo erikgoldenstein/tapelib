@@ -1,11 +1,11 @@
 //! ZFS snapshot + hold after every seal (ADR 0008), through `libzfs_core` — the stable,
 //! documented C interface `OpenZFS` provides for programs (`lzc_snapshot`, `lzc_hold`).
 //!
-//! The library is loaded at runtime (`libloading`), so vidlib builds and runs without ZFS; a
+//! The library is loaded at runtime (`libloading`), so tapelib builds and runs without ZFS; a
 //! store that asks for ZFS immutability where it is missing fails at start, loudly.
 //!
 //! The snapshot covers the whole `originals` dataset (`<dataset>@seal-<ingest-id>`), held with
-//! the tag `vidlib`, so neither a `zfs destroy` nor a retention script can remove it.
+//! the tag `tapelib`, so neither a `zfs destroy` nor a retention script can remove it.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -13,7 +13,7 @@ use std::io;
 use std::path::Path;
 
 use libloading::{Library, Symbol};
-use vidlib_ports::Immutability;
+use tapelib_ports::Immutability;
 
 type NvList = c_void;
 
@@ -82,11 +82,11 @@ impl Zfs {
         &self.dataset
     }
 
-    /// Snapshot `<dataset>@<name>` and hold it with tag `vidlib`.
+    /// Snapshot `<dataset>@<name>` and hold it with tag `tapelib`.
     pub fn snapshot_and_hold(&self, name: &str) -> io::Result<String> {
         let snap = format!("{}@{name}", self.dataset);
         let csnap = CString::new(snap.clone()).map_err(other)?;
-        let tag = CString::new("vidlib").map_err(other)?;
+        let tag = CString::new("tapelib").map_err(other)?;
         // SAFETY: the signatures below are libnvpair's and libzfs_core's public C API
         // (sys/nvpair.h, libzfs_core.h); every nvlist allocated here is freed here.
         unsafe {
@@ -149,10 +149,10 @@ impl Immutability for Zfs {
     }
 }
 
-/// Loads `<name>.so.3` (or `.so`) from `VIDLIB_LIBZFS_DIR` when set (NixOS keeps it out of
+/// Loads `<name>.so.3` (or `.so`) from `TAPELIB_LIBZFS_DIR` when set (NixOS keeps it out of
 /// the default search path), else from the system's library path.
 fn load(name: &str) -> io::Result<Library> {
-    let dir = std::env::var_os("VIDLIB_LIBZFS_DIR").map(std::path::PathBuf::from);
+    let dir = std::env::var_os("TAPELIB_LIBZFS_DIR").map(std::path::PathBuf::from);
     let mut last = None;
     for file in [format!("{name}.so.3"), format!("{name}.so")] {
         let path = dir

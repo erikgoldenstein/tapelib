@@ -5,7 +5,7 @@
 #   card.img.b3sum            BLAKE3 of the whole image
 #   reread.json               (--reread) second direct read of the device, compared
 #   device/                   lsblk, udev properties, SD CID if the reader exposes it
-#   files-<partition>/        vidlib-fixtures inventory of each filesystem in the image
+#   files-<partition>/        tapelib-fixtures inventory of each filesystem in the image
 #   card.json                 summary
 #
 # The card is never written to: the block device is set read-only for the duration, the image
@@ -128,7 +128,7 @@ while read -r lpart fstype; do
   mount -o ro,noexec,nosuid,nodev "$lpart" "$mnt"
   fsinfo=$(blkid -p -o export "$lpart" | jq -R -s 'split("\n") | map(select(length>0) | split("=") | {(.[0]): (.[1:] | join("="))}) | add')
   inv_rc=0
-  vidlib-fixtures inventory "$mnt" --out "$dir/files-$pname" --allow-live --normal-priority --quiet > "$dir/files-$pname.run.json" || inv_rc=$?
+  tapelib-fixtures inventory "$mnt" --out "$dir/files-$pname" --allow-live --normal-priority --quiet > "$dir/files-$pname.run.json" || inv_rc=$?
   [ "$inv_rc" = 0 ] || inventory_failed=true
   umount "$mnt"; rmdir "$mnt"; mnt=""
   fs_json=$(jq --arg p "$pname" --argjson info "$fsinfo" --argjson rc "$inv_rc" \

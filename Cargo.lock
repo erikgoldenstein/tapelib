@@ -2967,6 +2967,506 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapelib"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tapelib-api",
+ "tapelib-catalog",
+ "tapelib-clock",
+ "tapelib-core",
+ "tapelib-import",
+ "tapelib-ingest",
+ "tapelib-io",
+ "tapelib-library-immich",
+ "tapelib-media",
+ "tapelib-media-gstreamer",
+ "tapelib-mhl",
+ "tapelib-notify-desktop",
+ "tapelib-organize",
+ "tapelib-ports",
+ "tapelib-server",
+ "tapelib-source-folder",
+ "tapelib-store",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "tapelib-agent"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "jiff",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tapelib-api",
+ "tapelib-catalog",
+ "tapelib-core",
+ "tapelib-ingest",
+ "tapelib-io",
+ "tapelib-ports",
+ "tapelib-server",
+ "tapelib-source-folder",
+ "tapelib-source-udisks",
+ "tapelib-store",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "tapelib-api"
+version = "0.0.0"
+dependencies = [
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "tapelib-ingest",
+ "thiserror",
+ "utoipa",
+]
+
+[[package]]
+name = "tapelib-catalog"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "tapelib-journal",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tapelib-clock"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "qrcode",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+]
+
+[[package]]
+name = "tapelib-core"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "getrandom 0.4.3",
+ "jiff",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "utoipa",
+]
+
+[[package]]
+name = "tapelib-edit"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "utoipa",
+]
+
+[[package]]
+name = "tapelib-fixtures"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "image",
+ "jiff",
+ "libc",
+ "qrcode",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tiny_http",
+ "walkdir",
+]
+
+[[package]]
+name = "tapelib-fuzz"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "proptest",
+ "serde_json",
+ "tapelib-edit",
+ "tapelib-journal",
+ "tapelib-media",
+ "tapelib-mhl",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-immutability-zfs"
+version = "0.0.0"
+dependencies = [
+ "libloading",
+ "tapelib-ports",
+]
+
+[[package]]
+name = "tapelib-import"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "tapelib-ingest",
+ "tapelib-io",
+ "tapelib-media",
+ "tapelib-organize",
+ "tapelib-ports",
+ "tapelib-source-folder",
+ "tapelib-store",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-ingest"
+version = "0.0.0"
+dependencies = [
+ "tapelib-core",
+ "tapelib-io",
+ "tapelib-ports",
+ "thiserror",
+]
+
+[[package]]
+name = "tapelib-io"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "libc",
+ "rustix",
+ "serde",
+ "tapelib-core",
+ "tempfile",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "tapelib-journal"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "jiff",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tapelib-library-immich"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "tapelib-matrix"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-pbutils",
+ "nom-exif",
+ "serde",
+ "serde_json",
+ "tapelib-media",
+ "tempfile",
+ "walkdir",
+]
+
+[[package]]
+name = "tapelib-media"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "nom-exif",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-media-gstreamer"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-pbutils",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "tapelib-roundtrip",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-mhl"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "jiff",
+ "quick-xml",
+ "sha2",
+ "tapelib-core",
+ "tapelib-io",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tapelib-notify-desktop"
+version = "0.0.0"
+dependencies = [
+ "tapelib-ports",
+ "tempfile",
+ "zbus",
+]
+
+[[package]]
+name = "tapelib-organize"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "tapelib-media",
+ "tapelib-testkit",
+ "tempfile",
+ "utoipa",
+]
+
+[[package]]
+name = "tapelib-ports"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "tapelib-core",
+ "tapelib-io",
+]
+
+[[package]]
+name = "tapelib-proxybench"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gstreamer",
+ "gstreamer-app",
+ "serde",
+ "serde_json",
+ "tapelib-media-gstreamer",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-render"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tapelib-agent",
+ "tapelib-api",
+ "tapelib-core",
+ "tapelib-edit",
+ "tapelib-ingest",
+ "tapelib-media-gstreamer",
+ "tapelib-roundtrip",
+ "tapelib-server",
+ "tapelib-source-folder",
+ "tapelib-store",
+ "tapelib-worker",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "tapelib-roundtrip"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "serde",
+ "serde_json",
+ "tapelib-edit",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-server"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tapelib-api",
+ "tapelib-catalog",
+ "tapelib-core",
+ "tapelib-edit",
+ "tapelib-immutability-zfs",
+ "tapelib-ingest",
+ "tapelib-mhl",
+ "tapelib-organize",
+ "tapelib-ports",
+ "tapelib-source-folder",
+ "tapelib-store",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-axum",
+ "x509-parser",
+]
+
+[[package]]
+name = "tapelib-source-folder"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "tapelib-core",
+ "tapelib-io",
+ "tapelib-ports",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-source-udisks"
+version = "0.0.0"
+dependencies = [
+ "tapelib-core",
+ "tapelib-source-folder",
+ "zbus",
+]
+
+[[package]]
+name = "tapelib-store"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "getrandom 0.4.3",
+ "jiff",
+ "minisign",
+ "proptest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tapelib-catalog",
+ "tapelib-core",
+ "tapelib-edit",
+ "tapelib-ingest",
+ "tapelib-io",
+ "tapelib-journal",
+ "tapelib-media",
+ "tapelib-mhl",
+ "tapelib-organize",
+ "tapelib-ports",
+ "tapelib-source-folder",
+ "tempfile",
+ "thiserror",
+ "utoipa",
+]
+
+[[package]]
+name = "tapelib-testkit"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "walkdir",
+]
+
+[[package]]
+name = "tapelib-verifier"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "serde_json",
+ "tapelib-api",
+ "tapelib-core",
+ "tapelib-store",
+]
+
+[[package]]
+name = "tapelib-worker"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "image",
+ "serde",
+ "serde_json",
+ "tapelib-api",
+ "tapelib-core",
+ "tapelib-ingest",
+ "tapelib-media",
+ "tapelib-media-gstreamer",
+ "tapelib-server",
+ "tapelib-source-folder",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3440,506 +3940,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vidlib"
-version = "0.0.0"
-dependencies = [
- "clap",
- "jiff",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "vidlib-api",
- "vidlib-catalog",
- "vidlib-clock",
- "vidlib-core",
- "vidlib-import",
- "vidlib-ingest",
- "vidlib-io",
- "vidlib-library-immich",
- "vidlib-media",
- "vidlib-media-gstreamer",
- "vidlib-mhl",
- "vidlib-notify-desktop",
- "vidlib-organize",
- "vidlib-ports",
- "vidlib-server",
- "vidlib-source-folder",
- "vidlib-store",
-]
-
-[[package]]
-name = "vidlib-agent"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "clap",
- "jiff",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "vidlib-api",
- "vidlib-catalog",
- "vidlib-core",
- "vidlib-ingest",
- "vidlib-io",
- "vidlib-ports",
- "vidlib-server",
- "vidlib-source-folder",
- "vidlib-source-udisks",
- "vidlib-store",
-]
-
-[[package]]
-name = "vidlib-api"
-version = "0.0.0"
-dependencies = [
- "rcgen",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "utoipa",
- "vidlib-core",
- "vidlib-ingest",
-]
-
-[[package]]
-name = "vidlib-catalog"
-version = "0.0.0"
-dependencies = [
- "jiff",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "vidlib-core",
- "vidlib-journal",
-]
-
-[[package]]
-name = "vidlib-clock"
-version = "0.0.0"
-dependencies = [
- "jiff",
- "qrcode",
- "rqrr",
- "serde",
- "serde_json",
- "vidlib-core",
-]
-
-[[package]]
-name = "vidlib-core"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "getrandom 0.4.3",
- "jiff",
- "proptest",
- "serde",
- "serde_json",
- "thiserror",
- "utoipa",
-]
-
-[[package]]
-name = "vidlib-edit"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "roxmltree",
- "serde",
- "serde_json",
- "utoipa",
- "vidlib-core",
-]
-
-[[package]]
-name = "vidlib-fixtures"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "blake3",
- "clap",
- "image",
- "jiff",
- "libc",
- "qrcode",
- "rqrr",
- "serde",
- "serde_json",
- "tempfile",
- "tiny_http",
- "walkdir",
-]
-
-[[package]]
-name = "vidlib-fuzz"
-version = "0.0.0"
-dependencies = [
- "jiff",
- "proptest",
- "serde_json",
- "tempfile",
- "vidlib-edit",
- "vidlib-journal",
- "vidlib-media",
- "vidlib-mhl",
-]
-
-[[package]]
-name = "vidlib-immutability-zfs"
-version = "0.0.0"
-dependencies = [
- "libloading",
- "vidlib-ports",
-]
-
-[[package]]
-name = "vidlib-import"
-version = "0.0.0"
-dependencies = [
- "jiff",
- "serde",
- "serde_json",
- "tempfile",
- "vidlib-core",
- "vidlib-ingest",
- "vidlib-io",
- "vidlib-media",
- "vidlib-organize",
- "vidlib-ports",
- "vidlib-source-folder",
- "vidlib-store",
-]
-
-[[package]]
-name = "vidlib-ingest"
-version = "0.0.0"
-dependencies = [
- "thiserror",
- "vidlib-core",
- "vidlib-io",
- "vidlib-ports",
-]
-
-[[package]]
-name = "vidlib-io"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "bytemuck",
- "libc",
- "rustix",
- "serde",
- "tempfile",
- "vidlib-core",
- "xxhash-rust",
-]
-
-[[package]]
-name = "vidlib-journal"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "jiff",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "vidlib-library-immich"
-version = "0.0.0"
-dependencies = [
- "axum",
- "jiff",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "vidlib-matrix"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-pbutils",
- "nom-exif",
- "serde",
- "serde_json",
- "tempfile",
- "vidlib-media",
- "walkdir",
-]
-
-[[package]]
-name = "vidlib-media"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "nom-exif",
- "serde",
- "tempfile",
-]
-
-[[package]]
-name = "vidlib-media-gstreamer"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-pbutils",
- "serde",
- "serde_json",
- "tempfile",
- "vidlib-core",
- "vidlib-roundtrip",
-]
-
-[[package]]
-name = "vidlib-mhl"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "jiff",
- "quick-xml",
- "sha2",
- "tempfile",
- "thiserror",
- "vidlib-core",
- "vidlib-io",
-]
-
-[[package]]
-name = "vidlib-notify-desktop"
-version = "0.0.0"
-dependencies = [
- "tempfile",
- "vidlib-ports",
- "zbus",
-]
-
-[[package]]
-name = "vidlib-organize"
-version = "0.0.0"
-dependencies = [
- "jiff",
- "serde",
- "serde_json",
- "tempfile",
- "utoipa",
- "vidlib-core",
- "vidlib-media",
- "vidlib-testkit",
-]
-
-[[package]]
-name = "vidlib-ports"
-version = "0.0.0"
-dependencies = [
- "jiff",
- "vidlib-core",
- "vidlib-io",
-]
-
-[[package]]
-name = "vidlib-proxybench"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "gstreamer",
- "gstreamer-app",
- "serde",
- "serde_json",
- "tempfile",
- "vidlib-media-gstreamer",
-]
-
-[[package]]
-name = "vidlib-render"
-version = "0.0.0"
-dependencies = [
- "clap",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "vidlib-agent",
- "vidlib-api",
- "vidlib-core",
- "vidlib-edit",
- "vidlib-ingest",
- "vidlib-media-gstreamer",
- "vidlib-roundtrip",
- "vidlib-server",
- "vidlib-source-folder",
- "vidlib-store",
- "vidlib-worker",
-]
-
-[[package]]
-name = "vidlib-roundtrip"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "serde",
- "serde_json",
- "tempfile",
- "vidlib-edit",
-]
-
-[[package]]
-name = "vidlib-server"
-version = "0.0.0"
-dependencies = [
- "axum",
- "futures-util",
- "hyper",
- "hyper-util",
- "jiff",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "utoipa",
- "utoipa-axum",
- "vidlib-api",
- "vidlib-catalog",
- "vidlib-core",
- "vidlib-edit",
- "vidlib-immutability-zfs",
- "vidlib-ingest",
- "vidlib-mhl",
- "vidlib-organize",
- "vidlib-ports",
- "vidlib-source-folder",
- "vidlib-store",
- "x509-parser",
-]
-
-[[package]]
-name = "vidlib-source-folder"
-version = "0.0.0"
-dependencies = [
- "rustix",
- "tempfile",
- "vidlib-core",
- "vidlib-io",
- "vidlib-ports",
-]
-
-[[package]]
-name = "vidlib-source-udisks"
-version = "0.0.0"
-dependencies = [
- "vidlib-core",
- "vidlib-source-folder",
- "zbus",
-]
-
-[[package]]
-name = "vidlib-store"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "getrandom 0.4.3",
- "jiff",
- "minisign",
- "proptest",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "utoipa",
- "vidlib-catalog",
- "vidlib-core",
- "vidlib-edit",
- "vidlib-ingest",
- "vidlib-io",
- "vidlib-journal",
- "vidlib-media",
- "vidlib-mhl",
- "vidlib-organize",
- "vidlib-ports",
- "vidlib-source-folder",
-]
-
-[[package]]
-name = "vidlib-testkit"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "jiff",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "walkdir",
-]
-
-[[package]]
-name = "vidlib-verifier"
-version = "0.0.0"
-dependencies = [
- "clap",
- "serde_json",
- "vidlib-api",
- "vidlib-core",
- "vidlib-store",
-]
-
-[[package]]
-name = "vidlib-worker"
-version = "0.0.0"
-dependencies = [
- "clap",
- "image",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "vidlib-api",
- "vidlib-core",
- "vidlib-ingest",
- "vidlib-media",
- "vidlib-media-gstreamer",
- "vidlib-server",
- "vidlib-source-folder",
-]
 
 [[package]]
 name = "wait-timeout"

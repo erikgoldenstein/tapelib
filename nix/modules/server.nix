@@ -1,41 +1,47 @@
-# NixOS module: vidlib-server on the NAS.
+# NixOS module: tapelib-server on the NAS.
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.services.vidlib-server;
+  cfg = config.services.tapelib-server;
   toml = pkgs.formats.toml { };
 in
 {
-  options.services.vidlib-server = {
-    enable = lib.mkEnableOption "vidlib-server";
+  options.services.tapelib-server = {
+    enable = lib.mkEnableOption "tapelib-server";
     package = lib.mkOption { type = lib.types.package; };
     settings = lib.mkOption {
       type = toml.type;
-      description = "server.toml (see apps/vidlib-server/src/config.rs).";
+      description = "server.toml (see apps/tapelib-server/src/config.rs).";
     };
     environment = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
-      description = "Extra environment (tests: VIDLIB_FAILPOINT).";
+      description = "Extra environment (tests: TAPELIB_FAILPOINT).";
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    users.users.vidlib = { isSystemUser = true; group = "vidlib"; };
-    users.groups.vidlib = { };
-    environment.etc."vidlib/server.toml".source = toml.generate "server.toml" cfg.settings;
+  config = lib.mkIf cfg.enable (let
+    useZfs = (cfg.settings.immutability or "none") == "zfs";
+  in {
+    users.users.tapelib = { isSystemUser = true; group = "tapelib"; };
+    users.groups.tapelib = { };
+    environment.etc."tapelib/server.toml".source = toml.generate "server.toml" cfg.settings;
     environment.systemPackages = [ cfg.package ];
     # The CLI opens the archive too (verify, import): same library path as the service.
-    environment.variables.VIDLIB_LIBZFS_DIR = "${config.boot.zfs.package}/lib";
+    environment.variables = lib.optionalAttrs useZfs {
+      TAPELIB_LIBZFS_DIR = "${config.boot.zfs.package}/lib";
+    };
 
-    systemd.services.vidlib-server = {
-      description = "vidlib server";
+    systemd.services.tapelib-server = {
+      description = "tapelib server";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" "zfs.target" ];
+      after = [ "network-online.target" ] ++ lib.optional useZfs "zfs.target";
       wants = [ "network-online.target" ];
-      environment = { RUST_LOG = "info"; VIDLIB_LIBZFS_DIR = "${config.boot.zfs.package}/lib"; } // cfg.environment;
+      environment = { RUST_LOG = "info"; }
+        // lib.optionalAttrs useZfs { TAPELIB_LIBZFS_DIR = "${config.boot.zfs.package}/lib"; }
+        // cfg.environment;
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/vidlib-server --config /etc/vidlib/server.toml";
+        ExecStart = "${cfg.package}/bin/tapelib-server --config /etc/tapelib/server.toml";
         # ZFS snapshots and holds need the dataset delegation or root; the archive tree is
         # the only writable path.
         User = "root";
@@ -54,5 +60,5 @@ in
         LimitNOFILE = 65536;
       };
     };
-  };
+  });
 }

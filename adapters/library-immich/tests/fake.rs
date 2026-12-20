@@ -10,7 +10,7 @@ use axum::http::HeaderMap;
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use vidlib_library_immich::{Config, Immich, Item, Mode, Outcome};
+use tapelib_library_immich::{Config, Immich, Item, Mode, Outcome};
 
 type Db = Arc<Mutex<BTreeMap<String, (String, String)>>>; // path -> (id, date)
 
@@ -44,15 +44,15 @@ async fn update(State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Valu
 fn compares_and_pushes_only_untouched() {
     let db: Db = Arc::new(Mutex::new(BTreeMap::new()));
     db.lock().unwrap().insert(
-        "/mnt/vidlib/originals/a.mov".into(),
+        "/mnt/tapelib/originals/a.mov".into(),
         ("A".into(), "2024-01-01T10:00:00Z".into()),
     );
     db.lock().unwrap().insert(
-        "/mnt/vidlib/originals/b.mov".into(),
+        "/mnt/tapelib/originals/b.mov".into(),
         ("B".into(), "2020-05-05T05:05:05Z".into()),
     );
     db.lock().unwrap().insert(
-        "/mnt/vidlib/originals/ro/d.mov".into(),
+        "/mnt/tapelib/originals/ro/d.mov".into(),
         ("R1".into(), "2024-03-03T10:00:00Z".into()),
     );
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -71,34 +71,34 @@ fn compares_and_pushes_only_untouched() {
             content: "a".into(),
             path: "originals/a.mov".into(),
             base: Some("2024-01-01T10:00:00Z".parse().unwrap()),
-            vidlib: Some("2024-01-01T09:00:00Z".parse().unwrap()),
+            tapelib: Some("2024-01-01T09:00:00Z".parse().unwrap()),
         },
         Item {
             content: "b".into(),
             path: "originals/b.mov".into(),
             base: Some("2024-02-02T10:00:00Z".parse().unwrap()),
-            vidlib: Some("2024-02-02T09:00:00Z".parse().unwrap()),
+            tapelib: Some("2024-02-02T09:00:00Z".parse().unwrap()),
         },
         Item {
             content: "c".into(),
             path: "originals/c.mov".into(),
             base: None,
-            vidlib: None,
+            tapelib: None,
         },
         Item {
             content: "d".into(),
             path: "originals/ro/d.mov".into(),
             base: Some("2024-03-03T10:00:00Z".parse().unwrap()),
-            vidlib: Some("2024-03-03T09:00:00Z".parse().unwrap()),
+            tapelib: Some("2024-03-03T09:00:00Z".parse().unwrap()),
         },
     ];
     let cfg = |mode| Config {
         url: format!("http://127.0.0.1:{port}"),
         api_key: "k".into(),
-        path_prefix: "/mnt/vidlib".into(),
+        path_prefix: "/mnt/tapelib".into(),
         mode,
         tolerance_s: 1,
-        library: vidlib_library_immich::Library::Originals,
+        library: tapelib_library_immich::Library::Originals,
         verify_after_s: 0,
     };
     let mut pushed = BTreeMap::new();
@@ -122,12 +122,12 @@ fn compares_and_pushes_only_untouched() {
     ));
     assert_eq!(r[2].1, Outcome::NotInImmich);
     assert_eq!(
-        db.lock().unwrap()["/mnt/vidlib/originals/a.mov"].1,
+        db.lock().unwrap()["/mnt/tapelib/originals/a.mov"].1,
         "2024-01-01T10:00:00Z",
         "independent writes nothing"
     );
 
-    let r = Immich::new(cfg(Mode::VidlibToImmich))
+    let r = Immich::new(cfg(Mode::TapelibToImmich))
         .unwrap()
         .run(&items, &mut pushed)
         .unwrap();
@@ -140,11 +140,11 @@ fn compares_and_pushes_only_untouched() {
         }
     ));
     assert_eq!(
-        db.lock().unwrap()["/mnt/vidlib/originals/a.mov"].1,
+        db.lock().unwrap()["/mnt/tapelib/originals/a.mov"].1,
         "2024-01-01T09:00:00Z"
     );
     assert_eq!(
-        db.lock().unwrap()["/mnt/vidlib/originals/b.mov"].1,
+        db.lock().unwrap()["/mnt/tapelib/originals/b.mov"].1,
         "2020-05-05T05:05:05Z",
         "an Immich edit is left alone"
     );
@@ -154,7 +154,7 @@ fn compares_and_pushes_only_untouched() {
         r[3].1
     );
     assert!(!pushed.contains_key("d"), "and not remembered as pushed");
-    let again = Immich::new(cfg(Mode::VidlibToImmich))
+    let again = Immich::new(cfg(Mode::TapelibToImmich))
         .unwrap()
         .run(&items, &mut pushed)
         .unwrap();

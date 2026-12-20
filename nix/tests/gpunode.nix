@@ -1,18 +1,18 @@
-# Phase 2A/2D in the simulation: nas (vidlib-server) and gpunode (the vidlib-worker NixOS
+# Phase 2A/2D in the simulation: nas (tapelib-server) and gpunode (the tapelib-worker NixOS
 # module, software encoders). Proves: an imported clip gets a proxy, sprite sheet, waveform and
 # HLS; a photo gets a thumbnail; an unreadable file is quarantined once; the worker survives a
 # server restart mid-queue; a reader plays the HLS playlist over byte ranges; the worker's
 # certificate cannot change an original (Inv. 10).
-{ pkgs, vidlib }:
+{ pkgs, tapelib }:
 
 let
-  pki = pkgs.runCommand "vidlib-gpunode-pki" { nativeBuildInputs = [ vidlib ]; } ''
+  pki = pkgs.runCommand "tapelib-gpunode-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    vidlib pki init --dir $out --name test
-    vidlib pki issue --dir $out --name nas --host nas --out $out/server
-    vidlib pki issue --dir $out --name me --role admin --out $out/admin
-    vidlib pki issue --dir $out --name gpu --role worker --out $out/gpu
-    vidlib pki issue --dir $out --name viewer --role reader --out $out/viewer
+    tapelib pki init --dir $out --name test
+    tapelib pki issue --dir $out --name nas --host nas --out $out/server
+    tapelib pki issue --dir $out --name me --role admin --out $out/admin
+    tapelib pki issue --dir $out --name gpu --role worker --out $out/gpu
+    tapelib pki issue --dir $out --name viewer --role reader --out $out/viewer
     chmod a+r $out/*
   '';
   media = pkgs.runCommand "gpunode-media" { nativeBuildInputs = [ pkgs.ffmpeg-headless ]; } ''
@@ -36,12 +36,12 @@ pkgs.testers.runNixOSTest {
     virtualisation.memorySize = 1024;
     networking.firewall.allowedTCPPorts = [ 7443 ];
     environment.systemPackages = [ pkgs.curl pkgs.jq ];
-    services.vidlib-server = {
+    services.tapelib-server = {
       enable = true;
-      package = vidlib;
+      package = tapelib;
       settings = {
         listen = "0.0.0.0:7443";
-        root = "/srv/vidlib";
+        root = "/srv/tapelib";
         numcopies = 2;
         immutability = "none";
         location = { id = "nas"; device = "nas"; domain = "home"; max_age_days = 7; };
@@ -49,7 +49,7 @@ pkgs.testers.runNixOSTest {
         fixity = { interval_s = 0; };
       };
     };
-    systemd.services.vidlib-server.wantedBy = lib.mkForce [ ];
+    systemd.services.tapelib-server.wantedBy = lib.mkForce [ ];
   };
 
   nodes.gpunode = { lib, ... }: {
@@ -57,13 +57,13 @@ pkgs.testers.runNixOSTest {
     virtualisation.memorySize = 2048;
     virtualisation.cores = 2;
     environment.systemPackages = [ pkgs.curl pkgs.ffmpeg-headless ];
-    services.vidlib-worker = {
+    services.tapelib-worker = {
       enable = true;
-      package = vidlib;
+      package = tapelib;
       server = { url = "https://nas:7443"; ca = "${pki}/ca.pem"; cert = "${pki}/gpu.pem"; key = "${pki}/gpu.key"; };
       intervalSeconds = 2;
     };
-    systemd.services.vidlib-worker.wantedBy = lib.mkForce [ ];
+    systemd.services.tapelib-worker.wantedBy = lib.mkForce [ ];
   };
 
   testScript = ''
@@ -73,50 +73,50 @@ pkgs.testers.runNixOSTest {
         return json.loads(nas.succeed(f"${curl} https://nas:7443{path}"))
 
     def derived(kind):
-        return int(nas.succeed(f"ls /srv/vidlib/derived/{kind} 2>/dev/null | wc -l").strip())
+        return int(nas.succeed(f"ls /srv/tapelib/derived/{kind} 2>/dev/null | wc -l").strip())
 
     start_all()
     nas.wait_for_unit("multi-user.target")
-    nas.succeed("vidlib import run --config /etc/vidlib/server.toml --label old-drive --assume-read-only ${media}")
-    nas.succeed("systemctl start vidlib-server")
+    nas.succeed("tapelib import run --config /etc/tapelib/server.toml --label old-drive --assume-read-only ${media}")
+    nas.succeed("systemctl start tapelib-server")
     nas.wait_for_open_port(7443)
 
     with subtest("the worker makes every derivative; the broken file is quarantined"):
-        gpunode.succeed("systemctl start vidlib-worker")
+        gpunode.succeed("systemctl start tapelib-worker")
         # The server goes away mid-queue (first proxy in, the second video still queued) and stays
         # away until the worker has run into it; the worker keeps running and finishes afterwards.
-        nas.wait_until_succeeds("[ $(ls /srv/vidlib/derived/proxy 2>/dev/null | wc -l) -ge 1 ]", timeout=600)
-        nas.succeed("systemctl stop vidlib-server")
+        nas.wait_until_succeeds("[ $(ls /srv/tapelib/derived/proxy 2>/dev/null | wc -l) -ge 1 ]", timeout=600)
+        nas.succeed("systemctl stop tapelib-server")
         assert derived("proxy") == 1, derived("proxy")
         gpunode.wait_until_succeeds(
-            "journalctl -u vidlib-worker -o cat | grep '^vidlib-worker: ' | grep -qv '\"errors\":\\[\\]'",
+            "journalctl -u tapelib-worker -o cat | grep '^tapelib-worker: ' | grep -qv '\"errors\":\\[\\]'",
             timeout=600,
         )
-        nas.succeed("systemctl start vidlib-server")
+        nas.succeed("systemctl start tapelib-server")
         nas.wait_for_open_port(7443)
         nas.wait_until_succeeds(
-            "[ $(ls /srv/vidlib/derived/proxy | wc -l) = 2 ] && [ $(ls /srv/vidlib/derived/hls | wc -l) = 2 ]"
-            " && [ $(ls /srv/vidlib/derived/sprite | wc -l) = 2 ] && [ $(ls /srv/vidlib/derived/waveform | wc -l) = 2 ]"
-            " && [ $(ls /srv/vidlib/derived/thumb | wc -l) = 1 ]",
+            "[ $(ls /srv/tapelib/derived/proxy | wc -l) = 2 ] && [ $(ls /srv/tapelib/derived/hls | wc -l) = 2 ]"
+            " && [ $(ls /srv/tapelib/derived/sprite | wc -l) = 2 ] && [ $(ls /srv/tapelib/derived/waveform | wc -l) = 2 ]"
+            " && [ $(ls /srv/tapelib/derived/thumb | wc -l) = 1 ]",
             timeout=900,
         )
-        gpunode.succeed("systemctl is-active vidlib-worker")
+        gpunode.succeed("systemctl is-active tapelib-worker")
         passes = [
-            json.loads(l.split("vidlib-worker: ", 1)[1])
-            for l in gpunode.succeed("journalctl -u vidlib-worker -o cat").splitlines()
-            if l.startswith("vidlib-worker: {")
+            json.loads(l.split("tapelib-worker: ", 1)[1])
+            for l in gpunode.succeed("journalctl -u tapelib-worker -o cat").splitlines()
+            if l.startswith("tapelib-worker: {")
         ]
         assert sum(p["quarantined"] for p in passes) == 1, passes
         assert sum(p["made"] for p in passes) == 9, passes
 
     with subtest("nothing is made twice"):
-        before = gpunode.succeed("journalctl -u vidlib-worker | grep -c made || true").strip()
+        before = gpunode.succeed("journalctl -u tapelib-worker | grep -c made || true").strip()
         gpunode.sleep(10)
-        after = gpunode.succeed("journalctl -u vidlib-worker | grep -c made || true").strip()
+        after = gpunode.succeed("journalctl -u tapelib-worker | grep -c made || true").strip()
         assert before == after, (before, after)
 
     with subtest("a reader plays HLS over byte ranges"):
-        cid = nas.succeed("ls /srv/vidlib/derived/hls | head -1").strip()
+        cid = nas.succeed("ls /srv/tapelib/derived/hls | head -1").strip()
         v = "curl -sf --cacert ${pki}/ca.pem --cert ${pki}/viewer.pem --key ${pki}/viewer.key"
         base = f"https://nas:7443/v1/derived/{cid}/hls-720"
         gpunode.succeed(f"{v} {base}/index.m3u8 > /tmp/index.m3u8 && grep -q EXT-X-BYTERANGE /tmp/index.m3u8")

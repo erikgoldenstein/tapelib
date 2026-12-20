@@ -1,5 +1,5 @@
 {
-  description = "vidlib — custody and organization layer for footage captured on external devices";
+  description = "tapelib — custody and organization layer for footage captured on external devices";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -13,17 +13,17 @@
     {
       packages = forAllSystems (system: pkgs: {
         ascmhl = pkgs.callPackage ./nix/pkgs/ascmhl.nix { };
-        vidlib-fixtures = pkgs.callPackage ./nix/pkgs/vidlib-fixtures.nix { };
-        vidlib-testkit = pkgs.callPackage ./nix/pkgs/vidlib-testkit.nix { };
-        vidlib-io = pkgs.callPackage ./nix/pkgs/vidlib-io.nix { };
-        vidlib-matrix = pkgs.callPackage ./nix/pkgs/vidlib-matrix.nix { };
-        vidlib-proxybench = pkgs.callPackage ./nix/pkgs/vidlib-proxybench.nix { };
-        vidlib-roundtrip = pkgs.callPackage ./nix/pkgs/vidlib-roundtrip.nix { };
-        vidlib = pkgs.callPackage ./nix/pkgs/vidlib.nix { inherit (self.packages.${system}) ascmhl; };
-        vidlib-web = pkgs.callPackage ./nix/pkgs/vidlib-web.nix { };
+        tapelib-fixtures = pkgs.callPackage ./nix/pkgs/tapelib-fixtures.nix { };
+        tapelib-testkit = pkgs.callPackage ./nix/pkgs/tapelib-testkit.nix { };
+        tapelib-io = pkgs.callPackage ./nix/pkgs/tapelib-io.nix { };
+        tapelib-matrix = pkgs.callPackage ./nix/pkgs/tapelib-matrix.nix { };
+        tapelib-proxybench = pkgs.callPackage ./nix/pkgs/tapelib-proxybench.nix { };
+        tapelib-roundtrip = pkgs.callPackage ./nix/pkgs/tapelib-roundtrip.nix { };
+        tapelib = pkgs.callPackage ./nix/pkgs/tapelib.nix { inherit (self.packages.${system}) ascmhl; };
+        tapelib-web = pkgs.callPackage ./nix/pkgs/tapelib-web.nix { };
         card-images = pkgs.callPackage ./nix/pkgs/card-images.nix {
-          inherit (self.packages.${system}) vidlib-testkit;
-          spec = ./crates/vidlib-testkit/cards/photo-video-recycled.toml;
+          inherit (self.packages.${system}) tapelib-testkit;
+          spec = ./crates/tapelib-testkit/cards/photo-video-recycled.toml;
         };
 
         # Phase 0 evidence scripts (run by the user on real hardware, read-only on sources).
@@ -38,7 +38,7 @@
             coreutils
             gnugrep
             systemd
-            self.packages.${system}.vidlib-fixtures
+            self.packages.${system}.tapelib-fixtures
           ];
           text = builtins.readFile ./nix/scripts/image-card.sh;
         };
@@ -46,7 +46,7 @@
         # Phase 0.11: needs a filmcraft-cli built from source (not in nixpkgs), passed by path.
         filmcraft-roundtrip = pkgs.writeShellApplication {
           name = "filmcraft-roundtrip";
-          runtimeInputs = with pkgs; [ jq gawk coreutils self.packages.${system}.vidlib-roundtrip ];
+          runtimeInputs = with pkgs; [ jq gawk coreutils self.packages.${system}.tapelib-roundtrip ];
           text = builtins.readFile ./nix/scripts/filmcraft-roundtrip.sh;
         };
 
@@ -58,14 +58,14 @@
       });
 
       apps = forAllSystems (system: pkgs:
-        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "filmcraft-roundtrip" "vidlib-fixtures" "vidlib-testkit" "vidlib-matrix" "vidlib-proxybench" "vidlib-roundtrip" ] (name: {
+        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "filmcraft-roundtrip" "tapelib-fixtures" "tapelib-testkit" "tapelib-matrix" "tapelib-proxybench" "tapelib-roundtrip" ] (name: {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
-          meta.description = "vidlib Phase 0 evidence tool: ${name}";
+          meta.description = "tapelib Phase 0 evidence tool: ${name}";
         }));
 
       checks = forAllSystems (system: pkgs: {
-        inherit (self.packages.${system}) vidlib-fixtures vidlib-testkit vidlib card-images vidlib-matrix vidlib-proxybench vidlib-roundtrip image-card;
+        inherit (self.packages.${system}) tapelib-fixtures tapelib-testkit tapelib card-images tapelib-matrix tapelib-proxybench tapelib-roundtrip image-card;
         image-card-vm = import ./nix/tests/image-card.nix {
           inherit pkgs;
           imageCard = self.packages.${system}.image-card;
@@ -73,54 +73,54 @@
         # Phase 1B/1C walking skeleton: laptop + NAS, USB hot-plug, WireGuard, mTLS, ZFS.
         skeleton-vm = import ./nix/tests/skeleton.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib ascmhl;
+          inherit (self.packages.${system}) tapelib ascmhl;
           cardImages = self.packages.${system}.card-images;
         };
         # Phase 5.3: web UI behind nginx + Authelia forward-auth, /v1 with a client certificate.
         web-vm = import ./nix/tests/web.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib vidlib-web;
+          inherit (self.packages.${system}) tapelib tapelib-web;
         };
         # Phase 2C: ZFS replica pulls with syncoid, verifies; repair from it.
         replica-vm = import ./nix/tests/replica.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib;
+          inherit (self.packages.${system}) tapelib;
         };
         # File-copy targets without ZFS: Samba share and offline USB disk, with their faults.
         targets-vm = import ./nix/tests/targets.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib;
+          inherit (self.packages.${system}) tapelib;
         };
         # Block-layer faults (dm-error, dm-flakey drop_writes) under card, staging and archive.
         dmfaults-vm = import ./nix/tests/dmfaults.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib;
+          inherit (self.packages.${system}) tapelib;
         };
         # J2: travel stores (laptop disk + gocryptfs vault on a USB SSD), SSD pulled, sync, reclaim.
         travel-vm = import ./nix/tests/travel.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib;
+          inherit (self.packages.${system}) tapelib;
         };
         # D3: a real Immich indexing the originals; three-way dates, push never over a hand edit.
         immich-vm = import ./nix/tests/immich.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib;
+          inherit (self.packages.${system}) tapelib;
         };
         gpunode-vm = import ./nix/tests/gpunode.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib;
+          inherit (self.packages.${system}) tapelib;
         };
         # Phase 2A fault knobs: link (netem, cut, yank, kill -9, clock skew) and nas (power cut,
         # ENOSPC, bit rot + repair, zinject read errors).
         faults-link-vm = import ./nix/tests/faults.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib ascmhl;
+          inherit (self.packages.${system}) tapelib ascmhl;
           cardImages = self.packages.${system}.card-images;
           part = "link";
         };
         faults-nas-vm = import ./nix/tests/faults.nix {
           inherit pkgs;
-          inherit (self.packages.${system}) vidlib ascmhl;
+          inherit (self.packages.${system}) tapelib ascmhl;
           cardImages = self.packages.${system}.card-images;
           part = "nas";
         };
@@ -128,19 +128,19 @@
         layout-bench-vm = import ./nix/tests/layout-bench.nix { inherit pkgs; };
         uncached-read-vm = import ./nix/tests/uncached-read.nix {
           inherit pkgs;
-          vidlibIo = self.packages.${system}.vidlib-io;
+          tapelibIo = self.packages.${system}.tapelib-io;
         };
         probe-zfs-vm = import ./nix/tests/probe-zfs.nix {
           inherit pkgs;
           probeZfs = self.packages.${system}.probe-zfs;
         };
 
-        # Exit test (FMEA A14, docs/layout-assessment.md): an archive made by vidlib from every
+        # Exit test (FMEA A14, docs/layout-assessment.md): an archive made by tapelib from every
         # synthetic card snapshot, then checked and every carrier rebuilt byte for byte with
-        # standard tools only (bash, coreutils, jq, b3sum, ascmhl) and no vidlib on PATH.
-        exit-test = pkgs.runCommand "vidlib-exit-test"
-          { nativeBuildInputs = [ self.packages.${system}.vidlib self.packages.${system}.vidlib-testkit ]; } ''
-          vidlib-testkit card --out cards ${./crates/vidlib-testkit/cards}/*.toml > /dev/null
+        # standard tools only (bash, coreutils, jq, b3sum, ascmhl) and no tapelib on PATH.
+        exit-test = pkgs.runCommand "tapelib-exit-test"
+          { nativeBuildInputs = [ self.packages.${system}.tapelib self.packages.${system}.tapelib-testkit ]; } ''
+          tapelib-testkit card --out cards ${./crates/tapelib-testkit/cards}/*.toml > /dev/null
           cat > server.toml <<EOF
           root = "$PWD/archive"
           numcopies = 2
@@ -157,7 +157,7 @@
           key = "/nonexistent"
           EOF
           for d in $(find cards -mindepth 2 -maxdepth 2 -type d -name '[0-9]*' | sort); do
-            vidlib import run --config server.toml --assume-read-only \
+            tapelib import run --config server.toml --assume-read-only \
               --label "$(basename "$(dirname "$d")")-$(basename "$d")" "$d/card" > /dev/null
           done
           env -i PATH=${pkgs.lib.makeBinPath (with pkgs; [ bash coreutils findutils diffutils gnugrep jq b3sum self.packages.${system}.ascmhl ])} \
@@ -183,7 +183,7 @@
 
       devShells = forAllSystems (system: pkgs:
         let
-          # Native media stack (PLAN.md MediaProbe port): libraries vidlib links against.
+          # Native media stack (PLAN.md MediaProbe port): libraries tapelib links against.
           gstLibs = with pkgs.gst_all_1; [
             gstreamer
             gst-plugins-base
@@ -192,12 +192,12 @@
             gst-libav # LGPL ffmpeg codecs: ProRes/DNxHR encoders, software decoders
           ];
           # External tools: oracles and fixture generators for tests and Phase 0 evidence only
-          # (PLAN.md Invariant 14). vidlib never shells out to them at runtime.
+          # (PLAN.md Invariant 14). tapelib never shells out to them at runtime.
           oracles = with pkgs; [
             exiftool
             ffmpeg
             mediainfo
-            exiv2 # optional external fallback reader (`vidlib-matrix --exiv2`); GPL, never linked
+            exiv2 # optional external fallback reader (`tapelib-matrix --exiv2`); GPL, never linked
             b3sum
             xxhash
             minisign
@@ -224,7 +224,7 @@
               pkg-config
               jq
               dbus # dbus-daemon for the desktop-notification test
-              # Web UI (apps/vidlib-web) and its Playwright e2e tests
+              # Web UI (apps/tapelib-web) and its Playwright e2e tests
               nodejs_22
             ] ++ gstLibs ++ oracles;
             PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";

@@ -4,7 +4,7 @@
 
 use std::process::Command;
 
-use vidlib_media_gstreamer::derive::{self, Hls, Recipe, Sprite, Waveform};
+use tapelib_media_gstreamer::derive::{self, Hls, Recipe, Sprite, Waveform};
 
 fn ffmpeg(args: &[&str]) -> bool {
     Command::new("ffmpeg")
@@ -52,7 +52,7 @@ fn clip(dir: &std::path::Path) -> std::path::PathBuf {
 
 #[test]
 fn sprite_waveform_and_hls() {
-    vidlib_media_gstreamer::init().unwrap();
+    tapelib_media_gstreamer::init().unwrap();
     let t = tempfile::tempdir().unwrap();
     let src = clip(t.path());
 
@@ -154,7 +154,7 @@ fn sprite_waveform_and_hls() {
 
 #[test]
 fn a_clip_without_audio_gets_an_empty_waveform() {
-    vidlib_media_gstreamer::init().unwrap();
+    tapelib_media_gstreamer::init().unwrap();
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("silent.mov");
     assert!(ffmpeg(&[

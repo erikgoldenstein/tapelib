@@ -1,5 +1,5 @@
 # Invariant 16: open-source dependencies only. The allow-list keeps every licence option for
-# vidlib itself open (permissive and weak-copyleft only; no GPL/AGPL in the dependency tree).
+# tapelib itself open (permissive and weak-copyleft only; no GPL/AGPL in the dependency tree).
 
 [graph]
 all-features = true
@@ -29,7 +29,7 @@ allow = [
 ]
 
 [licenses.private]
-# vidlib's own crates are unpublished and unlicensed for now (licence deferred).
+# tapelib's own crates are unpublished and unlicensed for now (licence deferred).
 ignore = true
 
 [bans]

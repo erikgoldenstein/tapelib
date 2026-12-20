@@ -1,4 +1,4 @@
-"""Map sealed vidlib ingests to BagIt (RFC 8493) and OCFL 1.1, without touching originals.
+"""Map sealed tapelib ingests to BagIt (RFC 8493) and OCFL 1.1, without touching originals.
 
 Usage: map_layouts.py ARCHIVE OUT
 Writes OUT/bags/<ingest-id>/ (one bag per ingest; deduplicated files via fetch.txt) and
@@ -67,15 +67,15 @@ for d in ingests:
     (bag / "manifest-sha512.txt").write_text("\n".join(man) + ("\n" if man else ""))
     if fetch:
         (bag / "fetch.txt").write_text("\n".join(fetch) + "\n")
-    # vidlib's own records travel as tag files (2.2.4: other tag files are allowed).
+    # tapelib's own records travel as tag files (2.2.4: other tag files are allowed).
     for t in ["manifest.jsonl", "report.json", "SEALED"]:
-        shutil.copy(d / t, bag / f"vidlib-{t}")
+        shutil.copy(d / t, bag / f"tapelib-{t}")
     (bag / "bag-info.txt").write_text(
         f"External-Identifier: {iid}\nPayload-Oxum: {oxum[0]}.{oxum[1]}\n"
         f"Bagging-Date: {datetime.now(timezone.utc).date()}\n"
-        f"External-Description: vidlib ingest {d.name}; fetch.txt lists bytes held by earlier ingests\n")
+        f"External-Description: tapelib ingest {d.name}; fetch.txt lists bytes held by earlier ingests\n")
     tags = ["bagit.txt", "bag-info.txt", "manifest-sha512.txt"] + (["fetch.txt"] if fetch else []) + \
-        [f"vidlib-{t}" for t in ["manifest.jsonl", "report.json", "SEALED"]]
+        [f"tapelib-{t}" for t in ["manifest.jsonl", "report.json", "SEALED"]]
     (bag / "tagmanifest-sha512.txt").write_text("".join(f"{sha512(bag / t)}  {t}\n" for t in tags))
     written["bagit"] += sum((bag / t).stat().st_size for t in tags)
 
@@ -89,7 +89,7 @@ def ocfl_root(name, complete):
     root.mkdir(parents=True)
     (root / "0=ocfl_1.1").write_text("ocfl_1.1\n")
     (root / "ocfl_layout.json").write_text(json.dumps(
-        {"extension": "0002-flat-direct-storage-layout", "description": "one object per vidlib ingest, directory = ingest id"}))
+        {"extension": "0002-flat-direct-storage-layout", "description": "one object per tapelib ingest, directory = ingest id"}))
     total = 0
     for d in ingests:
         iid = d.name.split("_", 1)[1]
@@ -98,8 +98,8 @@ def ocfl_root(name, complete):
         (obj / "0=ocfl_object_1.1").write_text("ocfl_object_1.1\n")
         manifest, state = {}, {}
         files = [m for m in lines(d) if m.get("content") and (complete or m["stored"] == iid)]
-        files.append({"path": "vidlib/manifest.jsonl", "stored": iid, "_src": d / "manifest.jsonl"})
-        files.append({"path": "vidlib/report.json", "stored": iid, "_src": d / "report.json"})
+        files.append({"path": "tapelib/manifest.jsonl", "stored": iid, "_src": d / "manifest.jsonl"})
+        files.append({"path": "tapelib/report.json", "stored": iid, "_src": d / "report.json"})
         for m in files:
             src = m.get("_src") or (d / "files" / m["path"] if m["stored"] == iid else holder_path(m["stored"], m["content"]))
             dig = sha512(src)
@@ -110,12 +110,12 @@ def ocfl_root(name, complete):
                 shutil.copyfile(src, obj / cp)
                 total += src.stat().st_size
                 manifest[dig] = [cp]
-        inv = {"id": f"vidlib:{iid}", "type": "https://ocfl.io/1.1/spec/#inventory",
+        inv = {"id": f"tapelib:{iid}", "type": "https://ocfl.io/1.1/spec/#inventory",
                "digestAlgorithm": "sha512", "head": "v1", "contentDirectory": "content",
                "manifest": manifest,
                "versions": {"v1": {"created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                   "state": state, "message": f"vidlib ingest {d.name}",
-                                   "user": {"name": "vidlib"}}}}
+                                   "state": state, "message": f"tapelib ingest {d.name}",
+                                   "user": {"name": "tapelib"}}}}
         data = json.dumps(inv, indent=1).encode()
         for where in (obj, obj / "v1"):
             (where / "inventory.json").write_bytes(data)

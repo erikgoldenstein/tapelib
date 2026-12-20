@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
-use vidlib_ports::Source;
-use vidlib_source_folder::{FolderSource, accounted};
+use tapelib_ports::Source;
+use tapelib_source_folder::{FolderSource, accounted};
 
 #[test]
 fn walk_accounts_for_everything_and_never_follows_links() {
@@ -24,6 +24,6 @@ fn walk_accounts_for_everything_and_never_follows_links() {
     assert!(s.open(b"../etc/passwd").is_err());
     assert_eq!(
         s.reread_uncached(b"x.txt").unwrap().digests.id,
-        vidlib_core::id::ContentId::of(b"xx")
+        tapelib_core::id::ContentId::of(b"xx")
     );
 }

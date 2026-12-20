@@ -1,0 +1,31 @@
+[package]
+name = "tapelib-render"
+description = "Pulls render jobs: conforms a sent project to originals and renders it (renderer port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tapelib-api = { path = "../../crates/tapelib-api" }
+tapelib-core = { path = "../../crates/tapelib-core" }
+tapelib-edit = { path = "../../crates/tapelib-edit" }
+tapelib-media-gstreamer = { path = "../../adapters/media-gstreamer" }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tapelib-agent = { path = "../tapelib-agent" }
+tapelib-ingest = { path = "../../crates/tapelib-ingest" }
+tapelib-roundtrip = { path = "../../tools/tapelib-roundtrip" }
+tapelib-server = { path = "../tapelib-server" }
+tapelib-source-folder = { path = "../../adapters/source-folder" }
+tapelib-store = { path = "../../crates/tapelib-store" }
+tapelib-worker = { path = "../tapelib-worker" }
+
+[lints]
+workspace = true

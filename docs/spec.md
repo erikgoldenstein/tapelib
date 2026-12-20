@@ -1,4 +1,4 @@
-# vidlib custody core — specification (Phase 1A)
+# tapelib custody core — specification (Phase 1A)
 
 Short and testable. Every rule has an ID (`S<section>.<n>`), the FMEA rows it answers and the
 test that proves it. "MUST" rules are custody guarantees and are not settings. Values marked
@@ -7,7 +7,7 @@ re-checked when it arrives. Changes are logged at the end.
 
 Terms: *carrier* = a card, drive or folder being read; *content ID* =
 `blake3-s<size>-<hash>`; *location* = a place holding copies (device + failure domain);
-*store* = a location vidlib writes to.
+*store* = a location tapelib writes to.
 
 ---
 
@@ -17,12 +17,12 @@ PLAN.md §Invariants 1–17 hold. Phase 0 sharpened them:
 
 | ID | Rule | FMEA | Test |
 |---|---|---|---|
-| S1.1 | Every verification read of a source or a copy MUST come from the medium, not from a cache: `O_DIRECT` where the filesystem supports it, else eviction (`posix_fadvise(DONTNEED)` after `fsync`). Eviction, and any read on a memory, FUSE or network filesystem (where a lower layer or the server may answer from its cache), is reported as a reduced guarantee. | T11, T14 | `int: vidlib-io tests/uncached.rs`; `vm: uncached-read` (blocks overwritten below the page cache on ext4 and vfat) |
+| S1.1 | Every verification read of a source or a copy MUST come from the medium, not from a cache: `O_DIRECT` where the filesystem supports it, else eviction (`posix_fadvise(DONTNEED)` after `fsync`). Eviction, and any read on a memory, FUSE or network filesystem (where a lower layer or the server may answer from its cache), is reported as a reduced guarantee. | T11, T14 | `int: tapelib-io tests/uncached.rs`; `vm: uncached-read` (blocks overwritten below the page cache on ext4 and vfat) |
 | S1.2 | Carriers are anonymous. No custody decision depends on recognising a carrier; carrier facts (volume serial, label, SD CID) are provenance only. | C4, D7 | `prop: safe_to_format depends only on manifest + verification events` |
 | S1.3 | The whole carrier tree is copied byte for byte. No file is ever excluded from custody by type, name or list; host-OS files are only hidden in the library. | C13, D7 | `oracle: b3sum of the carrier tree = ingest manifest` |
 | S1.4 | Paths are stored as bytes. A path set that cannot coexist on a store (case folding, normalization, reserved names, length) is refused before copying, naming the colliding paths. | T12 | `sim: edge-cases card to a case-insensitive store` |
 | S1.5 | Originals datasets have `atime=off`; the daily seal check is: held seal snapshot exists, `zfs diff` empty, `written@seal` = 0, last scrub clean. | A10, A16 | `vm: probe-zfs` (done), `sim: rewrite after seal` |
-| S1.6 | A hash read from a camera checksum file or an existing MHL is a *claim*; only hashes vidlib computed count, and claims are compared with them. | T10 | `sim: J0 folder with a disagreeing MHL` |
+| S1.6 | A hash read from a camera checksum file or an existing MHL is a *claim*; only hashes tapelib computed count, and claims are compared with them. | T10 | `sim: J0 folder with a disagreeing MHL` |
 
 ## 2. Ingest and import state machine (1.2)
 
@@ -62,7 +62,7 @@ for it that is current (§3.2), counted once per device.
 
 | Level | Condition |
 |---|---|
-| `Ingested` | ≥ 1 current verified copy in a vidlib store |
+| `Ingested` | ≥ 1 current verified copy in a tapelib store |
 | `TravelSafe` | ≥ `numcopies` on independent devices, none in `home` |
 | `SafeToFormat` | ≥ `numcopies` on independent devices, ≥ 1 in `home` |
 | `Archived` | `SafeToFormat` and ≥ 1 in a failure domain other than `home` and `travel` |
@@ -140,7 +140,7 @@ Only journal events and sealed archive files are truth; all of the above is a pr
 ## 6. Archive layout (1.6)
 
 PLAN.md §Archive layout, with the probe results applied: `originals`, `renders` and `journal`
-datasets `readonly=on` outside vidlib-server's write windows, `atime=off` (S1.5); seal
+datasets `readonly=on` outside tapelib-server's write windows, `atime=off` (S1.5); seal
 snapshots held; views as in-share relative symlinks by default (D4, VM-confirmed); legacy
 imports block-cloned on the same pool (D1, VM-confirmed; real pool **provisional**). Per ingest:
 
@@ -150,7 +150,7 @@ originals/ingests/<YYYYMMDD-HHMMSS>_<ingest-id>/
 ```
 
 Carrier files live under `files/` so a carrier that itself holds `ascmhl/`, `SEALED` or
-`manifest.jsonl` (a DIT offload, a copied archive) cannot collide with vidlib's own files.
+`manifest.jsonl` (a DIT offload, a copied archive) cannot collide with tapelib's own files.
 Staging is content-addressed (`staging/objects/<content-id>`): a reinserted carrier resumes by
 content (S2.5), and uploads resume at byte offsets.
 
@@ -176,8 +176,8 @@ is missing for the next one, overrides. Everything the prior-art tools report (`
 
 ## 8. Ports and conformance (1.8)
 
-Each port is a trait in `vidlib-ports`; each adapter passes the port's conformance suite in
-`vidlib-testkit` (with fault injection) before it is used.
+Each port is a trait in `tapelib-ports`; each adapter passes the port's conformance suite in
+`tapelib-testkit` (with fault injection) before it is used.
 
 | Port | Contract (abridged) | Conformance highlights |
 |---|---|---|
@@ -196,7 +196,7 @@ evidence. They record decisions already taken in PLAN.md and `docs/decisions.md`
 
 | FMEA | Spec | First test (Phase 1) |
 |---|---|---|
-| T11 | S1.1 | `vidlib-io` tests, `uncached-read` VM test |
+| T11 | S1.1 | `tapelib-io` tests, `uncached-read` VM test |
 | C4 | S1.2, S2.4 | testkit `photo-video-recycled` through ingest |
 | C13 | S1.3 | oracle `b3sum` tree = manifest |
 | T3, T5 | S2.2, S2.3, S3.3 | failpoint matrix |

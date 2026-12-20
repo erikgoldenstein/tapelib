@@ -36,7 +36,7 @@ python3Packages.buildPythonApplication rec {
   ];
 
   # The schema check opens xsd/ASCMHL.xsd relative to the working directory; ship the schemas
-  # so callers can run it from share/ascmhl (schema validation of vidlib-written MHL files).
+  # so callers can run it from share/ascmhl (schema validation of tapelib-written MHL files).
   postInstall = ''
     mkdir -p $out/share/ascmhl
     cp -r xsd $out/share/ascmhl/

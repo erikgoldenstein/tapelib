@@ -1,7 +1,7 @@
 # Layout assessment (docs/layout-assessment.md): the same originals in three layouts on ZFS,
 # measured where the layout can matter.
 #
-#   per-ingest  originals/ingests/<time>_<id>/files/<card path>   (vidlib today)
+#   per-ingest  originals/ingests/<time>_<id>/files/<card path>   (tapelib today)
 #   flat        objects/<sha256>                                   (one directory, content-addressed)
 #   sharded     objects/<h0h1>/<h2h3>/<sha256>                     (git-annex / OCFL hashed n-tuple style)
 #

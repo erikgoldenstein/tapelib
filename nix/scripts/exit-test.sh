@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Exit test: what a successor can do with a vidlib archive using only standard tools
-# (bash, coreutils, findutils, diffutils, jq, b3sum, ascmhl). No vidlib on PATH.
+# Exit test: what a successor can do with a tapelib archive using only standard tools
+# (bash, coreutils, findutils, diffutils, jq, b3sum, ascmhl). No tapelib on PATH.
 # Usage: exit-test.sh ARCHIVE CARDS_DIR WORK
 set -uo pipefail
 A=$1; CARDS=$2; W=$3
 rm -rf "$W"; mkdir -p "$W"
-command -v vidlib >/dev/null && { echo "FAIL: vidlib is on PATH"; exit 2; }
+command -v tapelib >/dev/null && { echo "FAIL: tapelib is on PATH"; exit 2; }
 fail=0
 step() { printf '\n== %s\n' "$*"; }
 

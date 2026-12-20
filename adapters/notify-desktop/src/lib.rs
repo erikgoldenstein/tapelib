@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use vidlib_ports::{LogNotifier, Notifier};
+use tapelib_ports::{LogNotifier, Notifier};
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
@@ -37,14 +37,14 @@ impl Desktop {
             .ok_or_else(|| zbus::Error::Failure("no session bus".into()))?;
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert("urgency", Value::U8(if urgent { 2 } else { 1 }));
-        hints.insert("desktop-entry", Value::from("vidlib"));
+        hints.insert("desktop-entry", Value::from("tapelib"));
         let r = bus.call_method(
             Some("org.freedesktop.Notifications"),
             "/org/freedesktop/Notifications",
             Some("org.freedesktop.Notifications"),
             "Notify",
             &(
-                "vidlib",
+                "tapelib",
                 0u32,
                 "drive-harddisk",
                 title,

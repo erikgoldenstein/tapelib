@@ -1,12 +1,12 @@
 # Synthetic cards — a generic model of recording devices
 
-vidlib must take custody of whatever a recorder writes: a camera, an audio recorder, FPV
+tapelib must take custody of whatever a recorder writes: a camera, an audio recorder, FPV
 goggles, a phone, a data logger, a device that doesn't exist yet. So its tests do not model
 vendors. They model **traits**. Any real device is a combination of them; a new device is a new
-combination (a TOML file), never new code in vidlib.
+combination (a TOML file), never new code in tapelib.
 
-Tool: `vidlib-testkit card --out DIR SPEC.toml…` (crate `crates/vidlib-testkit`, specs in
-`crates/vidlib-testkit/cards/`).
+Tool: `tapelib-testkit card --out DIR SPEC.toml…` (crate `crates/tapelib-testkit`, specs in
+`crates/tapelib-testkit/cards/`).
 
 ## Why synthetic first
 
@@ -23,9 +23,9 @@ traits. For that a listing of a card is enough (`docs/evidence-guide.md` 0.1).
 
 ## The model
 
-A device writes files onto storage over time. Everything vidlib can observe follows from:
+A device writes files onto storage over time. Everything tapelib can observe follows from:
 
-| Trait | Spec | Why vidlib cares (FMEA) |
+| Trait | Spec | Why tapelib cares (FMEA) |
 |---|---|---|
 | Storage | `storage.filesystem` (mtime resolution: FAT 2 s, exFAT 10 ms), `label`, volume serial (changes on format) | Provenance only (D7), time precision |
 | Identity | `identity.make/model/serial`, written where the format has a field (EXIF, QuickTime keys, BWF originator) | Device attribution (C6, J9) |
@@ -68,7 +68,7 @@ are written by the testkit itself.
 
 ## How it is checked
 
-`crates/vidlib-testkit/tests/cards.rs`, against tools that are not the testkit:
+`crates/tapelib-testkit/tests/cards.rs`, against tools that are not the testkit:
 - every file on every card is in the truth and vice versa, and `b3sum -c` agrees on all hashes;
 - media decodes with ffmpeg unless it is marked damaged, and truncated media does not;
 - the embedded time in the truth is what ffprobe (video) and exiftool (EXIF, BWF) read;

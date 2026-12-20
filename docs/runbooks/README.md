@@ -1,8 +1,8 @@
 # Runbooks
 
 One page per incident. Each starts with what is at risk, then the steps in order, then how to
-know it is over. Commands assume the server config at `/etc/vidlib/server.toml`; stop the
-server (`systemctl stop vidlib-server`) before any command marked *(server stopped)*.
+know it is over. Commands assume the server config at `/etc/tapelib/server.toml`; stop the
+server (`systemctl stop tapelib-server`) before any command marked *(server stopped)*.
 
 | Incident | Page |
 |---|---|
@@ -16,6 +16,6 @@ server (`systemctl stop vidlib-server`) before any command marked *(server stopp
 Rules that hold in every incident:
 - Never format a card or delete a source because of an incident. Protection levels only go
   up from verified copies; when in doubt, keep the card.
-- Never edit files under `originals/` by hand. Repairs go through `vidlib repair`, which
+- Never edit files under `originals/` by hand. Repairs go through `tapelib repair`, which
   checks the good copy's hash first and journals the result.
 - The journal is the truth; the catalog can always be rebuilt from it.

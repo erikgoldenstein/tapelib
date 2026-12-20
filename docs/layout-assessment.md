@@ -9,9 +9,9 @@ points at a check that can be re-run.
 Date: 2026-12-07. Status: evidence from synthetic data and VMs. The real-archive numbers (deduplication
 rate, file counts) wait for the Phase 0 inventory (§Open).
 
-## 1. What vidlib does today (read from the code, not the plan)
+## 1. What tapelib does today (read from the code, not the plan)
 
-- **Seal** (`crates/vidlib-store/src/seal.rs`): the ingest folder is built **in place** under
+- **Seal** (`crates/tapelib-store/src/seal.rs`): the ingest folder is built **in place** under
   `originals/…`. Own bytes are hard-linked from `staging/objects/<content-id>`, or copied and
   re-hashed when the link crosses datasets. Then come `manifest.jsonl`, an MHL generation and
   `report.*`, fsyncs, and `SEALED` last. On restart a folder without `SEALED` is rolled back, or the
@@ -34,7 +34,7 @@ rate, file counts) wait for the Phase 0 inventory (§Open).
 | **Bit rot in one file** | Fixity (BLAKE3 at holder path) finds it; repair from another copy (`ingest.rs::fixity_finds_a_flipped_bit…`). The layout doesn't matter. | Same. | Same; SHA-512 in the inventory. |
 | **Re-ingest of an unformatted card** | New folder with only the new bytes plus the rewritten index file; the manifest lists the full card (C14). A person browsing that folder sees a partial card. | No folder per read; the card exists only in the manifest. | New object (no sharing) or a new version of a per-card object (needs carrier identity, which D7 rejects). |
 | **Holder ingest lost** (deleted, or missing from a copy) | Every referring manifest still names it. `b3sum -c` on the hash list fails for its contents; the rebuild names each missing file. | Same missing blob, same detection. | Not possible: no references. |
-| **Successor, 20 years on, without vidlib** | Plain folders in card layout. `b3sum -c` (whole archive) and `ascmhl-debug verify` (per ingest) pass, and every carrier is rebuilt byte for byte with `jq` + coreutils (exit test). Missing: a map (no README; opaque folder names). → **A19** | Must understand the manifests to see anything but hashes. One MHL history over the whole store at best. | Standard spec and validators; needs OCFL knowledge or a tool to turn inventories back into trees. |
+| **Successor, 20 years on, without tapelib** | Plain folders in card layout. `b3sum -c` (whole archive) and `ascmhl-debug verify` (per ingest) pass, and every carrier is rebuilt byte for byte with `jq` + coreutils (exit test). Missing: a map (no README; opaque folder names). → **A19** | Must understand the manifests to see anything but hashes. One MHL history over the whole store at best. | Standard spec and validators; needs OCFL knowledge or a tool to turn inventories back into trees. |
 
 ## 3. FMEA scores per layout (layout-sensitive rows only)
 
@@ -61,9 +61,9 @@ with ADR 0012 **66**, flat 83, OCFL 63. OCFL's lead comes from A18, and it pays 
 
 ### 4.1 Exit test: standard tools only (`nix build .#checks.x86_64-linux.exit-test`)
 
-Archive: all 13 snapshots of the 5 synthetic devices (`crates/vidlib-testkit/cards/*.toml`),
-imported with `vidlib import run`. Checked in an environment with only `bash coreutils findutils
-diffutils grep jq b3sum ascmhl` (`env -i`, `vidlib` absent).
+Archive: all 13 snapshots of the 5 synthetic devices (`crates/tapelib-testkit/cards/*.toml`),
+imported with `tapelib import run`. Checked in an environment with only `bash coreutils findutils
+diffutils grep jq b3sum ascmhl` (`env -i`, `tapelib` absent).
 1. `b3sum -c fixity/hashlist.b3`: 77/77 contents OK.
 2. `ascmhl-debug verify` per ingest folder: 13/13 OK.
 3. Every carrier rebuilt from `manifest.jsonl` and compared with the source card: 13/13
@@ -85,7 +85,7 @@ inventory (legacy duplicates, L1, are expected to dominate).
 ### 4.3 Validators on a mapping (`nix/scripts/map-bagit-ocfl.py`)
 
 - **BagIt** (`bagit.py --validate`, bagit-python 1.9): own bytes hard-linked into `data/`, bytes
-  held elsewhere listed in `fetch.txt`; vidlib's manifest, report and `SEALED` travel as tag
+  held elsewhere listed in `fetch.txt`; tapelib's manifest, report and `SEALED` travel as tag
   files. 10/13 valid as mapped. The 3 deduplicated ingests fail ("Payload-Oxum validation
   failed") until their holes are filled, as RFC 8493 §3 requires. After filling them by hard
   link: 13/13 valid. Payload bytes written: **0**; tag files: 58.8 KB for 13 bags.
@@ -133,7 +133,7 @@ probed with `nix run .#probe-zfs` at Gate 0.
 
 ## 5. Recommendation (ADR 0012)
 
-Keep per-ingest folders. They do best on the human tasks (open a card, browse without vidlib),
+Keep per-ingest folders. They do best on the human tasks (open a card, browse without tapelib),
 on replication size and on MHL fit: an MHL may not hash outside its scope (ASC MHL §5.2), so
 per-folder histories match per-ingest folders exactly. Close the gaps the evidence found:
 
@@ -142,7 +142,7 @@ per-folder histories match per-ingest folders exactly. Close the gaps the eviden
 | 1 | Seal into `originals/.sealing/<name>` (same dataset; Samba vetoes dot folders) and `rename(2)` into place after `SEALED` | T16 | to do (code) |
 | 2 | `README.txt` at the archive root: layout version, file meanings, the exit-test recipe | A19, A14 | to do (code); `exit-test` already reports its absence |
 | 3 | Folder names stay `<time>_<id>`; PLAN.md and `docs/decisions.md` corrected; label stays in `report.*` | plan/code drift | done |
-| 4 | BagIt/OCFL as exports (`vidlib export`), not the native layout; mapping proven by `nix/scripts/map-bagit-ocfl.py` | A14 (hand-over to institutions) | mapping done; command to do |
+| 4 | BagIt/OCFL as exports (`tapelib export`), not the native layout; mapping proven by `nix/scripts/map-bagit-ocfl.py` | A14 (hand-over to institutions) | mapping done; command to do |
 | 5 | Restore runbook: copy an ingest with its `stored` closure | A18 | to do (runbook) |
 
 Departures from OCFL/BagIt, with reasons, are in ADR 0012.

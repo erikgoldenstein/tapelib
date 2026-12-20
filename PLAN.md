@@ -1,6 +1,6 @@
-# vidlib — Plan
+# tapelib — Plan
 
-**vidlib is the custody and organization layer for everything captured on external devices.**
+**tapelib is the custody and organization layer for everything captured on external devices.**
 It proves that every byte that left a card (or an old drive) is safe, keeps proving it for
 years, and turns those bytes into an automatically organized library you can work with: edit on
 a weak laptop with proxies, send the project home, render from the originals on the GPU server.
@@ -8,7 +8,7 @@ a weak laptop with proxies, send the project home, render from the originals on 
 Two jobs, in this order of importance:
 1. **Custody** — chain of custody and fixity, like a DIT on set and an archivist afterwards:
    nothing is lost, nothing is silently altered, and every claim ("safe to format", "intact",
-   "restorable") can be checked by tools that are not vidlib.
+   "restorable") can be checked by tools that are not tapelib.
 2. **Organization** — shoots, corrected times, proxies, views, editing, without manual work.
 
 How this plan works:
@@ -21,7 +21,7 @@ How this plan works:
   minimal simulation; the full simulation and fault matrix grow around it.
 - **Simulation before real infrastructure**, and **read-only before read-write** on real data.
 - **No phase starts until the previous gate passes.** Gates are judged by checks that do not
-  depend on vidlib's own code (§Evidence of correctness), not by "tests green" alone.
+  depend on tapelib's own code (§Evidence of correctness), not by "tests green" alone.
 
 What changed from the previous plan is listed at the end (§Changes from the previous plan).
 
@@ -32,10 +32,10 @@ What changed from the previous plan is listed at the end (§Changes from the pre
 ### Journeys
 | # | Journey | Acceptance criteria |
 |---|---|---|
-| J0 | **Bring in what already exists** — footage already on the NAS and on old drives | A read-only **inventory** first: every file hashed and classified (new / duplicate of / already in vidlib / unreadable / excluded with reason). Then import with provenance (original path, folder names, time source). **Reconciliation is exact:** imported + duplicates + excluded = 100 % of source files, by count and bytes. Sources are never modified; deleting them is the user's decision, offered only when `numcopies` is met. |
+| J0 | **Bring in what already exists** — footage already on the NAS and on old drives | A read-only **inventory** first: every file hashed and classified (new / duplicate of / already in tapelib / unreadable / excluded with reason). Then import with provenance (original path, folder names, time source). **Reconciliation is exact:** imported + duplicates + excluded = 100 % of source files, by count and bytes. Sources are never modified; deleting them is the user's decision, offered only when `numcopies` is met. |
 | J1 | **Ingest at home** — plug in the card | Known device (recognised from its files, not from the card, D7): **zero required interactions**. New device: one optional prompt (name it). Progress, a transfer report, and a **"safe to format"** notification. Total time ≤ 2.2× the card's raw read time (copy + source re-read), measured in Phase 0. |
 | J2 | **Ingest on the go** — no home network or a bad one | Same as J1, fully offline, to laptop disk + portable SSD (encrypted), each verified: **travel-safe**. Syncs home automatically (resumable, prioritized, over WireGuard) when possible; the home copy is re-verified before it counts. |
-| J3 | **Library without organizing** | Every asset lands in an automatic **shoot** (grouped by corrected capture time across devices and cards), with proxies and thumbnails. Browsable by shoot, date, device and type in the vidlib UI, in Immich (correct dates) and as plain folders over SMB. Corrected times carry a **confidence**. Renaming, merging, tags and ratings are optional. |
+| J3 | **Library without organizing** | Every asset lands in an automatic **shoot** (grouped by corrected capture time across devices and cards), with proxies and thumbnails. Browsable by shoot, date, device and type in the tapelib UI, in Immich (correct dates) and as plain folders over SMB. Corrected times carry a **confidence**. Renaming, merging, tags and ratings are optional. |
 | J4 | **Edit on the weak laptop** | Check out a shoot or selection in one action; proxies play and scrub in real time on the actual laptop (measured); works offline after checkout. |
 | J5 | **Render at home** | Send the project in one action; the GPU node renders **from the originals**, frame-accurate to the proxy edit; the result is a library asset with lineage; the laptop is notified. |
 | J6 | **Years later** | Every original is re-verified on a schedule; every copy's state is known; a restore drill runs on a schedule and is logged; the catalog, including every user decision, can be rebuilt from the archive alone. The UI says plainly what is not yet protected. |
@@ -43,7 +43,7 @@ What changed from the previous plan is listed at the end (§Changes from the pre
 ### Protection levels (what the user is told, per asset, shoot and card)
 | Level | Meaning |
 |---|---|
-| `Ingested` | ≥ 1 verified copy in a vidlib store. Card **not** safe to format. |
+| `Ingested` | ≥ 1 verified copy in a tapelib store. Card **not** safe to format. |
 | `TravelSafe` | ≥ `numcopies` verified copies on independent devices, but none at home (e.g. all in the travel bag). |
 | `SafeToFormat` | ≥ `numcopies` verified copies on independent devices, at least one at home. |
 | `Archived` | `SafeToFormat` **and** ≥ 1 verified copy in a second **failure domain** (another site, or an offline disk kept elsewhere). Shown openly as missing until that copy exists. |
@@ -91,7 +91,7 @@ two devices but one failure domain.
    are rebuilt from originals + journal, keyed by `asset ID + recipe version`.
 7. **Every claim is independently checkable.** Seal-time ASC MHL in every ingest, and a plain
    `b3sum`-format hash list of the whole archive exported to every copy location, so
-   `ascmhl-debug verify`, `b3sum -c` or `xxhsum` can verify the archive without vidlib.
+   `ascmhl-debug verify`, `b3sum -c` or `xxhsum` can verify the archive without tapelib.
    (ascmhl 1.2 ships its read-only `verify` in the `ascmhl-debug` binary; `ascmhl create`
    also verifies but writes a new generation, so it is never run on originals. Pinned by the
    `ascmhl-oracle` flake check.)
@@ -123,34 +123,34 @@ two devices but one failure domain.
     user-space driver, Apple toolchain for iOS.
 17. **Simulation first; read-only first.** Every feature is proven in the Nix simulation
     (same NixOS modules as production) before real infrastructure; on real infrastructure,
-    every feature runs read-only or against `vidlib-staging` before production.
+    every feature runs read-only or against `tapelib-staging` before production.
 
-### Evidence of correctness (judges every gate; none of it is vidlib's own code or opinion)
+### Evidence of correctness (judges every gate; none of it is tapelib's own code or opinion)
 | Journey | External check |
 |---|---|
-| J0 | Reconciliation: an independent `b3sum` listing of each source (taken in Phase 0) vs vidlib's import report — every source hash is accounted for; counts and bytes sum to 100 %. |
+| J0 | Reconciliation: an independent `b3sum` listing of each source (taken in Phase 0) vs tapelib's import report — every source hash is accounted for; counts and bytes sum to 100 %. |
 | J1, J2 | `ascmhl-debug verify` on every ingest and travel store; an independent `b3sum` of the card (a raw image, or the synthetic truth in simulation) equals the ingest manifest; under fault injection (`dm-flakey`, yank, kill -9, power cut) a false `SafeToFormat` never occurs (property test + simulation matrix). |
 | J3 | Corrected times vs the **photographed NTP clock** per device (within the tolerance set in Phase 0); shoot grouping vs **shoots the user labelled by hand** on real past cards (precision/recall reported); Immich shows the corrected dates. |
 | J4 | Dropped-frame counter during playback and scrubbing on the actual laptop. |
-| J5 | Frame numbers decoded from every output frame of frame-numbered media; `ffmpeg -f framemd5` of vidlib's render vs a **reference render** of the same edit made by an independent ffmpeg script from the originals; downscaled PSNR/SSIM proxy-vs-original. |
+| J5 | Frame numbers decoded from every output frame of frame-numbered media; `ffmpeg -f framemd5` of tapelib's render vs a **reference render** of the same edit made by an independent ffmpeg script from the originals; downscaled PSNR/SSIM proxy-vs-original. |
 | J6 | Restore drill: a random sample (scheduled) and a full restore (yearly, and at Gate R) from the replica, checked with `b3sum -c` against the exported hash list held outside the NAS. Catalog rebuild from the archive is byte-identical to the live catalog (after canonical dump). |
-| All | Transfer report and verification UX compared against Hedge, OffShoot, Silverstack and ShotPut Pro (feature table, `docs/prior-art.md`): every item they report, vidlib reports or explicitly declines. |
+| All | Transfer report and verification UX compared against Hedge, OffShoot, Silverstack and ShotPut Pro (feature table, `docs/prior-art.md`): every item they report, tapelib reports or explicitly declines. |
 
 ---
 
 ## Infrastructure
 | Node | OS / storage | Role | Failure domain |
 |---|---|---|---|
-| Laptop (weak) | Linux | `vidlib-agent` (home and travel mode); travel store on internal disk + encrypted portable SSD; checked-out proxies; editor (FilmCraft) | `travel` while away |
-| NAS | NixOS + ZFS, datasets with mixed share methods | `vidlib-server` as a NixOS module on local ZFS (preferred); originals exported read-only (SMB for viewing, NFS for workers) | `home` |
-| NAS (alternative) | any SMB server | `vidlib-server` elsewhere, writing to an SMB share with reduced, openly reported guarantees | `home` |
-| GPU node | NixOS, NVIDIA | `vidlib-worker` (probe, proxies, sprites, waveforms, HLS), `vidlib-render` (renderer adapter; first FilmCraft) | — |
-| Replica | NixOS + ZFS | ZFS replication target (syncoid or zrepl, pulled) + `vidlib-verifier`; counts once verified | `home` (D2) |
+| Laptop (weak) | Linux | `tapelib-agent` (home and travel mode); travel store on internal disk + encrypted portable SSD; checked-out proxies; editor (FilmCraft) | `travel` while away |
+| NAS | NixOS + ZFS, datasets with mixed share methods | `tapelib-server` as a NixOS module on local ZFS (preferred); originals exported read-only (SMB for viewing, NFS for workers) | `home` |
+| NAS (alternative) | any SMB server | `tapelib-server` elsewhere, writing to an SMB share with reduced, openly reported guarantees | `home` |
+| GPU node | NixOS, NVIDIA | `tapelib-worker` (probe, proxies, sprites, waveforms, HLS), `tapelib-render` (renderer adapter; first FilmCraft) | — |
+| Replica | NixOS + ZFS | ZFS replication target (syncoid or zrepl, pulled) + `tapelib-verifier`; counts once verified | `home` (D2) |
 | Offline disk (D2) | any FS, encrypted (gocryptfs or LUKS), kept outside the house | file-copy replica, rotated; gives `Archived` | `offline` / `offsite` |
 | Immich | — | Read-only external library; dates per D3 (`immich.dates`, default independent) | — |
 
 Networking: native WireGuard only (NixOS `networking.wireguard` / systemd-networkd), mTLS on
-top; vidlib is overlay-agnostic (`services.vidlib.network.overlay`); tunnel-down mid-transfer is
+top; tapelib is overlay-agnostic (`services.tapelib.network.overlay`); tunnel-down mid-transfer is
 a simulation fault. Auth: Authelia (OIDC). Licence: deferred; private repository in the first
 phase; `cargo-deny` keeps every licence option open.
 
@@ -161,13 +161,13 @@ phase; `cargo-deny` keeps every licence option open.
 ```
      laptop                                    homelab
  ┌───────────────────────────┐          ┌───────────────────────────────────────────────────┐
- │ vidlib-agent              │ WireGuard│ vidlib-server (NAS)                               │
+ │ tapelib-agent              │ WireGuard│ tapelib-server (NAS)                               │
  │  card / folder source ────┼── mTLS ──┼─► verify, seal, journal, catalog, shoots, API     │
- │  travel store (disk+SSD), │          │        ├─► vidlib-worker (GPU): probe, proxies    │
- │   travel proxies ─ sync ──┼─────────►│        ├─► vidlib-render (GPU): renderer adapter  │
+ │  travel store (disk+SSD), │          │        ├─► tapelib-worker (GPU): probe, proxies    │
+ │   travel proxies ─ sync ──┼─────────►│        ├─► tapelib-render (GPU): renderer adapter  │
  │ checkout: proxies ◄───────┼──────────┼────────┤                                          │
  │ editor ── project ─ send ─┼─────────►│        ├─► fixity scheduler, hash-list export     │
- └───────────────────────────┘          │        └─► syncoid ─► replica + vidlib-verifier   │
+ └───────────────────────────┘          │        └─► syncoid ─► replica + tapelib-verifier   │
                                         └───────────────────────────────────────────────────┘
  Out-of-process clients of the API (OpenAPI v1, SSE): web UI · Tauri app · editor/renderer
  adapters · Immich adapter · import CLI · scripts.
@@ -196,9 +196,9 @@ Clock            system · fake (tests)
 ```
 
 ### Extension model
-- Ports in `vidlib-ports` (versioned traits, no adapter dependencies); each adapter its own
+- Ports in `tapelib-ports` (versioned traits, no adapter dependencies); each adapter its own
   crate under `adapters/`, enabled by a feature, selected by configuration.
-- Every port has a conformance kit in `vidlib-testkit`, including fault injection; an adapter
+- Every port has a conformance kit in `tapelib-testkit`, including fault injection; an adapter
   is accepted when it passes it.
 - **Capabilities, not assumptions:** adapters declare atomic rename, durable fsync, hardlinks,
   block cloning, immutability, server-side hashing, offline operation; the core adapts and
@@ -216,7 +216,7 @@ Clock            system · fake (tests)
   merge, split), `descriptive.*` (tags, ratings), `annotation.*` (accepted/rejected proposals
   from content analysis), `override.format_anyway`, `delete` (tombstone).
 - Replicated with the originals; included in the exported hash list.
-- `vidlib rebuild-catalog` = replay journal over originals + MHL.
+- `tapelib rebuild-catalog` = replay journal over originals + MHL.
 
 ### What belongs together: ingests, occurrences, clips
 Recycled names make "same name" meaningless across formats, and the have-list (D1) means an
@@ -225,7 +225,7 @@ inferred from folders or names:
 - **Ingest** (a transfer): one read of one carrier, with a time-sortable ID, journaled.
 - **Ingest manifest**: *every* file on the carrier — card path, size, mtime, content ID, and
   where its bytes are (this ingest, or the earlier ingest that already had them). Written into
-  the ingest folder and sealed with it, so it is checkable without vidlib (Inv. 7).
+  the ingest folder and sealed with it, so it is checkable without tapelib (Inv. 7).
 - **Occurrence** = (ingest, card path, content ID). One asset can have many (re-ingest of an
   unformatted card, the same file on several old drives).
 - **Clip** = primary file + chapters + sidecars, **grouped within one ingest manifest**. Inside
@@ -258,16 +258,16 @@ inferred from folders or names:
 
 ### Archive layout (versioned, mapped to ZFS datasets)
 ```
-tank/vidlib/originals   # only vidlib-server writes; exported read-only (SMB, NFS)
+tank/tapelib/originals   # only tapelib-server writes; exported read-only (SMB, NFS)
 │ ├── ingests/<YYYYMMDD-HHMMSS>_<ingest-id>/{new files in card layout, manifest.jsonl, ascmhl/, report.*, SEALED}
 │ └── imports/<YYYYMMDD-HHMMSS>_<import-id>/{files/<source tree…>, manifest.jsonl, ascmhl/, report.*, SEALED}  (label in report.*, ADR 0012)
-tank/vidlib/renders     # render outputs, sealed like originals
-tank/vidlib/journal     # append-only journal (Invariant 5)
-tank/vidlib/fixity      # later MHL generations, verification reports, exported hash lists
-tank/vidlib/catalog     # SQLite + WAL (projection; snapshotted with originals)
-tank/vidlib/staging     # never exported
-tank/vidlib/derived     # <id-prefix>/<id>/<recipe>-v<N>/…
-tank/vidlib/views       # by-shoot / by-date / by-device / by-type; Immich view if needed
+tank/tapelib/renders     # render outputs, sealed like originals
+tank/tapelib/journal     # append-only journal (Invariant 5)
+tank/tapelib/fixity      # later MHL generations, verification reports, exported hash lists
+tank/tapelib/catalog     # SQLite + WAL (projection; snapshotted with originals)
+tank/tapelib/staging     # never exported
+tank/tapelib/derived     # <id-prefix>/<id>/<recipe>-v<N>/…
+tank/tapelib/views       # by-shoot / by-date / by-device / by-type; Immich view if needed
 ```
 - **The seal-time MHL generation is frozen inside the ingest.** Later verifications never write
   into `originals` (that would break Invariant 1); they write new MHL generations and reports
@@ -283,12 +283,12 @@ tank/vidlib/views       # by-shoot / by-date / by-device / by-type; Immich view 
 
 ### Immich
 Immich needs XMP sidecars **next to** the file it indexes, but originals are read-only and
-immutable, so `tank/vidlib/sidecars` (old plan) would never be read. Options, decided by
+immutable, so `tank/tapelib/sidecars` (old plan) would never be read. Options, decided by
 probe 0.8 (D3):
 1. **Setting `immich.dates`** (decided, `docs/decisions.md`): default `independent` — Immich
-   indexes the read-only originals and shows its own dates, vidlib shows its own and flags
-   differences (read-only API). Optional `vidlib-to-immich` pushes corrected dates through the
-   API only where Immich was not edited (three-way comparison); `immich-to-vidlib` turns Immich
+   indexes the read-only originals and shows its own dates, tapelib shows its own and flags
+   differences (read-only API). Optional `tapelib-to-immich` pushes corrected dates through the
+   API only where Immich was not edited (three-way comparison); `immich-to-tapelib` turns Immich
    edits into suggested corrections. Originals untouched in every mode.
 2. **Immich view** (fallback for the push mode): an external library pointed at a generated view (block clones or links)
    with sidecars beside each entry.
@@ -319,7 +319,7 @@ XMP files are still exported to `derived` for other tools.
 | OAIS / PREMIS / BagIt | Ingest vs archival package thinking, per-object event history, fixity as events; BagIt as an optional export | Full OAIS bureaucracy |
 | git-annex | Location tracking, `numcopies`, self-describing keys, incremental time-limited fsck, metadata views | Embedding it (Haskell, symlinks, git log scaling) |
 | restic / borg | Store is truth, rebuildable index, append-only clients, random-subset checks, stale locks | Content-defined chunking |
-| Hedge / OffShoot / Silverstack / ShotPut Pro / Kyno | Source re-verification, multi-destination copy, transfer reports, "safe to format" UX, review UX — **as the checklist vidlib's reports must meet** | Being a dependency (closed source) |
+| Hedge / OffShoot / Silverstack / ShotPut Pro / Kyno | Source re-verification, multi-destination copy, transfer reports, "safe to format" UX, review UX — **as the checklist tapelib's reports must meet** | Being a dependency (closed source) |
 | Rapid Photo Downloader | Per-device handling, embedded previews, timezone lessons | Renaming originals |
 | Immich / DAMs | Separate workers, per-queue concurrency, technical vs descriptive metadata | Generic configurable-everything schemas; phone as ingest device |
 | Tdarr / FileFlows | Decode health checks, pull-based workers, local scratch, recipe-driven regeneration | — |
@@ -332,7 +332,7 @@ XMP files are still exported to `derived` for other tools.
 Libraries in `crates/`, user-facing programs in `apps/`, port implementations in `adapters/`,
 dev-only evidence tools in `tools/` (the common split for multi-binary Rust workspaces).
 ```
-vidlib/
+tapelib/
 ├── flake.nix  flake.lock  Cargo.toml  deny.toml
 ├── PLAN.md  README.md
 ├── docs/
@@ -340,19 +340,19 @@ vidlib/
 │   └── adr/
 ├── evidence/                     # Phase 0 outputs: inventories, oracle dumps (no media)
 ├── apps/                         # what users and operators run
-│   ├── vidlib-agent/             # laptop client: cards and folders in, travel store, sync home, checkout
-│   ├── vidlib-server/            # NAS: API, verify, seal, journal, catalog, fixity scheduler
-│   ├── vidlib-worker/            # GPU node: probe, health check, proxies
-│   ├── vidlib-render/            # GPU node: render jobs through a Renderer adapter
-│   ├── vidlib-verifier/          # every other location (replica, offline disk): verify and report
-│   └── vidlib/                   # CLI: import, verify, whereis, restore-drill, rebuild-*, checkout, send
+│   ├── tapelib-agent/             # laptop client: cards and folders in, travel store, sync home, checkout
+│   ├── tapelib-server/            # NAS: API, verify, seal, journal, catalog, fixity scheduler
+│   ├── tapelib-worker/            # GPU node: probe, health check, proxies
+│   ├── tapelib-render/            # GPU node: render jobs through a Renderer adapter
+│   ├── tapelib-verifier/          # every other location (replica, offline disk): verify and report
+│   └── tapelib/                   # CLI: import, verify, whereis, restore-drill, rebuild-*, checkout, send
 ├── crates/                       # libraries
-│   ├── vidlib-ports/  vidlib-core/  vidlib-journal/  vidlib-catalog/  vidlib-io/  vidlib-mhl/
-│   ├── vidlib-store/  vidlib-api/  vidlib-import/  vidlib-organizer/
-│   └── vidlib-testkit/           # conformance suites, fault injection, fakes, synthetic media
+│   ├── tapelib-ports/  tapelib-core/  tapelib-journal/  tapelib-catalog/  tapelib-io/  tapelib-mhl/
+│   ├── tapelib-store/  tapelib-api/  tapelib-import/  tapelib-organizer/
+│   └── tapelib-testkit/           # conformance suites, fault injection, fakes, synthetic media
 ├── adapters/                     # source-udisks, source-folder, immutability-zfs, mediaprobe-*,
 │                                 # encoder-gstreamer, projectformat-*, renderer-*, gallery-immich
-├── tools/                        # Phase 0: vidlib-fixtures, -matrix, -proxybench, -roundtrip
+├── tools/                        # Phase 0: tapelib-fixtures, -matrix, -proxybench, -roundtrip
 ├── nix/{modules,sim,pkgs,tests,scripts}/
 └── ui/                           # Phase 5
 ```
@@ -370,7 +370,7 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [x] CI on GitHub Actions: fmt, clippy, tests, `cargo deny check`.
 
 ### 0B. Raw evidence (collected by the user with scripts/tools from this phase)
-- [x] **0.1 Card corpus:** synthetic and device-agnostic — `vidlib-testkit` generates card
+- [x] **0.1 Card corpus:** synthetic and device-agnostic — `tapelib-testkit` generates card
       trees with ground truth from generic trait specs (`docs/synthetic-cards.md`), including
       before/after-format states. *Changed 2026-12-05 (user):* real card images are no longer
       required; optionally, a read-only *listing* of a real card checks that real devices are
@@ -378,16 +378,16 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [ ] **0.2 Clock evidence:** each device films/photographs the QR NTP clock (start and end of a
       few days, to estimate drift); note the device's time-zone and DST settings.
 - [ ] **0.3 Existing archive inventory:** read-only `b3sum` + size + mtime + path listing of
-      every NAS dataset and old drive that holds footage (`vidlib-fixtures inventory`, resumable,
+      every NAS dataset and old drive that holds footage (`tapelib-fixtures inventory`, resumable,
       low priority, ZFS snapshot as the source so the listing is consistent). Stored in
-      `evidence/` and **kept outside vidlib as the reference for J0 reconciliation**. Design
+      `evidence/` and **kept outside tapelib as the reference for J0 reconciliation**. Design
       and rationale: `docs/inventory.md` (walk accounting, sealed output, single-copy and
       diverging-copy reports across sources).
 - [ ] **0.4 Incident history:** the user's past losses, near-misses, misdated or duplicated
       footage, wrongly formatted cards — each becomes an FMEA row.
 - [ ] **0.5 Device facts:** per device the user owns, a trait spec in
-      `crates/vidlib-testkit/cards/` (from the manual or a card listing): naming, wraparound,
-      chapters, sidecars, camera checksums, timecode, VFR, what reformat does. Optional; vidlib
+      `crates/tapelib-testkit/cards/` (from the manual or a card listing): naming, wraparound,
+      chapters, sidecars, camera checksums, timecode, VFR, what reformat does. Optional; tapelib
       itself stays device-agnostic.
 - [ ] **0.6 Shoot labels and log:** the user labels the shoots on 3–5 real past cards (ground
       truth for grouping) and keeps a log for the next 2–3 shoots (what they did, searched for,
@@ -405,7 +405,7 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       sidecar placement and the API for setting dates; WireGuard throughput on a hotspot.
 - [ ] **0.9 Native-vs-oracle matrix:** GStreamer, `nom-exif` and own parsers (BWF/iXML,
       MP4/QuickTime, XMP) vs exiftool/ffprobe/MediaInfo on real files per device (a read-only card or an
-      archive sample) and the synthetic corpus → ✅/⚠/❌ per device and field. Tool: `vidlib-matrix`. *Decided:* stay
+      archive sample) and the synthetic corpus → ✅/⚠/❌ per device and field. Tool: `tapelib-matrix`. *Decided:* stay
       permissive — no `rexiv2`/gexiv2/Exiv2 (GPL) linking. The gaps they would have filled
       are small dependency-free parsers instead: MP4 start timecode (`tmcd`), location
       (`©xyz`, 3GPP `loci`, Apple `mdta` keys), make/model, the `mvhd` date (zero = absent,
@@ -418,7 +418,7 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
 - [ ] **0.10 Laptop proxy benchmark:** real-time playback and scrubbing of candidate recipes
       (ProRes Proxy, DNxHR LB, H.264 all-intra/short-GOP at ¼ and ½ res) in FilmCraft, with
       dropped-frame counts → default proxy recipe; software travel-proxy speed. Tool:
-      `vidlib-proxybench` (editor-neutral measurements; the in-editor check stays manual).
+      `tapelib-proxybench` (editor-neutral measurements; the in-editor check stays manual).
       Findings: H.264 must use openh264 (BSD) — x264 is GPL; GStreamer's DNxHR encoder takes
       only 1920×1080/1280×720 and `qtmux` cannot carry DNxHD, so DNxHR proxies are MXF and
       size-limited.
@@ -446,7 +446,7 @@ except into a scratch dataset; nothing touches a card except read-only imaging.
       (property × stage × cause, coverage matrix), 84 rows scored and decided, with a decision
       log; still to add: every incident from 0.4, and likelihoods from the evidence.
 - [x] **`docs/prior-art.md`**: Hedge / OffShoot / Silverstack / ShotPut Pro feature and report
-      table → vidlib report requirements, from vendor docs, manuals and blog posts (no trial
+      table → tapelib report requirements, from vendor docs, manuals and blog posts (no trial
       versions, by decision); plus photo ingest tools and preservation practice (NDSA,
       git-annex, hashdeep). Key finding: duplicate detection in these tools is metadata-based
       (name + size + date), never content-based.
@@ -509,8 +509,8 @@ has reviewed it (Gate 1).*
       failure domains; views and Immich integration; simulation-first.
 
 ### 1B. Minimal simulation (`nix/sim/`, NixOS VM tests)
-- [x] VMs: `laptop` (UDisks2, QEMU `usb-storage` hot-plug) and `nas` (ZFS, `vidlib-server`),
-      WireGuard between them. Card images built in the VM from `vidlib-testkit` snapshots (FAT/exFAT
+- [x] VMs: `laptop` (UDisks2, QEMU `usb-storage` hot-plug) and `nas` (ZFS, `tapelib-server`),
+      WireGuard between them. Card images built in the VM from `tapelib-testkit` snapshots (FAT/exFAT
       written from the generated trees) and, opt-in, real card images (outside the repo).
 - [~] Fault knobs needed by the skeleton: yank card, kill -9, cut link.
 
@@ -532,7 +532,7 @@ reconciliation. Every later phase deepens one part of this.
 
 ### 2A. Full simulation
 - [~] Add VMs: `gpunode` (worker, software encoder; FilmCraft headless), `replica` (ZFS, zrepl,
-      `vidlib-verifier`), `offline` (USB disk target), `smbnas` (Samba), `immich`.
+      `tapelib-verifier`), `offline` (USB disk target), `smbnas` (Samba), `immich`.
       *Simulated 2026-12-07:* `gpunode-vm` (worker module), `replica-vm` (syncoid per D2),
       `targets-vm` (smbnas + offline USB disk), `travel-vm`, `immich-vm` (real Immich; found the
       D3 update). Open: FilmCraft headless on the gpunode.
@@ -548,14 +548,14 @@ reconciliation. Every later phase deepens one part of this.
       microvm.nix.
 
 ### 2B. Core, server, agent
-- [x] `vidlib-core`, `-journal`, `-catalog`, `-ports`: streaming multi-hasher (BLAKE3 +
+- [x] `tapelib-core`, `-journal`, `-catalog`, `-ports`: streaming multi-hasher (BLAKE3 +
       XXH64/XXH3), MHL reader/writer, journal, catalog projection + migrations, durable-write
       helpers with failpoints, protection-level computation.
-- [~] `vidlib-server`: mTLS API; manifest → missing IDs → resumable upload; independent
+- [~] `tapelib-server`: mTLS API; manifest → missing IDs → resumable upload; independent
       re-hash; seal (MHL, fsync, `SEALED`, journal, ZFS snapshot + hold); append-only
       credentials; single-writer lock; transfer reports; OpenAPI (utoipa), SSE, job API;
       ArchiveStore local FS and SMB with capability probe.
-- [~] `vidlib-agent`: UDisks2 source, read-only mount, zero-prompt known devices; home mode with
+- [~] `tapelib-agent`: UDisks2 source, read-only mount, zero-prompt known devices; home mode with
       source re-verification and camera checksums; **travel mode** (automatic when home is
       unreachable): laptop disk + **encrypted** SSD (gocryptfs vault by default, D6), each verified, local MHL + journal;
       **sync home**: manifests and journal first, then originals oldest-first, resumable at byte
@@ -568,7 +568,7 @@ reconciliation. Every later phase deepens one part of this.
       and new MHL generations in `fixity`; complements `zpool scrub`.
 - [x] Hash-list export (`b3sum` format, signed with a server key) after every seal and fixity
       pass, replicated to every location.
-- [x] Replication: syncoid/zrepl config (pull from the replica) in the modules + `vidlib-verifier` (counts only after verify);
+- [x] Replication: syncoid/zrepl config (pull from the replica) in the modules + `tapelib-verifier` (counts only after verify);
       file-copy replicator for USB/offline/SMB targets with rotation tracking ("offline disk
       last verified N days ago").
 - [x] Restore drill command: restore a sample or everything from a location to scratch, verify
@@ -576,7 +576,7 @@ reconciliation. Every later phase deepens one part of this.
 - [x] Repair: a bad copy found by fixity is restored from a good location, verified, journaled.
 
 ### 2D. Library
-- [~] `vidlib-worker`: MediaProbe adapters, decode health check, proxy contract (incl. VFR
+- [~] `tapelib-worker`: MediaProbe adapters, decode health check, proxy contract (incl. VFR
       rule), default and travel recipes, sprites, waveforms, HLS, photo thumbnails; versioned
       recipes; pull-based queue; per-queue concurrency; quarantine; scratch → atomic move.
 - [x] Organizer: shoot grouping on every seal/import; regroup on clock-period change;
@@ -585,7 +585,7 @@ reconciliation. Every later phase deepens one part of this.
 - [x] Views (symlinks or block clones per probe); Immich date comparison + optional push (D3); XMP export.
 - [~] Operations: NixOS modules with systemd hardening and watchdog; `tracing`; Prometheus
       metrics (sync backlog, fixity coverage and age, copies per level, pool fill with alert
-      at 80 %, travel store usage); `vidlib verify | whereis | rebuild-derived |
+      at 80 %, travel store usage); `tapelib verify | whereis | rebuild-derived |
       rebuild-catalog | restore-drill`.
 - [x] `docs/runbooks/`: NAS lost, replica lost, catalog corrupt, laptop stolen while
       travelling, card reported bad, fixity failure.
@@ -636,7 +636,7 @@ reconciliation. Every later phase deepens one part of this.
 
 ## Phase 3 — Existing archive import (J0, in the simulation, then read-only on real data)
 
-- [x] **3.1 Inventory** (`vidlib import inventory <source>`): reads from a ZFS snapshot of the
+- [x] **3.1 Inventory** (`tapelib import inventory <source>`): reads from a ZFS snapshot of the
       source (or a read-only mount for drives); hashes; classifies each file: new · exact
       duplicate (within source or of an existing asset) · probable derivative (same name/
       duration, different hash — reported, not merged) · unreadable · excluded by rule (system
@@ -667,7 +667,7 @@ reconciliation. Every later phase deepens one part of this.
 - [x] **4.2 ProjectFormat:** OTIO first, then FCP7 XML and CMX EDL; resolution to asset IDs;
       loud rejection of unresolved, ambiguous, or VFR-without-rule references.
 - [~] **4.3 Send:** app/CLI/drop folder; project stored with its hash and journaled.
-- [~] **4.4 `vidlib-render` + `renderer-filmcraft`:** render jobs on the GPU node from
+- [~] **4.4 `tapelib-render` + `renderer-filmcraft`:** render jobs on the GPU node from
       originals; NVENC where supported; scratch → atomic move; `render` asset with lineage;
       notification.
 - [x] **4.5 Reference renderer** (test-only ffmpeg script from the same edit) and fake
@@ -676,10 +676,10 @@ reconciliation. Every later phase deepens one part of this.
 | Scenario | Proves |
 |---|---|
 | Frame-numbered shoot → checkout → OTIO with cuts and trims → send → render; decode every output frame number | Frame-accurate conform |
-| `framemd5` vidlib render vs reference render | Independent conform check |
+| `framemd5` tapelib render vs reference render | Independent conform check |
 | Proxy-render vs original-render, downscaled PSNR/SSIM | Framing and scale |
 | VFR source with and without timebase rule | Conformed correctly / rejected |
-| Non-vidlib or ambiguous reference | Rejected with a clear message |
+| Non-tapelib or ambiguous reference | Rejected with a clear message |
 | Render worker killed; GPU node rebooted | Retried; no partial render in the library |
 | Offline checkout after travel ingest | J4 on the go |
 
@@ -690,7 +690,7 @@ reconciliation. Every later phase deepens one part of this.
 
 ## Phase R — Real infrastructure (after Gate 2; extended after Gates 3 and 4)
 
-- [ ] Deploy the same NixOS modules to `tank/vidlib-staging` (production datasets untouched).
+- [ ] Deploy the same NixOS modules to `tank/tapelib-staging` (production datasets untouched).
 - [ ] Laptop with real cards at home and on a simulated trip (phone hotspot); time budgets from
       0.7 met.
 - [ ] Non-destructive faults on real hardware: yank, tunnel cut, kill -9, re-ingest, reformat
@@ -706,7 +706,7 @@ reconciliation. Every later phase deepens one part of this.
 ### Gate R
 - [ ] J0–J6 each performed for real once, with their external checks recorded in
       `docs/gateR-report.md`.
-- [ ] User sign-off to move from `vidlib-staging` to production.
+- [ ] User sign-off to move from `tapelib-staging` to production.
 
 ---
 
@@ -750,17 +750,17 @@ Options, trade-offs, proposed refinements and open questions for each: `docs/dec
 | # | Decision | Taken |
 |---|---|---|
 | D1 | J0 import mode | **Clone in** (ZFS block clone into `originals/imports`) for sources on the same pool; **copy in** otherwise; adopt in place only if neither fits. All transfers use the **have-list exchange**: only contents the server holds unverified or not at all travel. |
-| D2 | Copy locations | **Locations are options** (ZFS replica, offline disk, later S3), each with a failure domain and a verifier. Replication by standard tools (syncoid/zrepl, pull from the replica); vidlib verifies and counts. Format level a setting (default `SafeToFormat`). |
-| D3 | Immich dates | Setting `immich.dates`: **`independent`** (default: each shows its own date, vidlib shows where they differ), `vidlib-to-immich`, `immich-to-vidlib`; three-way comparison, never overwrites an edit made on the other side. |
+| D2 | Copy locations | **Locations are options** (ZFS replica, offline disk, later S3), each with a failure domain and a verifier. Replication by standard tools (syncoid/zrepl, pull from the replica); tapelib verifies and counts. Format level a setting (default `SafeToFormat`). |
+| D3 | Immich dates | Setting `immich.dates`: **`independent`** (default: each shows its own date, tapelib shows where they differ), `tapelib-to-immich`, `immich-to-tapelib`; three-way comparison, never overwrites an edit made on the other side. |
 | D4 | Views | Per-view setting: **relative symlinks** in one SMB share (default; Samba resolves them server-side) or ZFS block clones in a separate dataset. |
 | D5 | Fixity and drills | Tiered, all intervals settings: daily ZFS seal check (held snapshot, empty `zfs diff`, clean scrub) + daily 0.1 % sample; full re-hash yearly on ZFS, 90 days elsewhere and at each offline-disk rotation; drills monthly sample, yearly full with standard tools only. |
 | D6 | Travel store encryption | Setting: **gocryptfs vault folder** (default; Plasma-Vault compatible), `luks` or `none`; password in the laptop keyring, recovery in a password manager. Laptop disk encryption not required. |
 | D7 | Carrier identity | **None needed.** Carriers are anonymous; "safe to format" is per file content; device identity from the files; host-OS files copied and protected, only hidden from the library. |
 | — | Licence | Deferred (private repo); `cargo-deny` keeps options open. |
 
-**Boundary** (`docs/decisions.md` §The boundary): vidlib moves bytes only where no standard
+**Boundary** (`docs/decisions.md` §The boundary): tapelib moves bytes only where no standard
 tool gives custody's guarantees (card, travel store, legacy import). Replication, snapshots and
-scrubs are left to standard tools (syncoid/zrepl, rclone, ZFS); vidlib verifies and counts.
+scrubs are left to standard tools (syncoid/zrepl, rclone, ZFS); tapelib verifies and counts.
 
 **Settings** (user's principle: behaviour that is a preference is a setting with a safe
 default, never hard-coded; custody guarantees themselves are not settings):
@@ -771,7 +771,7 @@ default, never hard-coded; custody guarantees themselves are not settings):
 | Level required before "safe to format" | `SafeToFormat` (alternative: `Archived`) | D2 |
 | Copy locations (ZFS replica, offline disk, later S3) | none until configured | D2 |
 | Offline disk rotation reminder | 30 days | D2 |
-| `immich.dates` | `independent` (also `vidlib-to-immich`, `immich-to-vidlib`) | D3 |
+| `immich.dates` | `independent` (also `tapelib-to-immich`, `immich-to-tapelib`) | D3 |
 | `views.<name>.materialize` | `symlink` (or `clone`) | D4 |
 | Seal check / sample re-hash | daily / daily, 0.1 % of files | D5 |
 | Full re-hash | 365 days on ZFS, 90 days elsewhere and at each rotation | D5 |
@@ -779,11 +779,11 @@ default, never hard-coded; custody guarantees themselves are not settings):
 | `travel.encryption` | `gocryptfs` (or `luks`, `none`) | D6 |
 | Host-OS file list (hidden from the library, still copied and protected) | `.DS_Store`, `._*`, `.Trashes`, `.Spotlight-V100`, `.fseventsd`, `System Volume Information`, `$RECYCLE.BIN` | D7 |
 | Legacy source grace period before deletion is offered | 90 days | D1 |
-| `analysis.<kind>.apply` | `suggest` (`clock-offset` from vidlib markers: `auto`, it adds a measurement and never replaces a raw time) | content analysis |
+| `analysis.<kind>.apply` | `suggest` (`clock-offset` from tapelib markers: `auto`, it adds a measurement and never replaces a raw time) | content analysis |
 
 Already decided (carried over): Rust; own store on git-annex's model; BLAKE3 IDs + xxHash for
 MHL; `numcopies` = 2 on independent devices with a recorded override; ZFS replication by standard tools
-(syncoid or zrepl) to a NixOS + ZFS replica, counted via `vidlib-verifier` + native file replication for non-ZFS targets; ZFS
+(syncoid or zrepl) to a NixOS + ZFS replica, counted via `tapelib-verifier` + native file replication for non-ZFS targets; ZFS
 snapshot + hold after each seal; Authelia; native WireGuard; GStreamer + nom-exif + own
 parsers behind ports (no GPL linking; exiv2 only as an opt-in external program); FilmCraft
 only as first adapter and test target; SvelteKit + Tauri 2; NixOS VM tests + optional
@@ -801,7 +801,7 @@ microvm.nix; CI on GitHub (VM tests with KVM or a self-hosted NixOS runner).
 | Legacy import duplicates or misdates footage | Inventory first, exact reconciliation, derivatives reported not merged, time confidence |
 | Legacy archive too large to copy | D1 clone-in on the same pool; adopt in place as last resort; source-by-source import |
 | Phase 0 evidence takes the user too long | Tools make each step one command; minimum set: 0.2, 0.3 for one source (0.1 is synthetic) |
-| Immich and vidlib show different dates | D3: `immich.dates` setting, default independent with differences shown; push mode only after probe 0.8 |
+| Immich and tapelib show different dates | D3: `immich.dates` setting, default independent with differences shown; push mode only after probe 0.8 |
 | Laptop too weak for proxies | 0.10 benchmark; travel proxies optional |
 | Conform not frame-accurate; VFR | Proxy contract with timebase rule, reference renderer, frame-numbered tests |
 | FilmCraft alpha; OTIO losses | 0.11 probe; adapters; fake and reference renderers |

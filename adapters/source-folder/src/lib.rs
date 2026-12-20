@@ -9,9 +9,9 @@ use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use vidlib_core::ingest::{CarrierFacts, WalkAccounting};
-use vidlib_io::{UncachedRead, hash_uncached};
-use vidlib_ports::{Source, Walk, WalkFile};
+use tapelib_core::ingest::{CarrierFacts, WalkAccounting};
+use tapelib_io::{UncachedRead, hash_uncached};
+use tapelib_ports::{Source, Walk, WalkFile};
 
 #[derive(Debug, Clone)]
 pub struct FolderSource {

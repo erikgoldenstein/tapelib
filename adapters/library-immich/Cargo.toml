@@ -1,5 +1,5 @@
 [package]
-name = "vidlib-library-immich"
+name = "tapelib-library-immich"
 description = "Immich dates: three-way comparison, optional push or suggestions (D3); originals untouched"
 version.workspace = true
 edition.workspace = true

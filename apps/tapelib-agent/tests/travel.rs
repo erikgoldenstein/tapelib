@@ -1,0 +1,269 @@
+//! J2 in process: a trip without home, two travel stores, sync home, replica, reclaim.
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+
+use tapelib_agent::Agent;
+use tapelib_agent::config::{Config, Server, TravelStore};
+use tapelib_api::{Client, Role, pki};
+use tapelib_core::event::{Method, Verification};
+use tapelib_core::protection::{FailureDomain, Level};
+use tapelib_server::config::{Config as ServerCfg, Fixity, LocationCfg, Tls};
+use tapelib_source_folder::FolderSource;
+
+fn card(dir: &Path, n: u8) -> FolderSource {
+    for (p, b) in [
+        (format!("DCIM/100/C{n:04}.MP4"), vec![n; 100_000]),
+        (format!("DCIM/100/C{n:04}.XML"), vec![b'x', n]),
+    ] {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b).unwrap();
+    }
+    FolderSource::new(dir, "card").assume_read_only()
+}
+
+fn agent_cfg(t: &Path, port: u16) -> Config {
+    Config {
+        name: "laptop".into(),
+        state_dir: t.join("agent-state"),
+        server: Some(Server {
+            url: format!("https://localhost:{port}"),
+            ca: t.join("pki/ca.pem"),
+            cert: t.join("pki/laptop.pem"),
+            key: t.join("pki/laptop.key"),
+        }),
+        travel: vec![
+            TravelStore {
+                id: "laptop/disk".into(),
+                device: "laptop".into(),
+                root: t.join("travel-disk"),
+                encryption: "none".into(),
+                max_age_days: 30,
+            },
+            TravelStore {
+                id: "laptop/ssd".into(),
+                device: "ssd-1".into(),
+                root: t.join("travel-ssd"),
+                encryption: "none".into(),
+                max_age_days: 30,
+            },
+        ],
+        numcopies: 2,
+        send: None,
+    }
+}
+
+#[test]
+fn travel_then_sync_then_reclaim() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("pki");
+    pki::init(&p, "test").unwrap();
+    pki::issue(
+        &p,
+        None,
+        "localhost",
+        &["localhost".into()],
+        &p.join("server"),
+    )
+    .unwrap();
+    pki::issue(&p, Some(Role::Agent), "laptop", &[], &p.join("laptop")).unwrap();
+    pki::issue(&p, Some(Role::Verifier), "replica", &[], &p.join("replica")).unwrap();
+
+    // A port nobody listens on: home is unreachable during the trip.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let trip = Agent::new(agent_cfg(t.path(), dead_port));
+    let card1 = card(&t.path().join("card1"), 1);
+    let o1 = trip.ingest(&card1).unwrap();
+    assert_eq!((o1.mode.as_str(), o1.level), ("travel", Level::TravelSafe));
+    let o2 = trip.ingest(&card(&t.path().join("card2"), 2)).unwrap();
+    assert_eq!(o2.sealed_at.len(), 2);
+    // The same card plugged in again: a second ingest per store that refers to the first's
+    // contents (reclaim must take it first, or nothing is reclaimed).
+    let again = trip.ingest(&card1).unwrap();
+    assert_eq!((again.new_files, again.sealed_at.len()), (0, 2));
+
+    // Home again.
+    let cfg = ServerCfg {
+        listen: "127.0.0.1:0".into(),
+        root: t.path().join("nas"),
+        location: LocationCfg {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age_days: 7,
+            store: "local".into(),
+        },
+        numcopies: 2,
+        tls: Tls {
+            ca: p.join("ca.pem"),
+            cert: p.join("server.pem"),
+            key: p.join("server.key"),
+            revoked: vec![],
+        },
+        immutability: "none".into(),
+        fixity: Fixity {
+            interval_s: 0,
+            ..Fixity::default()
+        },
+        locations: vec![
+            LocationCfg {
+                id: "replica".into(),
+                device: "replica".into(),
+                domain: FailureDomain::Home,
+                max_age_days: 7,
+                store: "replica".into(),
+            },
+            LocationCfg {
+                id: "laptop/disk".into(),
+                device: "laptop".into(),
+                domain: FailureDomain::Travel,
+                max_age_days: 30,
+                store: "travel".into(),
+            },
+            LocationCfg {
+                id: "laptop/ssd".into(),
+                device: "ssd-1".into(),
+                domain: FailureDomain::Travel,
+                max_age_days: 30,
+                store: "travel".into(),
+            },
+        ],
+    };
+    let archive = tapelib_server::open_archive(&cfg).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let th = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tapelib_server::serve(cfg, archive, tx, async {
+                let _ = stop_rx.await;
+            }))
+            .unwrap();
+    });
+    let port = rx.blocking_recv().unwrap().port();
+    let home = Agent::new(agent_cfg(t.path(), port));
+    let synced = home.sync().unwrap();
+    assert_eq!(synced.len(), 2, "both cards went home, card 1 once");
+    assert!(home.sync().unwrap().is_empty(), "sync is idempotent");
+
+    // The travel copies count at home: the NAS + the laptop = SafeToFormat already.
+    let c = Client::new(
+        &format!("https://localhost:{port}"),
+        &p.join("ca.pem"),
+        &p.join("replica.pem"),
+        &p.join("replica.key"),
+    )
+    .unwrap();
+    let statuses = c.ingests().unwrap();
+    assert!(
+        statuses
+            .iter()
+            .all(|s| s.level == Some(Level::SafeToFormat)),
+        "{statuses:?}"
+    );
+
+    // Replica verifies; reclaiming the travel stores keeps home at SafeToFormat.
+    let ids: Vec<_> = (1u8..=2)
+        .flat_map(|n| {
+            [
+                tapelib_core::id::ContentId::of(&vec![n; 100_000]),
+                tapelib_core::id::ContentId::of(&[b'x', n]),
+            ]
+        })
+        .collect();
+    c.report_verification(&Verification {
+        location: "replica".into(),
+        method: Method::Full,
+        ok: ids,
+        failed: vec![],
+        tool: "t".into(),
+        uncached: true,
+    })
+    .unwrap();
+    let reclaimed = home.reclaim().unwrap();
+    assert_eq!(
+        reclaimed.len(),
+        6,
+        "three ingests in two stores: {reclaimed:?}"
+    );
+    assert!(
+        c.ingests()
+            .unwrap()
+            .iter()
+            .all(|s| s.level == Some(Level::SafeToFormat))
+    );
+    assert!(
+        !std::fs::read_dir(t.path().join("travel-disk/originals/ingests"))
+            .unwrap()
+            .any(|_| true)
+    );
+
+    let _ = stop.send(());
+    th.join().unwrap();
+}
+
+fn open_store(t: &TravelStore) -> tapelib_store::Archive {
+    tapelib_store::Archive::open(
+        tapelib_store::Config {
+            root: t.root.clone(),
+            location: tapelib_core::protection::Location {
+                id: t.id.clone(),
+                device: t.device.clone(),
+                domain: FailureDomain::Travel,
+                max_age: jiff::SignedDuration::from_hours(24 * t.max_age_days),
+            },
+            store_kind: "travel".into(),
+            actor: "test".into(),
+            policy: tapelib_core::protection::Policy { numcopies: 2 },
+        },
+        Box::new(tapelib_ports::NoImmutability),
+        std::sync::Arc::new(tapelib_ports::SystemClock),
+    )
+    .unwrap()
+}
+
+/// The SSD pulled mid-upload leaves an open ingest with staged bytes on it. The next ingest of
+/// the same card resumes it there instead of leaving it (and its staging) behind for good.
+#[test]
+fn a_travel_ingest_cut_short_is_resumed_not_left_behind() {
+    let t = tempfile::tempdir().unwrap();
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let ssd = agent_cfg(t.path(), dead_port).travel[1].clone();
+    let src = card(&t.path().join("card1"), 1);
+    {
+        let mut a = open_store(&ssd);
+        a.failpoints.arm("receive.before_rename");
+        let r = tapelib_ingest::ingest(
+            &mut [&mut a as &mut dyn tapelib_ingest::Target],
+            &src,
+            &tapelib_core::event::AgentClock::default(),
+        );
+        assert!(r.is_err());
+        assert_eq!(a.open_ingests().len(), 1, "the cut-short ingest stays open");
+    }
+    let o = Agent::new(agent_cfg(t.path(), dead_port))
+        .ingest(&src)
+        .unwrap();
+    assert_eq!(
+        (o.level, o.sealed_at.len()),
+        (Level::TravelSafe, 2),
+        "{o:?}"
+    );
+    let a = open_store(&ssd);
+    assert!(a.open_ingests().is_empty(), "{:?}", a.open_ingests());
+    let sealed = a
+        .catalog()
+        .ingests()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state == "sealed")
+        .count();
+    assert_eq!(sealed, 1, "resumed, not a second ingest beside an orphan");
+    let staged = std::fs::read_dir(ssd.root.join("staging/objects")).map_or(0, Iterator::count);
+    assert_eq!(staged, 0, "no staged bytes left behind");
+}

@@ -63,7 +63,7 @@ fn notifications_reach_the_desktop_with_their_urgency() {
         .build()
         .unwrap();
 
-    let d = vidlib_notify_desktop::Desktop::at(&addr).unwrap();
+    let d = tapelib_notify_desktop::Desktop::at(&addr).unwrap();
     assert_eq!(
         d.send("Safe to format", "A001 has enough verified copies", false)
             .unwrap(),
@@ -96,6 +96,6 @@ fn notifications_reach_the_desktop_with_their_urgency() {
 
 #[test]
 fn an_unreachable_bus_is_an_error() {
-    let d = vidlib_notify_desktop::Desktop::at("unix:path=/nonexistent/bus");
+    let d = tapelib_notify_desktop::Desktop::at("unix:path=/nonexistent/bus");
     assert!(d.is_err());
 }

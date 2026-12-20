@@ -1,0 +1,15 @@
+[package]
+name = "tapelib-ports"
+description = "Port traits (spec §8): adapters implement these; the core depends only on them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff = "1"
+tapelib-core = { path = "../tapelib-core" }
+tapelib-io = { path = "../tapelib-io" }
+
+[lints]
+workspace = true

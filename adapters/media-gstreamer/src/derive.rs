@@ -287,7 +287,7 @@ pub fn waveform(src: &Path, out: &Path) -> Result<Waveform> {
     Ok(w)
 }
 
-pub use vidlib_core::hls::{Index as Hls, Segment, playlist};
+pub use tapelib_core::hls::{Index as Hls, Segment, playlist};
 
 /// Seconds per segment (a keyframe starts each).
 const SEGMENT_S: u32 = 4;

@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use vidlib_core::ingest::CarrierFacts;
-use vidlib_source_folder::FolderSource;
+use tapelib_core::ingest::CarrierFacts;
+use tapelib_source_folder::FolderSource;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 

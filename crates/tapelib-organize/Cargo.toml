@@ -1,0 +1,25 @@
+[package]
+name = "tapelib-organize"
+description = "Clips, corrected times and shoots, derived from manifests, probes and clock periods"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+utoipa = { version = "6", optional = true, features = ["macros"] }
+jiff = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+tapelib-core = { path = "../tapelib-core" }
+tapelib-media = { path = "../tapelib-media" }
+
+[features]
+openapi = ["dep:utoipa", "tapelib-core/openapi"]
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+tapelib-testkit = { path = "../tapelib-testkit" }
+
+[lints]
+workspace = true

@@ -1,13 +1,13 @@
 //! Immich dates (decision D3). Immich indexes the read-only originals as an external library;
 //! this adapter compares three dates per asset, the way version control merges:
 //! - **base**: what the file's own metadata says (what Immich read when indexing),
-//! - **vidlib**: the corrected date (clock periods, decisions),
+//! - **tapelib**: the corrected date (clock periods, decisions),
 //! - **Immich**: what Immich shows now.
 //!
-//! Immich ≠ base means someone edited it in Immich; vidlib ≠ base means vidlib corrected it.
+//! Immich ≠ base means someone edited it in Immich; tapelib ≠ base means tapelib corrected it.
 //! Nothing the other side's user edited is ever overwritten. Mode `independent` (default) only
-//! reads; `vidlib-to-immich` pushes dates where Immich still shows the base or vidlib's last
-//! push; `immich-to-vidlib` turns Immich edits into suggestions. Files are never written.
+//! reads; `tapelib-to-immich` pushes dates where Immich still shows the base or tapelib's last
+//! push; `immich-to-tapelib` turns Immich edits into suggestions. Files are never written.
 
 use std::collections::BTreeMap;
 
@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 pub enum Mode {
     #[default]
     Independent,
-    VidlibToImmich,
-    ImmichToVidlib,
+    TapelibToImmich,
+    ImmichToTapelib,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -28,7 +28,7 @@ pub enum Mode {
 pub struct Config {
     pub url: String,
     pub api_key: String,
-    /// How Immich sees the archive root (`/mnt/vidlib` for `/srv/vidlib`).
+    /// How Immich sees the archive root (`/mnt/tapelib` for `/srv/tapelib`).
     pub path_prefix: String,
     #[serde(default)]
     pub mode: Mode,
@@ -36,7 +36,7 @@ pub struct Config {
     #[serde(default = "one")]
     pub tolerance_s: i64,
     /// What Immich's external library indexes: `originals`, or `by-shoot` (the views with
-    /// vidlib's XMP sidecars, recommended: Immich keeps a date edit only by writing a sidecar
+    /// tapelib's XMP sidecars, recommended: Immich keeps a date edit only by writing a sidecar
     /// beside the file, which a read-only archive refuses, so it reverts every edit).
     #[serde(default)]
     pub library: Library,
@@ -62,40 +62,40 @@ fn ten() -> u64 {
     10
 }
 
-/// One original as vidlib sees it.
+/// One original as tapelib sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub content: String,
     /// Path under the archive root (`originals/…/files/…`).
     pub path: String,
     pub base: Option<Timestamp>,
-    pub vidlib: Option<Timestamp>,
+    pub tapelib: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum Outcome {
-    /// Immich shows vidlib's date (within tolerance).
+    /// Immich shows tapelib's date (within tolerance).
     Same,
     /// Immich shows another date; nothing written (independent mode, or an Immich edit).
     Differs {
         immich: Timestamp,
         edited_in_immich: bool,
     },
-    /// vidlib's date was pushed, and Immich still showed it when re-read.
+    /// tapelib's date was pushed, and Immich still showed it when re-read.
     Pushed { from: Timestamp, to: Timestamp },
-    /// vidlib's date was pushed, but Immich went back to `shown` (it could not write its
+    /// tapelib's date was pushed, but Immich went back to `shown` (it could not write its
     /// sidecar: a read-only library). Not remembered as pushed.
     Reverted { to: Timestamp, shown: Timestamp },
-    /// An Immich edit offered as a correction (immich-to-vidlib).
+    /// An Immich edit offered as a correction (immich-to-tapelib).
     Suggested { immich: Timestamp },
     /// Immich does not know the file (not indexed yet, other prefix).
     NotInImmich,
-    /// No date on vidlib's side.
+    /// No date on tapelib's side.
     NoDate,
 }
 
-/// The decision for one asset; `last_pushed` is what vidlib wrote to Immich before, if anything.
+/// The decision for one asset; `last_pushed` is what tapelib wrote to Immich before, if anything.
 #[must_use]
 pub fn decide(
     item: &Item,
@@ -107,7 +107,7 @@ pub fn decide(
     let Some(shown) = immich else {
         return Outcome::NotInImmich;
     };
-    let Some(ours) = item.vidlib else {
+    let Some(ours) = item.tapelib else {
         return Outcome::NoDate;
     };
     let eq = |a: Timestamp, b: Timestamp| a.duration_since(b).as_secs().abs() <= tol_s;
@@ -117,11 +117,11 @@ pub fn decide(
     let untouched =
         item.base.is_some_and(|b| eq(shown, b)) || last_pushed.is_some_and(|p| eq(shown, p));
     match mode {
-        Mode::VidlibToImmich if untouched => Outcome::Pushed {
+        Mode::TapelibToImmich if untouched => Outcome::Pushed {
             from: shown,
             to: ours,
         },
-        Mode::ImmichToVidlib if !untouched => Outcome::Suggested { immich: shown },
+        Mode::ImmichToTapelib if !untouched => Outcome::Suggested { immich: shown },
         _ => Outcome::Differs {
             immich: shown,
             edited_in_immich: !untouched,
@@ -267,12 +267,12 @@ mod tests {
             content: "c".into(),
             path: "p".into(),
             base: Some(t("2024-01-01T10:00:00Z")),
-            vidlib: Some(t("2024-01-01T09:00:00Z")),
+            tapelib: Some(t("2024-01-01T09:00:00Z")),
         };
         let base = it.base;
         let edited = Some(t("2023-12-31T12:00:00Z"));
         assert_eq!(
-            decide(&it, it.vidlib, None, Mode::Independent, 1),
+            decide(&it, it.tapelib, None, Mode::Independent, 1),
             Outcome::Same
         );
         assert!(matches!(
@@ -283,29 +283,29 @@ mod tests {
             }
         ));
         assert!(matches!(
-            decide(&it, base, None, Mode::VidlibToImmich, 1),
+            decide(&it, base, None, Mode::TapelibToImmich, 1),
             Outcome::Pushed { .. }
         ));
         // An Immich edit is never overwritten, and becomes a suggestion only when asked.
         assert!(matches!(
-            decide(&it, edited, None, Mode::VidlibToImmich, 1),
+            decide(&it, edited, None, Mode::TapelibToImmich, 1),
             Outcome::Differs {
                 edited_in_immich: true,
                 ..
             }
         ));
         assert!(matches!(
-            decide(&it, edited, None, Mode::ImmichToVidlib, 1),
+            decide(&it, edited, None, Mode::ImmichToTapelib, 1),
             Outcome::Suggested { .. }
         ));
-        // After a later vidlib correction, a value vidlib pushed itself may be replaced.
+        // After a later tapelib correction, a value tapelib pushed itself may be replaced.
         let pushed = Some(t("2024-01-01T09:30:00Z"));
         assert!(matches!(
-            decide(&it, pushed, pushed, Mode::VidlibToImmich, 1),
+            decide(&it, pushed, pushed, Mode::TapelibToImmich, 1),
             Outcome::Pushed { .. }
         ));
         assert_eq!(
-            decide(&it, None, None, Mode::VidlibToImmich, 1),
+            decide(&it, None, None, Mode::TapelibToImmich, 1),
             Outcome::NotInImmich
         );
     }

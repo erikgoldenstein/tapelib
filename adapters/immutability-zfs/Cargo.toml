@@ -1,5 +1,5 @@
 [package]
-name = "vidlib-immutability-zfs"
+name = "tapelib-immutability-zfs"
 description = "Immutability adapter: ZFS snapshot + hold through libzfs_core (loaded at runtime)"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 libloading = "0.8"
-vidlib-ports = { path = "../../crates/vidlib-ports" }
+tapelib-ports = { path = "../../crates/tapelib-ports" }
 
 [lints]
 workspace = true

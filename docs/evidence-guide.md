@@ -1,6 +1,6 @@
 # Phase 0 evidence — how to collect it
 
-Phase 0 designs vidlib from real material (PLAN.md §Phase 0). This guide is the checklist for
+Phase 0 designs tapelib from real material (PLAN.md §Phase 0). This guide is the checklist for
 the parts only you can do, with the exact commands. Every tool is **read-only on sources**:
 cards are imaged, never mounted read-write; datasets are listed from snapshots; probes work in
 a scratch dataset they create and destroy themselves.
@@ -10,7 +10,7 @@ source.
 
 Where things go:
 - **Media** (card images, clock photos/videos) stays on the NAS, e.g. in a scratch dataset
-  `tank/vidlib-evidence`. It never enters the repository (`.gitignore` blocks media types).
+  `tank/tapelib-evidence`. It never enters the repository (`.gitignore` blocks media types).
 - **Listings and results** (JSON, `.b3sum`, notes) go into `evidence/` in this repository, one
   folder per step, e.g. `evidence/0.1-cards/a7iv/`.
 
@@ -21,13 +21,13 @@ All commands run from the repository root. `nix run .#<tool> -- …` works anywh
 
 ## 0.1 Card corpus (synthetic first; real cards optional)
 
-vidlib must work with any recorder — cameras, audio recorders, goggles, phones, data loggers —
-so its test corpus is **synthetic and generic**: `vidlib-testkit` generates card trees from
+tapelib must work with any recorder — cameras, audio recorders, goggles, phones, data loggers —
+so its test corpus is **synthetic and generic**: `tapelib-testkit` generates card trees from
 device specs made only of generic traits (naming, takes, clock, format behaviour, faults), with
 a ground truth for every file. See `docs/synthetic-cards.md`.
 
 ```sh
-nix run .#vidlib-testkit -- card --out /tmp/cards crates/vidlib-testkit/cards/*.toml
+nix run .#tapelib-testkit -- card --out /tmp/cards crates/tapelib-testkit/cards/*.toml
 ```
 
 **What you can add (optional, small, no footage):** a *listing* of a real card, to check that
@@ -37,13 +37,13 @@ and inventory it — names, sizes, times and hashes only, no media:
 ```sh
 lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MODEL     # e.g. /dev/sdb1; note FSTYPE, LABEL, UUID
 udisksctl mount -b /dev/sdb1 -o ro              # or: sudo mount -o ro /dev/sdb1 /mnt/card
-nix run .#vidlib-fixtures -- inventory --allow-live --out evidence/0.1-cards/<label>-<state> <mountpoint>
+nix run .#tapelib-fixtures -- inventory --allow-live --out evidence/0.1-cards/<label>-<state> <mountpoint>
 ```
 
 Do it for the states that tell something (`asis`, and after an in-device format + a few new
 clips). If a listing shows something no spec covers (a new sidecar, a naming rule, an index
-file), it becomes a new trait or a new spec in `crates/vidlib-testkit/cards/` — not device
-code in vidlib.
+file), it becomes a new trait or a new spec in `crates/tapelib-testkit/cards/` — not device
+code in tapelib.
 
 A **full image** (`nix run .#image-card`, see `--help`) is only worth it for a card that is
 failing or behaves strangely: then the exact bytes are the evidence. It stays outside the repo.
@@ -53,7 +53,7 @@ failing or behaves strangely: then the exact bytes are the evidence. It stays ou
 On a computer whose clock is NTP-synchronized (the NAS or the laptop at home):
 
 ```sh
-nix run .#vidlib-fixtures -- clock serve --listen 0.0.0.0:8080
+nix run .#tapelib-fixtures -- clock serve --listen 0.0.0.0:8080
 ```
 
 Open `http://<host>:8080/` full-screen on a laptop or phone screen. The status line must say
@@ -68,7 +68,7 @@ Note for each device: the time zone and DST setting configured in the device, an
 gets time from a phone/GPS. Then measure:
 
 ```sh
-nix develop -c vidlib-fixtures clock measure --tz Europe/Berlin /tank/vidlib-evidence/clock/a7iv/* \
+nix develop -c tapelib-fixtures clock measure --tz Europe/Berlin /tank/tapelib-evidence/clock/a7iv/* \
   > evidence/0.2-clock/a7iv.jsonl
 ```
 
@@ -84,10 +84,10 @@ the source is never touched). Low CPU/IO priority is the default; resumable — 
 command again after an interruption.
 
 ```sh
-sudo zfs snapshot tank/footage@vidlib-inventory-2026-12
-nix run .#vidlib-fixtures -- inventory /tank/footage/.zfs/snapshot/vidlib-inventory-2026-12 \
+sudo zfs snapshot tank/footage@tapelib-inventory-2026-12
+nix run .#tapelib-fixtures -- inventory /tank/footage/.zfs/snapshot/tapelib-inventory-2026-12 \
   --out evidence/0.3-inventory/tank-footage --jobs 2
-nix run .#vidlib-fixtures -- stats evidence/0.3-inventory/tank-footage > evidence/0.3-inventory/tank-footage/stats.txt
+nix run .#tapelib-fixtures -- stats evidence/0.3-inventory/tank-footage > evidence/0.3-inventory/tank-footage/stats.txt
 ```
 
 For an old drive: mount it read-only (`mount -o ro …`) and pass `--allow-live`. A drive that
@@ -98,14 +98,14 @@ together** — that is what shows footage that exists in only one place, and cop
 disagree:
 
 ```sh
-nix run .#vidlib-fixtures -- stats evidence/0.3-inventory/* > evidence/0.3-inventory/stats.txt
+nix run .#tapelib-fixtures -- stats evidence/0.3-inventory/* > evidence/0.3-inventory/stats.txt
 ```
 
 What the report means, and why the inventory works the way it does: `docs/inventory.md`.
 
 Keep the snapshot until Phase 3 (or note its name): the listing is the reference that J0
 reconciliation is checked against, and `cd <snapshot> && b3sum -c inventory.b3sum` re-checks
-it at any time without vidlib.
+it at any time without tapelib.
 
 The listings contain your folder and file names. If you don't want those in the repository,
 keep `evidence/0.3-inventory/` elsewhere and commit only `stats.txt`.
@@ -181,23 +181,23 @@ the tool only reads):
 
 ```sh
 udisksctl mount -b /dev/sdb1 -o ro          # a card; or point at any folder of real files
-nix run .#vidlib-matrix -- probe --label g7x --out evidence/0.9-matrix/g7x.jsonl <folder>
+nix run .#tapelib-matrix -- probe --label g7x --out evidence/0.9-matrix/g7x.jsonl <folder>
 ```
 
 Then the matrix for all devices at once:
 
 ```sh
-nix run .#vidlib-matrix -- report evidence/0.9-matrix/*.jsonl > evidence/0.9-matrix/matrix.md
+nix run .#tapelib-matrix -- report evidence/0.9-matrix/*.jsonl > evidence/0.9-matrix/matrix.md
 ```
 
-- Each file goes through the native readers (GStreamer, nom-exif, and vidlib's own BWF/iXML,
+- Each file goes through the native readers (GStreamer, nom-exif, and tapelib's own BWF/iXML,
   MP4/QuickTime and XMP parsers) and the oracles (exiftool, ffprobe, MediaInfo). A cell is ✅ when a native reader agrees
   with every oracle on every file, ⚠ when only partly, ❌ when it disagrees or never has the
   field. The JSONL keeps every reader's value per file, so each ⚠ and ❌ can be looked up.
 - Frame count and VFR come from a scan of every frame timestamp (no decoding) — slow on
   long clips. `--no-frames` skips it; use it for a large archive sample, not for the cards.
 - `--exiv2` adds the external `exiv2` program as a fallback reader (column `exiv2`). It is GPL,
-  so vidlib runs it as a separate program and never links or bundles it: install it yourself
+  so tapelib runs it as a separate program and never links or bundles it: install it yourself
   (`nix shell nixpkgs#exiv2`, or it is in the dev shell). Use it to check whether it fills a
   gap the own parsers leave; if it does, report it so the own parsers can be extended.
 - The JSONL holds file paths; the same privacy note as 0.3 applies.
@@ -209,12 +209,12 @@ device from your footage (copy them to the laptop's disk first; the tool only re
 ideally including a long one and, if you have it, a variable-frame-rate phone clip:
 
 ```sh
-nix run .#vidlib-proxybench -- run --out ~/proxybench ~/clips/a7iv.MP4 ~/clips/pixel8.mp4 \
+nix run .#tapelib-proxybench -- run --out ~/proxybench ~/clips/a7iv.MP4 ~/clips/pixel8.mp4 \
   > evidence/0.10-proxies/results.jsonl
-nix run .#vidlib-proxybench -- report evidence/0.10-proxies/results.jsonl > evidence/0.10-proxies/report.md
+nix run .#tapelib-proxybench -- report evidence/0.10-proxies/results.jsonl > evidence/0.10-proxies/report.md
 ```
 
-For each clip and each recipe (`vidlib-proxybench recipes`: ProRes Proxy, DNxHR LB, H.264
+For each clip and each recipe (`tapelib-proxybench recipes`: ProRes Proxy, DNxHR LB, H.264
 all-intra and GOP 12, each at ½ and ¼ resolution) it measures:
 - **encode ×RT** — software proxy creation speed on this machine (the travel-proxy budget);
 - **decode ×RT** — how much faster than real time the proxy decodes (headroom);
@@ -247,14 +247,14 @@ cp ~/fcrt/results.json ~/fcrt/edit.otio ~/fcrt/edit.xml ~/fcrt/edit.edl evidence
 The edit, on a 25 fps 1080p sequence: A001 (timecode 01:00:00:00) from frame 10 for 20
 frames; a 5-frame gap; B002 from frame 30 at 50 % speed; the variable-frame-rate phone clip
 from frame 40 scaled to 50 %; a grade on A001; all clips set to scale to frame size. FilmCraft
-exports OTIO, FCP7 XML and EDL and renders the proxy edit; `vidlib-roundtrip conform` maps
+exports OTIO, FCP7 XML and EDL and renders the proxy edit; `tapelib-roundtrip conform` maps
 every proxy to its original by the `__vl-<id>` in its name; FilmCraft imports the conformed
-OTIO and renders from the originals; `vidlib-roundtrip reference` renders it independently with
+OTIO and renders from the originals; `tapelib-roundtrip reference` renders it independently with
 ffmpeg. Every render is checked frame by frame against what the OTIO says
 (`renders.*.matching` must equal `expected`).
 
-To probe your own footage, edit the `vidlib-roundtrip fixtures` output in the FilmCraft GUI
-instead and run `vidlib-roundtrip conform` / `verify` by hand; note anything that did not
+To probe your own footage, edit the `tapelib-roundtrip fixtures` output in the FilmCraft GUI
+instead and run `tapelib-roundtrip conform` / `verify` by hand; note anything that did not
 survive in `evidence/0.11-roundtrip/notes.md`.
 
 ---

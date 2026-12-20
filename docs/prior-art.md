@@ -1,7 +1,7 @@
 # Prior art: offload, ingest and preservation tools
 
 What the established DIT offload tools, photo ingest tools and preservation practice do about
-verification, hash manifests, duplicates, recycled names and card reuse, and what vidlib takes
+verification, hash manifests, duplicates, recycled names and card reuse, and what tapelib takes
 from them. Sources are vendor documentation, manuals and vendor blog posts read on 2026-12-05;
 each claim cites its source. Gaps are marked as gaps, not filled from memory. No trial
 versions were used: everything here is what the vendors document.
@@ -124,7 +124,7 @@ versions were used: everything here is what the vendors document.
   read.
 - **git-annex keys** ([backends][annex]): content keys carry the size (`SHA256E-s744506832--…`);
   the `WORM` backend "assumes that any file with the same filename, size, and modification time
-  has the same content" and is documented as not guaranteeing unchanged content. vidlib's
+  has the same content" and is documented as not guaranteeing unchanged content. tapelib's
   `blake3-s<size>-<hash>` follows the content-key model, not WORM.
 - **hashdeep audit mode** ([hashdeep][hashdeep]): "An audit is said to pass if each input file is
   matched against exactly one file in set of knowns"; "Any collisions, new files, or missing
@@ -166,16 +166,16 @@ versions were used: everything here is what the vendors document.
 - **ASC MHL v1.0** ([spec][mhl-spec]): an MHL history (`ascmhl/` + `ascmhl_chain.xml`) sits at
   the root of its scope; "An ASC MHL Manifest shall not contain hashes for files or directories
   outside of its scope" (§5.2). Manifests are immutable once written; *verify* "shall" append a
-  new generation (§5.6.4), which is why vidlib uses `ascmhl-debug verify` on originals. Nested
+  new generation (§5.6.4), which is why tapelib uses `ascmhl-debug verify` on originals. Nested
   histories are referenced from the parent (§5.3.2). Hash formats: MD5, SHA1, C4, XXH64, XXH3,
   XXH128; no BLAKE3.
 
-## Feature table → vidlib report requirements
+## Feature table → tapelib report requirements
 
-PLAN.md §Acceptance: every item these tools report, vidlib reports or explicitly declines.
+PLAN.md §Acceptance: every item these tools report, tapelib reports or explicitly declines.
 "—" means the pages read say nothing, not that the tool lacks it.
 
-| Item | OffShoot | Silverstack | ShotPut Pro | vidlib transfer report (1.7) |
+| Item | OffShoot | Silverstack | ShotPut Pro | tapelib transfer report (1.7) |
 |---|---|---|---|---|
 | Verification mode actually used (what was re-read) | yes, 3 modes (default size-only) | 3 modes (recommended: destinations + source re-read; also size-only) | — | **required**: per copy, the read that proved it (source re-read, destination read-back) |
 | Checksum algorithms | XXH64BE always; MD5/SHA1/C4 optional | XXH64BE recommended (2022 manual); MD5, SHA-1 | xxHash 64/3-64/128, MD5, SHA-1/2, C4, CRC-32, size | **required**: BLAKE3 ID + xxHash64 in MHL; MD5/SHA on request (export) |
@@ -189,25 +189,25 @@ PLAN.md §Acceptance: every item these tools report, vidlib reports or explicitl
 | Name collisions / recycled numbers | renamed with a counter (`name 2.mov`) | rename-on-offload with a counter; editable bin name | **required**: shown, harmless by content IDs |
 | Duplicate detection across ingests | same name + size + mtime in the target folder → skipped | "offloaded before in the same project" warning, blocks offload unless allowed (matching rule not documented) | **required**: "already in the library" per file |
 
-## Lessons for vidlib
+## Lessons for tapelib
 
 1. **Size-only verification is the default in at least one major tool, and that vendor's own
    docs say not to erase sources after it.**
-   - vidlib's "safe to format" must never rest on a size or mtime check.
+   - tapelib's "safe to format" must never rest on a size or mtime check.
    - It needs a source re-read (or a hash from the same read that fed the copy) plus a
      destination read-back on independent media.
    - This matches PLAN.md's protection levels; the FMEA should name size-only verification as a
      cause.
-2. **The ASC MHL spec has no source verification.** vidlib records source hashes in its journal
+2. **The ASC MHL spec has no source verification.** tapelib records source hashes in its journal
    and does not count an MHL as proof of the source state.
-3. **Reusing a manifest hash is gated by size and mtime** (OffShoot). vidlib should be stricter.
-   A hash from someone else's manifest is *claimed*, not *verified*, until vidlib has read the
+3. **Reusing a manifest hash is gated by size and mtime** (OffShoot). tapelib should be stricter.
+   A hash from someone else's manifest is *claimed*, not *verified*, until tapelib has read the
    bytes itself. Relevant for J0 imports of folders that already carry MHLs.
-4. **A failed destination ends with "warnings" while the transfer completes.** In vidlib a
+4. **A failed destination ends with "warnings" while the transfer completes.** In tapelib a
    failed copy never counts toward the protection level, and the UI cannot show it as done.
 5. **Broken-media signals:** 0-byte files from cards ejected without unmounting, and
    missing-file checks. Add both to the FMEA (card-state stage) and to ingest's checks.
-6. **Cascading copy waits for the first verification** (Pomfort). vidlib's travel → home
+6. **Cascading copy waits for the first verification** (Pomfort). tapelib's travel → home
    replication should likewise copy only from verified copies, never from an unverified
    intermediate.
 7. **The industry has converged on xxHash64 for speed and MHL interchange,** with MD5 or SHA
@@ -218,26 +218,26 @@ PLAN.md §Acceptance: every item these tools report, vidlib reports or explicitl
    Offload Manager warns "offloaded before" with an undocumented rule. Two consequences:
    - *False "already there":* a reformatted card can produce a new clip with a recycled name,
      equal size (fixed-bitrate codecs) and — with a reset clock — an equal date. A
-     metadata rule would skip it and the user formats the card: loss. vidlib decides "already
+     metadata rule would skip it and the user formats the card: loss. tapelib decides "already
      in the library" only by content hash, after reading the bytes.
    - *False "new":* the same content under another name or after a copy that rewrote mtimes
      is copied again. Harmless for safety, costly in space; content IDs remove it.
 9. **Recycled names are handled by renaming,** which loses the camera's name or hides it in a
-   database. vidlib keeps the card tree byte-for-byte under a per-ingest directory, so names
+   database. tapelib keeps the card tree byte-for-byte under a per-ingest directory, so names
    never collide and never change.
 10. **Card-level index files change between offloads** (Sony `MEDIAPRO.XML`): same name,
     different content, on every offload of a card that kept recording. Per-ingest directories
     keep each version; the FMEA lists it (C15).
 11. **Nobody documents a "safe to format" signal.** Tools offer "eject"; Photo Mechanic tells the
-    user to check before ejecting and not to let the tool erase cards. vidlib's computed
+    user to check before ejecting and not to let the tool erase cards. tapelib's computed
     `SafeToFormat` is new ground, so it must be the most carefully tested claim (FMEA T7).
 12. **A preservation baseline exists** (NDSA): two copies in separate locations at the lowest
     level, three copies facing different disaster threats at the top, fixity on ingest, on
-    transfer and periodically. vidlib's `SafeToFormat` (≥ 2 independent devices) and
+    transfer and periodically. tapelib's `SafeToFormat` (≥ 2 independent devices) and
     `Archived` (+ another failure domain) map onto it (`docs/decisions.md`, D2 and D5).
 
 Not done: hands-on trials of the tools. Everything above is what the vendors document; where
-they are silent, the table says "—" and vidlib does not assume either way.
+they are silent, the table says "—" and tapelib does not assume either way.
 
 [hedge-verify]: https://docs.hedge.video/offshoot/features/verification
 [hedge-mhl]: https://hedge.co/blog/asc-mhl

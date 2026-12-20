@@ -682,6 +682,96 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapelib-core"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "getrandom",
+ "jiff",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "tapelib-edit"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+]
+
+[[package]]
+name = "tapelib-fuzz"
+version = "0.0.0"
+dependencies = [
+ "jiff",
+ "serde_json",
+ "tapelib-edit",
+ "tapelib-journal",
+ "tapelib-media",
+ "tapelib-mhl",
+ "tempfile",
+]
+
+[[package]]
+name = "tapelib-fuzz-targets"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "tapelib-fuzz",
+]
+
+[[package]]
+name = "tapelib-io"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "libc",
+ "rustix",
+ "serde",
+ "tapelib-core",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "tapelib-journal"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "jiff",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "tapelib-media"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "nom-exif",
+ "serde",
+]
+
+[[package]]
+name = "tapelib-mhl"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "jiff",
+ "quick-xml",
+ "sha2",
+ "tapelib-core",
+ "tapelib-io",
+ "thiserror",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -762,96 +852,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vidlib-core"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "getrandom",
- "jiff",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "vidlib-edit"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "roxmltree",
- "serde",
- "serde_json",
- "vidlib-core",
-]
-
-[[package]]
-name = "vidlib-fuzz"
-version = "0.0.0"
-dependencies = [
- "jiff",
- "serde_json",
- "tempfile",
- "vidlib-edit",
- "vidlib-journal",
- "vidlib-media",
- "vidlib-mhl",
-]
-
-[[package]]
-name = "vidlib-fuzz-targets"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "vidlib-fuzz",
-]
-
-[[package]]
-name = "vidlib-io"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "bytemuck",
- "libc",
- "rustix",
- "serde",
- "vidlib-core",
- "xxhash-rust",
-]
-
-[[package]]
-name = "vidlib-journal"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "jiff",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "vidlib-media"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "nom-exif",
- "serde",
-]
-
-[[package]]
-name = "vidlib-mhl"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "jiff",
- "quick-xml",
- "sha2",
- "thiserror",
- "vidlib-core",
- "vidlib-io",
-]
 
 [[package]]
 name = "wasm-bindgen"

@@ -1,0 +1,22 @@
+[package]
+name = "tapelib-fuzz"
+description = "Fuzz bodies for the parsers (MHL, journal, metadata, edit formats); run by cargo-fuzz and by stable property tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff = { version = "1", features = ["serde"] }
+serde_json = "1"
+tempfile = "3"
+tapelib-edit = { path = "../../crates/tapelib-edit" }
+tapelib-journal = { path = "../../crates/tapelib-journal" }
+tapelib-media = { path = "../../crates/tapelib-media" }
+tapelib-mhl = { path = "../../crates/tapelib-mhl" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

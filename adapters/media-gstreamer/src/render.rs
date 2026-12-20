@@ -1,5 +1,5 @@
 //! A native, frame-accurate renderer for cut-and-trim edits (the render plan of
-//! `vidlib-edit`): every output frame is chosen by the same rule the OTIO expectation states —
+//! `tapelib-edit`): every output frame is chosen by the same rule the OTIO expectation states —
 //! the last source frame whose timestamp is at or before `start + i · speed / rate` — and pushed
 //! with an exact output timestamp. Gaps are black. Effects beyond speed are not rendered here
 //! (a renderer adapter for the editor does that); the plan rejects nothing it cannot express.

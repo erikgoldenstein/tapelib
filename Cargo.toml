@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "adapters/*", "tools/*"]
-exclude = ["apps/vidlib-web", "fuzz"]
+exclude = ["apps/tapelib-web", "fuzz"]
 
 [workspace.package]
 version = "0.0.0"

@@ -52,21 +52,21 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: install
-        working-directory: apps/vidlib-web
+        working-directory: apps/tapelib-web
         run: nix develop -c npm ci
       - name: licences
-        working-directory: apps/vidlib-web
+        working-directory: apps/tapelib-web
         run: nix develop -c npm run licenses
       - name: OpenAPI document and generated client are current
         run: |
-          nix develop -c cargo test -p vidlib-server --test openapi --locked
-          (cd apps/vidlib-web && nix develop -c npm run gen)
-          git diff --exit-code apps/vidlib-web/src/lib/api.gen.ts
+          nix develop -c cargo test -p tapelib-server --test openapi --locked
+          (cd apps/tapelib-web && nix develop -c npm run gen)
+          git diff --exit-code apps/tapelib-web/src/lib/api.gen.ts
       - name: check and build
-        working-directory: apps/vidlib-web
+        working-directory: apps/tapelib-web
         run: nix develop -c bash -c 'npm run check && npm run build'
-      - name: Playwright against a real vidlib-server
-        working-directory: apps/vidlib-web
+      - name: Playwright against a real tapelib-server
+        working-directory: apps/tapelib-web
         run: |
-          nix develop -c cargo build -p vidlib -p vidlib-server --locked
-          VIDLIB_BIN=$GITHUB_WORKSPACE/target/debug nix develop -c npx playwright test
+          nix develop -c cargo build -p tapelib -p tapelib-server --locked
+          TAPELIB_BIN=$GITHUB_WORKSPACE/target/debug nix develop -c npx playwright test

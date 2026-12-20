@@ -1,18 +1,18 @@
-# J2 in the simulation: ingest on the go. laptop (vidlib-agent CLI; travel stores on the laptop
-# disk and in a gocryptfs vault on a hot-plugged USB SSD) and nas (vidlib-server, unreachable
+# J2 in the simulation: ingest on the go. laptop (tapelib-agent CLI; travel stores on the laptop
+# disk and in a gocryptfs vault on a hot-plugged USB SSD) and nas (tapelib-server, unreachable
 # until the laptop comes home). Proves: without the SSD a card is Ingested, never TravelSafe;
 # the SSD pulled mid-ingest gives no TravelSafe and leaves both stores consistent; plugged back,
 # the same card becomes TravelSafe; at home the travel ingests go home once, the travel copies
 # count as verified copies, and they are removed only after home reports SafeToFormat.
-{ pkgs, vidlib }:
+{ pkgs, tapelib }:
 
 let
-  pki = pkgs.runCommand "vidlib-travel-pki" { nativeBuildInputs = [ vidlib ]; } ''
+  pki = pkgs.runCommand "tapelib-travel-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    vidlib pki init --dir $out --name test
-    vidlib pki issue --dir $out --name nas --host nas --out $out/server
-    vidlib pki issue --dir $out --name laptop --role agent --out $out/laptop
-    vidlib pki issue --dir $out --name me --role admin --out $out/admin
+    tapelib pki init --dir $out --name test
+    tapelib pki issue --dir $out --name nas --host nas --out $out/server
+    tapelib pki issue --dir $out --name laptop --role agent --out $out/laptop
+    tapelib pki issue --dir $out --name me --role admin --out $out/admin
     chmod a+r $out/*
   '';
   curl = "curl -sf --cacert ${pki}/ca.pem --cert ${pki}/admin.pem --key ${pki}/admin.key";
@@ -31,13 +31,13 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [ pkgs.curl pkgs.jq ];
     # The module never creates the archive root (on a real nas it is a dataset that must be
     # mounted); here it is a plain directory.
-    systemd.tmpfiles.rules = [ "d /srv/vidlib 0755 root root -" ];
-    services.vidlib-server = {
+    systemd.tmpfiles.rules = [ "d /srv/tapelib 0755 root root -" ];
+    services.tapelib-server = {
       enable = true;
-      package = vidlib;
+      package = tapelib;
       settings = {
         listen = "0.0.0.0:7443";
-        root = "/srv/vidlib";
+        root = "/srv/tapelib";
         numcopies = 2;
         immutability = "none";
         location = { id = "nas"; device = "nas"; domain = "home"; max_age_days = 7; };
@@ -52,10 +52,10 @@ pkgs.testers.runNixOSTest {
     virtualisation.memorySize = 1536;
     virtualisation.qemu.options = [ "-device qemu-xhci,id=xhci" ];
     boot.kernelModules = [ "fuse" ];
-    environment.systemPackages = [ vidlib pkgs.gocryptfs pkgs.e2fsprogs pkgs.b3sum ];
-    environment.etc."vidlib/agent.toml".text = ''
+    environment.systemPackages = [ tapelib pkgs.gocryptfs pkgs.e2fsprogs pkgs.b3sum ];
+    environment.etc."tapelib/agent.toml".text = ''
       name = "laptop"
-      state_dir = "/var/lib/vidlib-agent"
+      state_dir = "/var/lib/tapelib-agent"
       numcopies = 2
       [server]
       url = "https://nas:7443"
@@ -65,26 +65,26 @@ pkgs.testers.runNixOSTest {
       [[travel]]
       id = "laptop/disk"
       device = "laptop"
-      root = "/var/lib/vidlib-travel"
+      root = "/var/lib/tapelib-travel"
       encryption = "none"
       [[travel]]
       id = "laptop/ssd"
       device = "ssd-1"
-      root = "/mnt/vault/vidlib"
+      root = "/mnt/vault/tapelib"
       encryption = "gocryptfs"
     '';
-    environment.etc."vidlib/vault.pass".text = "correct horse battery staple";
+    environment.etc."tapelib/vault.pass".text = "correct horse battery staple";
   };
 
   testScript = ''
     import json, os
 
-    agent = "vidlib-agent --config /etc/vidlib/agent.toml"
-    stores = {"laptop/disk": "/var/lib/vidlib-travel", "laptop/ssd": "/mnt/vault/vidlib"}
+    agent = "tapelib-agent --config /etc/tapelib/agent.toml"
+    stores = {"laptop/disk": "/var/lib/tapelib-travel", "laptop/ssd": "/mnt/vault/tapelib"}
 
     def levels():
         m = nas.succeed("${curl} https://nas:7443/v1/metrics")
-        return {l.split('"')[1]: float(l.split()[-1]) for l in m.splitlines() if l.startswith("vidlib_contents_by_level")}
+        return {l.split('"')[1]: float(l.split()[-1]) for l in m.splitlines() if l.startswith("tapelib_contents_by_level")}
 
     usb = [0]
     img = os.path.join(os.environ.get("TMPDIR", "/tmp"), "ssd-1.img")
@@ -107,7 +107,7 @@ pkgs.testers.runNixOSTest {
     def open_vault(dev):
         laptop.succeed(f"e2fsck -fy {dev} || [ $? -le 1 ]")
         laptop.succeed(f"mkdir -p /mnt/ssd /mnt/vault && mount {dev} /mnt/ssd")
-        laptop.succeed("gocryptfs -q -passfile /etc/vidlib/vault.pass /mnt/ssd/vault /mnt/vault")
+        laptop.succeed("gocryptfs -q -passfile /etc/tapelib/vault.pass /mnt/ssd/vault /mnt/vault")
 
     def card(name, n):
         laptop.succeed(f"mkdir -p /srv/{name}/DCIM && for i in $(seq {n}); do head -c 12582912 /dev/urandom > /srv/{name}/DCIM/{name}_$i.mov; done")
@@ -147,7 +147,7 @@ pkgs.testers.runNixOSTest {
     with subtest("SSD vault set up and plugged in: the same card becomes TravelSafe"):
         n, dev = plug()
         laptop.succeed(f"mkfs.ext4 -q -L ssd-1 {dev} && mkdir -p /mnt/ssd && mount {dev} /mnt/ssd")
-        laptop.succeed("mkdir /mnt/ssd/vault && gocryptfs -q -init -passfile /etc/vidlib/vault.pass /mnt/ssd/vault")
+        laptop.succeed("mkdir /mnt/ssd/vault && gocryptfs -q -init -passfile /etc/tapelib/vault.pass /mnt/ssd/vault")
         laptop.succeed("umount /mnt/ssd")
         open_vault(dev)
         o = ingest("/media/a")
@@ -160,7 +160,7 @@ pkgs.testers.runNixOSTest {
     with subtest("SSD pulled mid-ingest: not TravelSafe; plugged back, the card becomes TravelSafe"):
         b = card("b", 3)
         laptop.succeed(f"systemd-run --unit=ing --remain-after-exit {agent} ingest {b}")
-        laptop.wait_until_succeeds("find /mnt/vault/vidlib/staging -name '*.part' -size +1M | grep -q .", timeout=120)
+        laptop.wait_until_succeeds("find /mnt/vault/tapelib/staging -name '*.part' -size +1M | grep -q .", timeout=120)
         unplug(n)
         laptop.wait_until_succeeds("[ $(systemctl show ing -p SubState --value) = exited ] || [ $(systemctl show ing -p SubState --value) = failed ]", timeout=300)
         ing_log = laptop.succeed("journalctl -u ing -o cat")
@@ -200,6 +200,6 @@ pkgs.testers.runNixOSTest {
         # Home holds every byte of both cards.
         for name in ("a", "b"):
             for h in laptop.succeed(f"cat /root/{name}.b3").split():
-                nas.succeed(f"grep -q '^{h} ' /srv/vidlib/fixity/hashlist.b3")
+                nas.succeed(f"grep -q '^{h} ' /srv/tapelib/fixity/hashlist.b3")
   '';
 }

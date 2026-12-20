@@ -1,0 +1,16 @@
+[package]
+name = "tapelib-ingest"
+description = "The agent side of an ingest: read a Source twice, drive one or more targets to seal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = "2"
+tapelib-core = { path = "../tapelib-core" }
+tapelib-io = { path = "../tapelib-io" }
+tapelib-ports = { path = "../tapelib-ports" }
+
+[lints]
+workspace = true

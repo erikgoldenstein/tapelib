@@ -1,0 +1,26 @@
+[package]
+name = "tapelib-import"
+description = "J0: read-only inventory, classification, time sources and reconciliation of existing archives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tapelib-core = { path = "../tapelib-core" }
+tapelib-io = { path = "../tapelib-io" }
+tapelib-media = { path = "../tapelib-media" }
+tapelib-organize = { path = "../tapelib-organize" }
+tapelib-ports = { path = "../tapelib-ports" }
+
+[dev-dependencies]
+tempfile = "3"
+tapelib-ingest = { path = "../tapelib-ingest" }
+tapelib-store = { path = "../tapelib-store" }
+tapelib-source-folder = { path = "../../adapters/source-folder" }
+
+[lints]
+workspace = true

@@ -6,7 +6,7 @@
 # Proves: nothing is sealed that was not read back from the device itself (uncached), an
 # unreadable source is never archived as good, read errors at home are reported as failures,
 # and once the device is healthy a rerun completes the same work exactly once.
-{ pkgs, vidlib }:
+{ pkgs, tapelib }:
 
 pkgs.testers.runNixOSTest {
   name = "dmfaults";
@@ -14,10 +14,10 @@ pkgs.testers.runNixOSTest {
   nodes.nas = { ... }: {
     virtualisation.memorySize = 1536;
     virtualisation.emptyDiskImages = [ 768 256 ];
-    environment.systemPackages = [ vidlib pkgs.b3sum pkgs.e2fsprogs pkgs.lvm2 pkgs.jq ];
-    environment.etc."vidlib/server.toml".text = ''
+    environment.systemPackages = [ tapelib pkgs.b3sum pkgs.e2fsprogs pkgs.lvm2 pkgs.jq ];
+    environment.etc."tapelib/server.toml".text = ''
       listen = "127.0.0.1:7443"
-      root = "/srv/vidlib"
+      root = "/srv/tapelib"
       numcopies = 2
       immutability = "none"
       [location]
@@ -29,9 +29,9 @@ pkgs.testers.runNixOSTest {
       interval_s = 0
       # Only the CLI runs here (import, verify); it never loads the certificates.
       [tls]
-      ca = "/etc/vidlib/unused"
-      cert = "/etc/vidlib/unused"
-      key = "/etc/vidlib/unused"
+      ca = "/etc/tapelib/unused"
+      cert = "/etc/tapelib/unused"
+      key = "/etc/tapelib/unused"
     '';
   };
 
@@ -67,20 +67,20 @@ pkgs.testers.runNixOSTest {
         nas.succeed("sync; echo 3 > /proc/sys/vm/drop_caches")
 
     def imports_sealed():
-        return int(nas.succeed("find /srv/vidlib/originals -name SEALED 2>/dev/null | wc -l").strip())
+        return int(nas.succeed("find /srv/tapelib/originals -name SEALED 2>/dev/null | wc -l").strip())
 
     def verify_ok():
-        out = json.loads(nas.succeed("vidlib verify --config /etc/vidlib/server.toml --all"))
+        out = json.loads(nas.succeed("tapelib verify --config /etc/tapelib/server.toml --all"))
         assert out["failed"] == [], out
-        nas.succeed("cd /srv/vidlib && b3sum -c fixity/hashlist.b3")
+        nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")
 
     def run_import(src, label):
-        return nas.execute(f"vidlib import run --config /etc/vidlib/server.toml --label {label} --assume-read-only {src}")
+        return nas.execute(f"tapelib import run --config /etc/tapelib/server.toml --label {label} --assume-read-only {src}")
 
     nas.wait_for_unit("multi-user.target")
     for name, dev in (("arch", "/dev/vdb"), ("card", "/dev/vdc")):
         nas.succeed(f"dmsetup create {name} --table '0 {sectors(dev)} linear {dev} 0'")
-    nas.succeed("mkfs.ext4 -q /dev/mapper/arch && mkdir -p /srv/vidlib && mount /dev/mapper/arch /srv/vidlib")
+    nas.succeed("mkfs.ext4 -q /dev/mapper/arch && mkdir -p /srv/tapelib && mount /dev/mapper/arch /srv/tapelib")
     nas.succeed("mkfs.ext4 -q /dev/mapper/card && mkdir -p /card && mount /dev/mapper/card /card")
     nas.succeed("mkdir -p /card/DCIM && for i in 1 2 3; do head -c 16777216 /dev/urandom > /card/DCIM/clip$i.mov; done")
     nas.succeed("b3sum /card/DCIM/* > /root/card.b3 && mount -o remount,ro /card")
@@ -95,7 +95,7 @@ pkgs.testers.runNixOSTest {
         assert len(r["unreadable"]) == 1 and r["unreadable"][0].startswith("DCIM/clip2.mov: Input/output error"), r
         assert r["new_files"] == 2 and r["level"] == "None", r
         bad = nas.succeed("grep clip2 /root/card.b3 | cut -d' ' -f1").strip()
-        nas.fail(f"grep -q '^{bad} ' /srv/vidlib/fixity/hashlist.b3")
+        nas.fail(f"grep -q '^{bad} ' /srv/tapelib/fixity/hashlist.b3")
         verify_ok()
 
     with subtest("card healthy again: the rerun adds only the missing file; every byte checks"):
@@ -109,7 +109,7 @@ pkgs.testers.runNixOSTest {
         # The archive holds exactly the card's bytes.
         for l in nas.succeed("cat /root/card.b3").splitlines():
             h = l.split()[0]
-            nas.succeed(f"grep -q '^{h} ' /srv/vidlib/fixity/hashlist.b3")
+            nas.succeed(f"grep -q '^{h} ' /srv/tapelib/fixity/hashlist.b3")
 
     with subtest("the archive disk drops writes: the seal reads back and refuses"):
         nas.succeed("mkdir -p /data2 && for i in 1 2; do head -c 8388608 /dev/urandom > /data2/take$i.mov; done")
@@ -123,23 +123,23 @@ pkgs.testers.runNixOSTest {
 
     with subtest("healthy, fsck'd and remounted: the rerun completes once; the archive checks"):
         healthy("arch", "/dev/vdb")
-        nas.succeed("umount /srv/vidlib")
+        nas.succeed("umount /srv/tapelib")
         nas.succeed("e2fsck -fy /dev/mapper/arch || [ $? -le 1 ]")
-        nas.succeed("mount /dev/mapper/arch /srv/vidlib")
+        nas.succeed("mount /dev/mapper/arch /srv/tapelib")
         rc, out = run_import("/data2", "drive-b")
         assert rc == 0, out
         assert imports_sealed() == sealed_before + 1
         verify_ok()
-        nas.succeed("vidlib rebuild-catalog --root /srv/vidlib")
+        nas.succeed("tapelib rebuild-catalog --root /srv/tapelib")
 
     with subtest("read errors under a sealed file: reported as failed, never as good"):
-        f = nas.succeed("find /srv/vidlib/originals -name take1.mov").strip()
-        rel = f.removeprefix("/srv/vidlib/")
-        content = nas.succeed(f"grep -F '{rel}' /srv/vidlib/fixity/hashlist.ids | cut -d' ' -f1").strip()
+        f = nas.succeed("find /srv/tapelib/originals -name take1.mov").strip()
+        rel = f.removeprefix("/srv/tapelib/")
+        content = nas.succeed(f"grep -F '{rel}' /srv/tapelib/fixity/hashlist.ids | cut -d' ' -f1").strip()
         start, length = extent(f)
         failing("arch", "/dev/vdb", start + length // 2, 64)
         drop_caches()
-        rc, out = nas.execute("vidlib verify --config /etc/vidlib/server.toml --all")
+        rc, out = nas.execute("tapelib verify --config /etc/tapelib/server.toml --all")
         assert rc == 1, (rc, out)
         out = json.loads(out)
         assert [x[0] for x in out["failed"]] == [content], out

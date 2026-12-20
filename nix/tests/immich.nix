@@ -1,21 +1,21 @@
 # D3 in the simulation, against a real Immich (NixOS module, machine learning off).
 #
-# Immich keeps a date edit only by writing an XMP sidecar beside the file; on vidlib's read-only
+# Immich keeps a date edit only by writing an XMP sidecar beside the file; on tapelib's read-only
 # archive that write fails and Immich reverts the date within seconds (found here first). So:
-# - the recommended library is `views/by-shoot` with vidlib's own sidecars, built as clones
+# - the recommended library is `views/by-shoot` with tapelib's own sidecars, built as clones
 #   (Immich does not follow symlinks: its crawl finds nothing in a links view): Immich shows
-#   vidlib's dates, and a clock correction reaches Immich by rebuilding the views;
+#   tapelib's dates, and a clock correction reaches Immich by rebuilding the views;
 # - push mode re-reads what it pushed and reports dates Immich did not keep as reverted, never
 #   as pushed, and does not remember them;
 # - no original is ever written.
-{ pkgs, vidlib }:
+{ pkgs, tapelib }:
 
 let
-  pki = pkgs.runCommand "vidlib-immich-pki" { nativeBuildInputs = [ vidlib ]; } ''
+  pki = pkgs.runCommand "tapelib-immich-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    vidlib pki init --dir $out --name test
-    vidlib pki issue --dir $out --name nas --host nas --host localhost --out $out/server
-    vidlib pki issue --dir $out --name me --role admin --out $out/admin
+    tapelib pki init --dir $out --name test
+    tapelib pki issue --dir $out --name nas --host nas --host localhost --out $out/server
+    tapelib pki issue --dir $out --name me --role admin --out $out/admin
     chmod a+r $out/*
   '';
   photos = pkgs.runCommand "immich-photos" { nativeBuildInputs = [ pkgs.ffmpeg-headless pkgs.exiftool ]; } ''
@@ -30,14 +30,14 @@ let
   immichCfg = name: mode: library: pkgs.writeText "immich-${name}.toml" ''
     url = "http://localhost:2283"
     api_key = "@KEY@"
-    path_prefix = "/srv/vidlib"
+    path_prefix = "/srv/tapelib"
     mode = "${mode}"
     library = "${library}"
     verify_after_s = 15
   '';
   cfgs = {
     views = immichCfg "views" "independent" "by-shoot";
-    push = immichCfg "push" "vidlib-to-immich" "originals";
+    push = immichCfg "push" "tapelib-to-immich" "originals";
   };
 in
 pkgs.testers.runNixOSTest {
@@ -49,13 +49,13 @@ pkgs.testers.runNixOSTest {
     virtualisation.cores = 2;
     virtualisation.diskSize = 4096;
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.b3sum ];
-    systemd.tmpfiles.rules = [ "d /srv/vidlib 0755 root root -" ];
-    services.vidlib-server = {
+    systemd.tmpfiles.rules = [ "d /srv/tapelib 0755 root root -" ];
+    services.tapelib-server = {
       enable = true;
-      package = vidlib;
+      package = tapelib;
       settings = {
         listen = "127.0.0.1:7443";
-        root = "/srv/vidlib";
+        root = "/srv/tapelib";
         numcopies = 2;
         immutability = "none";
         location = { id = "nas"; device = "nas"; domain = "home"; max_age_days = 7; };
@@ -63,7 +63,7 @@ pkgs.testers.runNixOSTest {
         fixity = { interval_s = 0; };
       };
     };
-    systemd.services.vidlib-server.wantedBy = lib.mkForce [ ];
+    systemd.services.tapelib-server.wantedBy = lib.mkForce [ ];
     services.immich = {
       enable = true;
       machine-learning.enable = false;
@@ -96,25 +96,25 @@ pkgs.testers.runNixOSTest {
         return {a["originalPath"]: (a["exifInfo"] or {}).get("dateTimeOriginal")
                 for a in r["assets"]["items"] if a["originalPath"].startswith(under) and not a.get("isOffline")}
 
-    def vidlib_immich(name, key):
+    def tapelib_immich(name, key):
         nas.succeed(f"sed 's/@KEY@/{key}/' {cfgs[name]} > /tmp/{name}.toml")
-        rc, out = nas.execute(f"vidlib immich --root /srv/vidlib --immich /tmp/{name}.toml 2>/tmp/{name}.err")
+        rc, out = nas.execute(f"tapelib immich --root /srv/tapelib --immich /tmp/{name}.toml 2>/tmp/{name}.err")
         assert rc == 0, (rc, out, nas.succeed(f"cat /tmp/{name}.err"))
         return json.loads(out)
 
     cfgs = {"views": "${cfgs.views}", "push": "${cfgs.push}"}
 
     nas.wait_for_unit("multi-user.target")
-    nas.succeed("vidlib import run --config /etc/vidlib/server.toml --label phone --assume-read-only ${photos}")
-    nas.succeed("cd /srv/vidlib && b3sum -c fixity/hashlist.b3")
-    nas.succeed("systemctl start vidlib-server")
+    nas.succeed("tapelib import run --config /etc/tapelib/server.toml --label phone --assume-read-only ${photos}")
+    nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")
+    nas.succeed("systemctl start tapelib-server")
     nas.wait_for_open_port(7443)
 
     nas.wait_for_unit("immich-server.service")
     nas.wait_until_succeeds("curl -sf http://localhost:2283/api/server/ping | grep -q pong", timeout=600)
     call("POST", "/auth/admin-sign-up", {"email": "admin@example.org", "password": "correct-horse-1", "name": "admin"})
     token = call("POST", "/auth/login", {"email": "admin@example.org", "password": "correct-horse-1"})["accessToken"]
-    key = call("POST", "/api-keys", {"name": "vidlib", "permissions": ["all"]}, token=token)["secret"]
+    key = call("POST", "/api-keys", {"name": "tapelib", "permissions": ["all"]}, token=token)["secret"]
     me = call("GET", "/users/me", token=token)["id"]
 
     def library(path):
@@ -122,56 +122,56 @@ pkgs.testers.runNixOSTest {
         call("POST", f"/libraries/{lib}/scan", {}, token=token)
         return lib
 
-    with subtest("Immich indexes the by-shoot views and reads vidlib's sidecars"):
+    with subtest("Immich indexes the by-shoot views and reads tapelib's sidecars"):
         r = api("POST", "/v1/views", {"sidecars": True, "mode": "clones"})
         assert r["xmp"] == 3, r
-        views = library("/srv/vidlib/views/by-shoot")
+        views = library("/srv/tapelib/views/by-shoot")
         nas.wait_until_succeeds(
             f"curl -sf -X POST -H 'content-type: application/json' -H 'x-api-key: {key}' "
             f"-d '{{\"withExif\": true}}' {immich}/search/metadata "
-            "| jq -e '[.assets.items[] | select(.originalPath | startswith(\"/srv/vidlib/views/\")) "
+            "| jq -e '[.assets.items[] | select(.originalPath | startswith(\"/srv/tapelib/views/\")) "
             "| select(.exifInfo.dateTimeOriginal != null)] | length == 3'",
             timeout=600,
         )
-        print(dates(key, "/srv/vidlib/views/"))
-        assert vidlib_immich("views", key) == {"same": 3}
+        print(dates(key, "/srv/tapelib/views/"))
+        assert tapelib_immich("views", key) == {"same": 3}
 
     with subtest("a clock correction reaches Immich by rebuilding the views"):
         device = [c for c in api("GET", "/v1/clips") if c["primary"].endswith("IMG_0001.JPG")][0]["device"]
         api("POST", "/v1/clock-periods", {"device": device, "from": "2023-07-01T00:00:00", "to": None,
                                           "offset": "PT3600S", "tz": "UTC", "source": "user"})
-        out = vidlib_immich("views", key)
+        out = tapelib_immich("views", key)
         assert out == {"differs": 3}, out
         api("POST", "/v1/views", {"sidecars": True, "mode": "clones"})
         call("POST", f"/libraries/{views}/scan", {}, token=token)
         nas.wait_until_succeeds(
             f"sed 's/@KEY@/{key}/' {cfgs['views']} > /tmp/views.toml && "
-            "vidlib immich --root /srv/vidlib --immich /tmp/views.toml | jq -e '. == {\"same\": 3}'",
+            "tapelib immich --root /srv/tapelib --immich /tmp/views.toml | jq -e '. == {\"same\": 3}'",
             timeout=600,
         )
-        current = nas.succeed("find /srv/vidlib/views/by-shoot -name '*.JPG'").splitlines()
-        now = dates(key, "/srv/vidlib/views/")
+        current = nas.succeed("find /srv/tapelib/views/by-shoot -name '*.JPG'").splitlines()
+        now = dates(key, "/srv/tapelib/views/")
         print(now)
         got = sorted((now.get(p) or "")[:16] for p in current)
         assert got == ["2023-07-14T09:01", "2023-07-14T09:02", "2023-07-14T09:03"], (current, now)
 
     with subtest("push mode on the read-only originals: reported as reverted, never as pushed"):
-        library("/srv/vidlib/originals")
+        library("/srv/tapelib/originals")
         nas.wait_until_succeeds(
             f"curl -sf -X POST -H 'content-type: application/json' -H 'x-api-key: {key}' "
             f"-d '{{\"withExif\": true}}' {immich}/search/metadata "
-            "| jq -e '[.assets.items[] | select(.originalPath | startswith(\"/srv/vidlib/originals/\")) "
+            "| jq -e '[.assets.items[] | select(.originalPath | startswith(\"/srv/tapelib/originals/\")) "
             "| select(.exifInfo.dateTimeOriginal != null)] | length == 3'",
             timeout=600,
         )
-        out = vidlib_immich("push", key)
+        out = tapelib_immich("push", key)
         assert out == {"reverted by Immich": 3}, out
         nas.succeed("grep -q 'did not keep the pushed dates' /tmp/push.err")
-        assert json.loads(nas.succeed("cat /srv/vidlib/derived/immich/pushed.json")) == {}
-        assert all(v.startswith("2023-07-14T10:0") for v in dates(key, "/srv/vidlib/originals/").values())
+        assert json.loads(nas.succeed("cat /srv/tapelib/derived/immich/pushed.json")) == {}
+        assert all(v.startswith("2023-07-14T10:0") for v in dates(key, "/srv/tapelib/originals/").values())
 
     with subtest("no original was written"):
-        nas.succeed("cd /srv/vidlib && b3sum -c fixity/hashlist.b3")
-        nas.fail("find /srv/vidlib/originals -name '*.xmp' | grep -q .")
+        nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")
+        nas.fail("find /srv/tapelib/originals -name '*.xmp' | grep -q .")
   '';
 }

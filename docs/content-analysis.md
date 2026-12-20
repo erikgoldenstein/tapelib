@@ -7,8 +7,8 @@ change to the core.
 **Goal:** turn what is *in* the footage into data: a marker app on a phone that shows a QR code
 or plays a sound carrying the true time, GPS position, project name or a note, filmed or
 recorded at the start of a take; and later faces, speech, scenes, audio-based multi-device sync.
-The first instance already exists: the Phase 0 clock page (`vidlib-fixtures clock`) shows
-`VIDLIB-CLOCK:1:<unix ms>` as a QR code and `clock measure` decodes it from photos.
+The first instance already exists: the Phase 0 clock page (`tapelib-fixtures clock`) shows
+`TAPELIB-CLOCK:1:<unix ms>` as a QR code and `clock measure` decodes it from photos.
 
 ## Principles
 
@@ -52,13 +52,13 @@ originals / proxies ──► Analyzer (worker job) ──► Observations   (de
   inferred — and the UI shows the others.
 
 Per-kind setting `analysis.<kind>.apply`: `suggest` (default), `fill-missing` (only where the
-field is empty), `auto`. Default exception: `clock-offset` from vidlib markers is `auto`, because
+field is empty), `auto`. Default exception: `clock-offset` from tapelib markers is `auto`, because
 it adds a *measurement* to the device's clock model and never replaces a raw time.
 
 ## Markers (the marker app)
 
 **Payload** — one format for every carrier; version 1 is today's clock page:
-- `VIDLIB-CLOCK:1:<unix ms>` — time only (exists).
+- `TAPELIB-CLOCK:1:<unix ms>` — time only (exists).
 - Version 2 adds optional fields: time uncertainty, latitude/longitude/altitude and accuracy,
   project, note, a random marker ID, and an optional signature (HMAC with a household key) so
   codes from other people or old screenshots can be rejected. Parsers accept both versions.
@@ -109,7 +109,7 @@ shown.
    output schema registry, version, idempotence key).
 4. The observation store in `derived`, keyed by (content ID, analyzer, version).
 5. Proposal → decision flow with journal events and per-kind apply policies.
-6. A `vidlib-testkit` trait for takes that show or play a marker, with ground truth.
+6. A `tapelib-testkit` trait for takes that show or play a marker, with ground truth.
 
 Adding an analysis afterwards = an analyzer worker + an observation schema + optionally an
 interpreter rule. No change to custody, the journal format or the catalog structure.

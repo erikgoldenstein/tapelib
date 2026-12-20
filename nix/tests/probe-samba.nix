@@ -17,8 +17,8 @@ pkgs.testers.runNixOSTest {
           "map to guest" = "Bad User";
           "server min protocol" = "SMB3";
         };
-        vidlib = {
-          path = "/srv/vidlib";
+        tapelib = {
+          path = "/srv/tapelib";
           "read only" = "yes";
           "guest ok" = "yes";
           "follow symlinks" = "yes";
@@ -26,7 +26,7 @@ pkgs.testers.runNixOSTest {
         };
       };
     };
-    systemd.tmpfiles.rules = [ "d /srv/vidlib 0755 root root -" ];
+    systemd.tmpfiles.rules = [ "d /srv/tapelib 0755 root root -" ];
   };
   nodes.client = { pkgs, ... }: {
     environment.systemPackages = [ pkgs.samba pkgs.cifs-utils ];
@@ -37,18 +37,18 @@ pkgs.testers.runNixOSTest {
     start_all()
     server.wait_for_unit("samba-smbd.service")
     server.succeed(
-      "mkdir -p /srv/vidlib/originals/ingest-1 /srv/vidlib/views/by-shoot/trip /srv/outside",
-      "head -c 1048576 /dev/urandom > /srv/vidlib/originals/ingest-1/C0001.MP4",
+      "mkdir -p /srv/tapelib/originals/ingest-1 /srv/tapelib/views/by-shoot/trip /srv/outside",
+      "head -c 1048576 /dev/urandom > /srv/tapelib/originals/ingest-1/C0001.MP4",
       "echo secret > /srv/outside/secret",
-      "ln -s ../../../originals/ingest-1/C0001.MP4 /srv/vidlib/views/by-shoot/trip/C0001.MP4",
-      "ln -s /srv/outside/secret /srv/vidlib/views/escape",
-      "ln -s ../../outside/secret /srv/vidlib/views/escape-relative",
+      "ln -s ../../../originals/ingest-1/C0001.MP4 /srv/tapelib/views/by-shoot/trip/C0001.MP4",
+      "ln -s /srv/outside/secret /srv/tapelib/views/escape",
+      "ln -s ../../outside/secret /srv/tapelib/views/escape-relative",
     )
-    want = server.succeed("sha256sum < /srv/vidlib/originals/ingest-1/C0001.MP4").split()[0]
+    want = server.succeed("sha256sum < /srv/tapelib/originals/ingest-1/C0001.MP4").split()[0]
     client.wait_for_unit("multi-user.target")
     client.wait_until_succeeds("smbclient -N -L //server", timeout=60)
 
-    smb = "smbclient -N //server/vidlib -m SMB3 -c "
+    smb = "smbclient -N //server/tapelib -m SMB3 -c "
     # Pure SMB client: the in-share link is a plain file with the original's bytes.
     client.succeed(smb + "'get views/by-shoot/trip/C0001.MP4 /tmp/viaview'")
     assert client.succeed("sha256sum < /tmp/viaview").split()[0] == want
@@ -64,10 +64,10 @@ pkgs.testers.runNixOSTest {
     assert "NT_STATUS_ACCESS_DENIED" in out or "NT_STATUS_MEDIA_WRITE_PROTECTED" in out, out
     out = client.succeed(smb + "'del originals/ingest-1/C0001.MP4' 2>&1 || true")
     assert "NT_STATUS" in out, out
-    server.succeed("test -f /srv/vidlib/originals/ingest-1/C0001.MP4")
+    server.succeed("test -f /srv/tapelib/originals/ingest-1/C0001.MP4")
 
     # Kernel cifs client (SMB 3.1.1, no POSIX extensions): also a regular file.
-    client.succeed("mkdir -p /mnt/v && mount -t cifs //server/vidlib /mnt/v -o guest,vers=3.1.1,ro")
+    client.succeed("mkdir -p /mnt/v && mount -t cifs //server/tapelib /mnt/v -o guest,vers=3.1.1,ro")
     kind = client.succeed("stat -c %F /mnt/v/views/by-shoot/trip/C0001.MP4").strip()
     assert kind == "regular file", kind
     assert client.succeed("sha256sum < /mnt/v/views/by-shoot/trip/C0001.MP4").split()[0] == want

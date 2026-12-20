@@ -1,22 +1,22 @@
-# Prometheus alert rules for vidlib (scrape https://nas:7443/v1/metrics with a reader cert).
+# Prometheus alert rules for tapelib (scrape https://nas:7443/v1/metrics with a reader cert).
 groups:
-  - name: vidlib
+  - name: tapelib
     rules:
-      - alert: VidlibPoolFill
-        expr: vidlib_pool_fill_ratio > 0.8
+      - alert: TapelibPoolFill
+        expr: tapelib_pool_fill_ratio > 0.8
         for: 1h
         annotations: { summary: "Archive pool above 80 %" }
-      - alert: VidlibReadOnly
-        expr: vidlib_read_only == 1
+      - alert: TapelibReadOnly
+        expr: tapelib_read_only == 1
         annotations: { summary: "Archive is read-only (journal damage or unknown events); see runbooks/catalog-corrupt.md" }
-      - alert: VidlibFixityFailed
-        expr: vidlib_location_failed_contents > 0
+      - alert: TapelibFixityFailed
+        expr: tapelib_location_failed_contents > 0
         annotations: { summary: "Contents failed verification at {{ $labels.location }}; see runbooks/fixity-failure.md" }
-      - alert: VidlibVerificationStale
-        expr: vidlib_location_oldest_verification_seconds > 86400 * 90
+      - alert: TapelibVerificationStale
+        expr: tapelib_location_oldest_verification_seconds > 86400 * 90
         for: 1d
         annotations: { summary: "{{ $labels.location }} not fully verified for 90 days (offline disk not plugged in, replica stopped?)" }
-      - alert: VidlibBelowSafe
-        expr: vidlib_contents_by_level{level=~"None|Ingested|TravelSafe"} > 0
+      - alert: TapelibBelowSafe
+        expr: tapelib_contents_by_level{level=~"None|Ingested|TravelSafe"} > 0
         for: 2d
         annotations: { summary: "Originals below SafeToFormat for two days (replica stale?)" }

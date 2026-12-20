@@ -1,7 +1,7 @@
 # filmcraft-roundtrip — Phase 0.11: the edit → render loop through FilmCraft, headless
 # (PLAN.md §The edit → render loop). Frame-numbered originals and ½-res proxies are generated;
 # FilmCraft edits the proxies (cuts, a gap, a timecode-based start, 50 % speed, a grade, a
-# scaled VFR phone clip), exports OTIO / FCP7 XML / EDL and renders; vidlib conforms the OTIO
+# scaled VFR phone clip), exports OTIO / FCP7 XML / EDL and renders; tapelib conforms the OTIO
 # to the originals; FilmCraft imports it and renders from the originals; every render is
 # checked frame by frame against what the OTIO says. Results: <out>/results.json.
 #
@@ -26,7 +26,7 @@ done
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 fx="$out/fx"
-vidlib-roundtrip fixtures "$fx" --seconds 4 > /dev/null
+tapelib-roundtrip fixtures "$fx" --seconds 4 > /dev/null
 m="$fx/manifest.json"
 cd "$out"
 fcj() { "$fc" --compact "$@"; }
@@ -62,24 +62,24 @@ EOF
 fcj --project p.fcproj --save run edit.jsonl > edit.log
 "$fc" --project p.fcproj export proxy-render.mov --format prores 2> /dev/null
 
-# Conform to originals (vidlib), as is and with FilmCraft's source-pixel motion anchor moved to
+# Conform to originals (tapelib), as is and with FilmCraft's source-pixel motion anchor moved to
 # the original's centre (what a FilmCraft adapter has to do; see results).
-vidlib-roundtrip conform edit.otio --manifest "$m" --out conformed.otio
+tapelib-roundtrip conform edit.otio --manifest "$m" --out conformed.otio
 jq '(.. | objects | select(.effect? == "motion") | .params.anchor.value.Vec2) |= {x: 960.0, y: 540.0}' \
   conformed.otio > conformed-anchor.otio
 for v in conformed conformed-anchor; do
   fcj --save-as "$v.fcproj" exec file.import "$(jq -nc --arg p "$out/$v.otio" '{paths: [$p]}')" > /dev/null
   "$fc" --project "$v.fcproj" export "$v-render.mov" --format prores 2> /dev/null
 done
-vidlib-roundtrip reference conformed.otio --out reference.mp4
+tapelib-roundtrip reference conformed.otio --out reference.mp4
 
 check() { # otio render → {matching, expected, rendered}
-  vidlib-roundtrip verify "$1" --manifest "$m" --render "$2" 2> /dev/null |
+  tapelib-roundtrip verify "$1" --manifest "$m" --render "$2" 2> /dev/null |
     jq -c '.result | {matching, expected, rendered}'
 }
 jq -n \
   --arg version "$("$fc" --version)" \
-  --argjson items "$(vidlib-roundtrip inspect edit.otio | jq -c '[.[] | select(.kind == "Video")]')" \
+  --argjson items "$(tapelib-roundtrip inspect edit.otio | jq -c '[.[] | select(.kind == "Video")]')" \
   --argjson proxy "$(check edit.otio proxy-render.mov)" \
   --argjson orig "$(check conformed.otio conformed-render.mov)" \
   --argjson orig_anchor "$(check conformed.otio conformed-anchor-render.mov)" \

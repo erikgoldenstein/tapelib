@@ -1,7 +1,7 @@
 name: fuzz
 
 # libFuzzer over the parsers (MHL, journal, metadata, edit formats). The stable property tests
-# in tools/vidlib-fuzz run on every push; this goes deeper, nightly.
+# in tools/tapelib-fuzz run on every push; this goes deeper, nightly.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -24,7 +24,7 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: seed corpus
-        run: VIDLIB_WRITE_CORPUS=$GITHUB_WORKSPACE/fuzz/corpus nix develop -c cargo test -p vidlib-fuzz --test bodies corpus --locked
+        run: TAPELIB_WRITE_CORPUS=$GITHUB_WORKSPACE/fuzz/corpus nix develop -c cargo test -p tapelib-fuzz --test bodies corpus --locked
       # The flake's stable rustc: -Z flags via RUSTC_BOOTSTRAP; no ASan runtime ships with it,
       # and the workspace forbids unsafe code, so coverage-guided panics are what we look for.
       - name: fuzz ${{ matrix.target }}

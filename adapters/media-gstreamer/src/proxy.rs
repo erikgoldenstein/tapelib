@@ -194,7 +194,7 @@ pub fn make(
         "filesrc name=src ! decodebin name=d \
          d. ! queue ! videoconvert ! videorate ! videoscale ! videoconvert ! \
          video/x-raw,width={w},height={h},format={fmt},pixel-aspect-ratio=1/1,framerate={n}/{dd} ! \
-         {enc} ! taginject scope=global tags=\"comment=vidlib:{asset}\" ! queue ! {mux} name=mux ! filesink name=sink {audio}",
+         {enc} ! taginject scope=global tags=\"comment=tapelib:{asset}\" ! queue ! {mux} name=mux ! filesink name=sink {audio}",
         fmt = recipe.format(),
         n = fps.0,
         dd = fps.1,

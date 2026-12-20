@@ -4,7 +4,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use vidlib_media_gstreamer::proxy::{self, Recipe};
+use tapelib_media_gstreamer::proxy::{self, Recipe};
 
 fn ffmpeg(args: &[&str]) -> bool {
     Command::new("ffmpeg")
@@ -16,7 +16,7 @@ fn ffmpeg(args: &[&str]) -> bool {
 
 #[test]
 fn proxy_keeps_every_frame_and_carries_the_asset_id() {
-    vidlib_media_gstreamer::init().unwrap();
+    tapelib_media_gstreamer::init().unwrap();
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("src.mov");
     // 2 s at 25 fps with a frame counter burnt in, and audio.
@@ -62,13 +62,13 @@ fn proxy_keeps_every_frame_and_carries_the_asset_id() {
         .output()
         .unwrap();
     let tags = String::from_utf8_lossy(&tags.stdout);
-    assert!(tags.contains("vidlib:blake3-s1-abc"), "{tags}");
-    assert!(vidlib_media_gstreamer::health(&out, Duration::from_secs(60)).ok);
+    assert!(tags.contains("tapelib:blake3-s1-abc"), "{tags}");
+    assert!(tapelib_media_gstreamer::health(&out, Duration::from_secs(60)).ok);
 }
 
 #[test]
 fn vfr_source_is_conformed_to_a_declared_timebase() {
-    vidlib_media_gstreamer::init().unwrap();
+    tapelib_media_gstreamer::init().unwrap();
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("vfr.mp4");
     // Frame timing jitters: drop every third frame of a 30 fps source, keep timestamps.
@@ -93,7 +93,7 @@ fn vfr_source_is_conformed_to_a_declared_timebase() {
 
 #[test]
 fn a_corrupt_file_reports_unhealthy_instead_of_crashing() {
-    vidlib_media_gstreamer::init().unwrap();
+    tapelib_media_gstreamer::init().unwrap();
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("c.mov");
     assert!(ffmpeg(&[
@@ -109,6 +109,6 @@ fn a_corrupt_file_reports_unhealthy_instead_of_crashing() {
     let n = b.len();
     b.truncate(n / 3);
     std::fs::write(&src, &b).unwrap();
-    let h = vidlib_media_gstreamer::health(&src, Duration::from_secs(30));
+    let h = tapelib_media_gstreamer::health(&src, Duration::from_secs(30));
     assert!(!h.ok || h.frames < 25, "{h:?}");
 }

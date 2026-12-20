@@ -1,9 +1,9 @@
-# vidlib
+# tapelib
 
-vidlib keeps everything you capture on cameras, audio recorders and other devices safe and
+tapelib keeps everything you capture on cameras, audio recorders and other devices safe and
 organized.
 
-Plug in a card, at home or on the road, and vidlib copies it, verifies every file, and tells
+Plug in a card, at home or on the road, and tapelib copies it, verifies every file, and tells
 you when the card is safe to format. Footage you already have on old drives can be brought in
 the same way.
 

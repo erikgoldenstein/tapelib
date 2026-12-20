@@ -2,13 +2,13 @@
 # layout, D4): which immutability mechanisms hold, whether hardlinks or block clones work
 # across datasets, and how snapshots and holds behave.
 #
-# It creates ONE scratch dataset <parent>/vidlib-probe-<UTC time>, works only inside it, and
+# It creates ONE scratch dataset <parent>/tapelib-probe-<UTC time>, works only inside it, and
 # destroys exactly that dataset at the end (unless --keep). Nothing else on the pool is touched.
 # Results: JSON on stdout.
 
 usage() {
   echo "usage: probe-zfs --parent POOL/DATASET [--keep]" >&2
-  echo "  creates and later destroys POOL/DATASET/vidlib-probe-<time>" >&2
+  echo "  creates and later destroys POOL/DATASET/tapelib-probe-<time>" >&2
   exit 64
 }
 parent="" keep=0
@@ -24,7 +24,7 @@ done
 zfs list -H -o name "$parent" >/dev/null || { echo "no dataset $parent" >&2; exit 66; }
 
 pool=${parent%%/*}
-probe="$parent/vidlib-probe-$(date -u +%Y%m%dT%H%M%SZ)"
+probe="$parent/tapelib-probe-$(date -u +%Y%m%dT%H%M%SZ)"
 created=0
 mp=""
 results="{}"
@@ -46,7 +46,7 @@ cleanup() {
   for f in "$mp"/originals/sealed.bin "$mp"/originals/immutable.bin; do
     [ -e "$f" ] && chattr -i "$f" 2>/dev/null
   done
-  zfs release vidlib-probe "$probe/originals@sealed-1" 2>/dev/null
+  zfs release tapelib-probe "$probe/originals@sealed-1" 2>/dev/null
   if [ "$keep" = 1 ]; then
     echo "kept $probe (destroy with: zfs destroy -r $probe)" >&2
   else
@@ -146,7 +146,7 @@ attempt chattr_immutable_blocks_root_unlink rm -f "$mp/originals/immutable.bin"
 
 # Snapshot + hold: a held snapshot cannot be destroyed.
 zfs snapshot "$probe/originals@sealed-1"
-zfs hold vidlib-probe "$probe/originals@sealed-1"
+zfs hold tapelib-probe "$probe/originals@sealed-1"
 attempt destroy_held_snapshot zfs destroy "$probe/originals@sealed-1"
 record snapshot_dir_visible "$([ -r "$mp/originals/.zfs/snapshot/sealed-1/sealed.bin" ] && echo true || echo false)"
 attempt write_into_snapshot_dir sh -c "echo x >> '$mp/originals/.zfs/snapshot/sealed-1/sealed.bin'"

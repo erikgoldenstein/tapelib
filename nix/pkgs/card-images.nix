@@ -1,10 +1,10 @@
-# FAT card images from a synthetic device spec (vidlib-testkit): one image per snapshot, the
+# FAT card images from a synthetic device spec (tapelib-testkit): one image per snapshot, the
 # way a card looks after each step (as recorded, formatted, recorded again, …). Each image is
 # a plain vfat filesystem the VM tests hot-plug as USB storage.
-{ runCommand, vidlib-testkit, dosfstools, mtools, spec }:
+{ runCommand, tapelib-testkit, dosfstools, mtools, spec }:
 
-runCommand "card-images" { nativeBuildInputs = [ vidlib-testkit dosfstools mtools ]; } ''
-  vidlib-testkit card --out tree ${spec}
+runCommand "card-images" { nativeBuildInputs = [ tapelib-testkit dosfstools mtools ]; } ''
+  tapelib-testkit card --out tree ${spec}
   mkdir -p $out
   for snap in tree/*/*/; do
     name=$(basename "$snap")

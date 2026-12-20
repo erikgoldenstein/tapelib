@@ -1,7 +1,7 @@
 # Failure-mode analysis (FMEA)
 
 Every way footage can be **lost, corrupted, misdated, misattributed, duplicated, exposed or made
-unfindable**, from capture to year 10, and every way vidlib's own claims can be wrong (PLAN.md
+unfindable**, from capture to year 10, and every way tapelib's own claims can be wrong (PLAN.md
 §Phase 0D). This table drives the spec (`docs/spec.md`, Phase 1) and the test suite: every row
 names its detection, its mitigation and the test that proves it.
 
@@ -27,16 +27,16 @@ axes and checking every combination finds failures a seed list misses.
 | Findability | It can be found, once, in the right shoot | duplicate imports, wrong shoot |
 | Confidentiality | Only the intended people can see it | travel SSD stolen |
 | Usability | It still decodes and edits correctly | codec no longer supported |
-| **Truthful status** | What vidlib *says* (verified, safe to format, archived) is true | a bug marks a copy verified |
+| **Truthful status** | What tapelib *says* (verified, safe to format, archived) is true | a bug marks a copy verified |
 
 The last property is the custody layer's own: a false "safe to format" is how a careful user
-loses footage, so vidlib's claims are failure modes of their own.
+loses footage, so tapelib's claims are failure modes of their own.
 
 **Where** — the life cycle: capture → card → ingest read → transfer and write → seal → travel
 and sync → storage at rest → replication and offline copies → access (shares, Immich) → catalog
 and journal → existing-archive import (J0) → edit and render → operation over years.
 
-**Why** — cause classes: **H** hardware and media · **B** a bug in vidlib · **X** external
+**Why** — cause classes: **H** hardware and media · **B** a bug in tapelib · **X** external
 software (OS, filesystem, camera firmware, Immich, editors) · **U** human error · **E**
 environment and disaster · **A** adversary · **T** time (obsolescence, forgotten knowledge).
 
@@ -48,13 +48,13 @@ the empty cells are empty.
 - **Severity (S):** 5 footage lost for good · 4 lost unless an operator restores it, or a
   guarantee silently broken · 3 misdated, misattributed, duplicated or unfindable · 2 a
   guarantee weaker than shown, or recoverable inconvenience · 1 cosmetic.
-- **Likelihood (L)** over the archive's life, *before* vidlib's mitigation: 5 monthly or more ·
+- **Likelihood (L)** over the archive's life, *before* tapelib's mitigation: 5 monthly or more ·
   4 about yearly · 3 a few times in ten years · 2 possible, under 10 % in ten years · 1 freak.
-- **Detection (D)** *with* vidlib's mitigation in place: 1 immediate and automatic · 2 by a
+- **Detection (D)** *with* tapelib's mitigation in place: 1 immediate and automatic · 2 by a
   scheduled check · 3 only by a heuristic or if someone looks · 4 likely unnoticed until harm ·
   5 undetectable.
 - **Priority** = S × L. **Rules:** priority ≥ 15, or S = 5 with D ≥ 3, needs a Phase 1
-  simulation test (Gate 1); D ≥ 4 with S ≥ 4 is not acceptable as is for a failure inside vidlib's reach — detection
+  simulation test (Gate 1); D ≥ 4 with S ≥ 4 is not acceptable as is for a failure inside tapelib's reach — detection
   must improve or the decision must be *escalate*; outside its reach (C15, C16) it is
   *accept* with the reason stated.
 
@@ -86,8 +86,8 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | C12 | Counterfeit card reports more capacity than it has | H/A: fake cards | Recording overwrites earlier footage on the card, unseen until read | 5 | 2 | 3 | Container parse fails; zero or repeated blocks; card capacity vs model | Report damaged files; runbook: test new cards with `f3` before use | `sim:` fake-capacity card image (to add); `runbook:` new card | mitigate |
 | C13 | Files outside the media folders are not copied (sidecars, XML, hidden, camera proxies) | B: filtering by type or folder | Metadata or clip parts lost when the card is formatted | 4 | 4 | 1 | Card tree vs ingest tree, file by file | Copy the whole card tree byte for byte, no filters; ignored nothing | `oracle:` `b3sum` of the card image tree = ingest tree | mitigate |
 | C14 | Card-level index rewritten between ingests (`MEDIAPRO.XML`) | X [prior-art: Hedge] | Same name, new content; collision or stale index | 2 | 4 | 1 | Content IDs | Per-ingest directories keep each version | `sim:` re-ingest after more recording | mitigate |
-| C15 | Card lost or destroyed before ingest | U/E | Footage lost | 5 | 3 | 5 | — | Outside vidlib; J2 makes ingesting on the go easy; runbook advice | — | **accept**: vidlib cannot see a card it never read; the mitigation is ingesting soon, which J1/J2 make cheap |
-| C16 | Footage deleted in camera before ingest | U | Lost by intent or mistake | 3 | 3 | 5 | — | — | — | **accept**: the camera is outside custody; vidlib starts at the card read |
+| C15 | Card lost or destroyed before ingest | U/E | Footage lost | 5 | 3 | 5 | — | Outside tapelib; J2 makes ingesting on the go easy; runbook advice | — | **accept**: tapelib cannot see a card it never read; the mitigation is ingesting soon, which J1/J2 make cheap |
+| C16 | Footage deleted in camera before ingest | U | Lost by intent or mistake | 3 | 3 | 5 | — | — | — | **accept**: the camera is outside custody; tapelib starts at the card read |
 
 ## Ingest, transfer and seal
 
@@ -102,7 +102,7 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | T7 | A bug marks an unverified copy as verified | B | False `SafeToFormat` → loss | 5 | 3 | 3 | Levels computed from verification events; external checks | Typestate; property tests; `ascmhl-debug verify` / `b3sum -c` at every gate | `prop:` level sequences; `oracle:` at gates | mitigate |
 | T8 | Staging cleaned while still needed | B/U | Lost mid-ingest | 4 | 2 | 2 | Staging tied to journal state | Never exported; cleaned only after `Sealed` | `sim:` failpoint matrix | mitigate |
 | T9 | "Verified" means size/mtime only | B/X [prior-art: OffShoot default, Offload Manager option] | False confidence, card formatted | 5 | 2 | 1 | Levels list the evidence they rest on | Levels need byte hashes from independent reads of every copy; no size-only mode exists | `prop:` levels only from hash events | mitigate |
-| T10 | A hash taken from an existing manifest counted as verified | B [prior-art: OffShoot MHL reuse] | Source corruption unnoticed | 4 | 3 | 2 | Manifest hashes are *claimed* | Only hashes vidlib read count; claimed vs read compared | `sim:` J0 import of a folder whose MHL disagrees | mitigate |
+| T10 | A hash taken from an existing manifest counted as verified | B [prior-art: OffShoot MHL reuse] | Source corruption unnoticed | 4 | 3 | 2 | Manifest hashes are *claimed* | Only hashes tapelib read count; claimed vs read compared | `sim:` J0 import of a folder whose MHL disagrees | mitigate |
 | T11 | The "independent" re-read is served from cache, not the medium | X: OS page cache, ZFS ARC | Verification compares RAM with RAM; a bad read or write passes | 5 | 5 | 1 | Uncached re-reads (D would be 4–5 without the mitigation: cache hits look like successful verifies) | Verify reads bypass caches (`O_DIRECT` or evict and check with `mincore`; card read via the block device); destination read-back after eviction, or on the receiving machine | `int:` verify reads are uncached; `vm:` corruption injected below the cache must fail the verify | mitigate — **top priority** (25) |
 | T12 | Paths that cannot coexist on the target (case-only differences, Unicode normalization, invalid names, length) | X: case-insensitive SMB/exFAT/APFS | Two files collapse into one: silent loss | 5 | 2 | 1 | Preflight: case-folded and normalized path collisions (inventory `stats` already reports them) | Paths kept as bytes; target capabilities declared; refuse before copying | `sim:` source with `A.WAV` and `a.wav` to a case-insensitive target | mitigate |
 | T13 | Agent or server clock wrong | X: no NTP, dead RTC | Wrong ingest-time bounds and journal times | 3 | 3 | 2 | NTP sync state checked and journaled | Upper bounds only from a synced clock | `sim:` unsynced server clock | mitigate |
@@ -140,12 +140,12 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | A11 | Replication carries a deletion or corruption to the replica | X/U/A: push replication mirrors a destroyed dataset | Both home copies gone | 5 | 2 | 2 | Replica verifier; snapshot counts | Replica **pulls** and keeps its own snapshot retention and holds; the NAS has no delete rights on it | `sim:` source dataset destroyed → replica keeps its snapshots | mitigate |
 | A12 | Pool full forces snapshot deletion | U/E | Reversibility and history gone; ingest stops | 4 | 3 | 1 | Capacity forecast, alert at 80 % | Snapshot space reserved; forecast from ingest history | `sim:` pool at 80 % and 95 % | mitigate |
 | A13 | Encryption or signing keys lost | U | Offline disk, travel SSD or hash-list signatures unusable | 5 | 2 | 2 | Restore drill with the escrowed key, not a cached one | Key escrow runbook (paper + password manager) | `runbook:` key escrow; `real:` drill | mitigate |
-| A14 | Knowledge lost: vidlib unmaintained, admin unavailable | T | Archive not restorable by others | 4 | 3 | 3 | Yearly drill *without* vidlib | Plain files + `b3sum` + ASC MHL (Inv. 7, 11); runbooks | `real:` yearly restore with standard tools only | mitigate |
+| A14 | Knowledge lost: tapelib unmaintained, admin unavailable | T | Archive not restorable by others | 4 | 3 | 3 | Yearly drill *without* tapelib | Plain files + `b3sum` + ASC MHL (Inv. 7, 11); runbooks | `real:` yearly restore with standard tools only | mitigate |
 | A15 | Offline disk degrades or is unreadable elsewhere | H/X: disk aging, filesystem choice | `Archived` copy useless when needed | 4 | 3 | 2 | Full read-back at every rotation | Verify on rotation; filesystem and encryption documented (D2, D6) | `sim:` offline disk with a bad sector | mitigate |
 | A16 | A copy is changed by a legitimate write path (bug, admin, app before shares were read-only) — ZFS checksums the new bytes, scrub stays clean | B/U/X | Silent loss of the original content on that copy | 5 | 2 | 1 | Daily seal check: held seal snapshot, `zfs diff` empty (D5); fixity against the ingest hash | Repair from another copy | `sim:` file rewritten in `originals` after seal → seal check fails | mitigate |
 | A17 | Replication tool (syncoid) misconfigured: push with delete rights, or retention pruning the replica faster than intended | U | A11 risk returns; replica history shorter than believed | 4 | 3 | 2 | Verifier checks replica snapshot ages against its declared retention | Pull from the replica recommended (D2); warning on short history | `sim:` replica snapshots pruned early | mitigate |
 | A18 | A partial restore or copy takes an ingest folder without the earlier ingests holding its deduplicated bytes | U: selective restore, hand copy | Card restored incomplete; believed complete | 3 | 2 | 2 | Manifest names every holder; rebuild reports each missing file; whole-archive `b3sum -c` fails | References are one level deep to a sealed holder, so the closure is the manifest's `stored` set; restore runbook copies it | `int: layout::every_dedup_reference_is_one_level_deep_to_a_sealed_holder`; `oracle: exit-test` step 4 | mitigate |
-| A19 | A successor finds the archive but no map: opaque folder names, no README | T | Restore delayed or done wrong (A14) | 3 | 3 | 3 | Exit test without vidlib | `README.txt` at the root with layout version and restore recipe (ADR 0012) | `oracle: exit-test` (checks README presence: absent today) | mitigate (README: to do) |
+| A19 | A successor finds the archive but no map: opaque folder names, no README | T | Restore delayed or done wrong (A14) | 3 | 3 | 3 | Exit test without tapelib | `README.txt` at the root with layout version and restore recipe (ADR 0012) | `oracle: exit-test` (checks README presence: absent today) | mitigate (README: to do) |
 
 ## Access, shares and Immich
 
@@ -168,7 +168,7 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | J7 | Catalog shows more than the journal supports (projection bug) | B | Protection shown that does not exist | 4 | 3 | 2 | Periodic rebuild and diff | Levels always recomputed from events; rebuild-diff scheduled | `sim:` rebuild equals the live catalog | mitigate |
 | J8 | Time-zone rules change (tzdata) | X | Corrected times shift retroactively | 2 | 3 | 3 | Stored offsets vs recomputed | Store the offset used with each correction; recompute only explicitly | `unit:` correction keeps its offset | mitigate |
 | J9 | Card attributed to the wrong device | U/X: identical cameras | Wrong clock period, wrong shoot | 3 | 3 | 3 | Camera serial in metadata vs the chosen device | Device identity from serial where present; the prompt shows the evidence | `sim:` two identical cameras | mitigate |
-| J10 | Immich and vidlib show different dates for the same clip | X/U: by design in `immich.dates = independent` | User searches the wrong date in one of them | 2 | 4 | 1 | vidlib reads Immich dates and lists differences | Difference shown in vidlib; push or pull mode available (D3) | `sim:` Immich date edited → difference shown, nothing overwritten | **accept**: the user chose independent dates; differences are shown, not hidden |
+| J10 | Immich and tapelib show different dates for the same clip | X/U: by design in `immich.dates = independent` | User searches the wrong date in one of them | 2 | 4 | 1 | tapelib reads Immich dates and lists differences | Difference shown in tapelib; push or pull mode available (D3) | `sim:` Immich date edited → difference shown, nothing overwritten | **accept**: the user chose independent dates; differences are shown, not hidden |
 | J11 | A sidecar is attached to the wrong clip (recycled names after a format; sidecar not re-copied because its bytes were already archived) | B | Wrong metadata (time, frame rate, colour settings) applied to a clip | 3 | 4 | 2 | Grouping re-run and diffed against the manifests | Clips grouped within one ingest manifest only, keyed by the primary's content ID; manifests list every file including known ones (PLAN §What belongs together) | `sim:` testkit `photo-video-recycled` 1-asis then 3-recorded: each pair stays with its own clip | mitigate |
 | J12 | A foreign or stale marker is read (someone else's code, a screenshot of an old one, a code visible in the background) | U/A | Wrong clock offset, location or project applied to many clips | 3 | 3 | 2 | Plausibility: offsets within a clock session must agree; marker time vs ingest-time bounds | Marker ID + optional household signature; payload checksums; proposals are journaled decisions and reversible; raw times never replaced | `sim:` testkit take showing a foreign and a stale marker → rejected or flagged | mitigate |
 | J13 | A proposal is applied to the wrong scope (clock session boundary wrong, location carried past a move) | B | Misdated or mislocated clips | 3 | 3 | 3 | Evidence shown per value; conflicts with file metadata shown | Explicit, bounded scopes (session, time window); default policy `suggest`; precedence rule keeps every candidate | `sim:` two clock sessions with one marker each; location window ends at the next marker | mitigate |
@@ -183,7 +183,7 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | L4 | Derivative mistaken for the original | U: transcodes with the same name | Wrong file kept | 3 | 3 | 3 | Same name or duration, different hash | Reported, never merged | `sim:` derivatives reported | mitigate |
 | L5 | Source changes during inventory | X: live writes | Listing matches no state | 3 | 3 | 1 | Snapshot root; changed-during-read check | Inventory refuses live roots by default | `int: inventory` tests | mitigate (done) |
 | L6 | Old drive fails during inventory or import | H | Partial listing; data lost | 4 | 3 | 1 | Read errors per file | Image a failing drive with `ddrescue` first, inventory the image | `runbook:` old drive; `sim:` dm-error under a source | mitigate |
-| L7 | Legacy files already damaged, with no reference | H/X: years of copies | Broken footage archived as is | 3 | 4 | 3 | Zero runs (inventory); container parse; decode sample | Reported per file; nothing can restore them | `int:` inventory zero-block measure | **mitigate + accept residual**: damage before vidlib cannot be undone, only shown |
+| L7 | Legacy files already damaged, with no reference | H/X: years of copies | Broken footage archived as is | 3 | 4 | 3 | Zero runs (inventory); container parse; decode sample | Reported per file; nothing can restore them | `int:` inventory zero-block measure | **mitigate + accept residual**: damage before tapelib cannot be undone, only shown |
 | L8 | Same content in several sources with conflicting provenance or times | U | Wrong time or origin chosen | 2 | 4 | 1 | Content hash across inventories | All provenance kept; time by source ranking | `sim:` two sources, one content | mitigate |
 | L9 | A diverging copy is taken for the original (same name and size, different content) | H/U: corrupt or partial copy | Bad copy imported, good one deleted | 5 | 3 | 1 | Inventory `stats` across sources: same name + size, different hash | Each group reviewed before any source deletion; both contents imported | `int:` stats diverging copies; `sim:` two drives with a corrupt copy | mitigate |
 | L10 | A legacy source is deleted while its content exists nowhere else | U | Loss | 5 | 3 | 1 | Single-copy report across inventories | "May delete" only at `SafeToFormat`, per source; single-copy content listed first | `sim:` source deletion offered too early is refused | mitigate |
@@ -193,7 +193,7 @@ NixOS VM test, `oracle:` external check, `real:` Phase R check, `runbook:` docum
 | # | Failure | Cause | Effect | S | L | D | Detection | Mitigation | Test | Decision |
 |---|---|---|---|---|---|---|---|---|---|---|
 | E1 | VFR source conformed wrong | X: phones, action cams | Render out of sync | 3 | 4 | 1 | Frame-numbered verify (0.11: time-based) | Time-based conform; reference renderer | `sim:` VFR with and without rule | mitigate |
-| E2 | Proxy mapped to the wrong original | X: name-based relinking | Wrong footage in the render | 3 | 3 | 1 | Embedded asset ID; manifest | Resolution by ID; ambiguous references refused | `sim:` non-vidlib and ambiguous reference | mitigate |
+| E2 | Proxy mapped to the wrong original | X: name-based relinking | Wrong footage in the render | 3 | 3 | 1 | Embedded asset ID; manifest | Resolution by ID; ambiguous references refused | `sim:` non-tapelib and ambiguous reference | mitigate |
 | E3 | Partial render appears in the library | B/X: worker killed | Broken asset | 2 | 3 | 1 | Scratch → atomic move | Only complete renders sealed | `sim:` render worker killed | mitigate |
 | E4 | Editor stores geometry in source pixels; conform to larger originals shifts the picture | X [0.11: FilmCraft Motion anchor] | Render framed wrongly | 2 | 4 | 1 | Frame-numbered verify in several layouts | Adapter rescales by original ÷ proxy size | `int:` filmcraft-roundtrip (70/70 after rescale) | mitigate |
 | E5 | Proxy and original differ in duration or frame count | B/X | Edit points drift on conform | 3 | 3 | 1 | Proxy contract check at proxy creation | Contract enforced; mismatching proxies rejected | `sim:` proxy with a dropped frame | mitigate |
@@ -261,7 +261,7 @@ and the reason or evidence. Rows are never changed without an entry.
 | 2026-12-05 | T15, S8, A16, A17, J10 | Added | Decisions revised with the user (D1 have-list, D6 vault on a normal drive, D5 seal check, D2 standard replication tools, D3 independent dates) |
 | 2026-12-05 | S6, A15, J6 | Mitigation text follows D6 (gocryptfs), D2, D3 | Same |
 | 2026-12-05 | A16, X1 | Detection confirmed in VMs: `zfs diff` sees a rewritten original, ignores reads; writes and deletes through the read-only share are refused | `probe-zfs-vm`, `probe-samba-vm`; `atime=off` on originals so `written@` is usable too |
-| 2026-12-05 | C4, C5, C7, C11, C13, C14, T12 | Test basis: the synthetic card corpus (`vidlib-testkit`) generates each case with ground truth; real card images optional | User: vendor- and format-agnostic testing |
+| 2026-12-05 | C4, C5, C7, C11, C13, C14, T12 | Test basis: the synthetic card corpus (`tapelib-testkit`) generates each case with ground truth; real card images optional | User: vendor- and format-agnostic testing |
 | 2026-12-05 | J11 | Added | User question: how files that belong together stay together across formats |
 | 2026-12-05 | J12, J13 | Added | Content-analysis design (markers carrying time, location, project) |
 | 2026-12-07 | T16, A18, A19 | Added | Layout assessment (`docs/layout-assessment.md`, ADR 0012): in-place seal window (store test), deduplicated restore closure (store test, exit test), no map in the archive (exit test) |

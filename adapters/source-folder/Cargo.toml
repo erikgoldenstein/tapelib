@@ -1,5 +1,5 @@
 [package]
-name = "vidlib-source-folder"
+name = "tapelib-source-folder"
 description = "Source adapter: a mounted tree (card mount, folder, snapshot); walks without following links"
 version.workspace = true
 edition.workspace = true
@@ -8,9 +8,9 @@ publish.workspace = true
 
 [dependencies]
 rustix = { version = "1", features = ["fs"] }
-vidlib-core = { path = "../../crates/vidlib-core" }
-vidlib-io = { path = "../../crates/vidlib-io" }
-vidlib-ports = { path = "../../crates/vidlib-ports" }
+tapelib-core = { path = "../../crates/tapelib-core" }
+tapelib-io = { path = "../../crates/tapelib-io" }
+tapelib-ports = { path = "../../crates/tapelib-ports" }
 
 [dev-dependencies]
 tempfile = "3"

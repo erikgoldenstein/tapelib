@@ -1,3 +1,3 @@
 #![no_main]
 
-libfuzzer_sys::fuzz_target!(|data: &[u8]| vidlib_fuzz::mhl_chain(data));
+libfuzzer_sys::fuzz_target!(|data: &[u8]| tapelib_fuzz::mhl_chain(data));
