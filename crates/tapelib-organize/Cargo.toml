@@ -14,7 +14,7 @@ tapelib-core = { path = "../tapelib-core" }
 tapelib-media = { path = "../tapelib-media" }
 
 [features]
-openapi = ["dep:utoipa", "tapelib-core/openapi"]
+openapi = ["dep:utoipa", "tapelib-core/openapi", "tapelib-media/openapi"]
 
 [dev-dependencies]
 serde_json = "1"

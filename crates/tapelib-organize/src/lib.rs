@@ -10,6 +10,8 @@
 //!   bound (nothing was recorded after it was copied).
 //! - **Shoots** are runs of clips without a gap longer than the configured one.
 
+pub mod camera;
+pub mod cards;
 pub mod time;
 
 use std::collections::BTreeMap;
@@ -175,12 +177,7 @@ fn owned_by(f: &FileFact, p: &FileFact) -> bool {
 }
 
 fn device_of(f: &FileFact) -> Option<String> {
-    let p = f.probe.as_ref()?;
-    match (p.text("make"), p.text("model")) {
-        (Some(a), Some(b)) => Some(format!("{a} {b}")),
-        (Some(a), None) | (None, Some(a)) => Some(a.to_owned()),
-        (None, None) => p.text("bwf_originator").map(str::to_owned),
-    }
+    camera::infer_file(&f.path, f.probe.as_ref(), None, None).map(|c| c.name)
 }
 
 /// Groups one ingest's files into clips. Files that are neither media nor a sidecar of one
