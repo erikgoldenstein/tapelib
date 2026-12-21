@@ -7,11 +7,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
+blake3 = "1"
 utoipa = { version = "6", optional = true, features = ["macros"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-manual-roots", "rustls-tls-native-roots"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+subtle = "2"
 thiserror = "2"
 tapelib-core = { path = "../tapelib-core" }
 tapelib-ingest = { path = "../tapelib-ingest" }

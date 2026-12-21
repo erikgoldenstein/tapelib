@@ -99,6 +99,7 @@ fn travel_then_sync_then_reclaim() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),
             revoked: vec![],

@@ -598,6 +598,117 @@
         }
       }
     },
+    "/v1/enroll/ca": {
+      "get": {
+        "tags": [
+          "ops"
+        ],
+        "summary": "Public CA certificate PEM for fingerprint-pinned enrollment bootstrap (`tapelib-enroll://v1/`).",
+        "operationId": "enroll_ca",
+        "responses": {
+          "200": {
+            "description": "CA certificate PEM",
+            "content": {
+              "application/x-pem-file": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/enroll/redeem": {
+      "post": {
+        "tags": [
+          "ops"
+        ],
+        "summary": "Redeem a single-use enrollment token + client-generated PKCS#10 CSR for a signed mTLS cert.",
+        "operationId": "enroll_redeem",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedeemReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RedeemResp"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/enroll/tokens": {
+      "post": {
+        "tags": [
+          "ops"
+        ],
+        "summary": "Admin: create a short-lived, single-use `tapelib-enroll://v1/...` device pairing bundle.",
+        "operationId": "enroll_create_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTokenReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTokenResp"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/events": {
       "get": {
         "tags": [
@@ -2211,6 +2322,59 @@
           "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f"
         ]
       },
+      "CreateTokenReq": {
+        "type": "object",
+        "description": "`POST /v1/enroll/tokens` request body (Admin only).",
+        "required": [
+          "name",
+          "role",
+          "server"
+        ],
+        "properties": {
+          "enroll_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional reverse-proxy URL (e.g. `https://tape.erik.gdn`)."
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "server": {
+            "type": "string",
+            "description": "Direct mTLS server URL to embed in the bundle (e.g. `https://10.0.10.209:7443`)."
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Token lifetime in seconds (default 600, clamped to 60..=3600).",
+            "minimum": 0
+          }
+        }
+      },
+      "CreateTokenResp": {
+        "type": "object",
+        "description": "`POST /v1/enroll/tokens` response body.",
+        "required": [
+          "uri",
+          "bundle"
+        ],
+        "properties": {
+          "bundle": {
+            "$ref": "#/components/schemas/EnrollmentBundle"
+          },
+          "uri": {
+            "type": "string"
+          }
+        }
+      },
       "Derived": {
         "type": "object",
         "required": [
@@ -2300,6 +2464,51 @@
             "format": "int64",
             "description": "XXH64, seed 0, as ASC MHL and `xxhsum` use it.",
             "minimum": 0
+          }
+        }
+      },
+      "EnrollmentBundle": {
+        "type": "object",
+        "description": "The single trusted artifact handed to a new device (`tapelib-enroll://v1/<base64url>`).",
+        "required": [
+          "server",
+          "ca_fp",
+          "token",
+          "name",
+          "role",
+          "expires_at"
+        ],
+        "properties": {
+          "ca_fp": {
+            "type": "string",
+            "description": "Lowercase hex SHA-256 fingerprint of the tapelib CA certificate DER."
+          },
+          "enroll_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional HTTPS reverse-proxy URL (e.g. `https://tape.erik.gdn`) for redemption over WebPKI."
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "RFC 3339 UTC expiry timestamp."
+          },
+          "name": {
+            "type": "string",
+            "description": "Client identity name (embedded in `CN = <role>:<name>`)."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "Assigned role (enforced by server)."
+          },
+          "server": {
+            "type": "string",
+            "description": "Direct mTLS server URL to use after enrollment (e.g. `https://10.0.10.209:7443`)."
+          },
+          "token": {
+            "type": "string",
+            "description": "128-bit cryptographically random single-use secret (base64url, unpadded)."
           }
         }
       },
@@ -2702,6 +2911,46 @@
           }
         }
       },
+      "RedeemReq": {
+        "type": "object",
+        "description": "`POST /v1/enroll/redeem` request body.",
+        "required": [
+          "token",
+          "csr_pem"
+        ],
+        "properties": {
+          "csr_pem": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        }
+      },
+      "RedeemResp": {
+        "type": "object",
+        "description": "`POST /v1/enroll/redeem` response body.",
+        "required": [
+          "ca_pem",
+          "cert_pem",
+          "name",
+          "role"
+        ],
+        "properties": {
+          "ca_pem": {
+            "type": "string"
+          },
+          "cert_pem": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        }
+      },
       "RenderCreated": {
         "type": "object",
         "required": [
@@ -2744,6 +2993,16 @@
             "type": "string"
           }
         }
+      },
+      "Role": {
+        "type": "string",
+        "enum": [
+          "agent",
+          "verifier",
+          "reader",
+          "admin",
+          "worker"
+        ]
       },
       "RunOptions": {
         "type": "object",

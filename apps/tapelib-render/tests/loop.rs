@@ -115,6 +115,7 @@ fn checkout_send_render_is_frame_accurate() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),
             revoked: vec![],

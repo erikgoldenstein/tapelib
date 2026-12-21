@@ -57,6 +57,57 @@ impl Client {
         })
     }
 
+    /// Standard HTTPS client using system root certificates (for reverse-proxied deployments
+    /// such as `https://tape.erik.gdn` where the proxy terminates TLS and injects mTLS).
+    pub fn new_https(base: &str) -> Result<Self> {
+        let http = Http::builder()
+            .use_rustls_tls()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(None)
+            .tcp_user_timeout(Duration::from_secs(60))
+            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3)
+            .build()
+            .map_err(err)?;
+        Ok(Self {
+            base: base.trim_end_matches('/').to_owned(),
+            http,
+        })
+    }
+
+    /// HTTPS client pinned to a private CA without a client certificate (used for testing
+    /// unauthenticated rejection and public enrollment endpoints).
+    pub fn new_ca_only(base: &str, ca: &Path) -> Result<Self> {
+        let ca = Certificate::from_pem(
+            &std::fs::read(ca).map_err(|e| err(format!("{}: {e}", ca.display())))?,
+        )
+        .map_err(err)?;
+        let http = Http::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Some(Duration::from_secs(30)))
+            .build()
+            .map_err(err)?;
+        Ok(Self {
+            base: base.trim_end_matches('/').to_owned(),
+            http,
+        })
+    }
+
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base
+    }
+
+    /// Fetches a binary response body (e.g. a thumbnail or sprite sheet).
+    pub fn get_bytes(&self, p: &str) -> Result<Vec<u8>> {
+        let r = Self::check(self.http.get(self.url(p)).send().map_err(err)?)?;
+        r.bytes().map(|b| b.to_vec()).map_err(err)
+    }
+
     fn url(&self, p: &str) -> String {
         format!("{}{p}", self.base)
     }

@@ -4,6 +4,7 @@
 //! their own staging object); everything else takes the exclusive one.
 
 pub mod config;
+pub mod enroll;
 pub mod fixity;
 
 use std::net::SocketAddr;
@@ -48,6 +49,7 @@ pub struct AppState {
     pub staging: tapelib_store::Staging,
     pub incoming: tapelib_store::derived::Incoming,
     pub cfg: Arc<Config>,
+    pub enroll: Arc<enroll::EnrollmentStore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -263,6 +265,9 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(project_plan))
         .routes(routes!(render_jobs))
         .routes(routes!(get_render, put_render, add_render))
+        .routes(routes!(enroll_ca))
+        .routes(routes!(enroll_create_token))
+        .routes(routes!(enroll_redeem))
         .split_for_parts()
 }
 
@@ -289,8 +294,20 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Inv. 10: agents and verifiers can only add; reads need any role; the rest is admin.
+/// When online enrollment is enabled (`tls.ca_key` configured), `GET /v1/enroll/ca` and
+/// `POST /v1/enroll/redeem` are reachable without a client cert (protected by CA fingerprint
+/// pinning and a single-use 128-bit token).
 async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path();
+    let m = req.method().clone();
+    let is_enroll_public = st.cfg.tls.ca_key.is_some()
+        && ((m == HttpMethod::GET && path == "/v1/enroll/ca")
+            || (m == HttpMethod::POST && path == "/v1/enroll/redeem"));
+
     let Some(peer) = req.extensions().get::<Peer>().cloned() else {
+        if is_enroll_public {
+            return next.run(req).await;
+        }
         return api_err(
             StatusCode::UNAUTHORIZED,
             "forbidden",
@@ -325,33 +342,33 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
         )
         .into_response();
     }
-    let path = req.uri().path();
-    let m = req.method().clone();
-    let allowed = match peer.role {
-        Role::Admin => true,
-        Role::Reader => m == HttpMethod::GET,
-        Role::Verifier => {
-            m == HttpMethod::GET
-                || (m == HttpMethod::POST && (path == "/v1/verifications" || path == "/v1/have"))
-        }
-        Role::Worker => {
-            m == HttpMethod::GET
-                || ((m == HttpMethod::PUT || m == HttpMethod::POST)
-                    && path.starts_with("/v1/derived/"))
-                || (m == HttpMethod::POST && path == "/v1/health-reports")
-                || ((m == HttpMethod::PUT || m == HttpMethod::POST)
-                    && path.starts_with("/v1/renders/"))
-        }
-        Role::Agent => {
-            m == HttpMethod::GET
-                || (m == HttpMethod::POST
-                    && (path.starts_with("/v1/ingests")
-                        || path == "/v1/verifications"
-                        || path == "/v1/have"
-                        || path == "/v1/projects"))
-                || (m == HttpMethod::PUT && path.starts_with("/v1/contents/"))
-        }
-    };
+    let allowed = is_enroll_public
+        || match peer.role {
+            Role::Admin => true,
+            Role::Reader => m == HttpMethod::GET,
+            Role::Verifier => {
+                m == HttpMethod::GET
+                    || (m == HttpMethod::POST
+                        && (path == "/v1/verifications" || path == "/v1/have"))
+            }
+            Role::Worker => {
+                m == HttpMethod::GET
+                    || ((m == HttpMethod::PUT || m == HttpMethod::POST)
+                        && path.starts_with("/v1/derived/"))
+                    || (m == HttpMethod::POST && path == "/v1/health-reports")
+                    || ((m == HttpMethod::PUT || m == HttpMethod::POST)
+                        && path.starts_with("/v1/renders/"))
+            }
+            Role::Agent => {
+                m == HttpMethod::GET
+                    || (m == HttpMethod::POST
+                        && (path.starts_with("/v1/ingests")
+                            || path == "/v1/verifications"
+                            || path == "/v1/have"
+                            || path == "/v1/projects"))
+                    || (m == HttpMethod::PUT && path.starts_with("/v1/contents/"))
+            }
+        };
     if !allowed {
         tracing::warn!(
             "refused {m} {path} for {}:{}",
@@ -712,11 +729,15 @@ fn tls_config(
     for c in load_certs(&cfg.tls.ca)? {
         roots.add(c)?;
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+    let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
         provider.clone(),
-    )
-    .build()?;
+    );
+    let verifier = if cfg.tls.ca_key.is_some() {
+        builder.allow_unauthenticated().build()?
+    } else {
+        builder.build()?
+    };
     let key = {
         use rustls::pki_types::pem::PemObject as _;
         rustls::pki_types::PrivateKeyDer::from_pem_file(&cfg.tls.key)?
@@ -765,6 +786,7 @@ pub async fn serve(
         incoming: archive.incoming(),
         archive: Arc::new(Mutex::new(archive)),
         cfg: cfg.clone(),
+        enroll: Arc::new(enroll::EnrollmentStore::default()),
     };
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
@@ -778,6 +800,7 @@ pub async fn serve(
         };
         let tls = tls.clone();
         let app = app.clone();
+        let cfg = cfg.clone();
         tokio::spawn(async move {
             let stream = match tls.accept(tcp).await {
                 Ok(s) => s,
@@ -786,14 +809,17 @@ pub async fn serve(
                     return;
                 }
             };
-            let Some(peer) = peer_of(stream.get_ref().1.peer_certificates()) else {
+            let peer = peer_of(stream.get_ref().1.peer_certificates());
+            if peer.is_none() && cfg.tls.ca_key.is_none() {
                 tracing::warn!("{addr}: client certificate without a tapelib role");
                 return;
-            };
+            }
             let svc = tower::ServiceExt::map_request(
                 app,
                 move |mut r: Request<hyper::body::Incoming>| {
-                    r.extensions_mut().insert(peer.clone());
+                    if let Some(p) = &peer {
+                        r.extensions_mut().insert(p.clone());
+                    }
                     r
                 },
             );
@@ -1318,6 +1344,89 @@ async fn clock_periods(
     })
     .await
     .map(Json)
+}
+
+/// Public CA certificate PEM for fingerprint-pinned enrollment bootstrap (`tapelib-enroll://v1/`).
+#[utoipa::path(get, path = "/v1/enroll/ca", tag = "ops", responses((status = 200, description = "CA certificate PEM", content_type = "application/x-pem-file", body = String), (status = "default", description = "Error", body = ApiError)))]
+async fn enroll_ca(State(st): State<AppState>) -> Result<Response, ApiFailure> {
+    if st.cfg.tls.ca_key.is_none() {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "online enrollment is not enabled on this server",
+        ));
+    }
+    let pem = tokio::fs::read_to_string(&st.cfg.tls.ca)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-pem-file")],
+        pem,
+    )
+        .into_response())
+}
+
+/// Admin: create a short-lived, single-use `tapelib-enroll://v1/...` device pairing bundle.
+#[utoipa::path(post, path = "/v1/enroll/tokens", tag = "ops", request_body = tapelib_api::enroll::CreateTokenReq, responses((status = 200, body = tapelib_api::enroll::CreateTokenResp), (status = "default", description = "Error", body = ApiError)))]
+async fn enroll_create_token(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Json(req): Json<tapelib_api::enroll::CreateTokenReq>,
+) -> ApiResult<tapelib_api::enroll::CreateTokenResp> {
+    if st.cfg.tls.ca_key.is_none() {
+        return Err(api_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "not-enabled",
+            "online enrollment requires tls.ca_key in server.toml",
+        ));
+    }
+    let ca_pem = tokio::fs::read_to_string(&st.cfg.tls.ca)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    let resp = st
+        .enroll
+        .create(&ca_pem, req)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "bad-request", e))?;
+    tracing::info!(
+        "admin {} issued enrollment token for {:?}:{} (expires {})",
+        peer.name,
+        resp.bundle.role,
+        resp.bundle.name,
+        resp.bundle.expires_at
+    );
+    Ok(Json(resp))
+}
+
+/// Redeem a single-use enrollment token + client-generated PKCS#10 CSR for a signed mTLS cert.
+#[utoipa::path(post, path = "/v1/enroll/redeem", tag = "ops", request_body = tapelib_api::enroll::RedeemReq, responses((status = 200, body = tapelib_api::enroll::RedeemResp), (status = "default", description = "Error", body = ApiError)))]
+async fn enroll_redeem(
+    State(st): State<AppState>,
+    Json(req): Json<tapelib_api::enroll::RedeemReq>,
+) -> ApiResult<tapelib_api::enroll::RedeemResp> {
+    let Some(ca_key_path) = &st.cfg.tls.ca_key else {
+        return Err(api_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "not-enabled",
+            "online enrollment requires tls.ca_key in server.toml",
+        ));
+    };
+    let ca_pem = tokio::fs::read_to_string(&st.cfg.tls.ca)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    let ca_key_pem = tokio::fs::read_to_string(ca_key_path)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    let enroll = st.enroll.clone();
+    let resp = tokio::task::spawn_blocking(move || enroll.redeem(&ca_pem, &ca_key_pem, req))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
+        .map_err(|e| api_err(StatusCode::UNAUTHORIZED, "enroll-failed", e))?;
+    tracing::info!(
+        "enrolled mTLS certificate for {:?}:{}",
+        resp.role,
+        resp.name
+    );
+    Ok(Json(resp))
 }
 
 #[cfg(test)]

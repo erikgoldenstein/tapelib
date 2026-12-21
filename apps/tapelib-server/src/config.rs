@@ -43,6 +43,10 @@ pub struct LocationCfg {
 #[serde(deny_unknown_fields)]
 pub struct Tls {
     pub ca: PathBuf,
+    /// Optional CA private key for single-use CSR device enrollment (`POST /v1/enroll/tokens`,
+    /// `POST /v1/enroll/redeem`). Omit to disable online enrollment.
+    #[serde(default)]
+    pub ca_key: Option<PathBuf>,
     pub cert: PathBuf,
     pub key: PathBuf,
     /// Revoked client certificates by serial (hex, as `openssl x509 -serial` prints it),

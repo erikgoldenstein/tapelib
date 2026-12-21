@@ -3025,10 +3025,14 @@ dependencies = [
 name = "tapelib-api"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "blake3",
  "rcgen",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
+ "subtle",
  "tapelib-core",
  "tapelib-ingest",
  "thiserror",

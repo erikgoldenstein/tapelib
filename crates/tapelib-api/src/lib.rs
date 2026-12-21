@@ -5,6 +5,7 @@
 //! verifications), `admin` (everything), `reader` (read-only views).
 
 pub mod client;
+pub mod enroll;
 pub mod notify;
 pub mod pki;
 

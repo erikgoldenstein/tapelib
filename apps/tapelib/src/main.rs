@@ -175,6 +175,42 @@ enum Cmd {
         #[arg(long)]
         no_desktop: bool,
     },
+    /// Single-artifact CSR-based mTLS device pairing (`tapelib-enroll://v1/...`).
+    Enroll {
+        #[command(subcommand)]
+        cmd: EnrollCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum EnrollCmd {
+    /// Admin: mint a short-lived, single-use `tapelib-enroll://v1/...` pairing URI.
+    Token {
+        #[command(flatten)]
+        remote: Remote,
+        /// Name for the new device (embedded in CN `<role>:<name>`).
+        #[arg(long)]
+        name: String,
+        /// Role: reader, agent, verifier, worker, admin.
+        #[arg(long, default_value = "admin")]
+        role: String,
+        /// Direct mTLS server URL to embed in the bundle (defaults to `--server`).
+        #[arg(long)]
+        direct_server: Option<String>,
+        /// Optional HTTPS proxy URL (e.g. `https://tape.erik.gdn`) for redemption.
+        #[arg(long)]
+        enroll_url: Option<String>,
+        /// Token TTL in seconds (60..=3600, default 600).
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+    },
+    /// New device: redeem a `tapelib-enroll://v1/...` URI into a local PKI directory.
+    Redeem {
+        uri: String,
+        /// Output directory for `ca.pem`, `<name>.pem`, and `<name>.key` (`0600`).
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -463,6 +499,38 @@ fn run(cli: Cli) -> R {
             )?;
             print(&sent);
         }
+        Cmd::Enroll { cmd } => match cmd {
+            EnrollCmd::Token {
+                remote,
+                name,
+                role,
+                direct_server,
+                enroll_url,
+                ttl,
+            } => {
+                let role: Role = serde_json::from_value(serde_json::Value::String(role))?;
+                let req = tapelib_api::enroll::CreateTokenReq {
+                    name,
+                    role,
+                    server: direct_server.unwrap_or_else(|| remote.server.clone()),
+                    enroll_url,
+                    ttl_secs: Some(ttl),
+                };
+                let resp: tapelib_api::enroll::CreateTokenResp =
+                    remote.client()?.post_json("/v1/enroll/tokens", &req)?;
+                println!("{}", resp.uri);
+            }
+            EnrollCmd::Redeem { uri, out_dir } => {
+                let enrolled = tapelib_api::enroll::redeem_to_dir(&uri, &out_dir)?;
+                println!(
+                    "Enrolled {:?}:{} for {} in {}",
+                    enrolled.role,
+                    enrolled.name,
+                    enrolled.server,
+                    enrolled.tls_dir.display()
+                );
+            }
+        },
         Cmd::Notify {
             remote,
             webhook,

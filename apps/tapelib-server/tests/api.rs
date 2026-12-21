@@ -70,6 +70,7 @@ fn start_with(dir: &Path, pki: &Path, revoked: Vec<String>) -> Server {
         numcopies: 2,
         tls: Tls {
             ca: pki.join("ca.pem"),
+            ca_key: None,
             cert: pki.join("server.pem"),
             key: pki.join("server.key"),
             revoked,
@@ -325,4 +326,110 @@ fn revoked_certificates_are_refused() {
     let e = client(&pki, "laptop", &s).health().unwrap_err().to_string();
     assert!(e.contains("revoked"), "{e}");
     client(&pki, "me", &s).health().unwrap();
+}
+
+#[test]
+fn csr_enrollment_issues_working_mtls_cert_and_rejects_replay_and_unauth() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    let cfg = Config {
+        listen: "127.0.0.1:0".into(),
+        root: dir.path().join("archive"),
+        location: LocationCfg {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age_days: 7,
+            store: "local".into(),
+        },
+        numcopies: 2,
+        tls: Tls {
+            ca: pki.join("ca.pem"),
+            ca_key: Some(pki.join("ca.key")),
+            cert: pki.join("server.pem"),
+            key: pki.join("server.key"),
+            revoked: vec![],
+        },
+        immutability: "none".into(),
+        fixity: Fixity {
+            interval_s: 0,
+            ..Fixity::default()
+        },
+        locations: vec![],
+    };
+    let archive = tapelib_server::open_archive(&cfg).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(tapelib_server::serve(cfg, archive, tx, async {
+            let _ = stop_rx.await;
+        }))
+        .unwrap();
+    });
+    let srv = Server {
+        addr: rx.blocking_recv().unwrap(),
+        stop: Some(stop),
+        thread: Some(thread),
+    };
+    let base = format!("https://127.0.0.1:{}", srv.addr.port());
+
+    // Unauthenticated client cannot access normal endpoints even when enrollment is enabled.
+    let unauth = Client::new_ca_only(&base, &pki.join("ca.pem")).unwrap();
+    let err = unauth.health().unwrap_err().to_string();
+    assert!(
+        err.contains("401") || err.contains("no client certificate"),
+        "{err}"
+    );
+
+    // Non-admin cannot create enrollment tokens.
+    let reader = client(&pki, "tv", &srv);
+    let req = tapelib_api::enroll::CreateTokenReq {
+        name: "workstation".into(),
+        role: Role::Agent,
+        server: base.clone(),
+        enroll_url: None,
+        ttl_secs: Some(300),
+    };
+    assert!(
+        reader
+            .post_json::<_, tapelib_api::enroll::CreateTokenResp>("/v1/enroll/tokens", &req)
+            .is_err()
+    );
+
+    // Admin creates a single-use enrollment bundle.
+    let admin = client(&pki, "me", &srv);
+    let created: tapelib_api::enroll::CreateTokenResp =
+        admin.post_json("/v1/enroll/tokens", &req).unwrap();
+    assert!(created.uri.starts_with(tapelib_api::enroll::ENROLL_PREFIX));
+
+    // New device redeems the single artifact directly: private key stays local, CA is pinned.
+    let out = dir.path().join("enrolled-pki");
+    let enrolled = tapelib_api::enroll::redeem_to_dir(&created.uri, &out).unwrap();
+    assert_eq!(enrolled.name, "workstation");
+    assert_eq!(enrolled.role, Role::Agent);
+
+    // Newly enrolled mTLS cert works immediately with the assigned role.
+    let enrolled_client = Client::new(
+        &enrolled.server,
+        &out.join("ca.pem"),
+        &out.join("workstation.pem"),
+        &out.join("workstation.key"),
+    )
+    .unwrap();
+    let health = enrolled_client.health().unwrap();
+    assert_eq!(health.you, "agent:workstation");
+
+    // Replay of the same token MUST fail (single-use).
+    let out2 = dir.path().join("enrolled-pki-2");
+    assert!(tapelib_api::enroll::redeem_to_dir(&created.uri, &out2).is_err());
+
+    // Tampered CA fingerprint MUST be rejected before redeeming.
+    let mut bad_bundle = created.bundle;
+    bad_bundle.ca_fp = "0".repeat(64);
+    let bad_uri = bad_bundle.to_uri().unwrap();
+    assert!(tapelib_api::enroll::redeem_to_dir(&bad_uri, &out2).is_err());
 }

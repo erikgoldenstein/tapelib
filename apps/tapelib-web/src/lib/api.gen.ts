@@ -141,6 +141,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/enroll/ca": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public CA certificate PEM for fingerprint-pinned enrollment bootstrap (`tapelib-enroll://v1/`). */
+        get: operations["enroll_ca"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/enroll/redeem": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Redeem a single-use enrollment token + client-generated PKCS#10 CSR for a signed mTLS cert. */
+        post: operations["enroll_redeem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/enroll/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Admin: create a short-lived, single-use `tapelib-enroll://v1/...` device pairing bundle. */
+        post: operations["enroll_create_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/events": {
         parameters: {
             query?: never;
@@ -680,6 +731,25 @@ export interface components {
          * @example blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f
          */
         ContentId: string;
+        /** @description `POST /v1/enroll/tokens` request body (Admin only). */
+        CreateTokenReq: {
+            /** @description Optional reverse-proxy URL (e.g. `https://tape.erik.gdn`). */
+            enroll_url?: string | null;
+            name: string;
+            role: components["schemas"]["Role"];
+            /** @description Direct mTLS server URL to embed in the bundle (e.g. `https://10.0.10.209:7443`). */
+            server: string;
+            /**
+             * Format: int64
+             * @description Token lifetime in seconds (default 600, clamped to 60..=3600).
+             */
+            ttl_secs?: number | null;
+        };
+        /** @description `POST /v1/enroll/tokens` response body. */
+        CreateTokenResp: {
+            bundle: components["schemas"]["EnrollmentBundle"];
+            uri: string;
+        };
         Derived: {
             /** @description The original it was made from. */
             content: components["schemas"]["ContentId"];
@@ -713,6 +783,23 @@ export interface components {
              * @description XXH64, seed 0, as ASC MHL and `xxhsum` use it.
              */
             xxh64: number;
+        };
+        /** @description The single trusted artifact handed to a new device (`tapelib-enroll://v1/<base64url>`). */
+        EnrollmentBundle: {
+            /** @description Lowercase hex SHA-256 fingerprint of the tapelib CA certificate DER. */
+            ca_fp: string;
+            /** @description Optional HTTPS reverse-proxy URL (e.g. `https://tape.erik.gdn`) for redemption over WebPKI. */
+            enroll_url?: string | null;
+            /** @description RFC 3339 UTC expiry timestamp. */
+            expires_at: string;
+            /** @description Client identity name (embedded in `CN = <role>:<name>`). */
+            name: string;
+            /** @description Assigned role (enforced by server). */
+            role: components["schemas"]["Role"];
+            /** @description Direct mTLS server URL to use after enrollment (e.g. `https://10.0.10.209:7443`). */
+            server: string;
+            /** @description 128-bit cryptographically random single-use secret (base64url, unpadded). */
+            token: string;
         };
         /** @description Why an ingest stopped. `resumable` failures continue from the last journaled state. */
         Failure: {
@@ -824,6 +911,18 @@ export interface components {
             offset_min?: number | null;
             source: components["schemas"]["Source"];
         };
+        /** @description `POST /v1/enroll/redeem` request body. */
+        RedeemReq: {
+            csr_pem: string;
+            token: string;
+        };
+        /** @description `POST /v1/enroll/redeem` response body. */
+        RedeemResp: {
+            ca_pem: string;
+            cert_pem: string;
+            name: string;
+            role: components["schemas"]["Role"];
+        };
         RenderCreated: {
             derived: components["schemas"]["ContentId"];
             made: unknown;
@@ -837,6 +936,8 @@ export interface components {
             made: unknown;
             tool: string;
         };
+        /** @enum {string} */
+        Role: "agent" | "verifier" | "reader" | "admin" | "worker";
         RunOptions: {
             /** @description Re-hash everything now, ignoring pacing and budget (drills, `tapelib verify --all`). */
             everything?: boolean;
@@ -1430,6 +1531,99 @@ export interface operations {
                 };
                 content: {
                     "application/vnd.apple.mpegurl": string;
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    enroll_ca: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description CA certificate PEM */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-pem-file": string;
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    enroll_redeem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RedeemReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RedeemResp"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    enroll_create_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTokenReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateTokenResp"];
                 };
             };
             /** @description Error */
