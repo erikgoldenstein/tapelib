@@ -16,14 +16,16 @@ rustPlatform.buildRustPackage {
 
   src = fs.toSource {
     root = ../..;
-    fileset = fs.unions [
+    fileset = fs.difference (fs.unions [
       ../../Cargo.toml
       ../../Cargo.lock
       ../../crates
       ../../apps
       ../../adapters
       ../../tools
-    ];
+    ]) (fs.unions [
+      ../../apps/tapelib-desktop
+    ]);
   };
   cargoLock.lockFile = ../../Cargo.lock;
 

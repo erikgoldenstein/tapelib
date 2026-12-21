@@ -21,6 +21,7 @@
         tapelib-roundtrip = pkgs.callPackage ./nix/pkgs/tapelib-roundtrip.nix { };
         tapelib = pkgs.callPackage ./nix/pkgs/tapelib.nix { inherit (self.packages.${system}) ascmhl; };
         tapelib-web = pkgs.callPackage ./nix/pkgs/tapelib-web.nix { };
+        tapelib-desktop = pkgs.callPackage ./nix/pkgs/tapelib-desktop.nix { };
         card-images = pkgs.callPackage ./nix/pkgs/card-images.nix {
           inherit (self.packages.${system}) tapelib-testkit;
           spec = ./crates/tapelib-testkit/cards/photo-video-recycled.toml;
@@ -62,7 +63,13 @@
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
           meta.description = "tapelib Phase 0 evidence tool: ${name}";
-        }));
+        }) // {
+          tapelib-desktop = {
+            type = "app";
+            program = nixpkgs.lib.getExe self.packages.${system}.tapelib-desktop;
+            meta.description = "Native GPUI desktop workbench and NLE bridge for tapelib";
+          };
+        });
 
       checks = forAllSystems (system: pkgs: {
         inherit (self.packages.${system}) tapelib-fixtures tapelib-testkit tapelib card-images tapelib-matrix tapelib-proxybench tapelib-roundtrip image-card;
@@ -230,6 +237,34 @@
             PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
             PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
 
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          };
+
+          desktop = let
+            guiLibs = with pkgs; [
+              fontconfig
+              freetype
+              libxkbcommon
+              wayland
+              libxcb
+              libx11
+              vulkan-loader
+              openssl
+            ];
+          in pkgs.mkShell {
+            packages = with pkgs; [
+              cargo
+              rustc
+              clippy
+              rustfmt
+              rust-analyzer
+              cargo-deny
+              pkg-config
+              jq
+              dbus
+            ] ++ gstLibs ++ guiLibs;
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
+            GST_PLUGIN_SYSTEM_PATH_1_0 = pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstLibs;
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           };
         });
