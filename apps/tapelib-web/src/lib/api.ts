@@ -12,6 +12,14 @@ export type ClockPeriod = S['ClockPeriod'];
 export type Project = S['ProjectSent'];
 export type Checkout = S['Checkout'];
 export type ShootDecision = S['ShootDecision'];
+export type ContentMetadata = S['ContentMetadata'];
+export type CardSession = S['CardSession'];
+export type CardIngestStep = S['CardIngestStep'];
+export type CardReadStatus = S['CardReadStatus'];
+export type CameraInference = S['CameraInference'];
+export type UploadInferRequest = S['UploadInferRequest'];
+export type UploadCardInference = S['UploadCardInference'];
+export type StreamPreset = S['StreamPreset'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -40,6 +48,14 @@ export const api = {
 	// openapi-fetch widens the sidecar tuples to arrays; the schema says [path, content].
 	clips: () => ok(client.GET('/v1/clips')) as Promise<Clip[]>,
 	ingests: () => ok(client.GET('/v1/ingests')),
+	cards: () => ok(client.GET('/v1/cards')),
+	inferCard: (req: UploadInferRequest) => ok(client.POST('/v1/cards/infer', { body: req })),
+	metadata: (cid: string, inspect = true) =>
+		ok(
+			client.GET('/v1/contents/{cid}/metadata', {
+				params: { path: { cid }, query: { inspect } }
+			})
+		) as Promise<ContentMetadata>,
 	clockPeriods: () => ok(client.GET('/v1/clock-periods')),
 	addClockPeriod: (p: ClockPeriod) => ok(client.POST('/v1/clock-periods', { body: p })),
 	projects: () => ok(client.GET('/v1/projects')),
@@ -67,6 +83,16 @@ export const api = {
 /** A proxy's URL (playback in the browser). */
 export const proxyUrl = (content: string, recipe = 'h264-gop12-half') =>
 	`/v1/derived/${content}/${recipe}`;
+
+/** On-demand live remux/transcode URL (fragmented MP4). */
+export const streamUrl = (content: string, quality = 'auto', start = 0) => {
+	const q = new URLSearchParams({ quality });
+	if (start > 0.05) q.set('start', start.toFixed(3));
+	return `/v1/contents/${content}/stream?${q.toString()}`;
+};
+
+/** Direct download URL of an original file. */
+export const originalUrl = (content: string) => `/v1/contents/${content}`;
 
 export interface Metrics {
 	contents: number;

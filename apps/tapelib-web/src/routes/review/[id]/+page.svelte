@@ -1,47 +1,212 @@
 <script lang="ts">
-	// Review one clip on its proxy: J/K/L shuttle, ←/→ frame steps, Space play/pause.
+	// Review one clip: plays prebuilt proxy or live-transcoded/remuxed fragmented MP4, and shows
+	// every piece of technical, camera, card, custody, derivative, and raw metadata.
 	import { page } from '$app/state';
-	import { api, proxyUrl, type Clip } from '#lib/api.ts';
-	import { fmtDate, fileName } from '#lib/format.ts';
+	import {
+		api,
+		originalUrl,
+		proxyUrl,
+		streamUrl,
+		type ContentMetadata
+	} from '#lib/api.ts';
+	import {
+		cameraConfidenceText,
+		cardStatusText,
+		fileName,
+		fmtBitrate,
+		fmtBytes,
+		fmtDate,
+		fmtDuration,
+		fmtMetaValue,
+		levelText
+	} from '#lib/format.ts';
 
 	const id = $derived(page.params.id ?? '');
-	let clip = $state<Clip | null>(null);
+	let meta = $state<ContentMetadata | null>(null);
+	let loading = $state(true);
+	let loadError = $state('');
+
 	let video = $state<HTMLVideoElement>();
 	let rate = $state(0);
-	const fps = 25;
+
+	// Playback source: either 'proxy:<recipe>' or 'live:<quality>'
+	let sourceMode = $state<string>('');
+	let liveStart = $state(0);
+	let currentPos = $state(0);
+	let seekingLive = $state(false);
+	let seekDraft = $state(0);
+	let streamError = $state('');
+	let buffering = $state(false);
+	let copied = $state('');
+
+	async function load(inspect = true) {
+		if (!id) return;
+		loading = true;
+		loadError = '';
+		try {
+			const m = await api.metadata(id, inspect);
+			meta = m;
+			if (!sourceMode) {
+				const proxy = m.derivatives.find(
+					(d) => d.recipe === 'h264-gop12-half' || d.recipe === 'h264-gop12-quarter'
+				);
+				if (proxy) {
+					sourceMode = `proxy:${proxy.recipe}`;
+				} else if (m.streamable) {
+					sourceMode = 'live:auto';
+				}
+			}
+		} catch (e) {
+			loadError = (e as Error).message;
+		} finally {
+			loading = false;
+		}
+	}
 
 	$effect(() => {
-		api.clips().then((cs) => (clip = cs.find((c) => c.id === id) ?? null));
+		void id;
+		sourceMode = '';
+		liveStart = 0;
+		currentPos = 0;
+		streamError = '';
+		load(true);
 	});
+
+	const proxyDerivative = $derived(
+		meta?.derivatives.find(
+			(d) => d.recipe === 'h264-gop12-half' || d.recipe === 'h264-gop12-quarter'
+		) ?? null
+	);
+
+	const isLive = $derived(sourceMode.startsWith('live:'));
+	const liveQuality = $derived(isLive ? sourceMode.slice('live:'.length) : 'auto');
+
+	const videoSrc = $derived.by(() => {
+		if (!id || !sourceMode) return '';
+		if (sourceMode.startsWith('proxy:')) {
+			return proxyUrl(id, sourceMode.slice('proxy:'.length));
+		}
+		if (sourceMode.startsWith('live:')) {
+			return streamUrl(id, sourceMode.slice('live:'.length), liveStart);
+		}
+		return '';
+	});
+
+	const primaryVideo = $derived(meta?.media?.video.find((v) => !v.is_image) ?? null);
+	const fps = $derived(
+		primaryVideo && primaryVideo.fps > 1
+			? primaryVideo.fps
+			: typeof meta?.probe?.fields?.fps === 'number'
+				? (meta.probe.fields.fps as number)
+				: 25
+	);
+	const totalDuration = $derived(
+		meta?.media?.duration_s ?? meta?.clip?.duration_s ?? null
+	);
+	const displayName = $derived(
+		meta?.clip?.primary
+			? fileName(meta.clip.primary)
+			: meta?.holder?.file_name ?? (id ? `${id.slice(0, 16)}…` : 'Clip')
+	);
+	const probeEntries = $derived(
+		meta?.probe ? Object.entries(meta.probe.fields).sort(([a], [b]) => a.localeCompare(b)) : []
+	);
+	const containerTags = $derived(
+		meta?.media ? Object.entries(meta.media.tags).sort(([a], [b]) => a.localeCompare(b)) : []
+	);
+
+	function selectMode(mode: string, restartAt = 0) {
+		streamError = '';
+		buffering = mode.startsWith('live:');
+		rate = 0;
+		liveStart = mode.startsWith('live:') ? Math.max(0, restartAt) : 0;
+		currentPos = liveStart;
+		sourceMode = mode;
+	}
+
+	function seekLiveTo(seconds: number) {
+		if (!isLive) return;
+		const clamped = Math.max(0, totalDuration ? Math.min(totalDuration - 0.5, seconds) : seconds);
+		streamError = '';
+		buffering = true;
+		liveStart = clamped;
+		currentPos = clamped;
+		// Auto-play after seeking live stream.
+		queueMicrotask(() => {
+			video?.play().catch(() => {});
+		});
+	}
+
+	function onVideoError() {
+		buffering = false;
+		if (sourceMode.startsWith('proxy:') && meta?.streamable) {
+			// Seamless automatic fallback to live transcoding if proxy fails to load.
+			selectMode('live:auto', 0);
+			return;
+		}
+		if (sourceMode === 'live:auto' || sourceMode === 'live:remux') {
+			streamError =
+				'Direct live remux could not play in this browser; try Live 720p or Live 480p transcoding.';
+		} else {
+			streamError = 'Playback failed for this stream preset.';
+		}
+	}
+
+	function onTimeUpdate() {
+		if (!video || seekingLive) return;
+		currentPos = isLive ? liveStart + video.currentTime : video.currentTime;
+	}
+
+	async function copyText(label: string, text: string) {
+		try {
+			await navigator.clipboard.writeText(text);
+			copied = label;
+			setTimeout(() => {
+				if (copied === label) copied = '';
+			}, 1500);
+		} catch {
+			// Clipboard API unavailable in non-secure context.
+		}
+	}
 
 	function key(e: KeyboardEvent) {
 		const v = video;
-		if (!v || (e.target as HTMLElement).tagName === 'INPUT') return;
+		if (
+			!v ||
+			['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes((e.target as HTMLElement).tagName)
+		) {
+			return;
+		}
 		switch (e.key) {
 			case 'k':
 			case ' ':
 				e.preventDefault();
 				rate = 0;
-				v.pause();
+				if (v.paused) v.play().catch(() => {});
+				else v.pause();
 				break;
 			case 'l':
 				rate = rate <= 0 ? 1 : Math.min(rate * 2, 8);
 				v.playbackRate = rate;
-				v.play();
+				v.play().catch(() => {});
 				break;
 			case 'j':
-				// Browsers cannot play backwards: step back in jumps instead.
 				rate = 0;
 				v.pause();
-				v.currentTime = Math.max(0, v.currentTime - 1);
+				if (isLive) seekLiveTo(Math.max(0, currentPos - 5));
+				else v.currentTime = Math.max(0, v.currentTime - 1);
 				break;
 			case 'ArrowRight':
-				v.pause();
-				v.currentTime += 1 / fps;
+				if (!isLive) {
+					v.pause();
+					v.currentTime += 1 / fps;
+				}
 				break;
 			case 'ArrowLeft':
-				v.pause();
-				v.currentTime = Math.max(0, v.currentTime - 1 / fps);
+				if (!isLive) {
+					v.pause();
+					v.currentTime = Math.max(0, v.currentTime - 1 / fps);
+				}
 				break;
 		}
 	}
@@ -49,21 +214,597 @@
 
 <svelte:window onkeydown={key} />
 
-<p><a href="/">← Shoots</a></p>
-{#if clip}
-	<h1>{fileName(clip.primary)}</h1>
-	<p class="muted">{fmtDate(clip.time)} · {clip.device ?? 'unknown device'} · time {clip.confidence}</p>
+<nav class="crumbs" aria-label="Breadcrumb">
+	<a href="/">← Shoots</a>
+	{#if meta?.shoot_name}
+		<span class="muted">/ {meta.shoot_name}</span>
+	{/if}
+</nav>
+
+{#if loadError}
+	<p class="error" role="alert">{loadError}</p>
 {/if}
-<!-- svelte-ignore a11y_media_has_caption -->
-<video bind:this={video} src={proxyUrl(id)} controls preload="auto"></video>
-<p class="muted">Keys: J back · K pause · L play (again: faster) · ← → one frame</p>
-{#if clip?.sidecars.length}
-	<h2>Sidecars</h2>
-	<ul>
-		{#each clip.sidecars as [path] (path)}<li>{path}</li>{/each}
-	</ul>
+
+<header class="clip-head">
+	<div class="title-row">
+		<h1>{displayName}</h1>
+		{#if meta}
+			<span class="level {meta.level}">{levelText[meta.level] ?? meta.level}</span>
+		{/if}
+	</div>
+	{#if meta}
+		<div class="summary-strip" data-testid="metadata-summary">
+			{#if meta.camera}
+				<span class="chip" title={`Camera inferred from ${cameraConfidenceText[meta.camera.confidence] ?? meta.camera.confidence}: ${meta.camera.evidence}`}>
+					<strong>{meta.camera.name}</strong>
+					<span class="muted">({cameraConfidenceText[meta.camera.confidence] ?? meta.camera.confidence})</span>
+				</span>
+			{/if}
+			{#if primaryVideo}
+				<span class="chip tabular">{primaryVideo.width}×{primaryVideo.height}{#if primaryVideo.fps > 0} · {primaryVideo.fps.toFixed(primaryVideo.fps % 1 === 0 ? 0 : 2)} fps{/if}</span>
+				<span class="chip">{primaryVideo.codec.replace('video/x-', '').toUpperCase()}</span>
+			{/if}
+			{#if totalDuration !== null}
+				<span class="chip tabular">{fmtDuration(totalDuration)}</span>
+			{/if}
+			{#if meta.size !== null && meta.size !== undefined}
+				<span class="chip tabular">{fmtBytes(meta.size)}</span>
+			{/if}
+			{#if meta.media?.container}
+				<span class="chip">{meta.media.container}</span>
+			{/if}
+			{#if meta.card}
+				<a class="chip link-chip" href="/ingests">Card: {meta.card.label}</a>
+			{/if}
+		</div>
+	{/if}
+</header>
+
+<section class="panel player-panel" aria-label="Video player" data-testid="player-panel">
+	{#if meta?.streamable || proxyDerivative}
+		<div class="player-bar">
+			<div class="presets" role="group" aria-label="Playback source">
+				{#if proxyDerivative}
+					<button
+						type="button"
+						class:active={sourceMode === `proxy:${proxyDerivative.recipe}`}
+						onclick={() => selectMode(`proxy:${proxyDerivative.recipe}`)}
+					>
+						Proxy ({proxyDerivative.recipe})
+					</button>
+				{/if}
+				{#if meta?.streamable}
+					{#each meta.stream_presets as preset (preset.id)}
+						<button
+							type="button"
+							class:active={sourceMode === `live:${preset.id}`}
+							title={preset.description}
+							onclick={() => selectMode(`live:${preset.id}`, isLive ? currentPos : 0)}
+						>
+							{preset.label}
+						</button>
+					{/each}
+				{/if}
+			</div>
+			<div class="player-actions">
+				{#if buffering}
+					<span class="status-pill live">Transcoding…</span>
+				{:else if isLive}
+					<span class="status-pill live">Live · {liveQuality}</span>
+				{:else if sourceMode.startsWith('proxy:')}
+					<span class="status-pill proxy">Prebuilt proxy</span>
+				{/if}
+				<a class="btn-link" href={originalUrl(id)} download={displayName}>Download original</a>
+			</div>
+		</div>
+
+		{#if videoSrc}
+			<!-- svelte-ignore a11y_media_has_caption -->
+			<video
+				bind:this={video}
+				src={videoSrc}
+				controls
+				preload={isLive ? 'metadata' : 'auto'}
+				onloadstart={() => (buffering = isLive)}
+				onplaying={() => {
+					buffering = false;
+					streamError = '';
+				}}
+				oncanplay={() => (buffering = false)}
+				ontimeupdate={onTimeUpdate}
+				onerror={onVideoError}
+			></video>
+		{/if}
+
+		{#if isLive && totalDuration && totalDuration > 1}
+			<div class="live-seek" data-testid="live-seek">
+				<span class="tabular muted">{fmtDuration(seekingLive ? seekDraft : currentPos)}</span>
+				<input
+					type="range"
+					min="0"
+					max={Math.floor(totalDuration)}
+					step="1"
+					value={Math.floor(seekingLive ? seekDraft : currentPos)}
+					aria-label="Seek live stream"
+					oninput={(e) => {
+						seekingLive = true;
+						seekDraft = Number((e.currentTarget as HTMLInputElement).value);
+					}}
+					onchange={(e) => {
+						seekingLive = false;
+						seekLiveTo(Number((e.currentTarget as HTMLInputElement).value));
+					}}
+				/>
+				<span class="tabular muted">{fmtDuration(totalDuration)}</span>
+			</div>
+		{/if}
+
+		{#if streamError}
+			<p class="error" role="alert">
+				{streamError}
+				{#if sourceMode !== 'live:720p' && meta?.streamable}
+					<button type="button" class="small" onclick={() => selectMode('live:720p', currentPos)}>
+						Switch to Live 720p
+					</button>
+				{/if}
+			</p>
+		{/if}
+		<p class="muted hint">
+			{#if isLive}
+				Live fragmented MP4 stream · J skips back 5 s · K / Space play/pause · L shuttle · use timeline bar to seek
+			{:else}
+				Keys: J back · K / Space play/pause · L shuttle (again: faster) · ← → one frame ({fps.toFixed(fps % 1 === 0 ? 0 : 2)} fps)
+			{/if}
+		</p>
+	{:else if loading}
+		<p class="muted">Inspecting media…</p>
+	{:else}
+		<p class="muted">
+			This file is not a streamable video.
+			<a href={originalUrl(id)} download={displayName}>Download original</a>
+		</p>
+	{/if}
+</section>
+
+{#if meta}
+	<div class="meta-grid" data-testid="metadata-inspector">
+		<!-- 1. Media & Streams (GStreamer Discoverer) -->
+		<section class="panel meta-card">
+			<div class="card-head">
+				<h2>Media &amp; Streams</h2>
+				{#if meta.media_error}
+					<button type="button" class="small" onclick={() => load(true)}>Retry inspect</button>
+				{/if}
+			</div>
+			{#if meta.media}
+				<dl class="kv">
+					<dt>Container</dt>
+					<dd><code>{meta.media.container ?? '—'}</code></dd>
+					<dt>Duration</dt>
+					<dd class="tabular">
+						{fmtDuration(meta.media.duration_s)}
+						{#if meta.media.duration_s !== null && meta.media.duration_s !== undefined}
+							<span class="muted">({meta.media.duration_s.toFixed(3)} s)</span>
+						{/if}
+					</dd>
+					<dt>Seekable</dt>
+					<dd>{meta.media.seekable ? 'Yes' : 'No'}</dd>
+				</dl>
+
+				{#each meta.media.video as v, i (i)}
+					<h3>Video stream #{i + 1}{v.is_image ? ' (image)' : ''}</h3>
+					<dl class="kv">
+						<dt>Codec</dt>
+						<dd><code>{v.codec}</code></dd>
+						<dt>Resolution</dt>
+						<dd class="tabular">{v.width} × {v.height} <span class="muted">(PAR {v.par_num}:{v.par_den})</span></dd>
+						<dt>Frame rate</dt>
+						<dd class="tabular">
+							{#if v.fps > 0}
+								{v.fps.toFixed(3)} fps <span class="muted">({v.fps_num}/{v.fps_den})</span>
+							{:else}
+								variable / unspecified
+							{/if}
+						</dd>
+						{#if v.bitrate || v.max_bitrate}
+							<dt>Bitrate</dt>
+							<dd class="tabular">
+								{fmtBitrate(v.bitrate)}
+								{#if v.max_bitrate}<span class="muted"> (max {fmtBitrate(v.max_bitrate)})</span>{/if}
+							</dd>
+						{/if}
+						{#if v.depth}
+							<dt>Bit depth</dt>
+							<dd class="tabular">{v.depth}-bit</dd>
+						{/if}
+						<dt>Scan</dt>
+						<dd>{v.interlaced ? 'Interlaced' : 'Progressive'}</dd>
+						<dt>Caps</dt>
+						<dd><code class="wrap">{v.caps}</code></dd>
+						{#each Object.entries(v.tags) as [tk, tv] (tk)}
+							<dt>{tk}</dt>
+							<dd>{tv}</dd>
+						{/each}
+					</dl>
+				{/each}
+
+				{#each meta.media.audio as a, i (i)}
+					<h3>Audio stream #{i + 1}</h3>
+					<dl class="kv">
+						<dt>Codec</dt>
+						<dd><code>{a.codec}</code></dd>
+						<dt>Channels / Rate</dt>
+						<dd class="tabular">{a.channels} ch · {a.sample_rate.toLocaleString()} Hz</dd>
+						{#if a.bitrate}
+							<dt>Bitrate</dt>
+							<dd class="tabular">{fmtBitrate(a.bitrate)}</dd>
+						{/if}
+						{#if a.depth}
+							<dt>Depth</dt>
+							<dd class="tabular">{a.depth}-bit</dd>
+						{/if}
+						{#if a.language}
+							<dt>Language</dt>
+							<dd>{a.language}</dd>
+						{/if}
+						<dt>Caps</dt>
+						<dd><code class="wrap">{a.caps}</code></dd>
+						{#each Object.entries(a.tags) as [tk, tv] (tk)}
+							<dt>{tk}</dt>
+							<dd>{tv}</dd>
+						{/each}
+					</dl>
+				{/each}
+
+				{#if meta.media.subtitles.length}
+					<h3>Subtitles</h3>
+					<ul>
+						{#each meta.media.subtitles as sub, i (i)}
+							<li><code>{sub.codec}</code> {sub.language ?? ''}</li>
+						{/each}
+					</ul>
+				{/if}
+
+				{#if containerTags.length}
+					<h3>Container tags</h3>
+					<dl class="kv">
+						{#each containerTags as [k, v] (k)}
+							<dt>{k}</dt>
+							<dd class="wrap">{v}</dd>
+						{/each}
+					</dl>
+				{/if}
+			{:else if meta.media_error}
+				<p class="muted">Deep media inspection unavailable: {meta.media_error}</p>
+			{:else}
+				<p class="muted">No container streams inspected.</p>
+			{/if}
+		</section>
+
+		<!-- 2. Camera, Timing & Embedded Probe Metadata -->
+		<section class="panel meta-card">
+			<h2>Camera &amp; File Probe</h2>
+			<dl class="kv">
+				<dt>Inferred camera</dt>
+				<dd>
+					{#if meta.camera}
+						<strong>{meta.camera.name}</strong>
+						<span class="muted">
+							· {cameraConfidenceText[meta.camera.confidence] ?? meta.camera.confidence}
+							({meta.camera.evidence})
+						</span>
+					{:else}
+						<span class="muted">Unknown</span>
+					{/if}
+				</dd>
+				{#if meta.clip}
+					<dt>Device (organizer)</dt>
+					<dd>{meta.clip.device ?? '—'}</dd>
+					<dt>Corrected time</dt>
+					<dd>{fmtDate(meta.clip.time)} <span class="muted">({meta.clip.confidence})</span></dd>
+					{#if meta.clip.raw_time}
+						<dt>Raw time</dt>
+						<dd>
+							<code>{meta.clip.raw_time.civil}</code>
+							<span class="muted">({meta.clip.raw_time.source})</span>
+						</dd>
+					{/if}
+					<dt>Primary path</dt>
+					<dd><code class="wrap">{meta.clip.primary}</code></dd>
+				{/if}
+			</dl>
+
+			{#if meta.probe}
+				<h3>Embedded metadata fields ({probeEntries.length})</h3>
+				<p class="muted small-note">
+					Tool: <code>{meta.probe.tool}</code>
+					{#if meta.probe.readers.length}· Readers: {meta.probe.readers.join(', ')}{/if}
+				</p>
+				{#if probeEntries.length}
+					<dl class="kv">
+						{#each probeEntries as [k, v] (k)}
+							<dt>{k}</dt>
+							<dd class="wrap">{fmtMetaValue(v)}</dd>
+						{/each}
+					</dl>
+				{:else}
+					<p class="muted">No EXIF/QuickTime/BWF fields extracted by static probe.</p>
+				{/if}
+				{#if meta.probe.errors.length}
+					<h3>Probe notes</h3>
+					<ul class="muted note-list">
+						{#each meta.probe.errors as [reader, msg] (reader + msg)}
+							<li><code>{reader}</code>: {msg}</li>
+						{/each}
+					</ul>
+				{/if}
+			{:else}
+				<p class="muted">No catalog probe recorded yet.</p>
+			{/if}
+		</section>
+
+		<!-- 3. Custody, SD Card & Protection -->
+		<section class="panel meta-card">
+			<h2>Custody, Card &amp; Protection</h2>
+			<dl class="kv">
+				<dt>Content ID (BLAKE3)</dt>
+				<dd>
+					<code class="wrap">{meta.id}</code>
+					<button type="button" class="copy-btn" onclick={() => copyText('cid', meta!.id)}>
+						{copied === 'cid' ? 'Copied' : 'Copy'}
+					</button>
+				</dd>
+				<dt>XXH64 (ASC MHL)</dt>
+				<dd><code>{meta.xxh64 ?? '—'}</code></dd>
+				<dt>NLE asset tag</dt>
+				<dd>
+					<code>{meta.asset_tag}</code>
+					<button type="button" class="copy-btn" onclick={() => copyText('tag', meta!.asset_tag)}>
+						{copied === 'tag' ? 'Copied' : 'Copy'}
+					</button>
+				</dd>
+				<dt>Exact size</dt>
+				<dd class="tabular">
+					{#if meta.size !== null && meta.size !== undefined}
+						{fmtBytes(meta.size)} <span class="muted">({meta.size.toLocaleString()} bytes)</span>
+					{:else}—{/if}
+				</dd>
+				{#if meta.holder}
+					<dt>Archive storage</dt>
+					<dd><code class="wrap">originals/{meta.holder.dir}/files/{meta.holder.path}</code></dd>
+				{/if}
+				<dt>Protection</dt>
+				<dd>
+					<span class="level {meta.level}">{levelText[meta.level] ?? meta.level}</span>
+					{#if meta.current_copies.length}
+						<span class="muted"> · verified on {meta.current_copies.join(', ')}</span>
+					{/if}
+				</dd>
+			</dl>
+
+			{#if meta.card}
+				<h3>Inferred SD card session</h3>
+				<dl class="kv">
+					<dt>Card</dt>
+					<dd><strong>{meta.card.label}</strong> <span class="muted">({meta.card.ingests.length} read(s), {meta.card.total_unique_files} unique file(s))</span></dd>
+					{#if meta.card.card_structure}
+						<dt>Card layout</dt>
+						<dd>{meta.card.card_structure}</dd>
+					{/if}
+					{#if meta.card.formatted_from}
+						<dt>Format history</dt>
+						<dd>Formatted from prior card <code>{meta.card.formatted_from.slice(0, 12)}…</code></dd>
+					{/if}
+					<dt>Read status</dt>
+					<dd>
+						{#each meta.card.ingests as step (step.ingest_id)}
+							<div class="step-line">
+								<code>{step.ingest_id.slice(0, 10)}</code> · {cardStatusText[step.status] ?? step.status}
+								<span class="muted">({step.new_files} new, {step.old_files_still_on_card} old)</span>
+							</div>
+						{/each}
+					</dd>
+				</dl>
+			{/if}
+
+			{#if meta.verifications.length}
+				<h3>Verifications</h3>
+				<table>
+					<thead><tr><th>Location</th><th>Verified</th><th>Method</th><th>Uncached</th></tr></thead>
+					<tbody>
+						{#each meta.verifications as v (v.location)}
+							<tr>
+								<td><strong>{v.location}</strong></td>
+								<td>{fmtDate(v.at)}</td>
+								<td>{v.method ?? '—'}</td>
+								<td>{v.uncached === null || v.uncached === undefined ? '—' : v.uncached ? 'yes' : 'no'}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+
+			{#if meta.ingests.length}
+				<h3>Ingest &amp; carrier provenance</h3>
+				{#each meta.ingests as ing (ing.id)}
+					<dl class="kv sub-block">
+						<dt>Ingest</dt>
+						<dd><code>{ing.id}</code> · {ing.source_kind} · {ing.state}</dd>
+						<dt>Detected</dt>
+						<dd>{fmtDate(ing.detected_at)}</dd>
+						{#if ing.carrier?.label}<dt>Carrier label</dt><dd>{ing.carrier.label}</dd>{/if}
+						{#if ing.carrier?.filesystem}<dt>Filesystem</dt><dd>{ing.carrier.filesystem}</dd>{/if}
+						{#if ing.carrier?.volume_serial}<dt>Volume serial</dt><dd><code>{ing.carrier.volume_serial}</code></dd>{/if}
+						{#if ing.carrier?.sd_cid}<dt>SD CID</dt><dd><code>{ing.carrier.sd_cid}</code></dd>{/if}
+						{#if ing.reduced_guarantee}<dt>Guarantee note</dt><dd class="muted">{ing.reduced_guarantee}</dd>{/if}
+					</dl>
+				{/each}
+			{/if}
+
+			{#if meta.occurrences.length}
+				<h3>Occurrences ({meta.occurrences.length})</h3>
+				<table>
+					<thead><tr><th>Path</th><th>Ingest</th><th>Modified</th></tr></thead>
+					<tbody>
+						{#each meta.occurrences as o (o.ingest + o.path)}
+							<tr>
+								<td><code class="wrap">{o.path}</code></td>
+								<td><code>{o.ingest.slice(0, 10)}</code></td>
+								<td class="muted">
+									{#if o.mtime_ns}
+										{fmtDate(new Date(Number(BigInt(o.mtime_ns) / 1_000_000n)).toISOString())}
+									{:else}—{/if}
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+		</section>
+
+		<!-- 4. Derivatives, Health & Sidecars -->
+		<section class="panel meta-card">
+			<h2>Derivatives, Health &amp; Sidecars</h2>
+			<dl class="kv">
+				<dt>Decode health</dt>
+				<dd>
+					{#if meta.health}
+						{#if meta.health.ok}
+							<span class="ok-badge">OK</span>
+						{:else}
+							<span class="error">Failed</span>
+						{/if}
+						<span class="muted"> · {meta.health.tool}</span>
+						{#if meta.health.error}<div class="error">{meta.health.error}</div>{/if}
+					{:else}
+						<span class="muted">Not scanned by worker yet</span>
+					{/if}
+				</dd>
+			</dl>
+
+			<h3>Derivatives ({meta.derivatives.length})</h3>
+			{#if meta.derivatives.length}
+				<table>
+					<thead><tr><th>Recipe</th><th>Details</th><th>File</th></tr></thead>
+					<tbody>
+						{#each meta.derivatives as d (d.recipe)}
+							<tr>
+								<td><code>{d.recipe}</code> <span class="muted">v{d.version}</span></td>
+								<td class="muted wrap">{fmtMetaValue(d.made)}</td>
+								<td><a href={d.url}>Open</a></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<p class="muted">No prebuilt proxies or derivatives yet — live transcoding is active above.</p>
+			{/if}
+
+			{#if meta.clip?.sidecars.length}
+				<h3>Sidecars ({meta.clip.sidecars.length})</h3>
+				<ul>
+					{#each meta.clip.sidecars as [spath, scid] (spath)}
+						<li>
+							<code>{spath}</code>
+							<a href={originalUrl(scid)}>download</a>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
+	</div>
+
+	<details class="panel raw-json">
+		<summary>
+			<span>Raw metadata JSON</span>
+			<button
+				type="button"
+				class="small"
+				onclick={(e) => {
+					e.preventDefault();
+					copyText('json', JSON.stringify(meta, null, 2));
+				}}
+			>
+				{copied === 'json' ? 'Copied JSON' : 'Copy JSON'}
+			</button>
+		</summary>
+		<pre>{JSON.stringify(meta, null, 2)}</pre>
+	</details>
 {/if}
 
 <style>
-	video { width: 100%; max-height: 70vh; background: #000; border-radius: 8px; }
+	.crumbs { display: flex; gap: 0.4rem; align-items: center; margin-bottom: 0.6rem; font-size: 0.9rem; }
+	.clip-head { margin-bottom: 1rem; }
+	.title-row { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+	.title-row h1 { margin: 0; }
+	.summary-strip { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.6rem; }
+	.chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+		padding: 0.15rem 0.55rem;
+		border: 1px solid var(--line);
+		border-radius: 999px;
+		background: var(--panel);
+		font-size: 0.82rem;
+	}
+	.link-chip { text-decoration: none; color: var(--accent); }
+	.tabular { font-variant-numeric: tabular-nums; }
+
+	.player-panel { display: grid; gap: 0.75rem; margin-bottom: 1.25rem; }
+	.player-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.6rem; }
+	.presets { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+	.presets button { font-size: 0.82rem; padding: 0.25rem 0.6rem; }
+	.presets button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+	.player-actions { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+	.status-pill {
+		font-size: 0.78rem;
+		font-weight: 600;
+		padding: 0.12rem 0.5rem;
+		border-radius: 999px;
+	}
+	.status-pill.live { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+	.status-pill.proxy { background: color-mix(in srgb, var(--l-safe) 16%, transparent); color: var(--l-safe); }
+	.btn-link { font-size: 0.85rem; }
+
+	video { width: 100%; max-height: 68vh; background: #000; border-radius: 8px; }
+	.live-seek { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 0.65rem; font-size: 0.85rem; }
+	.live-seek input[type='range'] { width: 100%; padding: 0; border: none; background: transparent; accent-color: var(--accent); }
+	.hint { margin: 0; font-size: 0.85rem; }
+
+	.meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 1rem; margin-bottom: 1rem; }
+	.meta-card h2 { margin-top: 0; }
+	.meta-card h3 { font-size: 0.88rem; color: var(--muted); margin: 1rem 0 0.4rem; text-transform: uppercase; letter-spacing: 0.03em; }
+	.card-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
+
+	.kv { display: grid; grid-template-columns: minmax(7.5rem, 10rem) 1fr; gap: 0.3rem 0.75rem; margin: 0; font-size: 0.9rem; }
+	.kv dt { color: var(--muted); }
+	.kv dd { margin: 0; min-width: 0; }
+	.sub-block { padding: 0.5rem 0; border-top: 1px solid var(--line); }
+	.sub-block:first-of-type { border-top: none; padding-top: 0; }
+	.wrap { overflow-wrap: anywhere; word-break: break-word; }
+	.copy-btn { font-size: 0.75rem; padding: 0.08rem 0.45rem; margin-left: 0.35rem; }
+	.small { font-size: 0.8rem; padding: 0.15rem 0.5rem; }
+	.small-note { font-size: 0.82rem; margin: 0 0 0.45rem; }
+	.note-list { margin: 0.25rem 0 0; padding-left: 1.1rem; font-size: 0.85rem; }
+	.step-line { font-size: 0.85rem; margin-bottom: 0.15rem; }
+	.ok-badge { color: var(--l-safe); font-weight: 600; }
+
+	.raw-json summary {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		cursor: pointer;
+		font-weight: 600;
+	}
+	.raw-json pre {
+		margin: 0.75rem 0 0;
+		padding: 0.75rem;
+		background: var(--bg);
+		border-radius: 6px;
+		overflow: auto;
+		max-height: 28rem;
+		font-size: 0.8rem;
+		line-height: 1.4;
+	}
 </style>

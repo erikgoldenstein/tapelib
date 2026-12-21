@@ -85,4 +85,22 @@ test('browser upload runs verified ingest and deduplicates on re-upload', async 
 	await expect(status).toContainText('Ingest sealed', { timeout: 15000 });
 	await expect(status).toContainText('0 new, 1 already archived');
 	await expect(page.getByTestId('protection')).toContainText('5 originals');
+	await expect(page.getByTestId('card-inference')).toContainText('Duplicate read');
+	await expect(page.getByTestId('cards')).toContainText('test-shoot');
+});
+
+test('review page shows all metadata and live player controls', async ({ page }) => {
+	await page.goto('/');
+	const shoot = page.getByTestId('shoot').first();
+	await shoot.locator('button.title').click();
+	await shoot.getByRole('link', { name: /Play & all metadata/ }).first().click();
+
+	await expect(page.getByTestId('metadata-summary')).toBeVisible();
+	const inspector = page.getByTestId('metadata-inspector');
+	await expect(inspector).toContainText('Content ID (BLAKE3)');
+	await expect(inspector).toContainText('XXH64');
+	await expect(inspector).toContainText('__vl-');
+	await expect(inspector).toContainText('Inferred camera');
+	await expect(inspector).toContainText('Inferred SD card session');
+	await expect(page.getByTestId('player-panel')).toBeVisible();
 });

@@ -1,6 +1,17 @@
 <script lang="ts">
-	import { api, type Ingest } from '#lib/api.ts';
-	import { fmtBytes, levelText } from '#lib/format.ts';
+	import {
+		api,
+		type CardSession,
+		type Ingest,
+		type UploadCardInference
+	} from '#lib/api.ts';
+	import {
+		cameraConfidenceText,
+		cardStatusText,
+		fmtBytes,
+		fmtDate,
+		levelText
+	} from '#lib/format.ts';
 	import {
 		BrowserIngest,
 		collectFromDataTransfer,
@@ -14,6 +25,7 @@
 	import { live } from '#lib/live.svelte.ts';
 
 	let ingests = $state<Ingest[]>([]);
+	let cards = $state<CardSession[]>([]);
 	let error = $state('');
 
 	let selected = $state<SelectedFile[]>([]);
@@ -21,15 +33,16 @@
 	let dragOver = $state(false);
 	let runner = $state<BrowserIngest | null>(null);
 	let progress = $state<IngestProgress | null>(null);
+	let preInference = $state<UploadCardInference | null>(null);
 
 	let fileInput = $state<HTMLInputElement>();
 	let folderInput = $state<HTMLInputElement>();
 
-	function loadIngests() {
-		api
-			.ingests()
-			.then((i) => {
+	function loadData() {
+		Promise.all([api.ingests(), api.cards()])
+			.then(([i, c]) => {
 				ingests = i.sort((a, b) => b.id.localeCompare(a.id));
+				cards = c;
 				error = '';
 			})
 			.catch((e) => (error = e.message));
@@ -37,7 +50,7 @@
 
 	$effect(() => {
 		void live.version;
-		loadIngests();
+		loadData();
 	});
 
 	const busy = $derived(
@@ -48,6 +61,26 @@
 		progress !== null && progress.phase !== 'idle' && progress.phase !== 'done' && progress.phase !== 'cancelled'
 	);
 	const selectedBytes = $derived(selected.reduce((n, x) => n + x.file.size, 0));
+	const activeInference = $derived(progress?.cardInference ?? preInference);
+
+	async function runPreInference(items: SelectedFile[]) {
+		if (!items.length) {
+			preInference = null;
+			return;
+		}
+		try {
+			const res = await api.inferCard({
+				files: items.map((s) => ({ path: s.path, size: s.file.size })),
+				label: label || null
+			});
+			preInference = res;
+			if (!label && res.suggested_label) {
+				label = res.suggested_label;
+			}
+		} catch {
+			// Best-effort pre-upload camera/structure hint.
+		}
+	}
 
 	function addSelection(added: SelectedFile[]) {
 		if (!added.length) return;
@@ -55,12 +88,14 @@
 			progress = null;
 			runner = null;
 			selected = [];
+			preInference = null;
 		}
 		selected = mergeSelected(selected, added);
 		if (!label) {
 			const inferred = inferLabel(selected);
 			if (inferred) label = inferred;
 		}
+		void runPreInference(selected);
 	}
 
 	function onFileChange(e: Event) {
@@ -82,13 +117,14 @@
 		label = '';
 		progress = null;
 		runner = null;
+		preInference = null;
 	}
 
 	async function startUpload() {
 		if (!selected.length || inSession) return;
 		const r = new BrowserIngest(selected, label, (p) => {
 			progress = p;
-			if (p.phase === 'done') loadIngests();
+			if (p.phase === 'done') loadData();
 		});
 		runner = r;
 		await r.start();
@@ -163,7 +199,7 @@
 	<h2>Upload footage</h2>
 	<p class="muted">
 		Files and folders go through the verified ingest protocol (BLAKE3 + XXH64, deduplication,
-		resumable chunked upload, second-read verification, and seal).
+		SD card &amp; camera inference, resumable chunked upload, second-read verification, and seal).
 	</p>
 
 	{#if !inSession && progress?.phase !== 'done'}
@@ -204,6 +240,14 @@
 		</div>
 
 		{#if selected.length}
+			{#if preInference}
+				<div class="inference-banner" data-testid="card-inference">
+					<span class="card-badge {preInference.status}">
+						{cardStatusText[preInference.status] ?? preInference.status}
+					</span>
+					<span>{preInference.summary}</span>
+				</div>
+			{/if}
 			<div class="selected-bar">
 				<label>
 					Label <input type="text" bind:value={label} placeholder="optional (e.g. card or shoot name)" />
@@ -247,6 +291,15 @@
 					{/if}
 				</span>
 			</div>
+
+			{#if activeInference}
+				<div class="inference-banner" data-testid="card-inference">
+					<span class="card-badge {activeInference.status}">
+						{cardStatusText[activeInference.status] ?? activeInference.status}
+					</span>
+					<span>{activeInference.summary}</span>
+				</div>
+			{/if}
 
 			{#if progress.phase !== 'done' && progress.phase !== 'cancelled'}
 				<progress max="100" value={progressPct}></progress>
@@ -293,6 +346,64 @@
 </section>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
+
+{#if cards.length}
+	<section class="cards-section" aria-label="Inferred SD cards" data-testid="cards">
+		<h2>Inferred SD cards</h2>
+		<p class="muted section-sub">
+			Cards are linked across uploads whenever old files remain on the card. A formatted card has no
+			overlapping files and starts a new card session.
+		</p>
+		<ul class="card-list">
+			{#each cards as card (card.id)}
+				<li class="panel card-item">
+					<div class="card-top">
+						<div class="card-title">
+							<strong>{card.label}</strong>
+							{#if card.camera}
+								<span class="meta-pill" title={`${cameraConfidenceText[card.camera.confidence] ?? card.camera.confidence}: ${card.camera.evidence}`}>
+									{card.camera.name}
+								</span>
+							{/if}
+							{#if card.card_structure}
+								<span class="meta-pill muted">{card.card_structure}</span>
+							{/if}
+							{#if card.formatted_from}
+								<span class="card-badge formatted-new-card">Formatted (new card)</span>
+							{/if}
+						</div>
+						{#if card.latest_level}
+							<span class="level {card.latest_level}">{levelText[card.latest_level] ?? card.latest_level}</span>
+						{/if}
+					</div>
+					<p class="muted card-stats">
+						{card.total_unique_files} unique file(s) · {fmtBytes(card.total_bytes)} ·
+						{card.ingests.length} read(s) · last seen {fmtDate(card.last_seen)}
+					</p>
+					<details class="reads-list" open={card.ingests.length > 1}>
+						<summary>Card read history ({card.ingests.length})</summary>
+						<ul>
+							{#each card.ingests as step (step.ingest_id)}
+								<li>
+									<span class="card-badge {step.status}">{cardStatusText[step.status] ?? step.status}</span>
+									<span>
+										<code>{step.ingest_id.slice(0, 10)}</code> · {fmtDate(step.detected_at)} ·
+										{step.new_files} new, {step.old_files_still_on_card} old still on card
+										{#if step.removed_since_previous > 0}
+											· {step.removed_since_previous} removed since previous read
+										{/if}
+									</span>
+								</li>
+							{/each}
+						</ul>
+					</details>
+				</li>
+			{/each}
+		</ul>
+	</section>
+{/if}
+
+<h2>All ingests</h2>
 <table data-testid="ingests">
 	<thead><tr><th>When</th><th>Source</th><th>State</th><th>Protection</th><th>Notes</th></tr></thead>
 	<tbody>
@@ -359,6 +470,56 @@
 		align-items: center;
 		gap: 0.4rem;
 	}
+	.inference-banner {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		margin-top: 0.75rem;
+		padding: 0.55rem 0.75rem;
+		border: 1px solid var(--line);
+		border-radius: 8px;
+		background: var(--bg);
+		font-size: 0.88rem;
+	}
+	.card-badge {
+		display: inline-block;
+		padding: 0.08rem 0.5rem;
+		border-radius: 999px;
+		font-size: 0.76rem;
+		font-weight: 600;
+		white-space: nowrap;
+		background: color-mix(in srgb, var(--accent) 16%, transparent);
+		color: var(--accent);
+	}
+	.card-badge.unformatted-continuation,
+	.card-badge.duplicate-read {
+		background: color-mix(in srgb, var(--l-ingested) 16%, transparent);
+		color: var(--l-ingested);
+	}
+	.card-badge.new-card,
+	.card-badge.formatted-new-card {
+		background: color-mix(in srgb, var(--l-safe) 16%, transparent);
+		color: var(--l-safe);
+	}
+	.meta-pill {
+		font-size: 0.78rem;
+		padding: 0.08rem 0.5rem;
+		border: 1px solid var(--line);
+		border-radius: 999px;
+		background: var(--bg);
+	}
+	.cards-section { margin-bottom: 1.5rem; }
+	.section-sub { margin: 0 0 0.75rem; font-size: 0.9rem; }
+	.card-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.65rem; }
+	.card-top { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+	.card-title { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+	.card-stats { margin: 0.35rem 0 0; font-size: 0.88rem; }
+	.reads-list { margin-top: 0.5rem; font-size: 0.86rem; }
+	.reads-list summary { cursor: pointer; color: var(--muted); }
+	.reads-list ul { list-style: none; padding: 0; margin: 0.4rem 0 0; display: grid; gap: 0.35rem; }
+	.reads-list li { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+
 	.status {
 		display: grid;
 		gap: 0.6rem;

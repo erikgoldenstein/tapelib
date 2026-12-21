@@ -4,6 +4,38 @@
  */
 
 export interface paths {
+    "/v1/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["cards"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cards/infer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["infer_cards_route"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/checkout": {
         parameters: {
             query?: never;
@@ -73,6 +105,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/contents/{cid}/metadata": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["content_metadata"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/contents/{cid}/staged": {
         parameters: {
             query?: never;
@@ -81,6 +129,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["staged_len"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["content_stream"];
         put?: never;
         post?: never;
         delete?: never;
@@ -653,12 +717,78 @@ export interface components {
             have?: number | null;
             message: string;
         };
+        AudioStreamInfo: {
+            /** Format: int32 */
+            bitrate?: number | null;
+            caps: string;
+            /** Format: int32 */
+            channels: number;
+            codec: string;
+            /** Format: int32 */
+            depth?: number | null;
+            language?: string | null;
+            /** Format: int32 */
+            max_bitrate?: number | null;
+            /** Format: int32 */
+            sample_rate: number;
+            tags: {
+                [key: string]: string;
+            };
+        };
         /** @description `POST /v1/ingests` */
         Begin: {
             agent: components["schemas"]["AgentClock"];
             carrier: components["schemas"]["CarrierFacts"];
             read_only: boolean;
             source_kind: string;
+        };
+        /**
+         * @description How the camera/device identity was inferred, ordered from strongest to weakest.
+         * @enum {string}
+         */
+        CameraConfidence: "metadata" | "container-tag" | "card-signature" | "card-context" | "carrier-label";
+        CameraInference: {
+            confidence: components["schemas"]["CameraConfidence"];
+            evidence: string;
+            make?: string | null;
+            model?: string | null;
+            name: string;
+        };
+        /** @description One read (ingest) belonging to an inferred card session. */
+        CardIngestStep: {
+            carrier_label?: string | null;
+            detected_at: string;
+            exact_path_matches: number;
+            ingest_id: components["schemas"]["IngestId"];
+            level?: components["schemas"]["Level"] | null;
+            new_files: number;
+            old_files_still_on_card: number;
+            removed_since_previous: number;
+            source_kind: string;
+            status: components["schemas"]["CardReadStatus"];
+            total_files: number;
+        };
+        /**
+         * @description How a single ingest (or pending upload) relates to previously seen SD cards.
+         * @enum {string}
+         */
+        CardReadStatus: "new-card" | "formatted-new-card" | "unformatted-continuation" | "duplicate-read" | "pending-hash";
+        /** @description An inferred SD card session (one format-cycle of a card). */
+        CardSession: {
+            camera?: components["schemas"]["CameraInference"] | null;
+            card_structure?: string | null;
+            carrier: components["schemas"]["CarrierFacts"];
+            first_seen: string;
+            formatted_from?: components["schemas"]["IngestId"] | null;
+            /** @description Stable ID of this card session (its first ingest's ID). */
+            id: components["schemas"]["IngestId"];
+            ingests: components["schemas"]["CardIngestStep"][];
+            label: string;
+            last_seen: string;
+            latest_level?: components["schemas"]["Level"] | null;
+            /** Format: int64 */
+            total_bytes: number;
+            total_unique_files: number;
         };
         /** @description Facts about the carrier: provenance only, never used for decisions (S1.2). */
         CarrierFacts: {
@@ -726,11 +856,43 @@ export interface components {
          * @enum {string}
          */
         Confidence: "upper-bound" | "inferred" | "metadata" | "measured";
+        ContentHolder: {
+            dir: string;
+            extension?: string | null;
+            file_name: string;
+            ingest: components["schemas"]["IngestId"];
+            path: string;
+        };
         /**
          * @description Content ID: blake3-s<size>-<hex hash>
          * @example blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f
          */
         ContentId: string;
+        ContentMetadata: {
+            asset_tag: string;
+            camera?: components["schemas"]["CameraInference"] | null;
+            card?: components["schemas"]["CardSession"] | null;
+            clip?: components["schemas"]["Clip"] | null;
+            current_copies: string[];
+            derivatives: components["schemas"]["DerivativeDetail"][];
+            health?: components["schemas"]["HealthReport"] | null;
+            holder?: components["schemas"]["ContentHolder"] | null;
+            id: components["schemas"]["ContentId"];
+            ingests: components["schemas"]["IngestMetaSummary"][];
+            level: components["schemas"]["Level"];
+            media?: components["schemas"]["MediaInspection"] | null;
+            media_error?: string | null;
+            occurrences: components["schemas"]["OccurrenceDetail"][];
+            probe?: components["schemas"]["ProbeDetail"] | null;
+            shoot_id?: components["schemas"]["ContentId"] | null;
+            shoot_name?: string | null;
+            /** Format: int64 */
+            size?: number | null;
+            stream_presets: components["schemas"]["StreamPreset"][];
+            streamable: boolean;
+            verifications: components["schemas"]["VerificationDetail"][];
+            xxh64?: string | null;
+        };
         /** @description `POST /v1/enroll/tokens` request body (Admin only). */
         CreateTokenReq: {
             /** @description Optional reverse-proxy URL (e.g. `https://tape.erik.gdn`). */
@@ -749,6 +911,15 @@ export interface components {
         CreateTokenResp: {
             bundle: components["schemas"]["EnrollmentBundle"];
             uri: string;
+        };
+        DerivativeDetail: {
+            derived: components["schemas"]["ContentId"];
+            made: unknown;
+            path: string;
+            recipe: string;
+            url: string;
+            /** Format: int32 */
+            version: number;
         };
         Derived: {
             /** @description The original it was made from. */
@@ -832,6 +1003,16 @@ export interface components {
          * @example 01JEQ4ZK3M9X0000000000000A
          */
         IngestId: string;
+        IngestMetaSummary: {
+            carrier?: components["schemas"]["CarrierFacts"] | null;
+            detected_at: string;
+            dir?: string | null;
+            id: string;
+            reduced_guarantee?: string | null;
+            source_kind: string;
+            state: string;
+            updated_at: string;
+        };
         /** @description `GET /v1/ingests/{id}` */
         IngestStatus: {
             dir?: string | null;
@@ -866,10 +1047,32 @@ export interface components {
              */
             xxh64?: number | null;
         };
+        /** @description Deep container and stream metadata discovered by an isolated GStreamer subprocess. */
+        MediaInspection: {
+            audio: components["schemas"]["AudioStreamInfo"][];
+            container?: string | null;
+            /** Format: double */
+            duration_s?: number | null;
+            seekable: boolean;
+            subtitles: components["schemas"]["SubtitleStreamInfo"][];
+            tags: {
+                [key: string]: string;
+            };
+            video: components["schemas"]["VideoStreamInfo"][];
+        };
         /** @enum {string} */
         Method: "read-back" | "sample" | "full" | "copy" | "drill" | "seal-check";
         /** @enum {string} */
         Mode: "links" | "clones";
+        OccurrenceDetail: {
+            error?: string | null;
+            ingest: string;
+            mtime_ns?: string | null;
+            path: string;
+            /** Format: int64 */
+            size: number;
+            stored_in?: string | null;
+        };
         /** @description One file offered by the agent, with the hashes of its first read. */
         Offered: {
             digests?: components["schemas"]["Digests"] | null;
@@ -889,6 +1092,17 @@ export interface components {
              */
             rate: number;
             segments: components["schemas"]["Segment"][];
+        };
+        ProbeDetail: {
+            errors: [
+                string,
+                string
+            ][];
+            fields: {
+                [key: string]: unknown;
+            };
+            readers: string[];
+            tool: string;
         };
         ProjectSent: {
             /** @description Every asset the edit uses. */
@@ -1048,6 +1262,18 @@ export interface components {
             /** @description Already held, verified, by an earlier ingest (have-list, S2.4). */
             in: components["schemas"]["IngestId"];
         };
+        StreamPreset: {
+            description: string;
+            id: string;
+            label: string;
+        };
+        SubtitleStreamInfo: {
+            codec: string;
+            language?: string | null;
+            tags: {
+                [key: string]: string;
+            };
+        };
         TransferReport: {
             /** Format: int64 */
             already_archived_files: number;
@@ -1075,6 +1301,37 @@ export interface components {
             verification: string[];
             zero_length: string[];
         };
+        /** @description Live inference result for a pending upload (before or after hashing). */
+        UploadCardInference: {
+            camera?: components["schemas"]["CameraInference"] | null;
+            card_structure?: string | null;
+            exact_path_matches: number;
+            formatted_from_card_id?: components["schemas"]["IngestId"] | null;
+            hashed_files: number;
+            matched_card_id?: components["schemas"]["IngestId"] | null;
+            matched_card_label?: string | null;
+            new_files: number;
+            old_files_still_on_card: number;
+            overlapping_ingests: components["schemas"]["IngestId"][];
+            status: components["schemas"]["CardReadStatus"];
+            suggested_label?: string | null;
+            summary: string;
+            total_files: number;
+        };
+        /** @description Candidate file sent by an uploader (browser/desktop) before or after hashing. */
+        UploadFileCandidate: {
+            content?: components["schemas"]["ContentId"] | null;
+            path: string;
+            /** Format: int64 */
+            size: number;
+        };
+        /** @description Request payload for `POST /v1/cards/infer`. */
+        UploadInferRequest: {
+            files: components["schemas"]["UploadFileCandidate"][];
+            label?: string | null;
+            sd_cid?: string | null;
+            volume_serial?: string | null;
+        };
         /** @description One batch of verification results at one location (spec §5 `Verification`). */
         Verification: {
             failed?: components["schemas"]["ContentId"][];
@@ -1085,6 +1342,42 @@ export interface components {
             tool: string;
             /** @description Whether every read bypassed caches (S1.1). */
             uncached: boolean;
+        };
+        VerificationDetail: {
+            at: string;
+            location: string;
+            method?: string | null;
+            ok: boolean;
+            uncached?: boolean | null;
+        };
+        VideoStreamInfo: {
+            /** Format: int32 */
+            bitrate?: number | null;
+            caps: string;
+            codec: string;
+            /** Format: int32 */
+            depth?: number | null;
+            /** Format: double */
+            fps: number;
+            /** Format: int32 */
+            fps_den: number;
+            /** Format: int32 */
+            fps_num: number;
+            /** Format: int32 */
+            height: number;
+            interlaced: boolean;
+            is_image: boolean;
+            /** Format: int32 */
+            max_bitrate?: number | null;
+            /** Format: int32 */
+            par_den: number;
+            /** Format: int32 */
+            par_num: number;
+            tags: {
+                [key: string]: string;
+            };
+            /** Format: int32 */
+            width: number;
         };
         ViewSettings: {
             mode?: components["schemas"]["Mode"];
@@ -1123,6 +1416,68 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    cards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Inferred SD card sessions across sealed ingests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardSession"][];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    infer_cards_route: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadInferRequest"];
+            };
+        };
+        responses: {
+            /** @description Inferred SD card status and camera for a pending upload */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadCardInference"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     checkout: {
         parameters: {
             query: {
@@ -1337,6 +1692,41 @@ export interface operations {
             };
         };
     };
+    content_metadata: {
+        parameters: {
+            query?: {
+                /** @description Run isolated GStreamer container/stream inspection (default `true`; cached per ContentId). */
+                inspect?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All catalog, probe, media, custody, camera, and card metadata for a content */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContentMetadata"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     staged_len: {
         parameters: {
             query?: never;
@@ -1356,6 +1746,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    content_stream: {
+        parameters: {
+            query?: {
+                /** @description `auto` (remux H.264 or transcode 720p), `remux`, `1080p`, `720p`, `480p`, or `360p`. */
+                quality?: string;
+                /** @description Start offset in seconds (default `0`). */
+                start?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live remuxed or transcoded fragmented MP4 stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "video/mp4": number[];
                 };
             };
             /** @description Error */

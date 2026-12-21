@@ -2,7 +2,7 @@
 // (begin -> scanned -> offer -> chunked resumable upload -> staged -> second-read verify -> seal)
 // with progress, pause/resume, retry and cancel.
 
-import { ApiError } from './api.ts';
+import { ApiError, type UploadCardInference } from './api.ts';
 import type { components } from './api.gen.ts';
 import { hashFile, type FileDigests } from './hash.ts';
 
@@ -72,6 +72,7 @@ export interface IngestProgress {
 	files: FileProgress[];
 	error: string;
 	sealed: Sealed | null;
+	cardInference: UploadCardInference | null;
 }
 
 export function normalizePath(raw: string): string | null {
@@ -292,7 +293,8 @@ export class BrowserIngest {
 				uploaded: 0
 			})),
 			error: '',
-			sealed: null
+			sealed: null,
+			cardInference: null
 		};
 	}
 
@@ -428,6 +430,27 @@ export class BrowserIngest {
 						error: err
 					};
 				});
+
+				// Best-effort post-hash SD card & camera inference before opening the ingest.
+				try {
+					const inf = await apiJson<UploadCardInference>('/v1/cards/infer', {
+						method: 'POST',
+						contentType: 'application/json',
+						signal: this.nextSignal(),
+						body: JSON.stringify({
+							files: this.items.map((item) => ({
+								path: item.path,
+								size: item.file.size,
+								content: this.digests.get(item.path)?.id ?? null
+							})),
+							label: this.label || null
+						})
+					});
+					this.state.cardInference = inf;
+					this.emit();
+				} catch {
+					// Never block ingest if card inference preview fails.
+				}
 			}
 
 			// 2. Open ingest, report walk accounting, exchange have-list.

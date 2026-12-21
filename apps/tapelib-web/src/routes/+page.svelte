@@ -108,10 +108,16 @@
 								<div>
 									<a href={`/review/${c.id}`}>{fileName(c.primary)}</a>
 									<div class="muted">{fmtDate(c.time)} · {c.device ?? 'unknown device'}</div>
-									<div class="muted">time: {c.confidence}{c.duration_s ? ` · ${c.duration_s.toFixed(1)} s` : ''}</div>
-									{#if i > 0 && c.time}
-										<button class="small" onclick={() => split(s, c)}>Split here</button>
-									{/if}
+									<div class="muted">
+										time: {c.confidence}{c.duration_s ? ` · ${c.duration_s.toFixed(1)} s` : ''}
+										{#if c.sidecars.length} · {c.sidecars.length} sidecar(s){/if}
+									</div>
+									<div class="clip-actions">
+										<a class="small-link" href={`/review/${c.id}`}>Play &amp; all metadata →</a>
+										{#if i > 0 && c.time}
+											<button class="small" onclick={() => split(s, c)}>Split here</button>
+										{/if}
+									</div>
 								</div>
 							</li>
 						{/if}
@@ -130,6 +136,8 @@
 	.meta { margin: 0.3rem 0 0; }
 	.clips { margin-top: 0.8rem; }
 	.clips li { display: flex; gap: 0.8rem; align-items: flex-start; }
+	.clip-actions { display: flex; gap: 0.6rem; align-items: center; margin-top: 0.25rem; }
+	.small-link { font-size: 0.82rem; }
 	.bar { display: flex; gap: 0.6rem; align-items: center; }
 	form { display: flex; gap: 0.4rem; }
 </style>
