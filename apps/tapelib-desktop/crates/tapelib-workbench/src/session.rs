@@ -7,9 +7,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tapelib_api::enroll::{CreateTokenReq, CreateTokenResp, Enrolled, redeem_to_dir};
 use tapelib_api::{Client, Health, IngestStatus, Role};
-use tapelib_core::event::{ProjectSent, ShootDecision};
+use tapelib_core::event::{ProjectSent, ShootDecision, TagChange};
 use tapelib_core::id::ContentId;
 use tapelib_core::protection::Level;
+use tapelib_organize::tags::TagSummary;
 use tapelib_organize::{Clip, Shoot};
 
 use crate::config::{AuthMode, DesktopConfig, default_pki_dir};
@@ -80,6 +81,22 @@ pub struct Occurrence {
     pub path: String,
 }
 
+/// `GET /v1/tags` response: hierarchical project tags and per-content direct tag map.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TagIndex {
+    pub tags: Vec<TagSummary>,
+    pub by_content: BTreeMap<String, Vec<String>>,
+}
+
+impl TagIndex {
+    #[must_use]
+    pub fn tags_of(&self, cid: ContentId) -> &[String] {
+        self.by_content
+            .get(&cid.to_string())
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Full snapshot fetched for the desktop UI or NLE bridge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
@@ -87,6 +104,7 @@ pub struct LibrarySnapshot {
     pub metrics: Metrics,
     pub shoots: Vec<Shoot>,
     pub clips: Vec<Clip>,
+    pub tags: TagIndex,
     pub ingests: Vec<IngestStatus>,
     pub projects: Vec<ProjectSent>,
     pub waiting_renders: Vec<ContentId>,
@@ -152,12 +170,21 @@ impl Session {
         Ok(self.client.get("/v1/jobs/renders")?)
     }
 
+    pub fn tags(&self) -> Result<TagIndex> {
+        Ok(self.client.get("/v1/tags")?)
+    }
+
+    pub fn update_tags(&self, change: &TagChange) -> Result<TagIndex> {
+        Ok(self.client.post_json("/v1/tags", change)?)
+    }
+
     pub fn snapshot(&self) -> Result<LibrarySnapshot> {
         let health = self.health()?;
         let metrics = self.metrics()?;
         let mut shoots = self.shoots()?;
         shoots.sort_by_key(|a| std::cmp::Reverse(a.start));
         let clips = self.clips()?;
+        let tags = self.tags().unwrap_or_default();
         let mut ingests = self.ingests()?;
         ingests.sort_by(|a, b| b.id.cmp(&a.id));
         let projects = self.projects()?;
@@ -167,6 +194,7 @@ impl Session {
             metrics,
             shoots,
             clips,
+            tags,
             ingests,
             projects,
             waiting_renders,

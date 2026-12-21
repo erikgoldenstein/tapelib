@@ -51,6 +51,11 @@ pub struct LocalProxyPlan {
     pub out_dir: PathBuf,
     pub recipe: String,
     pub upload_to_server: bool,
+    /// Optional subset of local paths/folders to generate proxies for. `None` generates proxies
+    /// for every ingested video file; `Some(list)` generates proxies ONLY for files matching or
+    /// inside `list`.
+    #[serde(default)]
+    pub only_paths: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,24 +210,35 @@ impl Source for LocalSelectionSource {
 }
 
 /// Runs a full verified ingest of user-selected local files/folders, reporting progress per phase.
+/// Optional `tags` are applied to every ingested content after sealing (empty = untagged).
 pub fn ingest_local_paths(
     session: &Session,
     paths: &[PathBuf],
     label: Option<String>,
+    tags: &[String],
     also_proxy: Option<&LocalProxyPlan>,
     mut on_progress: impl FnMut(IngestProgress),
 ) -> anyhow::Result<IngestReport> {
     let source = LocalSelectionSource::from_paths(paths, label, true)?;
     let local_files: Vec<PathBuf> = source.entries.iter().map(|(_, p)| p.clone()).collect();
-    run_verified_ingest(session, &source, &local_files, also_proxy, &mut on_progress)
+    run_verified_ingest(
+        session,
+        &source,
+        &local_files,
+        tags,
+        also_proxy,
+        &mut on_progress,
+    )
 }
 
 /// Runs a full verified ingest from any [`Source`] (used for both local folders and read-only
-/// mounted SD cards) with per-phase progress reporting and optional local proxy generation.
+/// mounted SD cards) with per-phase progress reporting, optional batch project tagging, and
+/// optional selective local proxy generation.
 pub fn run_verified_ingest(
     session: &Session,
     source: &dyn Source,
     video_sources_for_proxies: &[PathBuf],
+    tags: &[String],
     also_proxy: Option<&LocalProxyPlan>,
     on_progress: &mut impl FnMut(IngestProgress),
 ) -> anyhow::Result<IngestReport> {
@@ -386,12 +402,34 @@ pub fn run_verified_ingest(
         ingest, level, dir, ..
     } = client.seal(id)?;
 
-    let mut proxies = Vec::new();
     let mut proxy_warnings = Vec::new();
+    if !tags.is_empty() {
+        let all_cids: Vec<ContentId> = offered
+            .iter()
+            .filter_map(|o| o.digests.map(|d| d.id))
+            .collect();
+        if !all_cids.is_empty() {
+            let change = tapelib_core::event::TagChange {
+                contents: all_cids,
+                add: tags.to_vec(),
+                remove: Vec::new(),
+            };
+            if let Err(e) = session.update_tags(&change) {
+                proxy_warnings.push(format!("sealed, but could not apply project tags: {e}"));
+            }
+        }
+    }
+
+    let mut proxies = Vec::new();
     if let Some(plan) = also_proxy {
         let media: Vec<PathBuf> = video_sources_for_proxies
             .iter()
             .filter(|p| is_video_path(p))
+            .filter(|p| {
+                plan.only_paths
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.iter().any(|root| p.starts_with(root)))
+            })
             .cloned()
             .collect();
         if !media.is_empty() {

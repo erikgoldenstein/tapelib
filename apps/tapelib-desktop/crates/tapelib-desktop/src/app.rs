@@ -14,15 +14,18 @@ use gpui::{
 };
 use smallvec::SmallVec;
 use tapelib_api::Role;
+use tapelib_core::event::TagChange;
 use tapelib_core::id::ContentId;
+use tapelib_organize::tags::parse_tag_list;
 use tapelib_workbench::bridge::BridgeHandle;
 use tapelib_workbench::cards::{self, CardCheckReport, CardInfo};
-use tapelib_workbench::config::{AuthMode, DesktopConfig};
+use tapelib_workbench::config::{AuthMode, DesktopConfig, ProxySelectionMode};
 use tapelib_workbench::ingest::{IngestProgress, IngestReport, LocalProxyPlan, ingest_local_paths};
 use tapelib_workbench::proxy::{
-    self, CheckoutReport, GeneratedProxy, LocalProxyEntry, ProxyProgress,
+    self, CheckoutReport, GeneratedProxy, LocalProxyEntry, ProjectSyncReport, ProxyCodec,
+    ProxyColor, ProxyGop, ProxyProgress, ProxyScale, ProxySpec,
 };
-use tapelib_workbench::session::{LibrarySnapshot, Session};
+use tapelib_workbench::session::{LibrarySnapshot, Session, TagIndex};
 
 use crate::text_input::TextInput;
 use crate::theme::{
@@ -54,8 +57,17 @@ pub struct ActiveJob {
     pub total: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryFilter {
+    All,
+    Untagged,
+    Project(String),
+    Shoot(ContentId),
+}
+
 pub enum BgEvent {
     Snapshot(Result<LibrarySnapshot, String>),
+    TagsUpdated(Result<(TagIndex, String), String>),
     Cards(Result<Vec<CardInfo>, String>),
     Thumb(ContentId, Option<Arc<RenderImage>>),
     JobProgress(ActiveJob),
@@ -63,6 +75,7 @@ pub enum BgEvent {
     CardCheckDone(Result<CardCheckReport, String>),
     CardEjectDone(Result<String, String>),
     ProxiesGenerated(Result<Vec<GeneratedProxy>, String>),
+    ProjectSynced(Result<ProjectSyncReport, String>),
     CheckoutDone(Result<CheckoutReport, String>),
     ProjectSent(Result<String, String>),
     RenderDownloaded(Result<String, String>),
@@ -81,14 +94,20 @@ pub struct TapelibApp {
     pub loading_snapshot: bool,
 
     // Library view state
+    pub library_filter: LibraryFilter,
+    pub library_search: Entity<TextInput>,
+    pub project_tag_input: Entity<TextInput>,
     pub selected_shoot: Option<ContentId>,
     pub selected_clip: Option<ContentId>,
+    pub selected_clips: HashSet<ContentId>,
     pub thumbs: HashMap<ContentId, Option<Arc<RenderImage>>>,
     pub thumbs_in_flight: HashSet<ContentId>,
 
     // Upload view state
     pub staged_paths: Vec<PathBuf>,
+    pub staged_proxy_paths: HashSet<PathBuf>,
     pub upload_label: Entity<TextInput>,
+    pub upload_tags: Entity<TextInput>,
     pub upload_also_proxy: bool,
     pub last_ingest: Option<IngestReport>,
 
@@ -101,6 +120,8 @@ pub struct TapelibApp {
     // Proxies & Edit view state
     pub local_proxies: Vec<LocalProxyEntry>,
     pub proxy_recipe: String,
+    pub proxy_selection_mode: ProxySelectionMode,
+    pub proxy_adjust_note: Option<String>,
     pub upload_local_proxies: bool,
     pub last_checkout: Option<CheckoutReport>,
     pub last_generated: Vec<GeneratedProxy>,
@@ -159,6 +180,28 @@ impl TapelibApp {
             })
         });
         let upload_label = cx.new(|cx| TextInput::new("", "Optional label (e.g. A-cam day 1)", cx));
+        let upload_tags = cx.new(|cx| {
+            TextInput::new(
+                "",
+                "Optional project tag(s), e.g. animal-documentary-part-10 (leave empty for untagged)",
+                cx,
+            )
+        });
+        let library_search = cx.new(|cx| {
+            TextInput::new(
+                "",
+                "Search clips (e.g. all shots made on 19.12.2026 by dji osmo pocket, #animal-documentary, untagged)",
+                cx,
+            )
+        });
+        let app_weak_tag = cx.entity().downgrade();
+        let project_tag_input = cx.new(|cx| {
+            TextInput::new("", "Project tag (e.g. animal-documentary-part-10)", cx).on_submit(
+                move |_, _, cx| {
+                    let _ = app_weak_tag.update(cx, TapelibApp::add_input_tag_to_selection);
+                },
+            )
+        });
         let app_weak_enroll = cx.entity().downgrade();
         let enroll_uri_input = cx.new(|cx| {
             TextInput::new("", "Paste tapelib-enroll://v1/… pairing URI", cx).on_submit(
@@ -186,13 +229,19 @@ impl TapelibApp {
             snapshot: None,
             connection_error: None,
             loading_snapshot: false,
+            library_filter: LibraryFilter::All,
+            library_search,
+            project_tag_input,
             selected_shoot: None,
             selected_clip: None,
+            selected_clips: HashSet::new(),
             thumbs: HashMap::new(),
             thumbs_in_flight: HashSet::new(),
             staged_paths: Vec::new(),
+            staged_proxy_paths: HashSet::new(),
             upload_label,
-            upload_also_proxy: true,
+            upload_tags,
+            upload_also_proxy: false,
             last_ingest: None,
             cards: Vec::new(),
             cards_error: None,
@@ -200,6 +249,8 @@ impl TapelibApp {
             card_also_proxy: true,
             local_proxies,
             proxy_recipe: snap_cfg.proxy_recipe.clone(),
+            proxy_selection_mode: snap_cfg.proxy_selection_mode,
+            proxy_adjust_note: None,
             upload_local_proxies: snap_cfg.upload_local_proxies,
             last_checkout: None,
             last_generated: Vec::new(),
@@ -282,6 +333,15 @@ impl TapelibApp {
                 self.loading_snapshot = false;
                 self.connection_error = Some(e);
             }
+            BgEvent::TagsUpdated(Ok((idx, msg))) => {
+                if let Some(snap) = &mut self.snapshot {
+                    snap.tags = idx;
+                }
+                self.notice = Some(Notice::Info(msg));
+            }
+            BgEvent::TagsUpdated(Err(e)) => {
+                self.notice = Some(Notice::Error(format!("Could not update project tags: {e}")));
+            }
             BgEvent::Cards(Ok(list)) => {
                 self.cards = list;
                 self.cards_error = None;
@@ -313,6 +373,7 @@ impl TapelibApp {
                 self.notice = Some(Notice::Info(msg));
                 self.last_ingest = Some(report);
                 self.staged_paths.clear();
+                self.staged_proxy_paths.clear();
                 self.local_proxies = proxy::list_local_proxies(&self.current_cfg().proxy_dir);
                 self.refresh_snapshot(cx);
             }
@@ -368,6 +429,23 @@ impl TapelibApp {
             BgEvent::ProxiesGenerated(Err(e)) => {
                 self.active_job = None;
                 self.notice = Some(Notice::Error(format!("Proxy generation failed: {e}")));
+            }
+            BgEvent::ProjectSynced(Ok(report)) => {
+                self.active_job = None;
+                self.local_proxies = proxy::list_local_proxies(&self.current_cfg().proxy_dir);
+                self.notice = Some(Notice::Info(format!(
+                    "Project '{}' synced to {} ({} downloaded, {} generated locally, {} already present)",
+                    report.project,
+                    report.out_dir.display(),
+                    report.downloaded,
+                    report.generated,
+                    report.skipped_existing
+                )));
+                self.refresh_snapshot(cx);
+            }
+            BgEvent::ProjectSynced(Err(e)) => {
+                self.active_job = None;
+                self.notice = Some(Notice::Error(format!("Project proxy sync failed: {e}")));
             }
             BgEvent::CheckoutDone(Ok(report)) => {
                 use std::fmt::Write as _;
@@ -506,8 +584,16 @@ impl TapelibApp {
     pub fn add_staged_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         for p in paths {
             if !self.staged_paths.contains(&p) {
+                self.staged_proxy_paths.insert(p.clone());
                 self.staged_paths.push(p);
             }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_staged_proxy_path(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        if !self.staged_proxy_paths.remove(path) {
+            self.staged_proxy_paths.insert(path.clone());
         }
         cx.notify();
     }
@@ -520,11 +606,20 @@ impl TapelibApp {
         let paths = self.staged_paths.clone();
         let label_text = self.upload_label.read(cx).value().trim().to_owned();
         let label = (!label_text.is_empty()).then_some(label_text);
-        let also_proxy = self.upload_also_proxy.then(|| LocalProxyPlan {
-            out_dir: cfg.proxy_dir.clone(),
-            recipe: self.proxy_recipe.clone(),
-            upload_to_server: self.upload_local_proxies,
-        });
+        let tags = parse_tag_list(self.upload_tags.read(cx).value());
+        let selected_proxy_paths: Vec<PathBuf> = self
+            .staged_paths
+            .iter()
+            .filter(|p| self.staged_proxy_paths.contains(*p))
+            .cloned()
+            .collect();
+        let also_proxy =
+            (self.upload_also_proxy && !selected_proxy_paths.is_empty()).then(|| LocalProxyPlan {
+                out_dir: cfg.proxy_dir.clone(),
+                recipe: self.proxy_recipe.clone(),
+                upload_to_server: self.upload_local_proxies,
+                only_paths: Some(selected_proxy_paths),
+            });
         let tx = self.bg_tx.clone();
         self.active_job = Some(ActiveJob {
             title: "Verified Ingest".into(),
@@ -541,6 +636,7 @@ impl TapelibApp {
                         &session,
                         &paths,
                         label,
+                        &tags,
                         also_proxy.as_ref(),
                         |p: IngestProgress| {
                             let _ = tx.send(BgEvent::JobProgress(ActiveJob {
@@ -608,7 +704,9 @@ impl TapelibApp {
             out_dir: cfg.proxy_dir.clone(),
             recipe: self.proxy_recipe.clone(),
             upload_to_server: self.upload_local_proxies,
+            only_paths: None,
         });
+        let tags = parse_tag_list(self.upload_tags.read(cx).value());
         let tx = self.bg_tx.clone();
         let title = format!("Ingesting {}", card.display_name());
         self.active_job = Some(ActiveJob {
@@ -622,7 +720,7 @@ impl TapelibApp {
             let res = Session::connect(cfg)
                 .map_err(|e| e.to_string())
                 .and_then(|session| {
-                    cards::ingest_card(&session, &card, also_proxy.as_ref(), |p| {
+                    cards::ingest_card(&session, &card, &tags, also_proxy.as_ref(), |p| {
                         let _ = tx.send(BgEvent::JobProgress(ActiveJob {
                             title: title.clone(),
                             stage: format!("{:?}", p.phase),
@@ -680,11 +778,53 @@ impl TapelibApp {
         }
     }
 
+    #[must_use]
+    pub fn proxy_spec(&self) -> ProxySpec {
+        ProxySpec::from_recipe_name(&self.proxy_recipe).unwrap_or_default()
+    }
+
+    pub fn set_proxy_mode(&mut self, mode: ProxySelectionMode, cx: &mut Context<Self>) {
+        self.proxy_selection_mode = mode;
+        self.proxy_adjust_note = None;
+        let mut cfg = self.current_cfg();
+        cfg.proxy_selection_mode = mode;
+        self.save_cfg(cfg, cx);
+    }
+
     pub fn set_recipe(&mut self, recipe: String, cx: &mut Context<Self>) {
+        self.proxy_adjust_note = None;
+        self.apply_recipe(recipe, cx);
+    }
+
+    fn apply_recipe(&mut self, recipe: String, cx: &mut Context<Self>) {
         self.proxy_recipe.clone_from(&recipe);
         let mut cfg = self.current_cfg();
         cfg.proxy_recipe = recipe;
         self.save_cfg(cfg, cx);
+    }
+
+    pub fn set_proxy_scale(&mut self, scale: ProxyScale, cx: &mut Context<Self>) {
+        let mut spec = self.proxy_spec();
+        self.proxy_adjust_note = spec.set_scale(scale).map(str::to_owned);
+        self.apply_recipe(spec.recipe_name().to_owned(), cx);
+    }
+
+    pub fn set_proxy_codec(&mut self, codec: ProxyCodec, cx: &mut Context<Self>) {
+        let mut spec = self.proxy_spec();
+        self.proxy_adjust_note = spec.set_codec(codec).map(str::to_owned);
+        self.apply_recipe(spec.recipe_name().to_owned(), cx);
+    }
+
+    pub fn set_proxy_gop(&mut self, gop: ProxyGop, cx: &mut Context<Self>) {
+        let mut spec = self.proxy_spec();
+        self.proxy_adjust_note = spec.set_gop(gop).map(str::to_owned);
+        self.apply_recipe(spec.recipe_name().to_owned(), cx);
+    }
+
+    pub fn set_proxy_color(&mut self, color: ProxyColor, cx: &mut Context<Self>) {
+        let mut spec = self.proxy_spec();
+        self.proxy_adjust_note = spec.set_color(color).map(str::to_owned);
+        self.apply_recipe(spec.recipe_name().to_owned(), cx);
     }
 
     pub fn toggle_upload_local_proxies(&mut self, cx: &mut Context<Self>) {
@@ -747,6 +887,207 @@ impl TapelibApp {
             )
             .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::ProxiesGenerated(res));
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_clip_selected(&mut self, cid: ContentId, cx: &mut Context<Self>) {
+        if !self.selected_clips.remove(&cid) {
+            self.selected_clips.insert(cid);
+        }
+        cx.notify();
+    }
+
+    pub fn select_clips(&mut self, cids: Vec<ContentId>, cx: &mut Context<Self>) {
+        self.selected_clips.extend(cids);
+        cx.notify();
+    }
+
+    pub fn clear_clip_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_clips.clear();
+        cx.notify();
+    }
+
+    pub fn add_input_tag_to_selection(&mut self, cx: &mut Context<Self>) {
+        let tags = parse_tag_list(self.project_tag_input.read(cx).value());
+        if tags.is_empty() {
+            return;
+        }
+        let targets: Vec<ContentId> = if !self.selected_clips.is_empty() {
+            self.selected_clips.iter().copied().collect()
+        } else if let Some(cid) = self.selected_clip {
+            vec![cid]
+        } else {
+            return;
+        };
+        self.project_tag_input
+            .update(cx, |inp, cx| inp.set_value("", cx));
+        self.mutate_tags(targets, tags, Vec::new(), cx);
+    }
+
+    pub fn mutate_tags(
+        &mut self,
+        contents: Vec<ContentId>,
+        add: Vec<String>,
+        remove: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if contents.is_empty() || (add.is_empty() && remove.is_empty()) {
+            return;
+        }
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        let summary = if add.is_empty() {
+            format!(
+                "Removed {} from {} clip(s)",
+                remove.join(", "),
+                contents.len()
+            )
+        } else {
+            format!(
+                "Added {} clip(s) to project(s): {}",
+                contents.len(),
+                add.join(", ")
+            )
+        };
+        let change = TagChange {
+            contents,
+            add,
+            remove,
+        };
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.update_tags(&change))
+                .map(|idx| (idx, summary))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::TagsUpdated(res));
+        });
+        cx.notify();
+    }
+
+    pub fn generate_local_proxies_for_clips(
+        &mut self,
+        clips: Vec<(ContentId, String)>,
+        out_subdir: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_job.is_some() || clips.is_empty() {
+            return;
+        }
+        let cfg = self.current_cfg();
+        let out_dir = match out_subdir {
+            Some(sub) => cfg.proxy_dir.join(sub.replace(['/', ':'], "-")),
+            None => cfg.proxy_dir.clone(),
+        };
+        let recipe = self.proxy_recipe.clone();
+        let upload = self.upload_local_proxies;
+        let tx = self.bg_tx.clone();
+        let count = clips.len();
+        self.active_job = Some(ActiveJob {
+            title: format!("Generating {count} Local Proxy File(s)"),
+            stage: "Preparing".into(),
+            detail: format!("Recipe: {recipe}"),
+            done: 0,
+            total: count,
+        });
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    proxy::generate_for_archived_clips(
+                        &s,
+                        &clips,
+                        &out_dir,
+                        &recipe,
+                        upload,
+                        |pp| {
+                            let _ = tx.send(BgEvent::JobProgress(ActiveJob {
+                                title: format!("Generating {count} Local Proxy File(s)"),
+                                stage: pp.stage,
+                                detail: pp.current,
+                                done: pp.done,
+                                total: pp.total.max(1),
+                            }));
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(BgEvent::ProxiesGenerated(res));
+        });
+        cx.notify();
+    }
+
+    pub fn sync_project_proxies_locally(
+        &mut self,
+        project_tag: String,
+        generate_missing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_job.is_some() {
+            return;
+        }
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let Some(tag_summary) = snap.tags.tags.iter().find(|t| t.tag == project_tag) else {
+            return;
+        };
+        let clips_by_id: HashMap<ContentId, String> = snap
+            .clips
+            .iter()
+            .map(|c| (c.id, c.primary.clone()))
+            .collect();
+        let clips: Vec<(ContentId, String)> = tag_summary
+            .contents
+            .iter()
+            .filter_map(|cid| clips_by_id.get(cid).map(|p| (*cid, p.clone())))
+            .collect();
+        if clips.is_empty() {
+            self.notice = Some(Notice::Info(format!(
+                "Project '{project_tag}' has no media clips yet."
+            )));
+            cx.notify();
+            return;
+        }
+        let cfg = self.current_cfg();
+        let out_dir = cfg.proxy_dir.join(project_tag.replace(['/', ':'], "-"));
+        let recipe = self.proxy_recipe.clone();
+        let upload = self.upload_local_proxies;
+        let tx = self.bg_tx.clone();
+        let total = clips.len();
+        let proj_title = project_tag.clone();
+        self.active_job = Some(ActiveJob {
+            title: format!("Loading Project '{proj_title}'"),
+            stage: "Checking server proxies".into(),
+            detail: format!("{total} clip(s) · {recipe}"),
+            done: 0,
+            total,
+        });
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    proxy::sync_project_proxies(
+                        &s,
+                        &project_tag,
+                        &clips,
+                        &out_dir,
+                        &recipe,
+                        generate_missing,
+                        upload,
+                        |pp| {
+                            let _ = tx.send(BgEvent::JobProgress(ActiveJob {
+                                title: format!("Loading Project '{proj_title}'"),
+                                stage: pp.stage,
+                                detail: pp.current,
+                                done: pp.done,
+                                total: pp.total.max(1),
+                            }));
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(BgEvent::ProjectSynced(res));
         });
         cx.notify();
     }

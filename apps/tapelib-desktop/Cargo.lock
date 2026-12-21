@@ -6769,6 +6769,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tapelib-core",
+ "tapelib-media",
 ]
 
 [[package]]

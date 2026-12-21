@@ -246,6 +246,7 @@ pub fn check_card(
 pub fn ingest_card(
     session: &Session,
     card: &CardInfo,
+    tags: &[String],
     also_proxy: Option<&LocalProxyPlan>,
     mut on_progress: impl FnMut(IngestProgress),
 ) -> anyhow::Result<IngestReport> {
@@ -261,7 +262,14 @@ pub fn ingest_card(
                 .join(std::path::Path::new(std::ffi::OsStr::from_bytes(&f.path)))
         })
         .collect();
-    run_verified_ingest(session, &src, &full_paths, also_proxy, &mut on_progress)
+    run_verified_ingest(
+        session,
+        &src,
+        &full_paths,
+        tags,
+        also_proxy,
+        &mut on_progress,
+    )
 }
 
 /// Unmounts the card cleanly via `UDisks2`.

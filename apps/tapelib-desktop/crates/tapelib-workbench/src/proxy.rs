@@ -10,7 +10,10 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use tapelib_core::id::ContentId;
 use tapelib_io::durable::{create_dir_all_durable, write_durable};
-use tapelib_media_gstreamer::proxy::{self, RECIPES_VERSION, Recipe};
+use tapelib_media_gstreamer::proxy;
+pub use tapelib_media_gstreamer::proxy::{
+    ProxyCodec, ProxyColor, ProxyGop, ProxyScale, ProxySpec, RECIPES_VERSION, Recipe,
+};
 
 use crate::session::{Checkout, CheckoutItem, Session};
 
@@ -45,7 +48,12 @@ pub const RECIPE_CATALOG: &[RecipeInfo] = &[
     RecipeInfo {
         name: "h264-intra-half",
         label: "H.264 All-Intra 1/2 res",
-        detail: "Frame-exact reverse scrub, larger files",
+        detail: "8-bit 4:2:0 MOV · frame-exact reverse scrub",
+    },
+    RecipeInfo {
+        name: "h264-intra-quarter",
+        label: "H.264 All-Intra 1/4 res (Laptop)",
+        detail: "8-bit 4:2:0 MOV · instant scrub, small files, hardware-friendly H.264",
     },
     RecipeInfo {
         name: "prores-proxy-half",
@@ -315,6 +323,120 @@ pub fn generate_for_archived_clip(
         height: made.height,
         uploaded_to_server: uploaded,
         upload_note,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSyncReport {
+    pub project: String,
+    pub out_dir: PathBuf,
+    pub total_clips: usize,
+    pub downloaded: usize,
+    pub generated: usize,
+    pub skipped_existing: usize,
+    pub missing: Vec<ContentId>,
+}
+
+/// Generates local proxies for an arbitrary selected batch of archived clips (e.g. search
+/// selection minus deselected clips, or missing clips of a project), skipping clips that already
+/// have a local proxy matching `recipe_name` in `out_dir`.
+pub fn generate_for_archived_clips(
+    session: &Session,
+    clips: &[(ContentId, String)],
+    out_dir: &Path,
+    recipe_name: &str,
+    upload_to_server: bool,
+    mut on_progress: impl FnMut(ProxyProgress),
+) -> anyhow::Result<Vec<GeneratedProxy>> {
+    ensure_gstreamer()?;
+    let recipe = Recipe::find(recipe_name)
+        .ok_or_else(|| anyhow::anyhow!("unknown proxy recipe {recipe_name:?}"))?;
+    create_dir_all_durable(out_dir)?;
+
+    let existing = load_manifest(out_dir);
+    let total = clips.len();
+    let mut out = Vec::new();
+    for (idx, (cid, orig)) in clips.iter().enumerate() {
+        let already = existing.items.iter().find(|x| {
+            x.content == *cid && x.recipe == recipe.name && out_dir.join(&x.file_name).is_file()
+        });
+        if already.is_some() {
+            continue;
+        }
+        let made = generate_for_archived_clip(
+            session,
+            *cid,
+            orig,
+            out_dir,
+            recipe_name,
+            upload_to_server,
+            |pp| {
+                on_progress(ProxyProgress {
+                    done: idx,
+                    total,
+                    current: pp.current,
+                    stage: format!("[{}/{}] {}", idx + 1, total, pp.stage),
+                });
+            },
+        )?;
+        out.push(made);
+    }
+    on_progress(ProxyProgress {
+        done: total,
+        total,
+        current: String::new(),
+        stage: "Done".into(),
+    });
+    Ok(out)
+}
+
+/// Loads all proxies needed for a project tag (including inherited child tags) into `out_dir`:
+/// downloads any already-built server proxies first, and optionally generates missing ones
+/// locally using `recipe_name`.
+pub fn sync_project_proxies(
+    session: &Session,
+    project: &str,
+    clips: &[(ContentId, String)],
+    out_dir: &Path,
+    recipe_name: &str,
+    generate_missing: bool,
+    upload_to_server: bool,
+    mut on_progress: impl FnMut(ProxyProgress),
+) -> anyhow::Result<ProjectSyncReport> {
+    let contents: Vec<ContentId> = clips.iter().map(|(c, _)| *c).collect();
+    let recipes = vec![recipe_name.to_owned()];
+    let co = checkout_from_server(session, &contents, out_dir, &recipes, &mut on_progress)?;
+    let mut generated = 0usize;
+    let mut still_missing = co.missing.clone();
+
+    if generate_missing && !co.missing.is_empty() {
+        let missing_clips: Vec<(ContentId, String)> = clips
+            .iter()
+            .filter(|(c, _)| co.missing.contains(c))
+            .cloned()
+            .collect();
+        let made = generate_for_archived_clips(
+            session,
+            &missing_clips,
+            out_dir,
+            recipe_name,
+            upload_to_server,
+            on_progress,
+        )?;
+        generated = made.len();
+        let made_set: std::collections::BTreeSet<ContentId> =
+            made.iter().map(|m| m.content).collect();
+        still_missing.retain(|c| !made_set.contains(c));
+    }
+
+    Ok(ProjectSyncReport {
+        project: project.to_owned(),
+        out_dir: out_dir.to_path_buf(),
+        total_clips: clips.len(),
+        downloaded: co.downloaded,
+        generated,
+        skipped_existing: co.skipped_existing,
+        missing: still_missing,
     })
 }
 

@@ -448,6 +448,8 @@ async fn check_card_handler(
 struct IngestReq {
     paths: Vec<PathBuf>,
     label: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
     also_proxy: Option<LocalProxyPlan>,
 }
 
@@ -457,7 +459,14 @@ async fn ingest_handler(
 ) -> BridgeResult<crate::ingest::IngestReport> {
     let s = session_of(&st)?;
     let report = tokio::task::spawn_blocking(move || {
-        ingest_local_paths(&s, &req.paths, req.label, req.also_proxy.as_ref(), |_| {})
+        ingest_local_paths(
+            &s,
+            &req.paths,
+            req.label,
+            &req.tags,
+            req.also_proxy.as_ref(),
+            |_| {},
+        )
     })
     .await
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?

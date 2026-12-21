@@ -1,19 +1,18 @@
 //! Upload & Ingest view: native file/folder picker + drag-and-drop verified ingest with true
 //! `O_DIRECT` re-reads and optional simultaneous local proxy generation.
 
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
-};
-use tapelib_workbench::proxy::RECIPE_CATALOG;
-
 use crate::app::TapelibApp;
 use crate::selectable_text::selectable_text;
 use crate::theme::{
     ACCENT_INK, BG_ELEVATED, BORDER_DEFAULT, BORDER_SUBTLE, INK_PRIMARY, INK_SECONDARY,
     INK_TERTIARY, c, chip_button, ghost_button, level_badge, panel, primary_button,
     secondary_button, section_label, view_header,
+};
+use crate::views::proxies::render_proxy_selector;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
@@ -74,11 +73,28 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .gap(px(10.0))
                 .child(
                     div()
+                        .w(px(104.0))
+                        .flex_shrink_0()
                         .text_size(px(12.0))
                         .text_color(c(INK_SECONDARY))
                         .child("Ingest label"),
                 )
                 .child(app.upload_label.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(104.0))
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .text_color(c(INK_SECONDARY))
+                        .child("Project tag(s)"),
+                )
+                .child(app.upload_tags.clone()),
         )
         .child(
             div()
@@ -94,9 +110,9 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             chip_button(
                                 "toggle-also-proxy",
                                 if app.upload_also_proxy {
-                                    "[x] Also generate local proxies after sealing"
+                                    "[x] Generate local proxies for checked files after sealing"
                                 } else {
-                                    "[ ] Also generate local proxies after sealing"
+                                    "[ ] Generate local proxies after sealing (select files below)"
                                 },
                                 app.upload_also_proxy,
                             )
@@ -113,19 +129,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         ),
                 )
                 .when(app.upload_also_proxy, |this| {
-                    let mut row = div().flex().flex_wrap().gap(px(6.0));
-                    for (idx, r) in RECIPE_CATALOG.iter().take(5).enumerate() {
-                        let name = r.name.to_owned();
-                        let active = app.proxy_recipe == r.name;
-                        row = row.child(
-                            chip_button(("up-recipe", idx), r.label, active).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_recipe(name.clone(), cx);
-                                }),
-                            ),
-                        );
-                    }
-                    this.child(row)
+                    this.child(render_proxy_selector("upload", app, cx))
                 }),
         );
 
@@ -146,6 +150,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         d.child(ghost_button("clear-staged", "Clear").on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.staged_paths.clear();
+                                this.staged_proxy_paths.clear();
                                 cx.notify();
                             },
                         )))
@@ -171,6 +176,8 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
     } else {
         for (idx, p) in app.staged_paths.iter().enumerate() {
             let p_str = p.display().to_string();
+            let p_clone = p.clone();
+            let make_proxy = app.staged_proxy_paths.contains(p);
             let kind = if p.is_dir() { "Folder" } else { "File" };
             staged_section = staged_section.child(
                 div()
@@ -181,11 +188,26 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .when(app.upload_also_proxy, |d| {
+                                d.child(
+                                    chip_button(
+                                        ("staged-proxy", idx),
+                                        if make_proxy { "[x] proxy" } else { "[ ] proxy" },
+                                        make_proxy,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_staged_proxy_path(&p_clone, cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -203,7 +225,8 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         ghost_button(("rm-staged", idx), "Remove").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if idx < this.staged_paths.len() {
-                                    this.staged_paths.remove(idx);
+                                    let removed = this.staged_paths.remove(idx);
+                                    this.staged_proxy_paths.remove(&removed);
                                     cx.notify();
                                 }
                             },
