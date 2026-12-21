@@ -29,6 +29,8 @@ use tapelib_organize::cards::{
     CardFileFact, CardSession, IngestCardInput, UploadCardInference, UploadInferRequest,
     infer_cards, infer_upload,
 };
+use tapelib_organize::search::{SearchableClip, matches_clip, parse_query};
+use tapelib_organize::tags::{TagSummary, build_tag_tree, normalize_tag, tag_matches};
 use tapelib_store::{Archive, Error};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, ChildStdout, Command};
@@ -37,10 +39,11 @@ use tokio_util::io::ReaderStream;
 
 use crate::{ApiFailure, api_err};
 
-/// Runtime state for isolated media subprocesses: caches immutable `MediaInspection` results
-/// keyed by `ContentId` and caps concurrent live transcode processes.
+/// Runtime state for isolated media subprocesses: caches immutable `MediaInspection` and poster
+/// JPEG results keyed by `ContentId` and caps concurrent live transcode processes.
 pub struct MediaRuntime {
     inspect_cache: Mutex<HashMap<ContentId, Result<MediaInspection, String>>>,
+    poster_cache: Mutex<HashMap<(ContentId, Option<u32>, u32), Result<Bytes, String>>>,
     transcode_permits: Arc<Semaphore>,
 }
 
@@ -48,6 +51,7 @@ impl Default for MediaRuntime {
     fn default() -> Self {
         Self {
             inspect_cache: Mutex::new(HashMap::new()),
+            poster_cache: Mutex::new(HashMap::new()),
             transcode_permits: Arc::new(Semaphore::new(4)),
         }
     }
@@ -77,6 +81,25 @@ impl MediaRuntime {
             g.clear();
         }
         g.insert(cid, res);
+    }
+
+    fn cached_poster(&self, key: (ContentId, Option<u32>, u32)) -> Option<Result<Bytes, String>> {
+        self.poster_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    fn store_poster(&self, key: (ContentId, Option<u32>, u32), res: Result<Bytes, String>) {
+        let mut g = self
+            .poster_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(key, res);
     }
 }
 
@@ -333,6 +356,97 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
+pub struct PosterQuery {
+    /// Timestamp in seconds (optional; defaults to ~15% into the clip).
+    #[serde(default)]
+    pub at: Option<f64>,
+    /// Maximum width in pixels (default 480, clamped to 64..=1280).
+    #[serde(default)]
+    pub width: Option<u32>,
+}
+
+/// Extracts and caches a JPEG preview frame via an isolated `tapelib poster` subprocess.
+pub async fn poster_response(
+    rt: &MediaRuntime,
+    cid: ContentId,
+    path: &Path,
+    q: &PosterQuery,
+) -> Result<Response, ApiFailure> {
+    let width = q.width.unwrap_or(480).clamp(64, 1280);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let at_bucket =
+        q.at.filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u32);
+    let key = (cid, at_bucket, width);
+
+    let res = if let Some(cached) = rt.cached_poster(key) {
+        cached
+    } else {
+        let _permit = rt
+            .transcode_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "busy",
+                    "media pool unavailable",
+                )
+            })?;
+        let bin = tapelib_binary();
+        let mut cmd = Command::new(&bin);
+        cmd.arg("poster")
+            .arg(path)
+            .arg("--width")
+            .arg(width.to_string())
+            .env("ORC_CODE", "backup")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(sec) = at_bucket {
+            cmd.arg("--at").arg(sec.to_string());
+        }
+        let fetched = match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() && !out.stdout.is_empty() => {
+                Ok(Bytes::from(out.stdout))
+            }
+            Ok(Ok(out)) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(if err.is_empty() {
+                    format!("tapelib poster exited with {}", out.status)
+                } else {
+                    err
+                })
+            }
+            Ok(Err(e)) => Err(format!("could not spawn {}: {e}", bin.display())),
+            Err(_) => Err("poster extraction timed out".into()),
+        };
+        rt.store_poster(key, fetched.clone());
+        fetched
+    };
+
+    match res {
+        Ok(jpeg) => Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+            ],
+            Body::from(jpeg),
+        )
+            .into_response()),
+        Err(e) => Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "poster-failed",
+            e,
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct StreamQuery {
     /// `auto` (remux H.264 or transcode 720p), `remux`, `1080p`, `720p`, `480p`, or `360p`.
     #[serde(default)]
@@ -407,6 +521,34 @@ pub struct StreamPreset {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ClipSearchQuery {
+    /// Natural-language or structured search (e.g. `all shots made on the 19.12.2026 by the dji osmo pocket`, `#animal-documentary`, `untagged`).
+    #[serde(default)]
+    pub q: String,
+    /// Optional hierarchical project tag filter (includes descendant tags).
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+/// Full hierarchical tag index plus per-content direct tag map.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct TagIndex {
+    pub tags: Vec<TagSummary>,
+    pub by_content: BTreeMap<String, Vec<String>>,
+}
+
+/// One clip returned by `GET /v1/clips/search` with its tags and proxy status.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ClipSearchHit {
+    pub clip: Clip,
+    pub tags: Vec<String>,
+    pub shoot_id: Option<ContentId>,
+    pub shoot_name: Option<String>,
+    pub proxy_recipes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ContentMetadata {
     pub id: ContentId,
@@ -417,6 +559,7 @@ pub struct ContentMetadata {
     pub clip: Option<Clip>,
     pub shoot_id: Option<ContentId>,
     pub shoot_name: Option<String>,
+    pub tags: Vec<String>,
     pub camera: Option<CameraInference>,
     pub card: Option<CardSession>,
     pub level: Level,
@@ -483,6 +626,102 @@ pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput
         });
     }
     Ok(out)
+}
+
+/// Builds the hierarchical tag tree and per-content direct tag map.
+pub fn tag_index(a: &Archive) -> Result<TagIndex, Error> {
+    let by_cid = a.catalog().tags_by_content()?;
+    let tags = build_tag_tree(&by_cid);
+    let by_content = by_cid
+        .into_iter()
+        .map(|(cid, list)| (cid.to_string(), list))
+        .collect();
+    Ok(TagIndex { tags, by_content })
+}
+
+/// Searches all clips with natural-language dates, camera/device terms, and hierarchical project
+/// tags (e.g. `animal-documentary-part-10` matches `animal-documentary`).
+pub fn search_clips(a: &Archive, q: &ClipSearchQuery) -> Result<Vec<ClipSearchHit>, Error> {
+    let cat = a.catalog();
+    let (clips, shoots) = a.organize(&tapelib_organize::Settings::default())?;
+    let tags_map = cat.tags_by_content()?;
+    let probes = cat.probes()?;
+    let derivatives = cat.derivatives()?;
+
+    let mut shoot_for: HashMap<ContentId, (ContentId, Option<String>)> = HashMap::new();
+    for sh in &shoots {
+        let name = sh.name.clone().or_else(|| sh.suggested_name.clone());
+        for &cid in &sh.clips {
+            shoot_for.insert(cid, (sh.id, name.clone()));
+        }
+    }
+
+    let mut carrier_cache: HashMap<IngestId, Option<String>> = HashMap::new();
+    let parsed = parse_query(&q.q);
+    let explicit_tag = q.tag.as_deref().and_then(normalize_tag);
+
+    let mut hits = Vec::new();
+    for clip in clips {
+        let clip_tags = tags_map.get(&clip.id).cloned().unwrap_or_default();
+        if let Some(req_tag) = &explicit_tag
+            && !clip_tags.iter().any(|ct| tag_matches(ct, req_tag))
+        {
+            continue;
+        }
+        let shoot_entry = shoot_for.get(&clip.id);
+        let shoot_id = shoot_entry.map(|(id, _)| *id);
+        let shoot_name = shoot_entry.and_then(|(_, n)| n.clone());
+        let carrier_label = carrier_cache
+            .entry(clip.ingest)
+            .or_insert_with(|| {
+                cat.carrier(clip.ingest)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.label)
+            })
+            .as_deref();
+        let probe = probes
+            .get(&clip.id)
+            .and_then(|(_, v)| serde_json::from_value::<Probe>(v.clone()).ok());
+        let make = probe.as_ref().and_then(|p| p.text("make"));
+        let model = probe.as_ref().and_then(|p| p.text("model"));
+
+        if !matches_clip(
+            &parsed,
+            &SearchableClip {
+                clip: &clip,
+                tags: &clip_tags,
+                shoot_name: shoot_name.as_deref(),
+                carrier_label,
+                make,
+                model,
+            },
+        ) {
+            continue;
+        }
+
+        let proxy_recipes: Vec<String> = derivatives
+            .iter()
+            .filter_map(|((c, recipe), d)| {
+                (*c == clip.id && d.kind == "proxy").then_some(recipe.clone())
+            })
+            .collect();
+
+        hits.push(ClipSearchHit {
+            clip,
+            tags: clip_tags,
+            shoot_id,
+            shoot_name,
+            proxy_recipes,
+        });
+    }
+    hits.sort_by(|a, b| {
+        b.clip
+            .time
+            .cmp(&a.clip.time)
+            .then_with(|| a.clip.id.cmp(&b.clip.id))
+    });
+    Ok(hits)
 }
 
 /// Computes every inferred SD card session across sealed ingests (newest first).
@@ -726,6 +965,7 @@ pub fn snapshot_metadata(
 
     let cid_hex = cid.to_string();
     let asset_tag = format!("__vl-{}", &cid_hex[..cid_hex.len().min(16)]);
+    let tags = cat.tags_for(cid)?;
 
     let meta = ContentMetadata {
         id: cid,
@@ -736,6 +976,7 @@ pub fn snapshot_metadata(
         clip,
         shoot_id: shoot.map(|s| s.id),
         shoot_name: shoot.and_then(|s| s.name.clone().or_else(|| s.suggested_name.clone())),
+        tags,
         camera: None,
         card,
         level,

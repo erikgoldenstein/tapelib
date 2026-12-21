@@ -163,6 +163,59 @@
         }
       }
     },
+    "/v1/clips/search": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "clips_search",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Natural-language or structured search (e.g. `all shots made on the 19.12.2026 by the dji osmo pocket`, `#animal-documentary`, `untagged`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Optional hierarchical project tag filter (includes descendant tags).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Clips matching natural-language date/camera/tag search",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ClipSearchHit"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/clock-periods": {
       "get": {
         "tags": [
@@ -402,6 +455,73 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ContentMetadata"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/poster": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "content_poster",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "description": "Timestamp in seconds (optional; defaults to ~15% into the clip).",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          {
+            "name": "width",
+            "in": "query",
+            "description": "Maximum width in pixels (default 480, clamped to 64..=1280).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached JPEG preview/poster frame",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
                 }
               }
             }
@@ -2123,6 +2243,74 @@
         }
       }
     },
+    "/v1/tags": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "list_tags",
+        "responses": {
+          "200": {
+            "description": "Hierarchical project tag tree and per-content tags",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagIndex"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "update_tags",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated hierarchical project tag tree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagIndex"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/verifications": {
       "post": {
         "tags": [
@@ -2722,6 +2910,48 @@
           }
         }
       },
+      "ClipSearchHit": {
+        "type": "object",
+        "description": "One clip returned by `GET /v1/clips/search` with its tags and proxy status.",
+        "required": [
+          "clip",
+          "tags",
+          "proxy_recipes"
+        ],
+        "properties": {
+          "clip": {
+            "$ref": "#/components/schemas/Clip"
+          },
+          "proxy_recipes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shoot_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shoot_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ClockPeriod": {
         "type": "object",
         "description": "A device clock's error over a validity range (measured with the QR clock, GPS, or entered).",
@@ -2813,6 +3043,7 @@
         "required": [
           "id",
           "asset_tag",
+          "tags",
           "level",
           "current_copies",
           "verifications",
@@ -2964,6 +3195,12 @@
           },
           "streamable": {
             "type": "boolean"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "verifications": {
             "type": "array",
@@ -4342,6 +4579,101 @@
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "TagChange": {
+        "type": "object",
+        "description": "Batch tag update for 1..N contents (e.g. a search selection, an entire upload, or one clip).\nTags support hierarchical inheritance (e.g. `animal-documentary-part-10` is a child of\n`animal-documentary`).",
+        "required": [
+          "contents"
+        ],
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "contents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            }
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TagIndex": {
+        "type": "object",
+        "description": "Full hierarchical tag index plus per-content direct tag map.",
+        "required": [
+          "tags",
+          "by_content"
+        ],
+        "properties": {
+          "by_content": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagSummary"
+            }
+          }
+        }
+      },
+      "TagSummary": {
+        "type": "object",
+        "description": "Summary of one project tag in the hierarchy, including inherited clips from descendant tags.",
+        "required": [
+          "tag",
+          "depth",
+          "direct_count",
+          "total_count",
+          "contents"
+        ],
+        "properties": {
+          "contents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            }
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "direct_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag": {
+            "type": "string"
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

@@ -619,4 +619,105 @@ fn live_transcode_and_deep_inspect_stream_mp4() {
         .unwrap();
     assert!(mp4.len() > 256, "expected non-empty fragmented MP4 stream");
     assert_eq!(&mp4[4..8], b"ftyp", "expected ISO BMFF ftyp box");
+
+    // Poster endpoint returns a valid JPEG frame (SOI marker 0xFF 0xD8).
+    let poster = reader
+        .get_bytes(&format!("/v1/contents/{cid}/poster?width=320"))
+        .unwrap();
+    assert!(poster.len() > 128, "expected non-empty JPEG poster");
+    assert_eq!(&poster[..2], &[0xff, 0xd8], "expected JPEG SOI header");
+}
+
+#[test]
+fn hierarchical_project_tags_and_natural_language_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    let srv = start(dir.path(), &pki);
+    let admin = client(&pki, "me", &srv);
+    let reader = client(&pki, "tv", &srv);
+
+    let card = dir.path().join("dji_card");
+    std::fs::create_dir_all(&card).unwrap();
+    // Filename carries date 2026-12-19 and DJI signature.
+    std::fs::write(card.join("DJI_20261219_101500.MP4"), b"dji-shot-one").unwrap();
+    std::fs::write(card.join("DJI_20261219_102000.MP4"), b"dji-shot-two").unwrap();
+    std::fs::write(card.join("hdz_0179.ts"), b"hdzero-shot-other").unwrap();
+
+    let mut target = client(&pki, "laptop", &srv);
+    let src = FolderSource::new(&card, "sd").assume_read_only();
+    tapelib_ingest::ingest(
+        &mut [&mut target as &mut dyn Target],
+        &src,
+        &AgentClock::default(),
+    )
+    .unwrap();
+
+    let cid1 = ContentId::of(b"dji-shot-one");
+    let cid2 = ContentId::of(b"dji-shot-two");
+
+    // Clips start untagged (0 projects).
+    let hits_untagged: Vec<tapelib_server::media::ClipSearchHit> =
+        reader.get("/v1/clips/search?q=untagged").unwrap();
+    assert_eq!(hits_untagged.len(), 3);
+
+    // Search with European date + camera term ("all shots made on the 19.12.2026 by the dji").
+    let hits_dji: Vec<tapelib_server::media::ClipSearchHit> = reader
+        .get("/v1/clips/search?q=all+shots+made+on+the+19.12.2026+by+the+dji")
+        .unwrap();
+    assert_eq!(hits_dji.len(), 2);
+
+    // Select all search results, deselect 1 clip (keep only cid1), add to animal-documentary-part-10
+    // AND later also add cid1 to a second project (0..N projects per clip).
+    let idx: tapelib_server::media::TagIndex = admin
+        .post_json(
+            "/v1/tags",
+            &tapelib_core::event::TagChange {
+                contents: vec![cid1],
+                add: vec!["animal-documentary-part-10".into()],
+                remove: vec![],
+            },
+        )
+        .unwrap();
+    assert!(idx.tags.iter().any(|t| t.tag == "animal-documentary"));
+    assert!(
+        idx.tags
+            .iter()
+            .any(|t| t.tag == "animal-documentary-part-10")
+    );
+
+    // Add cid1 to a second project and cid2 to part-11.
+    admin
+        .post_json::<_, tapelib_server::media::TagIndex>(
+            "/v1/tags",
+            &tapelib_core::event::TagChange {
+                contents: vec![cid1],
+                add: vec!["best-of-2026".into()],
+                remove: vec![],
+            },
+        )
+        .unwrap();
+    admin
+        .post_json::<_, tapelib_server::media::TagIndex>(
+            "/v1/tags",
+            &tapelib_core::event::TagChange {
+                contents: vec![cid2],
+                add: vec!["animal-documentary-part-11".into()],
+                remove: vec![],
+            },
+        )
+        .unwrap();
+
+    // Searching by parent project `animal-documentary` returns BOTH part-10 and part-11 clips!
+    let hits_parent: Vec<tapelib_server::media::ClipSearchHit> = reader
+        .get("/v1/clips/search?q=&tag=animal-documentary")
+        .unwrap();
+    assert_eq!(hits_parent.len(), 2);
+
+    // Searching by `animal-documentary-part-10` returns only cid1 (which belongs to 2 projects).
+    let hits_p10: Vec<tapelib_server::media::ClipSearchHit> = reader
+        .get("/v1/clips/search?q=%23animal-documentary-part-10")
+        .unwrap();
+    assert_eq!(hits_p10.len(), 1);
+    assert_eq!(hits_p10[0].clip.id, cid1);
+    assert_eq!(hits_p10[0].tags.len(), 2);
 }

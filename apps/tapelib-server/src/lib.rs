@@ -248,11 +248,14 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(whereis))
         .routes(routes!(content_metadata))
         .routes(routes!(content_stream))
+        .routes(routes!(content_poster))
         .routes(routes!(have))
         .routes(routes!(verifications))
         .routes(routes!(hashlist))
         .routes(routes!(fixity_run))
         .routes(routes!(clips))
+        .routes(routes!(clips_search))
+        .routes(routes!(list_tags, update_tags))
         .routes(routes!(cards))
         .routes(routes!(infer_cards_route))
         .routes(routes!(proxy_jobs))
@@ -374,6 +377,7 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
                             || path == "/v1/verifications"
                             || path == "/v1/have"
                             || path == "/v1/cards/infer"
+                            || path == "/v1/tags"
                             || path == "/v1/projects"))
                     || (m == HttpMethod::PUT && path.starts_with("/v1/contents/"))
             }
@@ -895,6 +899,26 @@ async fn content_stream(
     media::live_stream_response(&st.media, &path, &q.quality, q.start).await
 }
 
+#[utoipa::path(get, path = "/v1/contents/{cid}/poster", tag = "contents", params(("cid" = String, Path, description = "Content ID"), media::PosterQuery), responses((status = 200, description = "Cached JPEG preview/poster frame", content_type = "image/jpeg", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
+async fn content_poster(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<media::PosterQuery>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let path = with_archive(&st, move |a| {
+        a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })
+    })
+    .await?;
+    media::poster_response(&st.media, c, &path, &q).await
+}
+
 #[utoipa::path(get, path = "/v1/cards", tag = "library", responses((status = 200, description = "Inferred SD card sessions across sealed ingests", body = Vec<tapelib_organize::cards::CardSession>), (status = "default", description = "Error", body = ApiError)))]
 async fn cards(State(st): State<AppState>) -> ApiResult<Vec<tapelib_organize::cards::CardSession>> {
     let rt = st.media.clone();
@@ -910,6 +934,36 @@ async fn infer_cards_route(
 ) -> ApiResult<tapelib_organize::cards::UploadCardInference> {
     let rt = st.media.clone();
     with_archive(&st, move |a| Ok(media::infer_upload_against(a, &rt, &req)?))
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(get, path = "/v1/tags", tag = "library", responses((status = 200, description = "Hierarchical project tag tree and per-content tags", body = media::TagIndex), (status = "default", description = "Error", body = ApiError)))]
+async fn list_tags(State(st): State<AppState>) -> ApiResult<media::TagIndex> {
+    with_archive(&st, |a| Ok(media::tag_index(a)?))
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(post, path = "/v1/tags", tag = "library", request_body = tapelib_core::event::TagChange, responses((status = 200, description = "Updated hierarchical project tag tree", body = media::TagIndex), (status = "default", description = "Error", body = ApiError)))]
+async fn update_tags(
+    State(st): State<AppState>,
+    Json(change): Json<tapelib_core::event::TagChange>,
+) -> ApiResult<media::TagIndex> {
+    with_archive(&st, move |a| {
+        a.update_tags(&change)?;
+        Ok(media::tag_index(a)?)
+    })
+    .await
+    .map(Json)
+}
+
+#[utoipa::path(get, path = "/v1/clips/search", tag = "library", params(media::ClipSearchQuery), responses((status = 200, description = "Clips matching natural-language date/camera/tag search", body = Vec<media::ClipSearchHit>), (status = "default", description = "Error", body = ApiError)))]
+async fn clips_search(
+    State(st): State<AppState>,
+    Query(q): Query<media::ClipSearchQuery>,
+) -> ApiResult<Vec<media::ClipSearchHit>> {
+    with_archive(&st, move |a| Ok(media::search_clips(a, &q)?))
         .await
         .map(Json)
 }
