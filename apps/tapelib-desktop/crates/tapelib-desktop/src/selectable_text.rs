@@ -1,15 +1,19 @@
-//! Selectable, highlightable read-only text element wrapping GPUI's `StyledText`.
+//! Selectable, highlightable read-only text element built directly on GPUI's `ShapedText`.
 //!
 //! Supports click-drag selection, double-click word selection, triple-click select-all,
 //! Shift+click extend, native I-beam cursor, and `Ctrl+C` / `Cmd+C` clipboard copy.
+//! Uses `window.text_system().shape_text(...)` directly (avoiding `StyledText`'s internal
+//! `TextLayout::measured().expect(...)` panic when layout measurement is deferred or empty).
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
+    App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId,
     Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText, Window, rgb_to_hsla, rgba,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, SharedString, Size, Style, TextAlign, TextRun,
+    Window, point, px, rgba,
 };
 
 #[derive(Debug, Clone)]
@@ -109,7 +113,6 @@ pub struct SelectableText {
     id_key: String,
     element_id: ElementId,
     raw_text: String,
-    styled: StyledText,
 }
 
 impl std::fmt::Debug for SelectableText {
@@ -125,34 +128,10 @@ impl SelectableText {
         let id_key = id.into();
         let raw_text = text.into();
         let element_id = ElementId::Name(format!("sel-{id_key}").into());
-
-        let highlight_range = ACTIVE_SELECTION.with(|cell| {
-            let sel = cell.borrow();
-            sel.as_ref()
-                .filter(|s| s.id == id_key && s.text == raw_text)
-                .map(ActiveSelection::range)
-                .filter(|r| !r.is_empty())
-        });
-
-        let shared: SharedString = raw_text.clone().into();
-        let styled = if let Some(range) = highlight_range {
-            // Tapelib steel-blue selection highlight tint.
-            StyledText::new(shared).with_highlights(vec![(
-                range,
-                HighlightStyle {
-                    background_color: Some(rgb_to_hsla(rgba(0x3a6fa366))),
-                    ..Default::default()
-                },
-            )])
-        } else {
-            StyledText::new(shared)
-        };
-
         Self {
             id_key,
             element_id,
             raw_text,
-            styled,
         }
     }
 }
@@ -163,9 +142,21 @@ pub fn selectable_text(id: impl Into<String>, text: impl Into<String>) -> Select
     SelectableText::new(id, text)
 }
 
+pub struct SelectableLayoutState {
+    font_size: Pixels,
+    line_height: Pixels,
+    run: TextRun,
+}
+
+pub struct SelectablePrepaintState {
+    hitbox: Hitbox,
+    shaped: Option<Arc<gpui::ShapedText>>,
+    line_height: Pixels,
+}
+
 impl Element for SelectableText {
-    type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type RequestLayoutState = SelectableLayoutState;
+    type PrepaintState = SelectablePrepaintState;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.element_id.clone())
@@ -178,49 +169,155 @@ impl Element for SelectableText {
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        self.styled.request_layout(None, inspector_id, window, cx)
+        let text_style = window.text_style();
+        let rem_size = window.rem_size();
+        let font_size = text_style.font_size.to_pixels(rem_size);
+        let line_height = text_style.line_height_in_pixels(rem_size);
+        let run = TextRun {
+            len: self.raw_text.len(),
+            font: text_style.font(),
+            color: text_style.color,
+            ..Default::default()
+        };
+
+        if self.raw_text.is_empty() {
+            let layout_id = window.request_layout(Style::default(), [], cx);
+            return (
+                layout_id,
+                SelectableLayoutState {
+                    font_size,
+                    line_height,
+                    run,
+                },
+            );
+        }
+
+        let text_for_measure: SharedString = self.raw_text.clone().into();
+        let run_for_measure = run.clone();
+
+        let layout_id = window.request_measured_layout(
+            Style::default(),
+            move |known_dims, available, window, _cx| {
+                let wrap_width = known_dims.width.or(match available.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    AvailableSpace::MinContent => Some(px(1.0)),
+                    AvailableSpace::MaxContent => None,
+                });
+                window
+                    .text_system()
+                    .shape_text(
+                        text_for_measure.clone(),
+                        font_size,
+                        std::slice::from_ref(&run_for_measure),
+                        wrap_width,
+                        None,
+                    )
+                    .ok()
+                    .map_or_else(Size::default, |doc| doc.size(line_height))
+            },
+        );
+
+        (
+            layout_id,
+            SelectableLayoutState {
+                font_size,
+                line_height,
+                run,
+            },
+        )
     }
 
     fn prepaint(
         &mut self,
         _id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> Self::PrepaintState {
-        self.styled
-            .prepaint(None, inspector_id, bounds, state, window, cx);
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        let shaped = if self.raw_text.is_empty() {
+            None
+        } else {
+            let wrap_width = (bounds.size.width > px(0.0)).then_some(bounds.size.width);
+            window
+                .text_system()
+                .shape_text(
+                    SharedString::from(self.raw_text.clone()),
+                    state.font_size,
+                    std::slice::from_ref(&state.run),
+                    wrap_width,
+                    None,
+                )
+                .ok()
+                .map(Arc::new)
+        };
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        SelectablePrepaintState {
+            hitbox,
+            shaped,
+            line_height: state.line_height,
+        }
     }
 
     fn paint(
         &mut self,
         _id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        state: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        _state: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.styled
-            .paint(None, inspector_id, bounds, state, &mut (), window, cx);
+        let Some(shaped) = prepaint.shaped.clone() else {
+            return;
+        };
+        let line_height = prepaint.line_height;
 
-        if hitbox.is_hovered(window) {
-            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        // Paint active selection highlight behind glyphs.
+        let highlight_range = ACTIVE_SELECTION.with(|cell| {
+            let sel = cell.borrow();
+            sel.as_ref()
+                .filter(|s| s.id == self.id_key && s.text == self.raw_text)
+                .map(ActiveSelection::range)
+                .filter(|r| !r.is_empty())
+        });
+        if let Some(range) = highlight_range {
+            let sel_bg = rgba(0x3a6fa366);
+            for rect in shaped.selection_bounds(range, line_height) {
+                let shifted = Bounds::new(
+                    point(
+                        bounds.origin.x + rect.origin.x,
+                        bounds.origin.y + rect.origin.y,
+                    ),
+                    rect.size,
+                );
+                window.paint_quad(PaintQuad::new(shifted).background(sel_bg));
+            }
         }
 
-        let text_layout = self.styled.layout().clone();
+        let _ = shaped.paint(
+            bounds.origin,
+            line_height,
+            TextAlign::Left,
+            Some(bounds),
+            window,
+            cx,
+        );
+
+        if prepaint.hitbox.is_hovered(window) {
+            window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
+        }
+
         let id_down = self.id_key.clone();
         let text_down = self.raw_text.clone();
-        let hitbox_down = hitbox.clone();
-        let layout_down = text_layout.clone();
+        let hitbox_down = prepaint.hitbox.clone();
+        let shaped_down = shaped.clone();
 
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
@@ -229,7 +326,9 @@ impl Element for SelectableText {
             {
                 return;
             }
-            let raw_ix = match layout_down.index_for_position(event.position) {
+            let local_pt = event.position - bounds.origin;
+            let raw_ix = match shaped_down.closest_byte_index_for_pixel_point(local_pt, line_height)
+            {
                 Ok(ix) | Err(ix) => ix,
             };
             let ix = clamp_char_boundary(&text_down, raw_ix);
@@ -269,14 +368,16 @@ impl Element for SelectableText {
 
         if is_dragging_this {
             let id_move = self.id_key.clone();
-            let layout_move = text_layout.clone();
+            let shaped_move = shaped;
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let raw_ix = match layout_move.index_for_position(event.position) {
-                    Ok(ix) | Err(ix) => ix,
-                };
+                let local_pt = event.position - bounds.origin;
+                let raw_ix =
+                    match shaped_move.closest_byte_index_for_pixel_point(local_pt, line_height) {
+                        Ok(ix) | Err(ix) => ix,
+                    };
                 let mut changed = false;
                 ACTIVE_SELECTION.with(|cell| {
                     if let Some(sel) = cell.borrow_mut().as_mut()
