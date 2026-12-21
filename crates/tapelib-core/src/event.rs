@@ -34,6 +34,8 @@ pub mod kind {
     pub const RENDER: &str = "render.created";
     /// A person's decision about shoots (rename, merge, split); replayed over the automatic grouping.
     pub const SHOOT: &str = "shoot.decision";
+    /// Project / organizational tags added to or removed from contents (0..N projects per clip).
+    pub const TAGS: &str = "asset.tags";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -54,6 +56,7 @@ pub mod kind {
         PROJECT,
         RENDER,
         SHOOT,
+        TAGS,
     ];
 }
 
@@ -299,4 +302,17 @@ pub enum ShootDecision {
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
         at: jiff::Timestamp,
     },
+}
+
+/// Batch tag update for 1..N contents (e.g. a search selection, an entire upload, or one clip).
+/// Tags support hierarchical inheritance (e.g. `animal-documentary-part-10` is a child of
+/// `animal-documentary`).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagChange {
+    pub contents: Vec<ContentId>,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
 }

@@ -1060,4 +1060,38 @@ impl Archive {
     pub fn on_event(&mut self, f: impl Fn(&tapelib_journal::Entry) + Send + 'static) {
         self.on_event = Some(Box::new(f));
     }
+
+    /// Adds and/or removes hierarchical project tags on one or more contents (journaled).
+    pub fn update_tags(&mut self, change: &event::TagChange) -> Result<event::TagChange> {
+        let mut add = Vec::new();
+        for t in &change.add {
+            if let Some(norm) = tapelib_organize::tags::normalize_tag(t)
+                && !add.contains(&norm)
+            {
+                add.push(norm);
+            }
+        }
+        let mut remove = Vec::new();
+        for t in &change.remove {
+            if let Some(norm) = tapelib_organize::tags::normalize_tag(t)
+                && !remove.contains(&norm)
+            {
+                remove.push(norm);
+            }
+        }
+        let mut contents = change.contents.clone();
+        contents.sort();
+        contents.dedup();
+        let normalized = event::TagChange {
+            contents,
+            add,
+            remove,
+        };
+        if !normalized.contents.is_empty()
+            && (!normalized.add.is_empty() || !normalized.remove.is_empty())
+        {
+            self.record(kind::TAGS, &normalized)?;
+        }
+        Ok(normalized)
+    }
 }

@@ -40,7 +40,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Bumped whenever the same journal would project to a different catalog. A catalog built by
 /// another version is emptied on open and rebuilt from the journal (the journal is the truth).
 /// 2: the latest sealed holder of a content wins (a re-ingest replaces a copy that failed).
-pub const PROJECTION: u32 = 2;
+/// 3: `asset_tags` table for hierarchical project tags.
+pub const PROJECTION: u32 = 3;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -73,6 +74,8 @@ CREATE TABLE IF NOT EXISTS derivatives (content TEXT NOT NULL, recipe TEXT NOT N
 CREATE TABLE IF NOT EXISTS health (content TEXT PRIMARY KEY, ok INTEGER NOT NULL, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS projects (project TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS renders (project TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS asset_tags (content TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (content, tag)) STRICT;
+CREATE INDEX IF NOT EXISTS asset_tags_tag ON asset_tags(tag);
 ";
 
 #[derive(Debug)]
@@ -285,6 +288,7 @@ impl Catalog {
             ("health", "content"),
             ("projects", "project"),
             ("renders", "project"),
+            ("asset_tags", "content, tag"),
         ] {
             let _ = writeln!(out, "## {table}");
             let mut st = self
@@ -611,6 +615,32 @@ impl Catalog {
             )
             .optional()?;
         Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
+    }
+
+    /// Direct project tags assigned to a single content (sorted).
+    pub fn tags_for(&self, c: ContentId) -> Result<Vec<String>> {
+        let mut st = self
+            .db
+            .prepare("SELECT tag FROM asset_tags WHERE content = ?1 ORDER BY tag")?;
+        let rows = st.query_map([c.to_string()], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Every content's direct project tags: `ContentId` → sorted tags.
+    pub fn tags_by_content(&self) -> Result<std::collections::BTreeMap<ContentId, Vec<String>>> {
+        let mut st = self
+            .db
+            .prepare("SELECT content, tag FROM asset_tags ORDER BY content, tag")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out: std::collections::BTreeMap<ContentId, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (c, tag) = row?;
+            if let Ok(cid) = c.parse() {
+                out.entry(cid).or_default().push(tag);
+            }
+        }
+        Ok(out)
     }
 
     /// Every sealed content with where it lives (fixity, export).
@@ -1033,6 +1063,28 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                     json(&p)?
                 ],
             )?;
+        }
+        kind::TAGS => {
+            let p: event::TagChange = payload(e)?;
+            let mut ins = tx
+                .prepare_cached("INSERT OR IGNORE INTO asset_tags(content, tag) VALUES (?1, ?2)")?;
+            let mut del =
+                tx.prepare_cached("DELETE FROM asset_tags WHERE content = ?1 AND tag = ?2")?;
+            for c in &p.contents {
+                let cid = c.to_string();
+                for t in &p.add {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        ins.execute(params![&cid, t])?;
+                    }
+                }
+                for t in &p.remove {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        del.execute(params![&cid, t])?;
+                    }
+                }
+            }
         }
         other => return Err(Error::UnknownKind(other.to_owned())),
     }

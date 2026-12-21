@@ -12,6 +12,8 @@
 
 pub mod camera;
 pub mod cards;
+pub mod search;
+pub mod tags;
 pub mod time;
 
 use std::collections::BTreeMap;
