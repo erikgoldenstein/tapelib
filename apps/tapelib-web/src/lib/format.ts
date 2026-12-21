@@ -13,6 +13,18 @@ export function fmtAge(s?: number): string {
 
 export const fileName = (p: string) => p.split('/').pop() ?? p;
 
+export function fmtBytes(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+	let v = bytes / 1024;
+	let i = 0;
+	while (v >= 1024 && i < units.length - 1) {
+		v /= 1024;
+		i++;
+	}
+	return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`;
+}
+
 export const levelText: Record<string, string> = {
 	None: 'Not protected',
 	Ingested: 'One copy',

@@ -57,3 +57,32 @@ test('a clock period is entered and listed', async ({ page }) => {
 	await expect(page.locator('table')).toContainText('cam-a');
 	await expect(page.locator('table')).toContainText('+3600 s');
 });
+
+test('browser upload runs verified ingest and deduplicates on re-upload', async ({ page }) => {
+	await page.goto('/ingests');
+	const clip = Buffer.alloc(4096);
+	for (let i = 0; i < clip.length; i++) clip[i] = (i * 31 + 7) & 0xff;
+
+	await page.getByLabel('Upload files').setInputFiles([
+		{ name: 'B001_C001.MOV', mimeType: 'video/quicktime', buffer: clip },
+		{ name: 'empty.txt', mimeType: 'text/plain', buffer: Buffer.alloc(0) }
+	]);
+	await page.getByLabel('Label').fill('test-shoot');
+	await page.getByRole('button', { name: 'Start ingest' }).click();
+
+	const status = page.getByTestId('upload-status');
+	await expect(status).toContainText('Ingest sealed', { timeout: 15000 });
+	await expect(status).toContainText('2 new, 0 already archived');
+	await expect(page.getByTestId('ingests')).toContainText('browser');
+	await expect(page.getByTestId('protection')).toContainText('5 originals');
+
+	await page.getByRole('button', { name: 'Upload more' }).click();
+	await page.getByLabel('Upload files').setInputFiles([
+		{ name: 'B001_C001.MOV', mimeType: 'video/quicktime', buffer: clip }
+	]);
+	await page.getByRole('button', { name: 'Start ingest' }).click();
+
+	await expect(status).toContainText('Ingest sealed', { timeout: 15000 });
+	await expect(status).toContainText('0 new, 1 already archived');
+	await expect(page.getByTestId('protection')).toContainText('5 originals');
+});
