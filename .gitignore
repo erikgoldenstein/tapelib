@@ -1,4 +1,5 @@
 /target
+/apps/tapelib-desktop/target
 /result
 /result-*
 # Phase 0 media never enters the repo; only listings and reports do (PLAN.md §Repository layout).

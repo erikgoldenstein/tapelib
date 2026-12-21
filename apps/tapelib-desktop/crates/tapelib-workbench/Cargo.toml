@@ -1,0 +1,37 @@
+[package]
+name = "tapelib-workbench"
+description = "Headless tapelib desktop core: archive client, verified ingest, SD card monitor, local proxy generator, checkout, CSR enrollment, and local NLE bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+directories = "6"
+jiff = { version = "1", features = ["serde"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+toml = "1"
+tracing = "0.1"
+
+tapelib-api = { path = "../../../../crates/tapelib-api" }
+tapelib-core = { path = "../../../../crates/tapelib-core" }
+tapelib-edit = { path = "../../../../crates/tapelib-edit" }
+tapelib-ingest = { path = "../../../../crates/tapelib-ingest" }
+tapelib-io = { path = "../../../../crates/tapelib-io" }
+tapelib-media-gstreamer = { path = "../../../../adapters/media-gstreamer" }
+tapelib-organize = { path = "../../../../crates/tapelib-organize" }
+tapelib-ports = { path = "../../../../crates/tapelib-ports" }
+tapelib-source-folder = { path = "../../../../adapters/source-folder" }
+tapelib-source-udisks = { path = "../../../../adapters/source-udisks" }
+
+[lints]
+workspace = true

@@ -1,0 +1,407 @@
+//! Typed client session over `tapelib-api` supporting both `https://tape.erik.gdn` (WebPKI
+//! reverse proxy) and direct mTLS (`https://10.0.10.209:7443`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use tapelib_api::enroll::{CreateTokenReq, CreateTokenResp, Enrolled, redeem_to_dir};
+use tapelib_api::{Client, Health, IngestStatus, Role};
+use tapelib_core::event::{ProjectSent, ShootDecision};
+use tapelib_core::id::ContentId;
+use tapelib_core::protection::Level;
+use tapelib_organize::{Clip, Shoot};
+
+use crate::config::{AuthMode, DesktopConfig, default_pki_dir};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("client: {0}")]
+    Api(#[from] tapelib_ingest::Error),
+    #[error("enrollment: {0}")]
+    Enroll(#[from] tapelib_api::enroll::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Parsed Prometheus metrics from `GET /v1/metrics`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Metrics {
+    pub contents: u64,
+    pub by_level: BTreeMap<String, u64>,
+    pub locations: Vec<LocationMetric>,
+    pub pool_fill: Option<f64>,
+    pub read_only: bool,
+    pub open_ingests: u64,
+    pub render_jobs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocationMetric {
+    pub id: String,
+    pub current: u64,
+    pub failed: u64,
+    pub oldest_s: Option<f64>,
+}
+
+/// `GET /v1/checkout` response item (matches `tapelib_store::projects::CheckoutItem`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckoutItem {
+    pub content: ContentId,
+    pub original: String,
+    pub recipe: String,
+    pub file_name: String,
+    pub made: serde_json::Value,
+}
+
+/// `GET /v1/checkout` response (matches `tapelib_store::projects::Checkout`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checkout {
+    pub v: u32,
+    pub items: Vec<CheckoutItem>,
+    pub missing: Vec<ContentId>,
+}
+
+/// `GET /v1/contents/{cid}/whereis` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhereIs {
+    pub occurrences: Vec<Occurrence>,
+    pub current_copies: Vec<String>,
+    pub level: Level,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Occurrence {
+    pub ingest: String,
+    pub path: String,
+}
+
+/// Full snapshot fetched for the desktop UI or NLE bridge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibrarySnapshot {
+    pub health: Health,
+    pub metrics: Metrics,
+    pub shoots: Vec<Shoot>,
+    pub clips: Vec<Clip>,
+    pub ingests: Vec<IngestStatus>,
+    pub projects: Vec<ProjectSent>,
+    pub waiting_renders: Vec<ContentId>,
+}
+
+/// Live connection to a tapelib server.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub cfg: DesktopConfig,
+    client: Client,
+}
+
+impl Session {
+    pub fn connect(cfg: DesktopConfig) -> Result<Self> {
+        let client = match &cfg.auth {
+            AuthMode::HttpsProxy => Client::new_https(&cfg.server_url)?,
+            AuthMode::Mtls { tls_dir, identity } => Client::new(
+                &cfg.server_url,
+                &tls_dir.join("ca.pem"),
+                &tls_dir.join(format!("{identity}.pem")),
+                &tls_dir.join(format!("{identity}.key")),
+            )?,
+        };
+        Ok(Self { cfg, client })
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    #[must_use]
+    pub fn client_clone(&self) -> Client {
+        self.client.clone()
+    }
+
+    pub fn health(&self) -> Result<Health> {
+        Ok(self.client.health()?)
+    }
+
+    pub fn metrics(&self) -> Result<Metrics> {
+        let text = self.client.get_text("/v1/metrics")?;
+        Ok(parse_metrics(&text))
+    }
+
+    pub fn shoots(&self) -> Result<Vec<Shoot>> {
+        Ok(self.client.get("/v1/shoots")?)
+    }
+
+    pub fn clips(&self) -> Result<Vec<Clip>> {
+        Ok(self.client.get("/v1/clips")?)
+    }
+
+    pub fn ingests(&self) -> Result<Vec<IngestStatus>> {
+        Ok(self.client.ingests()?)
+    }
+
+    pub fn projects(&self) -> Result<Vec<ProjectSent>> {
+        Ok(self.client.get("/v1/projects")?)
+    }
+
+    pub fn render_jobs(&self) -> Result<Vec<ContentId>> {
+        Ok(self.client.get("/v1/jobs/renders")?)
+    }
+
+    pub fn snapshot(&self) -> Result<LibrarySnapshot> {
+        let health = self.health()?;
+        let metrics = self.metrics()?;
+        let mut shoots = self.shoots()?;
+        shoots.sort_by_key(|a| std::cmp::Reverse(a.start));
+        let clips = self.clips()?;
+        let mut ingests = self.ingests()?;
+        ingests.sort_by(|a, b| b.id.cmp(&a.id));
+        let projects = self.projects()?;
+        let waiting_renders = self.render_jobs()?;
+        Ok(LibrarySnapshot {
+            health,
+            metrics,
+            shoots,
+            clips,
+            ingests,
+            projects,
+            waiting_renders,
+        })
+    }
+
+    pub fn have(&self, ids: &[ContentId]) -> Result<Vec<ContentId>> {
+        Ok(self.client.post_json("/v1/have", ids)?)
+    }
+
+    pub fn whereis(&self, id: ContentId) -> Result<WhereIs> {
+        Ok(self.client.get(&format!("/v1/contents/{id}/whereis"))?)
+    }
+
+    pub fn checkout(&self, contents: &[ContentId], recipes: &[String]) -> Result<Checkout> {
+        let c_str = contents
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let r_str = recipes.join(",");
+        let q = if recipes.is_empty() {
+            format!("/v1/checkout?contents={c_str}")
+        } else {
+            format!("/v1/checkout?contents={c_str}&recipes={r_str}")
+        };
+        Ok(self.client.get(&q)?)
+    }
+
+    pub fn fetch_thumb(&self, content: ContentId) -> Result<Vec<u8>> {
+        Ok(self
+            .client
+            .get_bytes(&format!("/v1/derived/{content}/thumb"))?)
+    }
+
+    pub fn download_original(&self, content: ContentId, out: &Path) -> Result<u64> {
+        Ok(self
+            .client
+            .download(&format!("/v1/contents/{content}"), out)?)
+    }
+
+    pub fn download_derived(&self, content: ContentId, recipe: &str, out: &Path) -> Result<u64> {
+        Ok(self
+            .client
+            .download(&format!("/v1/derived/{content}/{recipe}"), out)?)
+    }
+
+    pub fn download_render(&self, project: ContentId, out: &Path) -> Result<u64> {
+        Ok(self
+            .client
+            .download(&format!("/v1/renders/{project}"), out)?)
+    }
+
+    /// Uploads a locally-generated derivative to the server (`PUT` bytes, then `POST` metadata).
+    pub fn upload_derived(
+        &self,
+        content: ContentId,
+        recipe: &str,
+        file: &Path,
+        kind: &str,
+        recipes_version: u32,
+        ext: &str,
+        made: serde_json::Value,
+        tool: &str,
+    ) -> Result<()> {
+        let path = format!("/v1/derived/{content}/{recipe}");
+        self.client.put_file(&path, file)?;
+        let body = serde_json::json!({
+            "kind": kind,
+            "recipes_version": recipes_version,
+            "ext": ext,
+            "made": made,
+            "tool": tool,
+        });
+        let _: serde_json::Value = self.client.post_json(&path, &body)?;
+        Ok(())
+    }
+
+    pub fn send_project(
+        &self,
+        path: &Path,
+        name: Option<&str>,
+        edl_rate: Option<f64>,
+    ) -> Result<ProjectSent> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let format = match (ext.as_deref(), edl_rate) {
+            (Some("otio"), _) => "otio".to_owned(),
+            (Some("xml"), _) => "fcp7".to_owned(),
+            (Some("edl"), Some(r)) => format!("edl:{r}"),
+            (Some("edl"), None) => "edl:25".to_owned(),
+            (other, _) => {
+                return Err(Error::Other(format!(
+                    "unsupported project extension {other:?} (use .otio, .xml, or .edl)"
+                )));
+            }
+        };
+        let bytes = std::fs::read(path)?;
+        let raw_name = name.map_or_else(
+            || {
+                path.file_stem()
+                    .map_or_else(|| "edit".into(), |s| s.to_string_lossy().into_owned())
+            },
+            str::to_owned,
+        );
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let sent: ProjectSent = self.client.post_bytes(
+            &format!("/v1/projects?format={format}&name={safe_name}"),
+            bytes,
+        )?;
+        Ok(sent)
+    }
+
+    pub fn decide_shoot(&self, decision: &ShootDecision) -> Result<()> {
+        let _: serde_json::Value = self.client.post_json("/v1/shoot-decisions", decision)?;
+        Ok(())
+    }
+
+    /// Admin: mint a single-use `tapelib-enroll://v1/...` device pairing bundle.
+    pub fn create_enrollment_token(
+        &self,
+        device_name: &str,
+        role: Role,
+        direct_server: &str,
+        enroll_url: Option<String>,
+        ttl_secs: u64,
+    ) -> Result<CreateTokenResp> {
+        let req = CreateTokenReq {
+            name: device_name.to_owned(),
+            role,
+            server: direct_server.to_owned(),
+            enroll_url,
+            ttl_secs: Some(ttl_secs),
+        };
+        Ok(self.client.post_json("/v1/enroll/tokens", &req)?)
+    }
+
+    /// Redeems a single-use `tapelib-enroll://v1/...` artifact into `~/.config/tapelib/pki`,
+    /// returning an updated [`DesktopConfig`] switched to direct mTLS.
+    pub fn enroll_from_uri(
+        uri: &str,
+        mut base_cfg: DesktopConfig,
+    ) -> Result<(Enrolled, DesktopConfig)> {
+        let pki = default_pki_dir();
+        let enrolled = redeem_to_dir(uri, &pki)?;
+        base_cfg.server_url.clone_from(&enrolled.server);
+        base_cfg.direct_server_url.clone_from(&enrolled.server);
+        base_cfg.auth = AuthMode::Mtls {
+            tls_dir: enrolled.tls_dir.clone(),
+            identity: enrolled.name.clone(),
+        };
+        base_cfg.save()?;
+        Ok((enrolled, base_cfg))
+    }
+}
+
+/// Parses Prometheus exposition format emitted by `GET /v1/metrics`.
+#[must_use]
+pub fn parse_metrics(text: &str) -> Metrics {
+    let mut m = Metrics::default();
+    let mut locs: BTreeMap<String, LocationMetric> = BTreeMap::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, raw_val)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(v) = raw_val.trim().parse::<f64>() else {
+            continue;
+        };
+        let (name, label) = if let Some((n, rest)) = lhs.split_once('{') {
+            let lbl = rest
+                .split_once("=\"")
+                .and_then(|(_, r)| r.split_once('"'))
+                .map(|(val, _)| val.to_owned());
+            (n, lbl)
+        } else {
+            (lhs, None)
+        };
+        match name {
+            "tapelib_contents" => m.contents = v.max(0.0) as u64,
+            "tapelib_contents_by_level" => {
+                if let Some(l) = label {
+                    m.by_level.insert(l, v.max(0.0) as u64);
+                }
+            }
+            "tapelib_location_current_contents" => {
+                if let Some(l) = label {
+                    locs.entry(l.clone())
+                        .or_insert_with(|| LocationMetric {
+                            id: l,
+                            ..Default::default()
+                        })
+                        .current = v.max(0.0) as u64;
+                }
+            }
+            "tapelib_location_failed_contents" => {
+                if let Some(l) = label {
+                    locs.entry(l.clone())
+                        .or_insert_with(|| LocationMetric {
+                            id: l,
+                            ..Default::default()
+                        })
+                        .failed = v.max(0.0) as u64;
+                }
+            }
+            "tapelib_location_oldest_verification_seconds" => {
+                if let Some(l) = label {
+                    locs.entry(l.clone())
+                        .or_insert_with(|| LocationMetric {
+                            id: l,
+                            ..Default::default()
+                        })
+                        .oldest_s = Some(v);
+                }
+            }
+            "tapelib_pool_fill_ratio" => m.pool_fill = Some(v),
+            "tapelib_read_only" => m.read_only = (v - 1.0).abs() < f64::EPSILON,
+            "tapelib_open_ingests" => m.open_ingests = v.max(0.0) as u64,
+            "tapelib_render_jobs" => m.render_jobs = v.max(0.0) as u64,
+            _ => {}
+        }
+    }
+    m.locations = locs.into_values().collect();
+    m
+}

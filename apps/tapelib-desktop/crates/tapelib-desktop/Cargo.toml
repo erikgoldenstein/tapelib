@@ -1,0 +1,30 @@
+[package]
+name = "tapelib-desktop"
+description = "Native GPUI desktop app for tapelib: local verified ingest, SD card custody checks, local proxy generation & checkout, and NLE bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+gpui = { package = "gpui-ce", version = "0.3.0" }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+jiff = "1"
+open = "5"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+tapelib-api = { path = "../../../../crates/tapelib-api" }
+tapelib-core = { path = "../../../../crates/tapelib-core" }
+tapelib-edit = { path = "../../../../crates/tapelib-edit" }
+tapelib-organize = { path = "../../../../crates/tapelib-organize" }
+tapelib-workbench = { path = "../tapelib-workbench" }
+
+[lints]
+workspace = true
