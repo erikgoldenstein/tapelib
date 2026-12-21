@@ -192,6 +192,16 @@ enum Cmd {
         #[arg(long, default_value_t = 0.0)]
         start: f64,
     },
+    /// Extract a JPEG poster/preview frame to stdout (isolated subprocess for server).
+    Poster {
+        path: PathBuf,
+        /// Timestamp in seconds (defaults to ~15% into the clip).
+        #[arg(long)]
+        at: Option<f64>,
+        /// Maximum width in pixels (default 480).
+        #[arg(long, default_value_t = 480)]
+        width: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -562,6 +572,14 @@ fn run(cli: Cli) -> R {
             let q = tapelib_media_gstreamer::live::LiveQuality::parse(&quality)?;
             let mut stdout = std::io::stdout().lock();
             tapelib_media_gstreamer::live::stream_to_writer(&path, q, start.max(0.0), &mut stdout)?;
+        }
+        Cmd::Poster { path, at, width } => {
+            use std::io::Write as _;
+            tapelib_media_gstreamer::init()?;
+            let jpeg = tapelib_media_gstreamer::live::poster_jpeg(&path, at, width)?;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&jpeg)?;
+            stdout.flush()?;
         }
     }
     Ok(())

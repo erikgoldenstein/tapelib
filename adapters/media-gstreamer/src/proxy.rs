@@ -1,26 +1,353 @@
 //! Proxy recipes (PLAN.md §Phase 0.10 candidates; the default is provisional until the
 //! benchmark on real footage). Encoders are LGPL (gst-libav) or BSD (openh264); x264 is GPL
 //! and deliberately not a candidate (Invariant 16).
+//!
+//! Recipes can be chosen either as curated presets (Simple mode) or composed from orthogonal
+//! [`ProxySpec`] settings (Extended mode: scale, codec, GOP / all-intra, and bit depth / chroma).
 
-#[derive(Debug, Clone, Copy)]
+use serde::{Deserialize, Serialize};
+
+/// Linear scale divisor relative to the source resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyScale {
+    /// Full resolution (`1/1`).
+    Full,
+    /// Half resolution (`1/2`).
+    Half,
+    /// Quarter resolution (`1/4`).
+    Quarter,
+}
+
+impl ProxyScale {
+    pub const ALL: &[Self] = &[Self::Full, Self::Half, Self::Quarter];
+
+    #[must_use]
+    pub const fn div(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Half => 2,
+            Self::Quarter => 4,
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Half => "half",
+            Self::Quarter => "quarter",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full (1/1)",
+            Self::Half => "Half (1/2)",
+            Self::Quarter => "Quarter (1/4)",
+        }
+    }
+}
+
+/// Proxy video codec (strictly LGPL/BSD encoders).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyCodec {
+    /// H.264 (`openh264enc`, `.mov`) — universal hardware decode, including older laptops.
+    H264,
+    /// Apple ProRes Proxy (`avenc_prores_ks`, `.mov`) — 10-bit 4:2:2 all-intra.
+    ProRes,
+    /// Avid DNxHR (`avenc_dnxhd`, `.mxf`) — 8-bit 4:2:2 (LB) or 10-bit 4:2:2 (HQX) all-intra.
+    Dnxhr,
+}
+
+impl ProxyCodec {
+    pub const ALL: &[Self] = &[Self::H264, Self::ProRes, Self::Dnxhr];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264 (MOV)",
+            Self::ProRes => "ProRes Proxy (MOV)",
+            Self::Dnxhr => "DNxHR (MXF)",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::ProRes => "ProRes Proxy",
+            Self::Dnxhr => "DNxHR",
+        }
+    }
+}
+
+/// Frame structure / keyframe interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyGop {
+    /// Every frame is a keyframe (`gop = 1`) — instant scrubbing and zero seek lag.
+    AllIntra,
+    /// 12-frame GOP — compact files with responsive scrubbing.
+    Gop12,
+    /// 24-frame GOP — smallest file size.
+    Gop24,
+}
+
+impl ProxyGop {
+    pub const ALL: &[Self] = &[Self::AllIntra, Self::Gop12, Self::Gop24];
+
+    #[must_use]
+    pub const fn frames(self) -> u32 {
+        match self {
+            Self::AllIntra => 1,
+            Self::Gop12 => 12,
+            Self::Gop24 => 24,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllIntra => "All-Intra",
+            Self::Gop12 => "GOP 12",
+            Self::Gop24 => "GOP 24",
+        }
+    }
+}
+
+/// Bit depth and chroma subsampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyColor {
+    /// 8-bit 4:2:0 (`I420`) — smallest files, native for H.264.
+    Bit8_420,
+    /// 8-bit 4:2:2 (`Y42B`) — DNxHR LB.
+    Bit8_422,
+    /// 10-bit 4:2:2 (`I422_10LE`) — color-grading headroom (ProRes Proxy / DNxHR HQX).
+    Bit10_422,
+}
+
+impl ProxyColor {
+    pub const ALL: &[Self] = &[Self::Bit8_420, Self::Bit8_422, Self::Bit10_422];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bit8_420 => "8-bit 4:2:0",
+            Self::Bit8_422 => "8-bit 4:2:2",
+            Self::Bit10_422 => "10-bit 4:2:2",
+        }
+    }
+
+    #[must_use]
+    pub const fn gst_format(self) -> &'static str {
+        match self {
+            Self::Bit8_420 => "I420",
+            Self::Bit8_422 => "Y42B",
+            Self::Bit10_422 => "I422_10LE",
+        }
+    }
+}
+
+/// Orthogonal proxy configuration (scale, codec, GOP, color depth/chroma) that maps 1-to-1 to a
+/// canonical [`Recipe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProxySpec {
+    pub scale: ProxyScale,
+    pub codec: ProxyCodec,
+    pub gop: ProxyGop,
+    pub color: ProxyColor,
+}
+
+impl Default for ProxySpec {
+    fn default() -> Self {
+        Self::from_recipe_name(DEFAULT).unwrap_or(Self {
+            scale: ProxyScale::Half,
+            codec: ProxyCodec::H264,
+            gop: ProxyGop::Gop12,
+            color: ProxyColor::Bit8_420,
+        })
+    }
+}
+
+impl ProxySpec {
+    /// Parses a canonical recipe name into its orthogonal settings.
+    #[must_use]
+    pub fn from_recipe_name(name: &str) -> Option<Self> {
+        Recipe::find(name).map(Recipe::spec)
+    }
+
+    /// Resolves this spec to its canonical [`Recipe`].
+    #[must_use]
+    pub fn recipe(self) -> Recipe {
+        let norm = self.normalized();
+        ALL.iter()
+            .copied()
+            .find(|r| r.spec() == norm)
+            .unwrap_or(ALL[0])
+    }
+
+    /// Canonical recipe identifier (server-safe, matches existing preset names verbatim).
+    #[must_use]
+    pub fn recipe_name(self) -> &'static str {
+        self.recipe().name
+    }
+
+    /// Human-readable one-line summary of the active settings.
+    #[must_use]
+    pub fn summary(self) -> String {
+        let norm = self.normalized();
+        let (_, ext) = norm.recipe().container();
+        format!(
+            "{} · {} · {} · {} · {}",
+            norm.scale.label(),
+            norm.codec.short_label(),
+            norm.gop.label(),
+            norm.color.label(),
+            ext.to_ascii_uppercase()
+        )
+    }
+
+    /// Ensures the combination is supported by the LGPL/BSD encoder stack.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        match self.codec {
+            ProxyCodec::H264 => {
+                self.color = ProxyColor::Bit8_420;
+            }
+            ProxyCodec::ProRes => {
+                self.gop = ProxyGop::AllIntra;
+                self.color = ProxyColor::Bit10_422;
+            }
+            ProxyCodec::Dnxhr => {
+                self.gop = ProxyGop::AllIntra;
+                if self.color == ProxyColor::Bit8_420 {
+                    self.color = ProxyColor::Bit8_422;
+                }
+            }
+        }
+        self
+    }
+
+    /// Updates resolution scale (always compatible with every codec/GOP/color).
+    pub fn set_scale(&mut self, scale: ProxyScale) -> Option<&'static str> {
+        self.scale = scale;
+        None
+    }
+
+    /// Updates codec, adjusting GOP/color only when the chosen codec requires it, and returns an
+    /// explanatory note when an adjustment happened.
+    pub fn set_codec(&mut self, codec: ProxyCodec) -> Option<&'static str> {
+        self.codec = codec;
+        match codec {
+            ProxyCodec::H264 => {
+                if self.color == ProxyColor::Bit8_420 {
+                    None
+                } else {
+                    self.color = ProxyColor::Bit8_420;
+                    Some("Adjusted color to 8-bit 4:2:0 (OpenH264 only encodes 8-bit 4:2:0).")
+                }
+            }
+            ProxyCodec::ProRes => {
+                let changed = self.gop != ProxyGop::AllIntra || self.color != ProxyColor::Bit10_422;
+                self.gop = ProxyGop::AllIntra;
+                self.color = ProxyColor::Bit10_422;
+                changed.then_some("ProRes Proxy is natively All-Intra 10-bit 4:2:2.")
+            }
+            ProxyCodec::Dnxhr => {
+                let mut note = None;
+                if self.gop != ProxyGop::AllIntra {
+                    self.gop = ProxyGop::AllIntra;
+                    note = Some("DNxHR is natively All-Intra.");
+                }
+                if self.color == ProxyColor::Bit8_420 {
+                    self.color = ProxyColor::Bit8_422;
+                    note = Some(
+                        "Adjusted to All-Intra 8-bit 4:2:2 (DNxHR LB; select 10-bit 4:2:2 for HQX).",
+                    );
+                }
+                note
+            }
+        }
+    }
+
+    /// Updates GOP / frame structure, adjusting codec/color if Long-GOP is chosen on an
+    /// intra-only codec.
+    pub fn set_gop(&mut self, gop: ProxyGop) -> Option<&'static str> {
+        self.gop = gop;
+        if gop != ProxyGop::AllIntra && self.codec != ProxyCodec::H264 {
+            self.codec = ProxyCodec::H264;
+            self.color = ProxyColor::Bit8_420;
+            return Some("Switched to H.264 8-bit 4:2:0 (ProRes and DNxHR are intra-only codecs).");
+        }
+        None
+    }
+
+    /// Updates bit depth & chroma subsampling, switching to a compatible codec when needed.
+    pub fn set_color(&mut self, color: ProxyColor) -> Option<&'static str> {
+        self.color = color;
+        match color {
+            ProxyColor::Bit8_420 => {
+                if self.codec == ProxyCodec::H264 {
+                    None
+                } else {
+                    self.codec = ProxyCodec::H264;
+                    Some("Switched codec to H.264 for 8-bit 4:2:0.")
+                }
+            }
+            ProxyColor::Bit8_422 => {
+                if self.codec == ProxyCodec::Dnxhr {
+                    None
+                } else {
+                    self.codec = ProxyCodec::Dnxhr;
+                    self.gop = ProxyGop::AllIntra;
+                    Some("Switched to DNxHR LB (All-Intra) for 8-bit 4:2:2.")
+                }
+            }
+            ProxyColor::Bit10_422 => {
+                if self.codec == ProxyCodec::H264 {
+                    self.codec = ProxyCodec::ProRes;
+                    self.gop = ProxyGop::AllIntra;
+                    Some(
+                        "Switched to ProRes Proxy (All-Intra) for 10-bit 4:2:2 — OpenH264 only encodes 8-bit 4:2:0 (DNxHR HQX also supports 10-bit 4:2:2).",
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     ProresProxy,
     DnxhrLb,
+    DnxhrHqx,
     /// H.264 with the given GOP length (1 = all-intra).
     H264 {
         gop: u32,
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recipe {
     pub name: &'static str,
     pub codec: Codec,
-    /// Linear scale divisor: 2 = ½ resolution, 4 = ¼.
+    /// Linear scale divisor: 1 = full, 2 = ½ resolution, 4 = ¼.
     pub div: u32,
 }
 
 pub const ALL: &[Recipe] = &[
+    // ProRes Proxy (10-bit 4:2:2, All-Intra, MOV)
+    Recipe {
+        name: "prores-proxy-full",
+        codec: Codec::ProresProxy,
+        div: 1,
+    },
     Recipe {
         name: "prores-proxy-half",
         codec: Codec::ProresProxy,
@@ -30,6 +357,12 @@ pub const ALL: &[Recipe] = &[
         name: "prores-proxy-quarter",
         codec: Codec::ProresProxy,
         div: 4,
+    },
+    // DNxHR LB (8-bit 4:2:2, All-Intra, MXF)
+    Recipe {
+        name: "dnxhr-lb-full",
+        codec: Codec::DnxhrLb,
+        div: 1,
     },
     Recipe {
         name: "dnxhr-lb-half",
@@ -41,6 +374,28 @@ pub const ALL: &[Recipe] = &[
         codec: Codec::DnxhrLb,
         div: 4,
     },
+    // DNxHR HQX (10-bit 4:2:2, All-Intra, MXF)
+    Recipe {
+        name: "dnxhr-hqx-full",
+        codec: Codec::DnxhrHqx,
+        div: 1,
+    },
+    Recipe {
+        name: "dnxhr-hqx-half",
+        codec: Codec::DnxhrHqx,
+        div: 2,
+    },
+    Recipe {
+        name: "dnxhr-hqx-quarter",
+        codec: Codec::DnxhrHqx,
+        div: 4,
+    },
+    // H.264 All-Intra (8-bit 4:2:0, MOV)
+    Recipe {
+        name: "h264-intra-full",
+        codec: Codec::H264 { gop: 1 },
+        div: 1,
+    },
     Recipe {
         name: "h264-intra-half",
         codec: Codec::H264 { gop: 1 },
@@ -50,6 +405,12 @@ pub const ALL: &[Recipe] = &[
         name: "h264-intra-quarter",
         codec: Codec::H264 { gop: 1 },
         div: 4,
+    },
+    // H.264 GOP-12 (8-bit 4:2:0, MOV)
+    Recipe {
+        name: "h264-gop12-full",
+        codec: Codec::H264 { gop: 12 },
+        div: 1,
     },
     Recipe {
         name: "h264-gop12-half",
@@ -61,9 +422,59 @@ pub const ALL: &[Recipe] = &[
         codec: Codec::H264 { gop: 12 },
         div: 4,
     },
+    // H.264 GOP-24 (8-bit 4:2:0, MOV)
+    Recipe {
+        name: "h264-gop24-full",
+        codec: Codec::H264 { gop: 24 },
+        div: 1,
+    },
+    Recipe {
+        name: "h264-gop24-half",
+        codec: Codec::H264 { gop: 24 },
+        div: 2,
+    },
+    Recipe {
+        name: "h264-gop24-quarter",
+        codec: Codec::H264 { gop: 24 },
+        div: 4,
+    },
 ];
 
 impl Recipe {
+    /// Decomposes this recipe into its orthogonal [`ProxySpec`] settings.
+    #[must_use]
+    pub const fn spec(self) -> ProxySpec {
+        let scale = match self.div {
+            1 => ProxyScale::Full,
+            4 => ProxyScale::Quarter,
+            _ => ProxyScale::Half,
+        };
+        let (codec, gop, color) = match self.codec {
+            Codec::ProresProxy => (
+                ProxyCodec::ProRes,
+                ProxyGop::AllIntra,
+                ProxyColor::Bit10_422,
+            ),
+            Codec::DnxhrLb => (ProxyCodec::Dnxhr, ProxyGop::AllIntra, ProxyColor::Bit8_422),
+            Codec::DnxhrHqx => (ProxyCodec::Dnxhr, ProxyGop::AllIntra, ProxyColor::Bit10_422),
+            Codec::H264 { gop } => (
+                ProxyCodec::H264,
+                match gop {
+                    1 => ProxyGop::AllIntra,
+                    24 => ProxyGop::Gop24,
+                    _ => ProxyGop::Gop12,
+                },
+                ProxyColor::Bit8_420,
+            ),
+        };
+        ProxySpec {
+            scale,
+            codec,
+            gop,
+            color,
+        }
+    }
+
     /// Output size: source divided, rounded down to even (4:2:x chroma).
     #[must_use]
     pub fn size(&self, w: u32, h: u32) -> (u32, u32) {
@@ -75,7 +486,7 @@ impl Recipe {
     #[must_use]
     pub fn format(&self) -> &'static str {
         match self.codec {
-            Codec::ProresProxy => "I422_10LE",
+            Codec::ProresProxy | Codec::DnxhrHqx => "I422_10LE",
             Codec::DnxhrLb => "Y42B",
             Codec::H264 { .. } => "I420",
         }
@@ -87,9 +498,14 @@ impl Recipe {
         match self.codec {
             Codec::ProresProxy => "avenc_prores_ks profile=proxy".into(),
             Codec::DnxhrLb => "avenc_dnxhd profile=dnxhr_lb".into(),
+            Codec::DnxhrHqx => "avenc_dnxhd profile=dnxhr_hqx".into(),
             Codec::H264 { gop } => {
                 // Bits per pixel per frame: intra needs more for the same quality.
-                let bpp = if gop == 1 { 0.3 } else { 0.1 };
+                let bpp = match gop {
+                    1 => 0.3,
+                    24 => 0.08,
+                    _ => 0.1,
+                };
                 let fps = if fps > 0.0 { fps } else { 30.0 };
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let bitrate = (f64::from(w) * f64::from(h) * fps * bpp) as u64;
@@ -106,7 +522,7 @@ impl Recipe {
     #[must_use]
     pub fn container(&self) -> (&'static str, &'static str) {
         match self.codec {
-            Codec::DnxhrLb => ("mxfmux", "mxf"),
+            Codec::DnxhrLb | Codec::DnxhrHqx => ("mxfmux", "mxf"),
             _ => ("qtmux", "mov"),
         }
     }
@@ -125,7 +541,7 @@ pub const DEFAULT: &str = "h264-gop12-half";
 pub const TRAVEL: &str = "h264-gop12-quarter";
 
 /// The proxy contract, checked on the result (PLAN "The edit → render loop", 1).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Made {
     pub recipe: String,
     pub recipes_version: u32,
@@ -235,4 +651,43 @@ pub fn make(
         conformed_vfr: src_scan.vfr,
         bytes: std::fs::metadata(out)?.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_recipe_round_trips_through_proxy_spec() {
+        for r in ALL {
+            let spec = r.spec();
+            assert_eq!(spec.recipe(), *r);
+            assert_eq!(ProxySpec::from_recipe_name(r.name), Some(spec));
+        }
+    }
+
+    #[test]
+    fn laptop_quarter_h264_intra_8bit_and_color_grading_toggle() {
+        let mut spec = ProxySpec::default();
+        assert!(spec.set_scale(ProxyScale::Quarter).is_none());
+        assert!(spec.set_codec(ProxyCodec::H264).is_none());
+        assert!(spec.set_gop(ProxyGop::AllIntra).is_none());
+        assert!(spec.set_color(ProxyColor::Bit8_420).is_none());
+        assert_eq!(spec.recipe_name(), "h264-intra-quarter");
+
+        // Toggling to 10-bit 4:2:2 for color grading switches to ProRes Proxy while keeping 1/4 scale.
+        assert!(spec.set_color(ProxyColor::Bit10_422).is_some());
+        assert_eq!(spec.scale, ProxyScale::Quarter);
+        assert_eq!(spec.codec, ProxyCodec::ProRes);
+        assert_eq!(spec.gop, ProxyGop::AllIntra);
+        assert_eq!(spec.recipe_name(), "prores-proxy-quarter");
+
+        // Switching codec to DNxHR while keeping 10-bit 4:2:2 picks DNxHR HQX.
+        assert!(spec.set_codec(ProxyCodec::Dnxhr).is_none());
+        assert_eq!(spec.recipe_name(), "dnxhr-hqx-quarter");
+
+        // Switching back to 8-bit 4:2:0 returns to H.264 All-Intra 1/4.
+        assert!(spec.set_color(ProxyColor::Bit8_420).is_some());
+        assert_eq!(spec.recipe_name(), "h264-intra-quarter");
+    }
 }

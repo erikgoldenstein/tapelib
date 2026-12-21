@@ -1,8 +1,15 @@
-//! On-demand live transcoding and remuxing to fragmented MP4 (`video/mp4`) over stdout, for
-//! browser playback without waiting for prebuilt worker proxies.
+//! On-demand live transcoding, remuxing, and poster frame extraction via `GStreamer`.
 //!
-//! Uses only LGPL/BSD GStreamer elements (`openh264enc`, `avenc_aac`, `mp4mux`, `appsink`).
+//! - Live streaming produces fragmented MP4 (`video/mp4`) written to any `std::io::Write`
+//!   (typically stdout of an isolated `tapelib live-stream` subprocess).
+//! - Seeking on unindexed MPEG-TS (`.ts`) jumps directly to the packet-aligned (`0x47`) byte
+//!   offset via `fdsrc` so jumping to the middle of a clip starts immediately at that point
+//!   rather than restarting from 0:00.
+//! - Uses only LGPL/BSD GStreamer elements (`openh264enc`, `avenc_aac`, `mp4mux`, `jpegenc`).
 
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::os::fd::AsRawFd as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -63,6 +70,88 @@ fn source_codec_flags(info: &tapelib_media::MediaInspection) -> (bool, bool, boo
         .first()
         .is_some_and(|a| a.codec == "audio/mpeg" && a.caps.contains("mpegversion=(int)4"));
     (is_h264, has_audio, audio_is_aac)
+}
+
+/// Detects whether a file is an MPEG-TS container (`video/mpegts` or `.ts`/`.m2ts`/`.mts`/`.m2t`).
+fn is_mpegts(input: &Path, info: &tapelib_media::MediaInspection) -> bool {
+    if info
+        .container
+        .as_deref()
+        .is_some_and(|c| c.contains("mpegts"))
+    {
+        return true;
+    }
+    input.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "ts" | "m2ts" | "mts" | "m2t"
+        )
+    })
+}
+
+/// Finds an MPEG-TS (`0x47` every 188 or 192 bytes) packet boundary near `approx_offset`.
+fn find_ts_sync_offset(file: &mut File, approx_offset: u64) -> Result<u64> {
+    let len = file.metadata()?.len();
+    if approx_offset == 0 || len < 188 * 4 {
+        return Ok(0);
+    }
+    let start = approx_offset.min(len.saturating_sub(188 * 4));
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; 4096];
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
+    for stride in [188usize, 192usize] {
+        if buf.len() >= stride * 3 {
+            for i in 0..=(buf.len() - stride * 3) {
+                let off = if stride == 192 { 4 } else { 0 };
+                if buf[i + off] == 0x47
+                    && buf[i + stride + off] == 0x47
+                    && buf[i + stride * 2 + off] == 0x47
+                {
+                    return Ok(start + i as u64);
+                }
+            }
+        }
+    }
+    // Fallback to nearest 188-byte boundary.
+    Ok((start / 188) * 188)
+}
+
+/// Builds the source element (`filesrc` normally, or `fdsrc` pre-seeked to a packet boundary for
+/// mid-stream MPEG-TS seeking). Keeps the opened `File` alive for the pipeline's lifetime.
+fn make_source_element(
+    input: &Path,
+    info: &tapelib_media::MediaInspection,
+    start_s: f64,
+) -> Result<(gst::Element, Option<File>, bool)> {
+    if start_s > 0.25
+        && is_mpegts(input, info)
+        && let Some(dur) = info.duration_s
+        && dur > 0.5
+    {
+        let mut f = File::open(input)?;
+        let len = f.metadata()?.len();
+        let ratio = (start_s / dur).clamp(0.0, 0.985);
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let approx = ((len as f64) * ratio) as u64;
+        let aligned = find_ts_sync_offset(&mut f, approx)?;
+        if aligned > 0 {
+            f.seek(SeekFrom::Start(aligned))?;
+            let fd = f.as_raw_fd();
+            let src = gst::ElementFactory::make("fdsrc")
+                .property("fd", fd)
+                .build()?;
+            return Ok((src, Some(f), true));
+        }
+    }
+    let src = gst::ElementFactory::make("filesrc")
+        .property("location", input)
+        .build()?;
+    Ok((src, None, false))
 }
 
 fn link_fakesink(pipeline: &gst::Pipeline, pad: &gst::Pad) {
@@ -142,12 +231,9 @@ fn make_mux_queue() -> Result<gst::Element, gst::glib::BoolError> {
         .build()
 }
 
-/// Builds a fast remux pipeline (`parsebin` → `h264parse` (+ optional `aacparse`) → `mp4mux` → `appsink`).
-fn build_remux_pipeline(input: &Path) -> Result<(gst::Pipeline, gst_app::AppSink)> {
+/// Builds a fast remux pipeline (`src ! parsebin` → `h264parse` (+ optional `aacparse`) → `mp4mux` → `appsink`).
+fn build_remux_pipeline(src: gst::Element) -> Result<(gst::Pipeline, gst_app::AppSink)> {
     let pipeline = gst::Pipeline::new();
-    let src = gst::ElementFactory::make("filesrc")
-        .property("location", input)
-        .build()?;
     let parse = gst::ElementFactory::make("parsebin").build()?;
     let (mux, sink) = make_mux_and_sink()?;
     let sink_el: gst::Element = sink.clone().upcast();
@@ -221,9 +307,9 @@ fn build_remux_pipeline(input: &Path) -> Result<(gst::Pipeline, gst_app::AppSink
     Ok((pipeline, sink))
 }
 
-/// Builds a live transcode pipeline (`decodebin` → `openh264enc` + `avenc_aac` → `mp4mux` → `appsink`).
+/// Builds a live transcode pipeline (`src ! decodebin` → `openh264enc` + `avenc_aac` → `mp4mux` → `appsink`).
 fn build_transcode_pipeline(
-    input: &Path,
+    src: gst::Element,
     src_w: u32,
     src_h: u32,
     src_fps: f64,
@@ -250,9 +336,6 @@ fn build_transcode_pipeline(
         .map_or(2, |n| u32::try_from(n.get()).unwrap_or(2).clamp(1, 4));
 
     let pipeline = gst::Pipeline::new();
-    let src = gst::ElementFactory::make("filesrc")
-        .property("location", input)
-        .build()?;
     let dec = gst::ElementFactory::make("decodebin").build()?;
     let (mux, sink) = make_mux_and_sink()?;
     let sink_el: gst::Element = sink.clone().upcast();
@@ -384,8 +467,9 @@ fn build_transcode_pipeline(
 
 /// Streams a fragmented MP4 of `input` directly to `out` (typically stdout).
 ///
-/// When `start_s > 0.0`, seeks to the nearest keyframe at or before `start_s` before streaming
-/// bytes to `out`, so the output always starts cleanly with the MP4 `ftyp`/`moov` header.
+/// When `start_s > 0.0`, jumps directly to the requested timestamp (using packet-aligned byte
+/// seeking via `fdsrc` on unindexed MPEG-TS files, or container `TIME` seeking on indexed
+/// formats like MP4/MOV/MKV).
 pub fn stream_to_writer(
     input: &Path,
     quality: LiveQuality,
@@ -401,8 +485,8 @@ pub fn stream_to_writer(
     let (is_h264, has_audio, audio_is_aac) = source_codec_flags(&info);
     let can_remux = is_h264 && (!has_audio || audio_is_aac);
 
-    // Seeking mid-stream on raw MPEG-TS works much more reliably through decodebin (transcode)
-    // than through parsebin remux; keep remux for start_s == 0 or seekable containers.
+    let (src_el, _keep_file_alive, pre_seeked) = make_source_element(input, &info, start_s)?;
+
     let use_remux = match quality {
         LiveQuality::Remux => {
             if !can_remux {
@@ -415,31 +499,30 @@ pub fn stream_to_writer(
             true
         }
         LiveQuality::Auto => {
-            can_remux && video.height <= 1080 && (start_s <= 0.05 || info.seekable)
+            can_remux && video.height <= 1080 && (pre_seeked || start_s <= 0.05 || info.seekable)
         }
         _ => false,
     };
 
     let (pipeline, sink) = if use_remux {
-        build_remux_pipeline(input)?
+        build_remux_pipeline(src_el)?
     } else {
         let max_h = quality.max_height().unwrap_or(720);
-        build_transcode_pipeline(input, video.width, video.height, video.fps, max_h)?
+        build_transcode_pipeline(src_el, video.width, video.height, video.fps, max_h)?
     };
 
-    if start_s > 0.05 {
+    // For indexed containers (MP4/MOV/MKV/etc.) that were not pre-seeked via fdsrc, seek in TIME
+    // after preroll and drain any pre-seek preroll buffer before starting output.
+    if !pre_seeked && start_s > 0.05 {
         pipeline.set_state(gst::State::Paused)?;
         let (r, _, _) = pipeline.state(ct(Duration::from_secs(15)));
         r.map_err(|e| anyhow!("preroll failed: {e}"))?;
-        let mut seek_q = gst::query::Seeking::new(gst::Format::Time);
-        if pipeline.query(&mut seek_q) && seek_q.result().0 {
-            let seek_pos = ct(Duration::from_secs_f64(start_s));
-            if pipeline
-                .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, seek_pos)
-                .is_ok()
-            {
-                let _ = pipeline.state(ct(Duration::from_secs(10)));
-            }
+        let seek_pos = ct(Duration::from_secs_f64(start_s));
+        if pipeline
+            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, seek_pos)
+            .is_ok()
+        {
+            let _ = pipeline.state(ct(Duration::from_secs(10)));
         }
     }
 
@@ -490,4 +573,122 @@ pub fn stream_to_writer(
         return Err(e);
     }
     Ok(())
+}
+
+/// Extracts a single JPEG preview/poster frame from `input` at `at_s` (defaults to ~15% into the
+/// clip, capped at 5s), scaled to at most `max_width` pixels wide.
+pub fn poster_jpeg(input: &Path, at_s: Option<f64>, max_width: u32) -> Result<Vec<u8>> {
+    let info = crate::inspect::inspect(input)?;
+    let video = info
+        .video
+        .iter()
+        .find(|v| !v.is_image)
+        .or_else(|| info.video.first())
+        .ok_or_else(|| anyhow!("no video or image stream in {}", input.display()))?;
+    let target_s = at_s.unwrap_or_else(|| {
+        let dur = info.duration_s.unwrap_or(0.0);
+        if dur > 2.0 {
+            (dur * 0.15).min(5.0)
+        } else {
+            0.0
+        }
+    });
+    let w = video.width.min(max_width.clamp(64, 1280)).max(2) & !1;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let h = ((f64::from(w) * f64::from(video.height) / f64::from(video.width.max(1))).round()
+        as u32)
+        .max(2)
+        & !1;
+
+    let (src_el, _keep_file, pre_seeked) = make_source_element(input, &info, target_s)?;
+
+    let pipeline = gst::Pipeline::new();
+    let dec = gst::ElementFactory::make("decodebin").build()?;
+    let sink = gst_app::AppSink::builder()
+        .sync(false)
+        .max_buffers(1)
+        .build();
+    let sink_el: gst::Element = sink.clone().upcast();
+
+    pipeline.add_many([&src_el, &dec])?;
+    src_el.link(&dec)?;
+
+    let linked = Arc::new(Mutex::new(false));
+    let weak = pipeline.downgrade();
+    dec.connect_pad_added(move |_, pad| {
+        let Some(pipeline) = weak.upgrade() else {
+            return;
+        };
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let name = caps
+            .structure(0)
+            .map(|s| s.name().to_string())
+            .unwrap_or_default();
+        if !name.starts_with("video/x-raw") {
+            link_fakesink(&pipeline, pad);
+            return;
+        }
+        let mut l = linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *l {
+            link_fakesink(&pipeline, pad);
+            return;
+        }
+        if let (Ok(q), Ok(conv), Ok(scale), Ok(cf), Ok(jpeg)) = (
+            gst::ElementFactory::make("queue").build(),
+            gst::ElementFactory::make("videoconvert").build(),
+            gst::ElementFactory::make("videoscale").build(),
+            gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst::Caps::builder("video/x-raw")
+                        .field("width", i32::try_from(w).unwrap_or(480))
+                        .field("height", i32::try_from(h).unwrap_or(270))
+                        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+                        .build(),
+                )
+                .build(),
+            gst::ElementFactory::make("jpegenc")
+                .property("quality", 82i32)
+                .build(),
+        ) {
+            let elems = [&q, &conv, &scale, &cf, &jpeg, &sink_el];
+            if pipeline.add_many(elems).is_ok() && gst::Element::link_many(elems).is_ok() {
+                for el in elems {
+                    let _ = el.sync_state_with_parent();
+                }
+                if let Some(q_sink) = q.static_pad("sink")
+                    && pad.link(&q_sink).is_ok()
+                {
+                    *l = true;
+                    return;
+                }
+            }
+        }
+        link_fakesink(&pipeline, pad);
+    });
+
+    pipeline.set_state(gst::State::Paused)?;
+    let (r, _, _) = pipeline.state(ct(Duration::from_secs(15)));
+    r.map_err(|e| anyhow!("poster preroll failed: {e}"))?;
+
+    if !pre_seeked && target_s > 0.05 {
+        let _ = pipeline.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+            ct(Duration::from_secs_f64(target_s)),
+        );
+        let _ = pipeline.state(ct(Duration::from_secs(10)));
+    }
+
+    let sample = sink
+        .try_pull_preroll(ct(Duration::from_secs(10)))
+        .ok_or_else(|| anyhow!("no poster frame decoded"))?;
+    let bytes = sample
+        .buffer()
+        .ok_or_else(|| anyhow!("poster sample has no buffer"))?
+        .map_readable()?
+        .to_vec();
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(bytes)
 }
