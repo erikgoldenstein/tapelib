@@ -5,8 +5,7 @@
 	import {
 		api,
 		originalUrl,
-		proxyUrl,
-		streamUrl,
+		posterUrl,
 		type ContentMetadata
 	} from '#lib/api.ts';
 	import {
@@ -20,42 +19,47 @@
 		fmtMetaValue,
 		levelText
 	} from '#lib/format.ts';
+	import VideoPlayer from '#lib/player/VideoPlayer.svelte';
+	import type { PlayerConfig } from '#lib/player/types.ts';
 
 	const id = $derived(page.params.id ?? '');
 	let meta = $state<ContentMetadata | null>(null);
 	let loading = $state(true);
 	let loadError = $state('');
-
-	let video = $state<HTMLVideoElement>();
-	let rate = $state(0);
-
-	// Playback source: either 'proxy:<recipe>' or 'live:<quality>'
-	let sourceMode = $state<string>('');
-	let liveStart = $state(0);
-	let currentPos = $state(0);
-	let seekingLive = $state(false);
-	let seekDraft = $state(0);
-	let streamError = $state('');
-	let buffering = $state(false);
 	let copied = $state('');
+	let newTag = $state('');
+	let tagBusy = $state(false);
+
+	async function addTag() {
+		const t = newTag.trim();
+		if (!t || !meta || tagBusy) return;
+		tagBusy = true;
+		try {
+			const idx = await api.updateTags({ contents: [meta.id], add: [t], remove: [] });
+			meta = { ...meta, tags: idx.by_content[meta.id] ?? meta.tags };
+			newTag = '';
+		} finally {
+			tagBusy = false;
+		}
+	}
+
+	async function removeTag(tag: string) {
+		if (!meta || tagBusy) return;
+		tagBusy = true;
+		try {
+			const idx = await api.updateTags({ contents: [meta.id], add: [], remove: [tag] });
+			meta = { ...meta, tags: idx.by_content[meta.id] ?? [] };
+		} finally {
+			tagBusy = false;
+		}
+	}
 
 	async function load(inspect = true) {
 		if (!id) return;
 		loading = true;
 		loadError = '';
 		try {
-			const m = await api.metadata(id, inspect);
-			meta = m;
-			if (!sourceMode) {
-				const proxy = m.derivatives.find(
-					(d) => d.recipe === 'h264-gop12-half' || d.recipe === 'h264-gop12-quarter'
-				);
-				if (proxy) {
-					sourceMode = `proxy:${proxy.recipe}`;
-				} else if (m.streamable) {
-					sourceMode = 'live:auto';
-				}
-			}
+			meta = await api.metadata(id, inspect);
 		} catch (e) {
 			loadError = (e as Error).message;
 		} finally {
@@ -65,10 +69,6 @@
 
 	$effect(() => {
 		void id;
-		sourceMode = '';
-		liveStart = 0;
-		currentPos = 0;
-		streamError = '';
 		load(true);
 	});
 
@@ -77,20 +77,6 @@
 			(d) => d.recipe === 'h264-gop12-half' || d.recipe === 'h264-gop12-quarter'
 		) ?? null
 	);
-
-	const isLive = $derived(sourceMode.startsWith('live:'));
-	const liveQuality = $derived(isLive ? sourceMode.slice('live:'.length) : 'auto');
-
-	const videoSrc = $derived.by(() => {
-		if (!id || !sourceMode) return '';
-		if (sourceMode.startsWith('proxy:')) {
-			return proxyUrl(id, sourceMode.slice('proxy:'.length));
-		}
-		if (sourceMode.startsWith('live:')) {
-			return streamUrl(id, sourceMode.slice('live:'.length), liveStart);
-		}
-		return '';
-	});
 
 	const primaryVideo = $derived(meta?.media?.video.find((v) => !v.is_image) ?? null);
 	const fps = $derived(
@@ -114,48 +100,21 @@
 	const containerTags = $derived(
 		meta?.media ? Object.entries(meta.media.tags).sort(([a], [b]) => a.localeCompare(b)) : []
 	);
-
-	function selectMode(mode: string, restartAt = 0) {
-		streamError = '';
-		buffering = mode.startsWith('live:');
-		rate = 0;
-		liveStart = mode.startsWith('live:') ? Math.max(0, restartAt) : 0;
-		currentPos = liveStart;
-		sourceMode = mode;
-	}
-
-	function seekLiveTo(seconds: number) {
-		if (!isLive) return;
-		const clamped = Math.max(0, totalDuration ? Math.min(totalDuration - 0.5, seconds) : seconds);
-		streamError = '';
-		buffering = true;
-		liveStart = clamped;
-		currentPos = clamped;
-		// Auto-play after seeking live stream.
-		queueMicrotask(() => {
-			video?.play().catch(() => {});
-		});
-	}
-
-	function onVideoError() {
-		buffering = false;
-		if (sourceMode.startsWith('proxy:') && meta?.streamable) {
-			// Seamless automatic fallback to live transcoding if proxy fails to load.
-			selectMode('live:auto', 0);
-			return;
-		}
-		if (sourceMode === 'live:auto' || sourceMode === 'live:remux') {
-			streamError =
-				'Direct live remux could not play in this browser; try Live 720p or Live 480p transcoding.';
-		} else {
-			streamError = 'Playback failed for this stream preset.';
-		}
-	}
-
-	function onTimeUpdate() {
-		if (!video || seekingLive) return;
-		currentPos = isLive ? liveStart + video.currentTime : video.currentTime;
-	}
+	const playerConfig = $derived<PlayerConfig | null>(
+		meta && (meta.streamable || proxyDerivative)
+			? {
+					contentId: meta.id,
+					fileName: displayName,
+					posterUrl: posterUrl(meta.id, undefined, 960),
+					originalUrl: originalUrl(meta.id),
+					durationS: totalDuration,
+					fps,
+					proxyRecipe: proxyDerivative?.recipe ?? null,
+					streamable: meta.streamable,
+					streamPresets: meta.stream_presets
+				}
+			: null
+	);
 
 	async function copyText(label: string, text: string) {
 		try {
@@ -168,51 +127,7 @@
 			// Clipboard API unavailable in non-secure context.
 		}
 	}
-
-	function key(e: KeyboardEvent) {
-		const v = video;
-		if (
-			!v ||
-			['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes((e.target as HTMLElement).tagName)
-		) {
-			return;
-		}
-		switch (e.key) {
-			case 'k':
-			case ' ':
-				e.preventDefault();
-				rate = 0;
-				if (v.paused) v.play().catch(() => {});
-				else v.pause();
-				break;
-			case 'l':
-				rate = rate <= 0 ? 1 : Math.min(rate * 2, 8);
-				v.playbackRate = rate;
-				v.play().catch(() => {});
-				break;
-			case 'j':
-				rate = 0;
-				v.pause();
-				if (isLive) seekLiveTo(Math.max(0, currentPos - 5));
-				else v.currentTime = Math.max(0, v.currentTime - 1);
-				break;
-			case 'ArrowRight':
-				if (!isLive) {
-					v.pause();
-					v.currentTime += 1 / fps;
-				}
-				break;
-			case 'ArrowLeft':
-				if (!isLive) {
-					v.pause();
-					v.currentTime = Math.max(0, v.currentTime - 1 / fps);
-				}
-				break;
-		}
-	}
 </script>
-
-<svelte:window onkeydown={key} />
 
 <nav class="crumbs" aria-label="Breadcrumb">
 	<a href="/">← Shoots</a>
@@ -256,106 +171,23 @@
 			{#if meta.card}
 				<a class="chip link-chip" href="/ingests">Card: {meta.card.label}</a>
 			{/if}
+			{#each meta.tags as t (t)}
+				<span class="chip tag-chip">
+					#{t}
+					<button type="button" class="tag-x" aria-label={`Remove ${t}`} onclick={() => removeTag(t)}>×</button>
+				</span>
+			{/each}
+			<form class="inline-tag-form" onsubmit={(e) => { e.preventDefault(); addTag(); }}>
+				<input type="text" bind:value={newTag} placeholder="+ project tag" aria-label="Add project tag" />
+				<button type="submit" class="small" disabled={!newTag.trim() || tagBusy}>Add</button>
+			</form>
 		</div>
 	{/if}
 </header>
 
 <section class="panel player-panel" aria-label="Video player" data-testid="player-panel">
-	{#if meta?.streamable || proxyDerivative}
-		<div class="player-bar">
-			<div class="presets" role="group" aria-label="Playback source">
-				{#if proxyDerivative}
-					<button
-						type="button"
-						class:active={sourceMode === `proxy:${proxyDerivative.recipe}`}
-						onclick={() => selectMode(`proxy:${proxyDerivative.recipe}`)}
-					>
-						Proxy ({proxyDerivative.recipe})
-					</button>
-				{/if}
-				{#if meta?.streamable}
-					{#each meta.stream_presets as preset (preset.id)}
-						<button
-							type="button"
-							class:active={sourceMode === `live:${preset.id}`}
-							title={preset.description}
-							onclick={() => selectMode(`live:${preset.id}`, isLive ? currentPos : 0)}
-						>
-							{preset.label}
-						</button>
-					{/each}
-				{/if}
-			</div>
-			<div class="player-actions">
-				{#if buffering}
-					<span class="status-pill live">Transcoding…</span>
-				{:else if isLive}
-					<span class="status-pill live">Live · {liveQuality}</span>
-				{:else if sourceMode.startsWith('proxy:')}
-					<span class="status-pill proxy">Prebuilt proxy</span>
-				{/if}
-				<a class="btn-link" href={originalUrl(id)} download={displayName}>Download original</a>
-			</div>
-		</div>
-
-		{#if videoSrc}
-			<!-- svelte-ignore a11y_media_has_caption -->
-			<video
-				bind:this={video}
-				src={videoSrc}
-				controls
-				preload={isLive ? 'metadata' : 'auto'}
-				onloadstart={() => (buffering = isLive)}
-				onplaying={() => {
-					buffering = false;
-					streamError = '';
-				}}
-				oncanplay={() => (buffering = false)}
-				ontimeupdate={onTimeUpdate}
-				onerror={onVideoError}
-			></video>
-		{/if}
-
-		{#if isLive && totalDuration && totalDuration > 1}
-			<div class="live-seek" data-testid="live-seek">
-				<span class="tabular muted">{fmtDuration(seekingLive ? seekDraft : currentPos)}</span>
-				<input
-					type="range"
-					min="0"
-					max={Math.floor(totalDuration)}
-					step="1"
-					value={Math.floor(seekingLive ? seekDraft : currentPos)}
-					aria-label="Seek live stream"
-					oninput={(e) => {
-						seekingLive = true;
-						seekDraft = Number((e.currentTarget as HTMLInputElement).value);
-					}}
-					onchange={(e) => {
-						seekingLive = false;
-						seekLiveTo(Number((e.currentTarget as HTMLInputElement).value));
-					}}
-				/>
-				<span class="tabular muted">{fmtDuration(totalDuration)}</span>
-			</div>
-		{/if}
-
-		{#if streamError}
-			<p class="error" role="alert">
-				{streamError}
-				{#if sourceMode !== 'live:720p' && meta?.streamable}
-					<button type="button" class="small" onclick={() => selectMode('live:720p', currentPos)}>
-						Switch to Live 720p
-					</button>
-				{/if}
-			</p>
-		{/if}
-		<p class="muted hint">
-			{#if isLive}
-				Live fragmented MP4 stream · J skips back 5 s · K / Space play/pause · L shuttle · use timeline bar to seek
-			{:else}
-				Keys: J back · K / Space play/pause · L shuttle (again: faster) · ← → one frame ({fps.toFixed(fps % 1 === 0 ? 0 : 2)} fps)
-			{/if}
-		</p>
+	{#if playerConfig}
+		<VideoPlayer config={playerConfig} />
 	{:else if loading}
 		<p class="muted">Inspecting media…</p>
 	{:else}
@@ -749,28 +581,13 @@
 		font-size: 0.82rem;
 	}
 	.link-chip { text-decoration: none; color: var(--accent); }
+	.tag-chip { background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+	.tag-x { border: none; background: none; padding: 0 0.1rem; font-size: 0.9rem; color: var(--muted); }
+	.inline-tag-form { display: inline-flex; gap: 0.3rem; align-items: center; }
+	.inline-tag-form input { font-size: 0.82rem; padding: 0.15rem 0.5rem; width: 10.5rem; }
 	.tabular { font-variant-numeric: tabular-nums; }
 
-	.player-panel { display: grid; gap: 0.75rem; margin-bottom: 1.25rem; }
-	.player-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.6rem; }
-	.presets { display: flex; flex-wrap: wrap; gap: 0.35rem; }
-	.presets button { font-size: 0.82rem; padding: 0.25rem 0.6rem; }
-	.presets button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-	.player-actions { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
-	.status-pill {
-		font-size: 0.78rem;
-		font-weight: 600;
-		padding: 0.12rem 0.5rem;
-		border-radius: 999px;
-	}
-	.status-pill.live { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
-	.status-pill.proxy { background: color-mix(in srgb, var(--l-safe) 16%, transparent); color: var(--l-safe); }
-	.btn-link { font-size: 0.85rem; }
-
-	video { width: 100%; max-height: 68vh; background: #000; border-radius: 8px; }
-	.live-seek { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 0.65rem; font-size: 0.85rem; }
-	.live-seek input[type='range'] { width: 100%; padding: 0; border: none; background: transparent; accent-color: var(--accent); }
-	.hint { margin: 0; font-size: 0.85rem; }
+	.player-panel { margin-bottom: 1.25rem; }
 
 	.meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 1rem; margin-bottom: 1rem; }
 	.meta-card h2 { margin-top: 0; }

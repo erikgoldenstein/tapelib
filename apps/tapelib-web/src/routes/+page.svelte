@@ -1,11 +1,18 @@
 <script lang="ts">
-	import { api, type Clip, type Shoot } from '#lib/api.ts';
+	import {
+		api,
+		type Clip,
+		type ClipSearchHit,
+		type Shoot,
+		type TagIndex
+	} from '#lib/api.ts';
 	import { fmtDate, fmtDay, fileName } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import Scrub from '#lib/components/Scrub.svelte';
 
 	let shoots = $state<Shoot[]>([]);
 	let clips = $state<Map<string, Clip>>(new Map());
+	let tagIndex = $state<TagIndex>({ tags: [], by_content: {} });
 	let error = $state('');
 	let loading = $state(true);
 	let open = $state<string | null>(null);
@@ -13,12 +20,24 @@
 	let renaming = $state<string | null>(null);
 	let newName = $state('');
 
+	// Search, hierarchical project filter & selective clip multi-select
+	let searchQuery = $state('');
+	let activeProjectTag = $state<string | null>(null);
+	let searchHits = $state<ClipSearchHit[] | null>(null);
+	let selectedClipIds = $state<string[]>([]);
+	let batchTag = $state('');
+	let tagNotice = $state('');
+
 	async function load() {
 		try {
-			const [s, c] = await Promise.all([api.shoots(), api.clips()]);
+			const [s, c, t] = await Promise.all([api.shoots(), api.clips(), api.tags()]);
 			shoots = s.sort((a, b) => b.start.localeCompare(a.start));
 			clips = new Map(c.map((x) => [x.id, x]));
+			tagIndex = t;
 			error = '';
+			if (searchQuery.trim() || activeProjectTag) {
+				searchHits = await api.searchClips(searchQuery.trim(), activeProjectTag ?? undefined);
+			}
 		} catch (e) {
 			error = (e as Error).message;
 		} finally {
@@ -30,6 +49,65 @@
 		void live.version;
 		load();
 	});
+
+	async function runSearch() {
+		const q = searchQuery.trim();
+		if (!q && !activeProjectTag) {
+			searchHits = null;
+			return;
+		}
+		try {
+			searchHits = await api.searchClips(q, activeProjectTag ?? undefined);
+			error = '';
+		} catch (e) {
+			error = (e as Error).message;
+		}
+	}
+
+	function selectProject(tag: string | null) {
+		activeProjectTag = activeProjectTag === tag ? null : tag;
+		void runSearch();
+	}
+
+	function clearSearch() {
+		searchQuery = '';
+		activeProjectTag = null;
+		searchHits = null;
+		selectedClipIds = [];
+	}
+
+	function toggleClip(id: string) {
+		selectedClipIds = selectedClipIds.includes(id)
+			? selectedClipIds.filter((x) => x !== id)
+			: [...selectedClipIds, id];
+	}
+
+	function selectAllHits() {
+		if (!searchHits) return;
+		const next = new Set(selectedClipIds);
+		for (const h of searchHits) next.add(h.clip.id);
+		selectedClipIds = Array.from(next);
+	}
+
+	async function addSelectedToProject(tagOverride?: string) {
+		const raw = (tagOverride ?? batchTag).trim();
+		if (!raw || !selectedClipIds.length) return;
+		const tags = raw
+			.split(/[,;\n]+/)
+			.map((s) => s.trim())
+			.filter(Boolean);
+		if (!tags.length) return;
+		try {
+			tagIndex = await api.updateTags({ contents: selectedClipIds, add: tags, remove: [] });
+			tagNotice = `Added ${selectedClipIds.length} clip(s) to ${tags.join(', ')}.`;
+			if (!tagOverride) batchTag = '';
+			if (searchHits !== null) {
+				await runSearch();
+			}
+		} catch (e) {
+			error = (e as Error).message;
+		}
+	}
 
 	const title = (s: Shoot) => s.name ?? s.suggested_name ?? fmtDay(s.start);
 
@@ -61,6 +139,116 @@
 <h1>Shoots</h1>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
+
+<section class="panel search-panel" aria-label="Search and project tags" data-testid="search-panel">
+	<form
+		class="search-row"
+		onsubmit={(e) => {
+			e.preventDefault();
+			runSearch();
+		}}
+	>
+		<input
+			type="search"
+			bind:value={searchQuery}
+			aria-label="Search clips"
+			placeholder="Search clips (e.g. all shots made on the 19.12.2026 by the dji osmo pocket, #animal-documentary, untagged)"
+		/>
+		<button type="submit" class="primary">Search</button>
+		{#if searchQuery || activeProjectTag || searchHits !== null}
+			<button type="button" onclick={clearSearch}>Clear</button>
+		{/if}
+	</form>
+
+	{#if tagIndex.tags.length}
+		<div class="projects-strip" data-testid="project-tags">
+			<span class="muted label">Projects:</span>
+			{#each tagIndex.tags as t (t.tag)}
+				<button
+					type="button"
+					class="tag-pill"
+					class:active={activeProjectTag === t.tag}
+					onclick={() => selectProject(t.tag)}
+					title={t.parent ? `Inherits into ${t.parent}` : 'Project tag'}
+				>
+					{#if t.depth > 0}↳ {/if}{t.tag} <span class="count">{t.total_count}</span>
+				</button>
+			{/each}
+		</div>
+	{/if}
+
+	{#if searchHits !== null}
+		<div class="results-bar" data-testid="search-results">
+			<div class="results-head">
+				<strong>{searchHits.length} matching clip(s)</strong>
+				{#if activeProjectTag}<span class="muted">in #{activeProjectTag}</span>{/if}
+				<button type="button" class="small" disabled={!searchHits.length} onclick={selectAllHits}>
+					Select all results ({searchHits.length})
+				</button>
+				{#if selectedClipIds.length}
+					<button type="button" class="small" onclick={() => (selectedClipIds = [])}>
+						Clear selection ({selectedClipIds.length})
+					</button>
+				{/if}
+			</div>
+
+			{#if selectedClipIds.length}
+				<div class="batch-bar">
+					<form
+						onsubmit={(e) => {
+							e.preventDefault();
+							addSelectedToProject();
+						}}
+					>
+						<input
+							type="text"
+							bind:value={batchTag}
+							aria-label="Project tag for selected clips"
+							placeholder="e.g. animal-documentary-part-10"
+						/>
+						<button type="submit" class="primary small" disabled={!batchTag.trim()}>
+							Add {selectedClipIds.length} selected to project
+						</button>
+					</form>
+					<span class="muted small-text">
+						Checkout command: <code>tapelib checkout --contents {selectedClipIds.join(',')} ./proxies</code>
+					</span>
+				</div>
+			{/if}
+			{#if tagNotice}<p class="muted small-text">{tagNotice}</p>{/if}
+
+			<ul class="clips">
+				{#each searchHits as h (h.clip.id)}
+					<li>
+						<input
+							type="checkbox"
+							aria-label={`Select clip ${fileName(h.clip.primary)}`}
+							checked={selectedClipIds.includes(h.clip.id)}
+							onchange={() => toggleClip(h.clip.id)}
+						/>
+						<Scrub content={h.clip.id} label={fileName(h.clip.primary)} />
+						<div>
+							<a href={`/review/${h.clip.id}`}>{fileName(h.clip.primary)}</a>
+							<div class="muted">
+								{fmtDate(h.clip.time)} · {h.clip.device ?? 'unknown device'}
+								{#if h.clip.duration_s} · {h.clip.duration_s.toFixed(1)} s{/if}
+							</div>
+							{#if h.tags.length}
+								<div class="clip-tags">
+									{#each h.tags as t (t)}
+										<span class="mini-tag">#{t}</span>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					</li>
+				{:else}
+					<li class="muted">No clips match this search.</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
+</section>
 
 {#if selected.length > 1}
 	<p class="bar">
@@ -103,6 +291,7 @@
 					{#each s.clips as id, i (id)}
 						{@const c = clips.get(id)}
 						{#if c}
+							{@const ctags = tagIndex.by_content[c.id] ?? []}
 							<li>
 								<Scrub content={c.id} label={fileName(c.primary)} />
 								<div>
@@ -112,6 +301,11 @@
 										time: {c.confidence}{c.duration_s ? ` · ${c.duration_s.toFixed(1)} s` : ''}
 										{#if c.sidecars.length} · {c.sidecars.length} sidecar(s){/if}
 									</div>
+									{#if ctags.length}
+										<div class="clip-tags">
+											{#each ctags as t (t)}<span class="mini-tag">#{t}</span>{/each}
+										</div>
+									{/if}
 									<div class="clip-actions">
 										<a class="small-link" href={`/review/${c.id}`}>Play &amp; all metadata →</a>
 										{#if i > 0 && c.time}
@@ -129,15 +323,29 @@
 </ul>
 
 <style>
+	.search-panel { display: grid; gap: 0.75rem; margin-bottom: 1.25rem; }
+	.search-row { display: flex; gap: 0.5rem; align-items: center; }
+	.search-row input { flex: 1; min-width: 0; }
+	.projects-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+	.projects-strip .label { font-size: 0.85rem; }
+	.tag-pill { font-size: 0.82rem; padding: 0.15rem 0.55rem; border-radius: 999px; }
+	.tag-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+	.tag-pill .count { opacity: 0.75; margin-left: 0.2rem; }
+	.results-bar { display: grid; gap: 0.65rem; border-top: 1px solid var(--line); padding-top: 0.75rem; }
+	.results-head, .batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+	.small-text { font-size: 0.82rem; margin: 0; }
+	.clip-tags { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.2rem; }
+	.mini-tag { font-size: 0.75rem; padding: 0.05rem 0.4rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+
 	.shoots, .clips { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.75rem; }
 	.head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
 	.title { border: none; background: none; padding: 0; font-size: 1.05rem; text-align: left; }
 	.small { font-size: 0.8rem; padding: 0.15rem 0.5rem; }
 	.meta { margin: 0.3rem 0 0; }
-	.clips { margin-top: 0.8rem; }
+	.clips { margin-top: 0.5rem; }
 	.clips li { display: flex; gap: 0.8rem; align-items: flex-start; }
 	.clip-actions { display: flex; gap: 0.6rem; align-items: center; margin-top: 0.25rem; }
 	.small-link { font-size: 0.82rem; }
 	.bar { display: flex; gap: 0.6rem; align-items: center; }
-	form { display: flex; gap: 0.4rem; }
+	form { display: flex; gap: 0.4rem; align-items: center; }
 </style>

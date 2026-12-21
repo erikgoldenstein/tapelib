@@ -20,6 +20,10 @@ export type CameraInference = S['CameraInference'];
 export type UploadInferRequest = S['UploadInferRequest'];
 export type UploadCardInference = S['UploadCardInference'];
 export type StreamPreset = S['StreamPreset'];
+export type TagSummary = S['TagSummary'];
+export type TagIndex = S['TagIndex'];
+export type TagChange = S['TagChange'];
+export type ClipSearchHit = S['ClipSearchHit'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -47,6 +51,14 @@ export const api = {
 	shoots: () => ok(client.GET('/v1/shoots')),
 	// openapi-fetch widens the sidecar tuples to arrays; the schema says [path, content].
 	clips: () => ok(client.GET('/v1/clips')) as Promise<Clip[]>,
+	tags: () => ok(client.GET('/v1/tags')),
+	updateTags: (change: TagChange) => ok(client.POST('/v1/tags', { body: change })),
+	searchClips: (q: string, tag?: string) =>
+		ok(
+			client.GET('/v1/clips/search', {
+				params: { query: { q, ...(tag ? { tag } : {}) } }
+			})
+		) as Promise<ClipSearchHit[]>,
 	ingests: () => ok(client.GET('/v1/ingests')),
 	cards: () => ok(client.GET('/v1/cards')),
 	inferCard: (req: UploadInferRequest) => ok(client.POST('/v1/cards/infer', { body: req })),
@@ -93,6 +105,13 @@ export const streamUrl = (content: string, quality = 'auto', start = 0) => {
 
 /** Direct download URL of an original file. */
 export const originalUrl = (content: string) => `/v1/contents/${content}`;
+
+/** On-demand cached JPEG poster/preview frame URL. */
+export const posterUrl = (content: string, at?: number, width = 480) => {
+	const q = new URLSearchParams({ width: String(width) });
+	if (at !== undefined && Number.isFinite(at) && at >= 0) q.set('at', at.toFixed(1));
+	return `/v1/contents/${content}/poster?${q.toString()}`;
+};
 
 export interface Metrics {
 	contents: number;

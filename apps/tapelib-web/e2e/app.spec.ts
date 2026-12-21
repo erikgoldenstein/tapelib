@@ -104,3 +104,22 @@ test('review page shows all metadata and live player controls', async ({ page })
 	await expect(inspector).toContainText('Inferred SD card session');
 	await expect(page.getByTestId('player-panel')).toBeVisible();
 });
+
+test('search clips, select results, deselect one, and assign hierarchical project tags', async ({ page }) => {
+	await page.goto('/');
+	await page.getByLabel('Search clips').fill('untagged');
+	await page.getByRole('button', { name: 'Search' }).click();
+	const results = page.getByTestId('search-results');
+	await expect(results).toContainText('matching clip(s)');
+
+	await results.getByRole('button', { name: /Select all results/ }).click();
+	// Deselect the first clip so only a subset is tagged.
+	await results.locator('input[type="checkbox"]').first().uncheck();
+	await results.getByLabel('Project tag for selected clips').fill('animal-documentary-part-10');
+	await results.getByRole('button', { name: /Add .* selected to project/ }).click();
+
+	// Both parent `animal-documentary` (inherited) and child `animal-documentary-part-10` appear.
+	const tags = page.getByTestId('project-tags');
+	await expect(tags).toContainText('animal-documentary');
+	await expect(tags).toContainText('animal-documentary-part-10');
+});

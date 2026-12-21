@@ -30,6 +30,7 @@
 
 	let selected = $state<SelectedFile[]>([]);
 	let label = $state('');
+	let projectTags = $state('');
 	let dragOver = $state(false);
 	let runner = $state<BrowserIngest | null>(null);
 	let progress = $state<IngestProgress | null>(null);
@@ -115,6 +116,7 @@
 	function clearSelection() {
 		selected = [];
 		label = '';
+		projectTags = '';
 		progress = null;
 		runner = null;
 		preInference = null;
@@ -122,9 +124,20 @@
 
 	async function startUpload() {
 		if (!selected.length || inSession) return;
+		const tagsToApply = projectTags
+			.split(/[,;\n]+/)
+			.map((s) => s.trim())
+			.filter(Boolean);
 		const r = new BrowserIngest(selected, label, (p) => {
 			progress = p;
-			if (p.phase === 'done') loadData();
+			if (p.phase === 'done') {
+				const cids = p.files.map((f) => f.cid).filter((c): c is string => Boolean(c));
+				if (tagsToApply.length && cids.length) {
+					void api.updateTags({ contents: cids, add: tagsToApply, remove: [] }).finally(loadData);
+				} else {
+					loadData();
+				}
+			}
 		});
 		runner = r;
 		await r.start();
@@ -251,6 +264,9 @@
 			<div class="selected-bar">
 				<label>
 					Label <input type="text" bind:value={label} placeholder="optional (e.g. card or shoot name)" />
+				</label>
+				<label>
+					Project tag(s) <input type="text" bind:value={projectTags} placeholder="optional (e.g. animal-documentary-part-10)" />
 				</label>
 				<span class="muted">{selected.length} file(s) · {fmtBytes(selectedBytes)}</span>
 				<div class="actions">

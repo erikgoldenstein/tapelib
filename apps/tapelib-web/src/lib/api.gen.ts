@@ -68,6 +68,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/clips/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["clips_search"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/clock-periods": {
         parameters: {
             query?: never;
@@ -113,6 +129,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["content_metadata"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/poster": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["content_poster"];
         put?: never;
         post?: never;
         delete?: never;
@@ -664,6 +696,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_tags"];
+        put?: never;
+        post: operations["update_tags"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/verifications": {
         parameters: {
             query?: never;
@@ -832,6 +880,14 @@ export interface components {
             /** Format: date-time */
             time?: string | null;
         };
+        /** @description One clip returned by `GET /v1/clips/search` with its tags and proxy status. */
+        ClipSearchHit: {
+            clip: components["schemas"]["Clip"];
+            proxy_recipes: string[];
+            shoot_id?: components["schemas"]["ContentId"] | null;
+            shoot_name?: string | null;
+            tags: string[];
+        };
         /** @description A device clock's error over a validity range (measured with the QR clock, GPS, or entered). */
         ClockPeriod: {
             device: string;
@@ -890,6 +946,7 @@ export interface components {
             size?: number | null;
             stream_presets: components["schemas"]["StreamPreset"][];
             streamable: boolean;
+            tags: string[];
             verifications: components["schemas"]["VerificationDetail"][];
             xxh64?: string | null;
         };
@@ -1274,6 +1331,32 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /**
+         * @description Batch tag update for 1..N contents (e.g. a search selection, an entire upload, or one clip).
+         *     Tags support hierarchical inheritance (e.g. `animal-documentary-part-10` is a child of
+         *     `animal-documentary`).
+         */
+        TagChange: {
+            add?: string[];
+            contents: components["schemas"]["ContentId"][];
+            remove?: string[];
+        };
+        /** @description Full hierarchical tag index plus per-content direct tag map. */
+        TagIndex: {
+            by_content: {
+                [key: string]: string[];
+            };
+            tags: components["schemas"]["TagSummary"][];
+        };
+        /** @description Summary of one project tag in the hierarchy, including inherited clips from descendant tags. */
+        TagSummary: {
+            contents: components["schemas"]["ContentId"][];
+            depth: number;
+            direct_count: number;
+            parent?: string | null;
+            tag: string;
+            total_count: number;
+        };
         TransferReport: {
             /** Format: int64 */
             already_archived_files: number;
@@ -1539,6 +1622,40 @@ export interface operations {
             };
         };
     };
+    clips_search: {
+        parameters: {
+            query?: {
+                /** @description Natural-language or structured search (e.g. `all shots made on the 19.12.2026 by the dji osmo pocket`, `#animal-documentary`, `untagged`). */
+                q?: string;
+                /** @description Optional hierarchical project tag filter (includes descendant tags). */
+                tag?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Clips matching natural-language date/camera/tag search */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClipSearchHit"][];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     clock_periods: {
         parameters: {
             query?: never;
@@ -1714,6 +1831,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ContentMetadata"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    content_poster: {
+        parameters: {
+            query?: {
+                /** @description Timestamp in seconds (optional; defaults to ~15% into the clip). */
+                at?: number;
+                /** @description Maximum width in pixels (default 480, clamped to 64..=1280). */
+                width?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached JPEG preview/poster frame */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": number[];
                 };
             };
             /** @description Error */
@@ -2979,6 +3133,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Shoot"][];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_tags: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Hierarchical project tag tree and per-content tags */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagIndex"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    update_tags: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TagChange"];
+            };
+        };
+        responses: {
+            /** @description Updated hierarchical project tag tree */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagIndex"];
                 };
             };
             /** @description Error */
