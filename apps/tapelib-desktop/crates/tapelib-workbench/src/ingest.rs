@@ -464,6 +464,22 @@ fn is_video_path(p: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "mp4" | "mov" | "mts" | "m2ts" | "mxf" | "avi" | "mkv" | "insv" | "braw" | "r3d" | "webm"
+        "mp4"
+            | "mov"
+            | "mts"
+            | "m2ts"
+            | "m2t"
+            | "ts"
+            | "mxf"
+            | "avi"
+            | "mkv"
+            | "m4v"
+            | "mpg"
+            | "mpeg"
+            | "3gp"
+            | "insv"
+            | "braw"
+            | "r3d"
+            | "webm"
     )
 }

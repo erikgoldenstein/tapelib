@@ -127,17 +127,26 @@ impl Archive {
             "jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "webp", "dng", "cr2", "cr3",
             "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
         ];
+        // Video containers GStreamer can decode even when the pure-Rust probe has no parser
+        // for them yet (e.g. MPEG-TS `.ts` from HDZero / broadcast recorders).
+        const VIDEO_FALLBACK: &[&str] = &[
+            "ts", "m2t", "mts", "m2ts", "mkv", "avi", "webm", "mpg", "mpeg",
+        ];
         let class = |c: &tapelib_organize::Clip, p: Option<&serde_json::Value>| {
             let f = p.map(|p| &p["fields"]);
             let has = |k: &str| f.is_some_and(|f| f[k].is_number());
-            let still = std::path::Path::new(&c.primary)
+            let ext = std::path::Path::new(&c.primary)
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| STILLS.contains(&e.to_ascii_lowercase().as_str()))
+                .map(str::to_ascii_lowercase);
+            let still = ext.as_deref().is_some_and(|e| STILLS.contains(&e))
                 || (has("width") && !has("duration_s"));
+            let video_fallback = ext.as_deref().is_some_and(|e| VIDEO_FALLBACK.contains(&e));
             match kind_ {
-                "proxy" | "sprite" | "hls" => !still && has("width") && has("duration_s"),
-                "waveform" => !still && has("duration_s"),
+                "proxy" | "sprite" | "hls" => {
+                    !still && ((has("width") && has("duration_s")) || video_fallback)
+                }
+                "waveform" => !still && (has("duration_s") || video_fallback),
                 "thumb" => still,
                 _ => false,
             }

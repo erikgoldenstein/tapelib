@@ -59,9 +59,10 @@ impl Default for Settings {
             shoot_gap: SignedDuration::from_hours(4),
             default_tz: "UTC".into(),
             media_ext: [
-                "mp4", "mov", "mts", "m2ts", "mxf", "avi", "mkv", "insv", "lrv", "wav", "bwf",
-                "mp3", "m4a", "flac", "jpg", "jpeg", "heic", "heif", "png", "dng", "cr2", "cr3",
-                "nef", "arw", "raf", "orf", "rw2", "tif", "tiff",
+                "mp4", "mov", "mts", "m2ts", "m2t", "ts", "mxf", "avi", "mkv", "m4v", "mpg",
+                "mpeg", "webm", "3gp", "braw", "r3d", "insv", "lrv", "wav", "bwf", "mp3", "m4a",
+                "flac", "jpg", "jpeg", "heic", "heif", "png", "dng", "cr2", "cr3", "nef", "arw",
+                "raf", "orf", "rw2", "tif", "tiff",
                 // Data recordings (loggers, GPS): the readable record is the primary.
                 "csv", "gpx", "fit", "nmea", "tcx", "kml",
             ]
@@ -694,5 +695,27 @@ mod decisions {
             1,
             "a decision about an unknown shoot is reported, not applied"
         );
+    }
+
+    #[test]
+    fn mpeg_ts_file_becomes_clip_and_shoot_without_probe() {
+        let ts: Timestamp = "2026-12-21T10:05:49Z".parse().unwrap();
+        let f = FileFact {
+            ingest: IngestId::new(ts),
+            path: "hdz_0179.ts".into(),
+            content: ContentId::of(b"ts-stream"),
+            size: 757_353_864,
+            mtime_ns: Some(1_772_301_924_000_000_000),
+            ingested_at: ts,
+            probe: None,
+            carrier_label: Some("browser".into()),
+        };
+        let s = Settings::default();
+        let cs = clips(&[f], &[], &s);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].primary, "hdz_0179.ts");
+        let sh = shoots(&cs, &s);
+        assert_eq!(sh.len(), 1);
+        assert_eq!(sh[0].clips, vec![cs[0].id]);
     }
 }

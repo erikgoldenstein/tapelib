@@ -69,6 +69,19 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
     };
 
     if snap.shoots.is_empty() {
+        let sealed_ingests = snap.ingests.iter().filter(|i| i.state == "sealed").count();
+        let (title, detail) = if sealed_ingests > 0 {
+            (
+                format!("{sealed_ingests} sealed ingest(s), but 0 recognized media clips"),
+                "The uploaded file(s) are safely archived, but the server's organizer did not classify their file extension as media (for example, .ts requires updating tapelib-server on s0).".to_owned(),
+            )
+        } else {
+            (
+                "No shoots in the archive yet".to_owned(),
+                "Upload local files or insert an SD card to run your first verified ingest."
+                    .to_owned(),
+            )
+        };
         return div()
             .flex()
             .flex_col()
@@ -85,13 +98,13 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(INK_PRIMARY))
-                            .child("No shoots in the archive yet"),
+                            .child(title),
                     )
                     .child(
                         div()
                             .text_size(px(13.0))
                             .text_color(c(INK_SECONDARY))
-                            .child("Upload local files or insert an SD card to run your first verified ingest."),
+                            .child(detail),
                     ),
             )
             .into_any_element();
