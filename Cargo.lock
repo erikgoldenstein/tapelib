@@ -3225,6 +3225,7 @@ dependencies = [
  "nom-exif",
  "serde",
  "tempfile",
+ "utoipa",
 ]
 
 [[package]]
@@ -3238,6 +3239,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tapelib-core",
+ "tapelib-media",
  "tapelib-roundtrip",
  "tempfile",
 ]
@@ -3356,6 +3358,7 @@ dependencies = [
  "tapelib-edit",
  "tapelib-immutability-zfs",
  "tapelib-ingest",
+ "tapelib-media",
  "tapelib-mhl",
  "tapelib-organize",
  "tapelib-ports",

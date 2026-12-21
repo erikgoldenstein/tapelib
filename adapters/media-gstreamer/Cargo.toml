@@ -14,6 +14,7 @@ gstreamer-pbutils = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tapelib-core = { path = "../../crates/tapelib-core" }
+tapelib-media = { path = "../../crates/tapelib-media" }
 
 [dev-dependencies]
 tempfile = "3"

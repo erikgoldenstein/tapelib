@@ -10,10 +10,66 @@ pub mod mp4;
 pub mod nomexif;
 pub mod xmp;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use field::{Fields, TimeVal, Val};
 use serde::{Deserialize, Serialize};
+
+/// Deep container and stream metadata discovered by an isolated GStreamer subprocess.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MediaInspection {
+    pub container: Option<String>,
+    pub duration_s: Option<f64>,
+    pub seekable: bool,
+    pub tags: BTreeMap<String, String>,
+    pub video: Vec<VideoStreamInfo>,
+    pub audio: Vec<AudioStreamInfo>,
+    pub subtitles: Vec<SubtitleStreamInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct VideoStreamInfo {
+    pub codec: String,
+    pub caps: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: i32,
+    pub fps_den: i32,
+    pub fps: f64,
+    pub par_num: i32,
+    pub par_den: i32,
+    pub bitrate: Option<u32>,
+    pub max_bitrate: Option<u32>,
+    pub depth: Option<u32>,
+    pub interlaced: bool,
+    pub is_image: bool,
+    pub tags: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AudioStreamInfo {
+    pub codec: String,
+    pub caps: String,
+    pub channels: u32,
+    pub sample_rate: u32,
+    pub bitrate: Option<u32>,
+    pub max_bitrate: Option<u32>,
+    pub depth: Option<u32>,
+    pub language: Option<String>,
+    pub tags: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SubtitleStreamInfo {
+    pub codec: String,
+    pub language: Option<String>,
+    pub tags: BTreeMap<String, String>,
+}
 
 /// What a file says about itself, from whichever readers understood it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

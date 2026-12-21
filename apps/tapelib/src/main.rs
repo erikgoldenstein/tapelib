@@ -180,6 +180,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: EnrollCmd,
     },
+    /// Deep container, stream, and tag inspection via GStreamer (isolated subprocess for server).
+    Inspect { path: PathBuf },
+    /// Live remux/transcode a video file to fragmented MP4 on stdout (isolated subprocess for server).
+    LiveStream {
+        path: PathBuf,
+        /// `auto`, `remux`, `1080p`, `720p`, `480p`, or `360p`.
+        #[arg(long, default_value = "auto")]
+        quality: String,
+        /// Start offset in seconds.
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -536,6 +548,21 @@ fn run(cli: Cli) -> R {
             webhook,
             no_desktop,
         } => notify::run(&remote.client()?, !no_desktop, &webhook)?,
+        Cmd::Inspect { path } => {
+            tapelib_media_gstreamer::init()?;
+            let info = tapelib_media_gstreamer::inspect::inspect(&path)?;
+            println!("{}", serde_json::to_string(&info)?);
+        }
+        Cmd::LiveStream {
+            path,
+            quality,
+            start,
+        } => {
+            tapelib_media_gstreamer::init()?;
+            let q = tapelib_media_gstreamer::live::LiveQuality::parse(&quality)?;
+            let mut stdout = std::io::stdout().lock();
+            tapelib_media_gstreamer::live::stream_to_writer(&path, q, start.max(0.0), &mut stdout)?;
+        }
     }
     Ok(())
 }
