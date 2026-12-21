@@ -6,6 +6,7 @@
 pub mod config;
 pub mod enroll;
 pub mod fixity;
+pub mod media;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -50,6 +51,7 @@ pub struct AppState {
     pub incoming: tapelib_store::derived::Incoming,
     pub cfg: Arc<Config>,
     pub enroll: Arc<enroll::EnrollmentStore>,
+    pub media: Arc<media::MediaRuntime>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -244,11 +246,15 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(staged_len))
         .routes(routes!(download, upload, delete_content))
         .routes(routes!(whereis))
+        .routes(routes!(content_metadata))
+        .routes(routes!(content_stream))
         .routes(routes!(have))
         .routes(routes!(verifications))
         .routes(routes!(hashlist))
         .routes(routes!(fixity_run))
         .routes(routes!(clips))
+        .routes(routes!(cards))
+        .routes(routes!(infer_cards_route))
         .routes(routes!(proxy_jobs))
         .routes(routes!(derived_jobs))
         .routes(routes!(hls_playlist))
@@ -345,7 +351,9 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
     let allowed = is_enroll_public
         || match peer.role {
             Role::Admin => true,
-            Role::Reader => m == HttpMethod::GET,
+            Role::Reader => {
+                m == HttpMethod::GET || (m == HttpMethod::POST && path == "/v1/cards/infer")
+            }
             Role::Verifier => {
                 m == HttpMethod::GET
                     || (m == HttpMethod::POST
@@ -365,6 +373,7 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
                         && (path.starts_with("/v1/ingests")
                             || path == "/v1/verifications"
                             || path == "/v1/have"
+                            || path == "/v1/cards/infer"
                             || path == "/v1/projects"))
                     || (m == HttpMethod::PUT && path.starts_with("/v1/contents/"))
             }
@@ -787,6 +796,7 @@ pub async fn serve(
         archive: Arc::new(Mutex::new(archive)),
         cfg: cfg.clone(),
         enroll: Arc::new(enroll::EnrollmentStore::default()),
+        media: Arc::new(media::MediaRuntime::default()),
     };
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
@@ -833,6 +843,75 @@ pub async fn serve(
             }
         });
     }
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/metadata", tag = "contents", params(("cid" = String, Path, description = "Content ID"), media::MetadataQuery), responses((status = 200, description = "All catalog, probe, media, custody, camera, and card metadata for a content", body = media::ContentMetadata), (status = "default", description = "Error", body = ApiError)))]
+async fn content_metadata(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<media::MetadataQuery>,
+) -> ApiResult<media::ContentMetadata> {
+    let c = content_id(&cid)?;
+    let rt = st.media.clone();
+    let snap = with_archive(&st, move |a| Ok(media::snapshot_metadata(a, &rt, c)?)).await?;
+    if snap.meta.size.is_none()
+        && snap.meta.holder.is_none()
+        && snap.meta.occurrences.is_empty()
+        && snap.meta.clip.is_none()
+    {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("unknown content {c}"),
+        ));
+    }
+    let inspect_res = if q.inspect
+        && let Some(path) = snap.original_path.clone()
+    {
+        Some(media::inspect_isolated(&st.media, c, &path).await)
+    } else {
+        None
+    };
+    Ok(Json(media::finalize_metadata(snap, inspect_res)))
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/stream", tag = "contents", params(("cid" = String, Path, description = "Content ID"), media::StreamQuery), responses((status = 200, description = "Live remuxed or transcoded fragmented MP4 stream", content_type = "video/mp4", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
+async fn content_stream(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<media::StreamQuery>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let path = with_archive(&st, move |a| {
+        a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })
+    })
+    .await?;
+    media::live_stream_response(&st.media, &path, &q.quality, q.start).await
+}
+
+#[utoipa::path(get, path = "/v1/cards", tag = "library", responses((status = 200, description = "Inferred SD card sessions across sealed ingests", body = Vec<tapelib_organize::cards::CardSession>), (status = "default", description = "Error", body = ApiError)))]
+async fn cards(State(st): State<AppState>) -> ApiResult<Vec<tapelib_organize::cards::CardSession>> {
+    let rt = st.media.clone();
+    with_archive(&st, move |a| Ok(media::all_cards(a, &rt)?))
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(post, path = "/v1/cards/infer", tag = "ingest", request_body = tapelib_organize::cards::UploadInferRequest, responses((status = 200, description = "Inferred SD card status and camera for a pending upload", body = tapelib_organize::cards::UploadCardInference), (status = "default", description = "Error", body = ApiError)))]
+async fn infer_cards_route(
+    State(st): State<AppState>,
+    Json(req): Json<tapelib_organize::cards::UploadInferRequest>,
+) -> ApiResult<tapelib_organize::cards::UploadCardInference> {
+    let rt = st.media.clone();
+    with_archive(&st, move |a| Ok(media::infer_upload_against(a, &rt, &req)?))
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(get, path = "/v1/clips", tag = "library", responses((status = 200, body = Vec<tapelib_organize::Clip>), (status = "default", description = "Error", body = ApiError)))]

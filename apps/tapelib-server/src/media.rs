@@ -1,0 +1,821 @@
+//! Isolated media inspection, full content metadata assembly, live transcoding streams, and SD
+//! card session inference.
+//!
+//! `tapelib-server` never links GStreamer directly: both deep container inspection
+//! (`tapelib inspect`) and live video transcoding/remuxing (`tapelib live-stream`) run in an
+//! isolated child process with `kill_on_drop(true)`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use tapelib_core::event::Health as DecodeHealth;
+use tapelib_core::id::{ContentId, IngestId};
+use tapelib_core::ingest::CarrierFacts;
+use tapelib_core::protection::Level;
+use tapelib_media::{MediaInspection, Probe};
+use tapelib_organize::Clip;
+use tapelib_organize::camera::{CameraInference, infer_file};
+use tapelib_organize::cards::{
+    CardFileFact, CardSession, IngestCardInput, UploadCardInference, UploadInferRequest,
+    infer_cards, infer_upload,
+};
+use tapelib_store::{Archive, Error};
+use tokio::io::AsyncReadExt as _;
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::io::ReaderStream;
+
+use crate::{ApiFailure, api_err};
+
+/// Runtime state for isolated media subprocesses: caches immutable `MediaInspection` results
+/// keyed by `ContentId` and caps concurrent live transcode processes.
+pub struct MediaRuntime {
+    inspect_cache: Mutex<HashMap<ContentId, Result<MediaInspection, String>>>,
+    transcode_permits: Arc<Semaphore>,
+}
+
+impl Default for MediaRuntime {
+    fn default() -> Self {
+        Self {
+            inspect_cache: Mutex::new(HashMap::new()),
+            transcode_permits: Arc::new(Semaphore::new(4)),
+        }
+    }
+}
+
+impl std::fmt::Debug for MediaRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaRuntime").finish_non_exhaustive()
+    }
+}
+
+impl MediaRuntime {
+    fn cached_inspect(&self, cid: ContentId) -> Option<Result<MediaInspection, String>> {
+        self.inspect_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cid)
+            .cloned()
+    }
+
+    fn store_inspect(&self, cid: ContentId, res: Result<MediaInspection, String>) {
+        let mut g = self
+            .inspect_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() > 4096 {
+            g.clear();
+        }
+        g.insert(cid, res);
+    }
+}
+
+/// Locates the sibling `tapelib` CLI executable (wrapped with `GST_PLUGIN_SYSTEM_PATH_1_0` in
+/// Nix builds), falling back to `TAPELIB_BIN` or `"tapelib"` on `PATH`.
+pub fn tapelib_binary() -> PathBuf {
+    if let Some(p) = std::env::var_os("TAPELIB_BIN")
+        && !p.is_empty()
+    {
+        let p = PathBuf::from(p);
+        if p.is_dir() {
+            return p.join("tapelib");
+        }
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("tapelib");
+        if sibling.is_file() {
+            return sibling;
+        }
+        // In `cargo test` (`target/debug/deps/api-...`), look one level up in `target/debug/tapelib`.
+        if let Some(parent) = exe.parent().and_then(Path::parent) {
+            let up = parent.join("tapelib");
+            if up.is_file() {
+                return up;
+            }
+        }
+    }
+    PathBuf::from("tapelib")
+}
+
+/// Runs `tapelib inspect <path>` in an isolated subprocess, caching the result by `ContentId`.
+pub async fn inspect_isolated(
+    rt: &MediaRuntime,
+    cid: ContentId,
+    path: &Path,
+) -> Result<MediaInspection, String> {
+    if let Some(cached) = rt.cached_inspect(cid) {
+        return cached;
+    }
+    let bin = tapelib_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("inspect")
+        .arg(path)
+        .env("ORC_CODE", "backup")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let res = match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            serde_json::from_slice::<MediaInspection>(&out.stdout)
+                .map_err(|e| format!("bad inspect JSON: {e}"))
+        }
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if err.is_empty() {
+                format!("tapelib inspect exited with {}", out.status)
+            } else {
+                err
+            })
+        }
+        Ok(Err(e)) => Err(format!("could not spawn {}: {e}", bin.display())),
+        Err(_) => Err("media inspection timed out".into()),
+    };
+    rt.store_inspect(cid, res.clone());
+    res
+}
+
+/// Stream body that yields an initial pre-read chunk followed by the rest of a child process's
+/// stdout, killing the child process and releasing the concurrency permit as soon as the stream
+/// completes or the HTTP client disconnects.
+struct ChildBodyStream {
+    first: Option<Bytes>,
+    reader: ReaderStream<ChildStdout>,
+    _child: Child,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Stream for ChildBodyStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(first) = this.first.take() {
+            return Poll::Ready(Some(Ok(first)));
+        }
+        Pin::new(&mut this.reader).poll_next(cx)
+    }
+}
+
+/// Spawns `tapelib live-stream` and streams fragmented MP4 (`video/mp4`) to the HTTP response.
+pub async fn live_stream_response(
+    rt: &MediaRuntime,
+    path: &Path,
+    quality: &str,
+    start: f64,
+) -> Result<Response, ApiFailure> {
+    let quality_norm = match quality.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => "auto",
+        "remux" | "copy" => "remux",
+        "1080p" | "1080" => "1080p",
+        "720p" | "720" => "720p",
+        "480p" | "480" => "480p",
+        "360p" | "360" => "360p",
+        other => {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "bad-request",
+                format!(
+                    "unknown stream quality {other:?} (expected auto, remux, 1080p, 720p, 480p, 360p)"
+                ),
+            ));
+        }
+    };
+    if !start.is_finite() || start < 0.0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "bad-request",
+            "start must be a non-negative finite number of seconds",
+        ));
+    }
+
+    let permit = rt
+        .transcode_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "transcode pool unavailable",
+            )
+        })?;
+
+    let bin = tapelib_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("live-stream")
+        .arg(path)
+        .arg("--quality")
+        .arg(quality_norm)
+        .arg("--start")
+        .arg(format!("{start:.3}"))
+        .env("ORC_CODE", "backup")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "transcode-unavailable",
+            format!("could not spawn {}: {e}", bin.display()),
+        )
+    })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "missing child stdout",
+        )
+    })?;
+    let stderr = child.stderr.take();
+
+    // Read the first chunk before sending 200 OK so invalid/non-video files fail with JSON 422.
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = match tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        Ok(Ok(_)) => {
+            let mut err_text = String::new();
+            if let Some(mut se) = stderr {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), se.read_to_string(&mut err_text))
+                        .await;
+            }
+            let _ = child.wait().await;
+            let msg = err_text.trim();
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "transcode-failed",
+                if msg.is_empty() {
+                    "live transcode produced no video data".to_owned()
+                } else {
+                    msg.to_owned()
+                },
+            ));
+        }
+        Ok(Err(e)) => {
+            return Err(api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "transcode-io",
+                e,
+            ));
+        }
+        Err(_) => {
+            return Err(api_err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "transcode-timeout",
+                "live transcode timed out waiting for first frame",
+            ));
+        }
+    };
+    buf.truncate(n);
+
+    // Drain stderr in background so the child can never block writing GStreamer warnings.
+    if let Some(mut se) = stderr {
+        tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let _ = se.read_to_end(&mut sink).await;
+            if !sink.is_empty() {
+                tracing::debug!(
+                    "tapelib live-stream stderr: {}",
+                    String::from_utf8_lossy(&sink).trim()
+                );
+            }
+        });
+    }
+
+    let stream = ChildBodyStream {
+        first: Some(Bytes::from(buf)),
+        reader: ReaderStream::with_capacity(stdout, 64 * 1024),
+        _child: child,
+        _permit: permit,
+    };
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "video/mp4"),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::HeaderName::from_static("x-tapelib-stream-quality"),
+                quality_norm,
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct MetadataQuery {
+    /// Run isolated GStreamer container/stream inspection (default `true`; cached per ContentId).
+    #[serde(default = "default_true")]
+    pub inspect: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StreamQuery {
+    /// `auto` (remux H.264 or transcode 720p), `remux`, `1080p`, `720p`, `480p`, or `360p`.
+    #[serde(default)]
+    pub quality: String,
+    /// Start offset in seconds (default `0`).
+    #[serde(default)]
+    pub start: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ContentHolder {
+    pub ingest: IngestId,
+    pub dir: String,
+    pub path: String,
+    pub file_name: String,
+    pub extension: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct VerificationDetail {
+    pub location: String,
+    pub at: String,
+    pub ok: bool,
+    pub method: Option<String>,
+    pub uncached: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct OccurrenceDetail {
+    pub ingest: String,
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: Option<String>,
+    pub stored_in: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct IngestMetaSummary {
+    pub id: String,
+    pub source_kind: String,
+    pub state: String,
+    pub detected_at: String,
+    pub updated_at: String,
+    pub dir: Option<String>,
+    pub reduced_guarantee: Option<String>,
+    pub carrier: Option<CarrierFacts>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProbeDetail {
+    pub tool: String,
+    pub readers: Vec<String>,
+    pub fields: BTreeMap<String, serde_json::Value>,
+    pub errors: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DerivativeDetail {
+    pub recipe: String,
+    pub version: u32,
+    pub derived: ContentId,
+    pub path: String,
+    pub made: serde_json::Value,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StreamPreset {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ContentMetadata {
+    pub id: ContentId,
+    pub asset_tag: String,
+    pub size: Option<u64>,
+    pub xxh64: Option<String>,
+    pub holder: Option<ContentHolder>,
+    pub clip: Option<Clip>,
+    pub shoot_id: Option<ContentId>,
+    pub shoot_name: Option<String>,
+    pub camera: Option<CameraInference>,
+    pub card: Option<CardSession>,
+    pub level: Level,
+    pub current_copies: Vec<String>,
+    pub verifications: Vec<VerificationDetail>,
+    pub occurrences: Vec<OccurrenceDetail>,
+    pub ingests: Vec<IngestMetaSummary>,
+    pub probe: Option<ProbeDetail>,
+    pub media: Option<MediaInspection>,
+    pub media_error: Option<String>,
+    pub health: Option<DecodeHealth>,
+    pub derivatives: Vec<DerivativeDetail>,
+    pub streamable: bool,
+    pub stream_presets: Vec<StreamPreset>,
+}
+
+/// Builds `IngestCardInput` for every sealed ingest in the archive.
+pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput>, Error> {
+    let cat = a.catalog();
+    let probes = cat.probes()?;
+
+    let mut out = Vec::new();
+    for row in cat.ingests()? {
+        if row.state != "sealed" {
+            continue;
+        }
+        let Ok(id) = row.id.parse::<IngestId>() else {
+            continue;
+        };
+        let manifest = cat.manifest(id)?;
+        let carrier = cat.carrier(id)?.unwrap_or(CarrierFacts {
+            source_kind: row.source_kind.clone(),
+            ..Default::default()
+        });
+        let level = Some(a.carrier_level(&manifest)?);
+        let files = manifest
+            .files
+            .into_iter()
+            .map(|f| {
+                let probe = f
+                    .content
+                    .and_then(|c| probes.get(&c))
+                    .and_then(|(_, v)| serde_json::from_value::<Probe>(v.clone()).ok());
+                let media = f
+                    .content
+                    .and_then(|c| rt.cached_inspect(c))
+                    .and_then(Result::ok);
+                CardFileFact {
+                    path: String::from_utf8_lossy(&f.path).into_owned(),
+                    size: f.size,
+                    content: f.content,
+                    probe,
+                    media,
+                }
+            })
+            .collect();
+        out.push(IngestCardInput {
+            id,
+            source_kind: row.source_kind,
+            detected_at: row.detected_at,
+            carrier,
+            level,
+            files,
+        });
+    }
+    Ok(out)
+}
+
+/// Computes every inferred SD card session across sealed ingests (newest first).
+pub fn all_cards(a: &Archive, rt: &MediaRuntime) -> Result<Vec<CardSession>, Error> {
+    let mut cards = infer_cards(&card_inputs(a, rt)?);
+    cards.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| b.id.cmp(&a.id)));
+    Ok(cards)
+}
+
+/// Runs live SD card and camera inference for an upload candidate.
+pub fn infer_upload_against(
+    a: &Archive,
+    rt: &MediaRuntime,
+    req: &UploadInferRequest,
+) -> Result<UploadCardInference, Error> {
+    Ok(infer_upload(&card_inputs(a, rt)?, req))
+}
+
+fn stream_presets_for(media: Option<&MediaInspection>) -> Vec<StreamPreset> {
+    let video = media.and_then(|m| m.video.iter().find(|v| !v.is_image));
+    let is_h264 = video.is_some_and(|v| v.codec == "video/x-h264");
+    let has_audio = media.is_some_and(|m| !m.audio.is_empty());
+    let audio_is_aac = media
+        .and_then(|m| m.audio.first())
+        .is_some_and(|a| a.codec == "audio/mpeg" && a.caps.contains("mpegversion=(int)4"));
+    let can_remux = is_h264 && (!has_audio || audio_is_aac);
+    let src_h = video.map_or(0, |v| v.height);
+
+    let mut presets = vec![StreamPreset {
+        id: "auto".into(),
+        label: if can_remux && src_h <= 1080 {
+            "Live Auto (Remux)".into()
+        } else {
+            "Live Auto (720p)".into()
+        },
+        description: if can_remux && src_h <= 1080 {
+            "Fast H.264/AAC remux into fragmented MP4 without re-encoding".into()
+        } else {
+            "Real-time H.264/AAC transcode capped at 720p".into()
+        },
+    }];
+    if can_remux {
+        presets.push(StreamPreset {
+            id: "remux".into(),
+            label: "Live Remux (Original)".into(),
+            description: "Copy original H.264 stream into fragmented MP4".into(),
+        });
+    }
+    if src_h == 0 || src_h > 720 {
+        presets.push(StreamPreset {
+            id: "1080p".into(),
+            label: "Live 1080p".into(),
+            description: "Live H.264/AAC transcode up to 1080p".into(),
+        });
+    }
+    presets.push(StreamPreset {
+        id: "720p".into(),
+        label: "Live 720p".into(),
+        description: "Live H.264/AAC transcode up to 720p".into(),
+    });
+    presets.push(StreamPreset {
+        id: "480p".into(),
+        label: "Live 480p".into(),
+        description: "Low-bandwidth live H.264/AAC transcode up to 480p".into(),
+    });
+    presets.push(StreamPreset {
+        id: "360p".into(),
+        label: "Live 360p".into(),
+        description: "Minimal-bandwidth live H.264/AAC transcode up to 360p".into(),
+    });
+    presets
+}
+
+/// Snapshot of catalog facts for a content, collected under the archive lock before running any
+/// external GStreamer subprocess.
+#[derive(Debug)]
+pub struct CatalogMetadataSnapshot {
+    pub meta: ContentMetadata,
+    pub original_path: Option<PathBuf>,
+    pub raw_probe: Option<Probe>,
+    pub carrier_label: Option<String>,
+    pub primary_path: Option<String>,
+}
+
+pub fn snapshot_metadata(
+    a: &Archive,
+    rt: &MediaRuntime,
+    cid: ContentId,
+) -> Result<CatalogMetadataSnapshot, Error> {
+    let cat = a.catalog();
+    let content_row = cat.content_row(cid)?;
+    let holder_row = cat.holder(cid)?;
+    let occurrences_raw = cat.occurrences_detailed(cid)?;
+    let verifications_raw = cat.verifications_for(cid)?;
+    let facts = cat.facts(Some(&[cid]))?;
+    let now = a.now();
+    let level = facts.level(cid, a.config().policy, now);
+    let current_copies: Vec<String> = facts
+        .current_copies(cid, now)
+        .into_iter()
+        .map(|l| l.id.clone())
+        .collect();
+
+    let (clips, shoots) = a.organize(&tapelib_organize::Settings::default())?;
+    let clip = clips.into_iter().find(|c| c.id == cid);
+    let shoot = shoots.iter().find(|s| s.clips.contains(&cid));
+
+    let holder = holder_row.as_ref().map(|h| {
+        let path_str = String::from_utf8_lossy(&h.path).into_owned();
+        let file_name = path_str.rsplit('/').next().unwrap_or(&path_str).to_owned();
+        let extension = file_name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase());
+        ContentHolder {
+            ingest: h.ingest,
+            dir: h.dir.clone(),
+            path: path_str,
+            file_name,
+            extension,
+        }
+    });
+
+    let original_path = a.content_path(cid)?;
+
+    // Gather ingest summaries for every ingest referenced by occurrences or holder.
+    let mut ingest_ids: Vec<String> = occurrences_raw.iter().map(|o| o.ingest.clone()).collect();
+    if let Some(h) = &holder_row {
+        ingest_ids.push(h.ingest.to_string());
+    }
+    ingest_ids.sort();
+    ingest_ids.dedup();
+    let mut ingests = Vec::new();
+    let mut carrier_label = None;
+    for iid_str in &ingest_ids {
+        if let Ok(iid) = iid_str.parse::<IngestId>()
+            && let Some(row) = cat.ingest(iid)?
+        {
+            let carrier = cat.carrier(iid)?;
+            if carrier_label.is_none() {
+                carrier_label = carrier.as_ref().and_then(|c| c.label.clone());
+            }
+            ingests.push(IngestMetaSummary {
+                id: row.id,
+                source_kind: row.source_kind,
+                state: row.state,
+                detected_at: row.detected_at,
+                updated_at: row.updated_at,
+                dir: row.dir,
+                reduced_guarantee: row.reduced_guarantee,
+                carrier,
+            });
+        }
+    }
+
+    let mut raw_probe: Option<Probe> = None;
+    let probe = cat.probe_for(cid)?.map(|(tool, body)| {
+        raw_probe = serde_json::from_value::<Probe>(body.clone()).ok();
+        let readers = body
+            .get("readers")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .unwrap_or_default();
+        let fields = body
+            .get("fields")
+            .and_then(|v| {
+                serde_json::from_value::<BTreeMap<String, serde_json::Value>>(v.clone()).ok()
+            })
+            .unwrap_or_default();
+        let errors = body
+            .get("errors")
+            .and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v.clone()).ok())
+            .unwrap_or_default();
+        ProbeDetail {
+            tool,
+            readers,
+            fields,
+            errors,
+        }
+    });
+
+    let derivatives: Vec<DerivativeDetail> = cat
+        .derivatives_for(cid)?
+        .into_iter()
+        .map(|d| DerivativeDetail {
+            url: format!("/v1/derived/{cid}/{}", d.recipe),
+            recipe: d.recipe,
+            version: d.recipes_version,
+            derived: d.derived,
+            path: d.path,
+            made: d.made,
+        })
+        .collect();
+    let health = cat.health_for(cid)?;
+
+    let cards = infer_cards(&card_inputs(a, rt)?);
+    let card = holder_row.as_ref().and_then(|h| {
+        cards
+            .into_iter()
+            .find(|c| c.ingests.iter().any(|s| s.ingest_id == h.ingest))
+    });
+
+    let primary_path = clip
+        .as_ref()
+        .map(|c| c.primary.clone())
+        .or_else(|| holder.as_ref().map(|h| h.path.clone()));
+
+    let size = content_row
+        .as_ref()
+        .map(|r| r.size)
+        .or_else(|| occurrences_raw.first().map(|o| o.size));
+    let xxh64 = content_row
+        .as_ref()
+        .and_then(|r| r.xxh64.clone())
+        .or_else(|| {
+            holder_row
+                .as_ref()
+                .and_then(|h| h.xxh64.map(|x| format!("{x:016x}")))
+        });
+
+    let verifications = verifications_raw
+        .into_iter()
+        .map(|v| VerificationDetail {
+            location: v.location,
+            at: v.at,
+            ok: v.ok,
+            method: v.method.map(|m| m.trim_matches('"').to_owned()),
+            uncached: v.uncached,
+        })
+        .collect();
+
+    let occurrences = occurrences_raw
+        .into_iter()
+        .map(|o| OccurrenceDetail {
+            ingest: o.ingest,
+            path: String::from_utf8_lossy(&o.path).into_owned(),
+            size: o.size,
+            mtime_ns: o.mtime_ns,
+            stored_in: o.stored_in,
+            error: o.error,
+        })
+        .collect();
+
+    let cid_hex = cid.to_string();
+    let asset_tag = format!("__vl-{}", &cid_hex[..cid_hex.len().min(16)]);
+
+    let meta = ContentMetadata {
+        id: cid,
+        asset_tag,
+        size,
+        xxh64,
+        holder,
+        clip,
+        shoot_id: shoot.map(|s| s.id),
+        shoot_name: shoot.and_then(|s| s.name.clone().or_else(|| s.suggested_name.clone())),
+        camera: None,
+        card,
+        level,
+        current_copies,
+        verifications,
+        occurrences,
+        ingests,
+        probe,
+        media: None,
+        media_error: None,
+        health,
+        derivatives,
+        streamable: false,
+        stream_presets: Vec::new(),
+    };
+
+    Ok(CatalogMetadataSnapshot {
+        meta,
+        original_path,
+        raw_probe,
+        carrier_label,
+        primary_path,
+    })
+}
+
+/// Finalizes `ContentMetadata` with optional GStreamer inspection, camera inference, and stream
+/// preset metadata.
+pub fn finalize_metadata(
+    mut snap: CatalogMetadataSnapshot,
+    inspect_result: Option<Result<MediaInspection, String>>,
+) -> ContentMetadata {
+    if let Some(res) = inspect_result {
+        match res {
+            Ok(m) => snap.meta.media = Some(m),
+            Err(e) => snap.meta.media_error = Some(e),
+        }
+    }
+    let path_for_cam = snap.primary_path.as_deref().unwrap_or("");
+    snap.meta.camera = infer_file(
+        path_for_cam,
+        snap.raw_probe.as_ref(),
+        snap.meta.media.as_ref(),
+        snap.carrier_label.as_deref(),
+    )
+    .or_else(|| snap.meta.card.as_ref().and_then(|c| c.camera.clone()));
+
+    let has_video = snap
+        .meta
+        .media
+        .as_ref()
+        .is_some_and(|m| m.video.iter().any(|v| !v.is_image));
+    let ext_video = snap
+        .meta
+        .holder
+        .as_ref()
+        .and_then(|h| h.extension.as_deref())
+        .is_some_and(|e| {
+            matches!(
+                e,
+                "mp4"
+                    | "mov"
+                    | "mts"
+                    | "m2ts"
+                    | "m2t"
+                    | "ts"
+                    | "mxf"
+                    | "avi"
+                    | "mkv"
+                    | "m4v"
+                    | "mpg"
+                    | "mpeg"
+                    | "webm"
+                    | "3gp"
+                    | "insv"
+                    | "lrv"
+            )
+        });
+    snap.meta.streamable = snap.original_path.is_some() && (has_video || ext_video);
+    if snap.meta.streamable {
+        snap.meta.stream_presets = stream_presets_for(snap.meta.media.as_ref());
+    }
+    snap.meta
+}

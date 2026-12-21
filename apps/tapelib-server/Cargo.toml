@@ -18,7 +18,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "process", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
 toml = "1"
@@ -32,6 +32,7 @@ tapelib-edit = { path = "../../crates/tapelib-edit", features = ["openapi"] }
 tapelib-mhl = { path = "../../crates/tapelib-mhl" }
 tapelib-ports = { path = "../../crates/tapelib-ports" }
 tapelib-immutability-zfs = { path = "../../adapters/immutability-zfs" }
+tapelib-media = { path = "../../crates/tapelib-media", features = ["openapi"] }
 tapelib-organize = { path = "../../crates/tapelib-organize", features = ["openapi"] }
 tapelib-store = { path = "../../crates/tapelib-store", features = ["openapi"] }
 x509-parser = "0.18"

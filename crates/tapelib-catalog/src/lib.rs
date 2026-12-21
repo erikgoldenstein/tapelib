@@ -103,6 +103,36 @@ pub struct Holder {
     pub xxh64: Option<u64>,
 }
 
+/// Content table row for a sealed original.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentRow {
+    pub size: u64,
+    pub xxh64: Option<String>,
+    pub ingest: IngestId,
+    pub path: Vec<u8>,
+}
+
+/// Detailed occurrence of a content inside an ingest manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OccurrenceRow {
+    pub ingest: String,
+    pub path: Vec<u8>,
+    pub size: u64,
+    pub mtime_ns: Option<String>,
+    pub stored_in: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Latest verification record for one `(content, location)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationDetailRow {
+    pub location: String,
+    pub at: String,
+    pub ok: bool,
+    pub method: Option<String>,
+    pub uncached: Option<bool>,
+}
+
 fn domain_str(d: FailureDomain) -> &'static str {
     match d {
         FailureDomain::Home => "home",
@@ -449,6 +479,138 @@ impl Catalog {
         )?;
         let rows = st.query_map([c.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Detailed content record from the `contents` table.
+    pub fn content_row(&self, c: ContentId) -> Result<Option<ContentRow>> {
+        self.db
+            .query_row(
+                "SELECT size, xxh64, ingest, path FROM contents WHERE id = ?1",
+                [c.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(size, xxh64, ingest, path)| {
+                Ok(ContentRow {
+                    size: u64::try_from(size)
+                        .map_err(|_| Error::Invalid("negative content size".into()))?,
+                    xxh64,
+                    ingest: ingest
+                        .parse()
+                        .map_err(|_| Error::Invalid(format!("bad ingest id {ingest}")))?,
+                    path,
+                })
+            })
+            .transpose()
+    }
+
+    /// Detailed occurrences of a content across every ingest.
+    pub fn occurrences_detailed(&self, c: ContentId) -> Result<Vec<OccurrenceRow>> {
+        let mut st = self.db.prepare(
+            "SELECT ingest, path, size, mtime_ns, stored_in, error FROM occurrences WHERE content = ?1 ORDER BY ingest, path",
+        )?;
+        let rows = st.query_map([c.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (ingest, path, size, mtime_ns, stored_in, error) = row?;
+            out.push(OccurrenceRow {
+                ingest,
+                path,
+                size: u64::try_from(size)
+                    .map_err(|_| Error::Invalid("negative occurrence size".into()))?,
+                mtime_ns,
+                stored_in,
+                error,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Latest verification detail per location for a single content.
+    pub fn verifications_for(&self, c: ContentId) -> Result<Vec<VerificationDetailRow>> {
+        let mut st = self.db.prepare(
+            "SELECT vl.location, vl.at, vl.ok,
+                    (SELECT v.method FROM verifications v
+                     WHERE v.content = vl.content AND v.location = vl.location AND v.at = vl.at
+                     ORDER BY v.seq DESC LIMIT 1),
+                    (SELECT v.uncached FROM verifications v
+                     WHERE v.content = vl.content AND v.location = vl.location AND v.at = vl.at
+                     ORDER BY v.seq DESC LIMIT 1)
+             FROM verification_latest vl
+             WHERE vl.content = ?1
+             ORDER BY vl.location",
+        )?;
+        let rows = st.query_map([c.to_string()], |r| {
+            Ok(VerificationDetailRow {
+                location: r.get(0)?,
+                at: r.get(1)?,
+                ok: r.get::<_, i64>(2)? != 0,
+                method: r.get(3)?,
+                uncached: r.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Journaled probe for a single content.
+    pub fn probe_for(&self, c: ContentId) -> Result<Option<(String, serde_json::Value)>> {
+        self.db
+            .query_row(
+                "SELECT tool, body FROM probes WHERE content = ?1",
+                [c.to_string()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(tool, body)| {
+                let v = serde_json::from_str(&body)
+                    .map_err(|e| Error::Invalid(format!("bad probe json: {e}")))?;
+                Ok((tool, v))
+            })
+            .transpose()
+    }
+
+    /// Every derivative recorded for a single content.
+    pub fn derivatives_for(&self, c: ContentId) -> Result<Vec<event::Derived>> {
+        let mut st = self
+            .db
+            .prepare("SELECT body FROM derivatives WHERE content = ?1 ORDER BY recipe")?;
+        let rows = st.query_map([c.to_string()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for b in rows {
+            if let Ok(d) = serde_json::from_str::<event::Derived>(&b?) {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode health recorded for a single content.
+    pub fn health_for(&self, c: ContentId) -> Result<Option<event::Health>> {
+        let body: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM health WHERE content = ?1",
+                [c.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
     }
 
     /// Every sealed content with where it lives (fixity, export).

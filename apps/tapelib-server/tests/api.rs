@@ -433,3 +433,190 @@ fn csr_enrollment_issues_working_mtls_cert_and_rejects_replay_and_unauth() {
     let bad_uri = bad_bundle.to_uri().unwrap();
     assert!(tapelib_api::enroll::redeem_to_dir(&bad_uri, &out2).is_err());
 }
+
+#[test]
+fn metadata_and_card_inference_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    let srv = start(dir.path(), &pki);
+    let agent = client(&pki, "laptop", &srv);
+    let reader = client(&pki, "tv", &srv);
+
+    // Card 1, Read 1: initial HDZero clip.
+    let card1_r1 = dir.path().join("card1_r1");
+    std::fs::create_dir_all(&card1_r1).unwrap();
+    std::fs::write(card1_r1.join("hdz_0179.ts"), b"hdzero-clip-one-bytes").unwrap();
+    let mut target = client(&pki, "laptop", &srv);
+    let src1 = FolderSource::new(&card1_r1, "sd").assume_read_only();
+    tapelib_ingest::ingest(
+        &mut [&mut target as &mut dyn Target],
+        &src1,
+        &AgentClock::default(),
+    )
+    .unwrap();
+
+    let cid1 = ContentId::of(b"hdzero-clip-one-bytes");
+
+    // Full metadata endpoint exposes identity, camera inference, card, occurrences, verifications.
+    let meta: tapelib_server::media::ContentMetadata = reader
+        .get(&format!("/v1/contents/{cid1}/metadata?inspect=false"))
+        .unwrap();
+    assert_eq!(meta.id, cid1);
+    assert_eq!(meta.size, Some(21));
+    assert!(meta.xxh64.is_some());
+    assert!(meta.asset_tag.starts_with("__vl-"));
+    assert_eq!(
+        meta.camera.as_ref().map(|c| c.name.as_str()),
+        Some("HDZero DVR")
+    );
+    assert!(meta.streamable);
+    assert!(!meta.stream_presets.is_empty());
+    assert_eq!(meta.occurrences.len(), 1);
+    assert!(!meta.verifications.is_empty());
+    assert_eq!(meta.card.as_ref().map(|c| c.ingests.len()), Some(1));
+
+    // Pre-upload inference with old file + new file detects unformatted continuation.
+    let cid2 = ContentId::of(b"hdzero-clip-two-bytes");
+    let infer: tapelib_organize::cards::UploadCardInference = agent
+        .post_json(
+            "/v1/cards/infer",
+            &tapelib_organize::cards::UploadInferRequest {
+                files: vec![
+                    tapelib_organize::cards::UploadFileCandidate {
+                        path: "hdz_0179.ts".into(),
+                        size: 21,
+                        content: Some(cid1),
+                    },
+                    tapelib_organize::cards::UploadFileCandidate {
+                        path: "hdz_0180.ts".into(),
+                        size: 21,
+                        content: Some(cid2),
+                    },
+                ],
+                label: None,
+                sd_cid: None,
+                volume_serial: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        infer.status,
+        tapelib_organize::cards::CardReadStatus::UnformattedContinuation
+    );
+    assert_eq!(infer.old_files_still_on_card, 1);
+    assert_eq!(infer.new_files, 1);
+    assert_eq!(
+        infer.camera.as_ref().map(|c| c.name.as_str()),
+        Some("HDZero DVR")
+    );
+
+    // Card 1, Read 2: unformatted card still holds hdz_0179.ts + adds hdz_0180.ts.
+    let card1_r2 = dir.path().join("card1_r2");
+    std::fs::create_dir_all(&card1_r2).unwrap();
+    std::fs::write(card1_r2.join("hdz_0179.ts"), b"hdzero-clip-one-bytes").unwrap();
+    std::fs::write(card1_r2.join("hdz_0180.ts"), b"hdzero-clip-two-bytes").unwrap();
+    let src2 = FolderSource::new(&card1_r2, "sd").assume_read_only();
+    tapelib_ingest::ingest(
+        &mut [&mut target as &mut dyn Target],
+        &src2,
+        &AgentClock::default(),
+    )
+    .unwrap();
+
+    // Card 2 (formatted card): 0 old files remain, only brand-new clip -> starts new card session.
+    let card2 = dir.path().join("card2_formatted");
+    std::fs::create_dir_all(&card2).unwrap();
+    std::fs::write(card2.join("hdz_0001.ts"), b"fresh-after-format-clip").unwrap();
+    let src3 = FolderSource::new(&card2, "sd").assume_read_only();
+    tapelib_ingest::ingest(
+        &mut [&mut target as &mut dyn Target],
+        &src3,
+        &AgentClock::default(),
+    )
+    .unwrap();
+
+    let sessions: Vec<tapelib_organize::cards::CardSession> = reader.get("/v1/cards").unwrap();
+    assert_eq!(
+        sessions.len(),
+        2,
+        "unformatted reads merge; formatted card is new"
+    );
+    let unformatted = sessions.iter().find(|c| c.ingests.len() == 2).unwrap();
+    assert_eq!(unformatted.ingests[1].old_files_still_on_card, 1);
+    assert_eq!(unformatted.ingests[1].new_files, 1);
+    let formatted = sessions.iter().find(|c| c.ingests.len() == 1).unwrap();
+    assert_eq!(formatted.ingests[0].old_files_still_on_card, 0);
+}
+
+#[test]
+fn live_transcode_and_deep_inspect_stream_mp4() {
+    if Command::new("gst-launch-1.0")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let bin = tapelib_server::media::tapelib_binary();
+    if Command::new(&bin).arg("--version").output().is_err() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    let srv = start(dir.path(), &pki);
+    let reader = client(&pki, "tv", &srv);
+
+    let card = dir.path().join("ts_card");
+    std::fs::create_dir_all(&card).unwrap();
+    let ts_path = card.join("hdz_0179.ts");
+    let status = Command::new("gst-launch-1.0")
+        .args([
+            "-q",
+            "videotestsrc",
+            "num-buffers=30",
+            "!",
+            "video/x-raw,width=320,height=180,framerate=30/1",
+            "!",
+            "openh264enc",
+            "!",
+            "h264parse",
+            "!",
+            "mpegtsmux",
+            "!",
+            "filesink",
+            &format!("location={}", ts_path.display()),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "gst-launch-1.0 failed");
+
+    let bytes = std::fs::read(&ts_path).unwrap();
+    let cid = ContentId::of(&bytes);
+
+    let mut target = client(&pki, "laptop", &srv);
+    let src = FolderSource::new(&card, "sd").assume_read_only();
+    tapelib_ingest::ingest(
+        &mut [&mut target as &mut dyn Target],
+        &src,
+        &AgentClock::default(),
+    )
+    .unwrap();
+
+    // Deep GStreamer inspection populates container + video stream metadata.
+    let meta: tapelib_server::media::ContentMetadata = reader
+        .get(&format!("/v1/contents/{cid}/metadata?inspect=true"))
+        .unwrap();
+    let media = meta.media.expect("GStreamer MediaInspection");
+    assert_eq!(media.container.as_deref(), Some("video/mpegts"));
+    assert_eq!(media.video.len(), 1);
+    assert_eq!(media.video[0].width, 320);
+    assert_eq!(media.video[0].height, 180);
+
+    // Live transcode stream produces fragmented MP4 bytes starting with ISO BMFF `ftyp`.
+    let mp4 = reader
+        .get_bytes(&format!("/v1/contents/{cid}/stream?quality=360p"))
+        .unwrap();
+    assert!(mp4.len() > 256, "expected non-empty fragmented MP4 stream");
+    assert_eq!(&mp4[4..8], b"ftyp", "expected ISO BMFF ftyp box");
+}

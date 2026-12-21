@@ -9,6 +9,79 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/v1/cards": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "cards",
+        "responses": {
+          "200": {
+            "description": "Inferred SD card sessions across sealed ingests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CardSession"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/cards/infer": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "operationId": "infer_cards_route",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadInferRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Inferred SD card status and camera for a pending upload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadCardInference"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/checkout": {
       "get": {
         "tags": [
@@ -296,6 +369,56 @@
         }
       }
     },
+    "/v1/contents/{cid}/metadata": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "content_metadata",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "inspect",
+            "in": "query",
+            "description": "Run isolated GStreamer container/stream inspection (default `true`; cached per ContentId).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "All catalog, probe, media, custody, camera, and card metadata for a content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContentMetadata"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/contents/{cid}/staged": {
       "get": {
         "tags": [
@@ -319,6 +442,71 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/stream": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "content_stream",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "quality",
+            "in": "query",
+            "description": "`auto` (remux H.264 or transcode 720p), `remux`, `1080p`, `720p`, `480p`, or `360p`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "description": "Start offset in seconds (default `0`).",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live remuxed or transcoded fragmented MP4 stream",
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
               }
             }
           },
@@ -2075,6 +2263,73 @@
           }
         }
       },
+      "AudioStreamInfo": {
+        "type": "object",
+        "required": [
+          "codec",
+          "caps",
+          "channels",
+          "sample_rate",
+          "tags"
+        ],
+        "properties": {
+          "bitrate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "caps": {
+            "type": "string"
+          },
+          "channels": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "codec": {
+            "type": "string"
+          },
+          "depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_bitrate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "sample_rate": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Begin": {
         "type": "object",
         "description": "`POST /v1/ingests`",
@@ -2096,6 +2351,208 @@
           },
           "source_kind": {
             "type": "string"
+          }
+        }
+      },
+      "CameraConfidence": {
+        "type": "string",
+        "description": "How the camera/device identity was inferred, ordered from strongest to weakest.",
+        "enum": [
+          "metadata",
+          "container-tag",
+          "card-signature",
+          "card-context",
+          "carrier-label"
+        ]
+      },
+      "CameraInference": {
+        "type": "object",
+        "required": [
+          "name",
+          "confidence",
+          "evidence"
+        ],
+        "properties": {
+          "confidence": {
+            "$ref": "#/components/schemas/CameraConfidence"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "make": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CardIngestStep": {
+        "type": "object",
+        "description": "One read (ingest) belonging to an inferred card session.",
+        "required": [
+          "ingest_id",
+          "detected_at",
+          "source_kind",
+          "status",
+          "total_files",
+          "new_files",
+          "old_files_still_on_card",
+          "exact_path_matches",
+          "removed_since_previous"
+        ],
+        "properties": {
+          "carrier_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detected_at": {
+            "type": "string"
+          },
+          "exact_path_matches": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ingest_id": {
+            "$ref": "#/components/schemas/IngestId"
+          },
+          "level": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Level"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "new_files": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "old_files_still_on_card": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "removed_since_previous": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CardReadStatus"
+          },
+          "total_files": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "CardReadStatus": {
+        "type": "string",
+        "description": "How a single ingest (or pending upload) relates to previously seen SD cards.",
+        "enum": [
+          "new-card",
+          "formatted-new-card",
+          "unformatted-continuation",
+          "duplicate-read",
+          "pending-hash"
+        ]
+      },
+      "CardSession": {
+        "type": "object",
+        "description": "An inferred SD card session (one format-cycle of a card).",
+        "required": [
+          "id",
+          "label",
+          "first_seen",
+          "last_seen",
+          "total_unique_files",
+          "total_bytes",
+          "carrier",
+          "ingests"
+        ],
+        "properties": {
+          "camera": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CameraInference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "card_structure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "carrier": {
+            "$ref": "#/components/schemas/CarrierFacts"
+          },
+          "first_seen": {
+            "type": "string"
+          },
+          "formatted_from": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IngestId",
+                "description": "If this card shares a hardware `sd_cid`/`volume_serial` with an earlier card session yet\nhad 0 old files remaining, points to that earlier session (proving it was formatted)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/IngestId",
+            "description": "Stable ID of this card session (its first ingest's ID)."
+          },
+          "ingests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CardIngestStep"
+            }
+          },
+          "label": {
+            "type": "string"
+          },
+          "last_seen": {
+            "type": "string"
+          },
+          "latest_level": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Level"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_unique_files": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -2315,12 +2772,212 @@
           "measured"
         ]
       },
+      "ContentHolder": {
+        "type": "object",
+        "required": [
+          "ingest",
+          "dir",
+          "path",
+          "file_name"
+        ],
+        "properties": {
+          "dir": {
+            "type": "string"
+          },
+          "extension": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "ingest": {
+            "$ref": "#/components/schemas/IngestId"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
       "ContentId": {
         "type": "string",
         "description": "Content ID: blake3-s<size>-<hex hash>",
         "examples": [
           "blake3-s5-a7c3f1c0d4fe24c5a3fc0f2f71cfa7bb4f8a1e0d35a4bd8d4f9e2d13f4a9fd1f"
         ]
+      },
+      "ContentMetadata": {
+        "type": "object",
+        "required": [
+          "id",
+          "asset_tag",
+          "level",
+          "current_copies",
+          "verifications",
+          "occurrences",
+          "ingests",
+          "derivatives",
+          "streamable",
+          "stream_presets"
+        ],
+        "properties": {
+          "asset_tag": {
+            "type": "string"
+          },
+          "camera": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CameraInference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "card": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardSession"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clip": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Clip"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "current_copies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "derivatives": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DerivativeDetail"
+            }
+          },
+          "health": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "holder": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ContentHolder"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "ingests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngestMetaSummary"
+            }
+          },
+          "level": {
+            "$ref": "#/components/schemas/Level"
+          },
+          "media": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaInspection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "occurrences": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OccurrenceDetail"
+            }
+          },
+          "probe": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProbeDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shoot_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shoot_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "stream_presets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StreamPreset"
+            }
+          },
+          "streamable": {
+            "type": "boolean"
+          },
+          "verifications": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerificationDetail"
+            }
+          },
+          "xxh64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "CreateTokenReq": {
         "type": "object",
@@ -2372,6 +3029,37 @@
           },
           "uri": {
             "type": "string"
+          }
+        }
+      },
+      "DerivativeDetail": {
+        "type": "object",
+        "required": [
+          "recipe",
+          "version",
+          "derived",
+          "path",
+          "made",
+          "url"
+        ],
+        "properties": {
+          "derived": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "made": {},
+          "path": {
+            "type": "string"
+          },
+          "recipe": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -2617,6 +3305,55 @@
           "01JEQ4ZK3M9X0000000000000A"
         ]
       },
+      "IngestMetaSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "source_kind",
+          "state",
+          "detected_at",
+          "updated_at"
+        ],
+        "properties": {
+          "carrier": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CarrierFacts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detected_at": {
+            "type": "string"
+          },
+          "dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "reduced_guarantee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
       "IngestStatus": {
         "type": "object",
         "description": "`GET /v1/ingests/{id}`",
@@ -2758,6 +3495,62 @@
           }
         }
       },
+      "MediaInspection": {
+        "type": "object",
+        "description": "Deep container and stream metadata discovered by an isolated GStreamer subprocess.",
+        "required": [
+          "seekable",
+          "tags",
+          "video",
+          "audio",
+          "subtitles"
+        ],
+        "properties": {
+          "audio": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AudioStreamInfo"
+            }
+          },
+          "container": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_s": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "seekable": {
+            "type": "boolean"
+          },
+          "subtitles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleStreamInfo"
+            }
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "video": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VideoStreamInfo"
+            }
+          }
+        }
+      },
       "Method": {
         "type": "string",
         "enum": [
@@ -2775,6 +3568,45 @@
           "links",
           "clones"
         ]
+      },
+      "OccurrenceDetail": {
+        "type": "object",
+        "required": [
+          "ingest",
+          "path",
+          "size"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ingest": {
+            "type": "string"
+          },
+          "mtime_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stored_in": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "Offered": {
         "type": "object",
@@ -2847,6 +3679,48 @@
             "items": {
               "$ref": "#/components/schemas/Segment"
             }
+          }
+        }
+      },
+      "ProbeDetail": {
+        "type": "object",
+        "required": [
+          "tool",
+          "readers",
+          "fields",
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "fields": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "readers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tool": {
+            "type": "string"
           }
         }
       },
@@ -3425,6 +4299,52 @@
         ],
         "description": "Where a content's bytes are kept."
       },
+      "StreamPreset": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "SubtitleStreamInfo": {
+        "type": "object",
+        "required": [
+          "codec",
+          "tags"
+        ],
+        "properties": {
+          "codec": {
+            "type": "string"
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "TransferReport": {
         "type": "object",
         "required": [
@@ -3535,6 +4455,163 @@
           }
         }
       },
+      "UploadCardInference": {
+        "type": "object",
+        "description": "Live inference result for a pending upload (before or after hashing).",
+        "required": [
+          "status",
+          "total_files",
+          "hashed_files",
+          "old_files_still_on_card",
+          "new_files",
+          "exact_path_matches",
+          "overlapping_ingests",
+          "summary"
+        ],
+        "properties": {
+          "camera": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CameraInference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "card_structure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exact_path_matches": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "formatted_from_card_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IngestId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hashed_files": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "matched_card_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IngestId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matched_card_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_files": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "old_files_still_on_card": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "overlapping_ingests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngestId"
+            }
+          },
+          "status": {
+            "$ref": "#/components/schemas/CardReadStatus"
+          },
+          "suggested_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "total_files": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "UploadFileCandidate": {
+        "type": "object",
+        "description": "Candidate file sent by an uploader (browser/desktop) before or after hashing.",
+        "required": [
+          "path",
+          "size"
+        ],
+        "properties": {
+          "content": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "UploadInferRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /v1/cards/infer`.",
+        "required": [
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadFileCandidate"
+            }
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sd_cid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "volume_serial": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "Verification": {
         "type": "object",
         "description": "One batch of verification results at one location (spec §5 `Verification`).",
@@ -3571,6 +4648,131 @@
           "uncached": {
             "type": "boolean",
             "description": "Whether every read bypassed caches (S1.1)."
+          }
+        }
+      },
+      "VerificationDetail": {
+        "type": "object",
+        "required": [
+          "location",
+          "at",
+          "ok"
+        ],
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "uncached": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "VideoStreamInfo": {
+        "type": "object",
+        "required": [
+          "codec",
+          "caps",
+          "width",
+          "height",
+          "fps_num",
+          "fps_den",
+          "fps",
+          "par_num",
+          "par_den",
+          "interlaced",
+          "is_image",
+          "tags"
+        ],
+        "properties": {
+          "bitrate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "caps": {
+            "type": "string"
+          },
+          "codec": {
+            "type": "string"
+          },
+          "depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "fps": {
+            "type": "number",
+            "format": "double"
+          },
+          "fps_den": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "fps_num": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "interlaced": {
+            "type": "boolean"
+          },
+          "is_image": {
+            "type": "boolean"
+          },
+          "max_bitrate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "par_den": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "par_num": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
