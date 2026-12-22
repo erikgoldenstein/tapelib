@@ -288,4 +288,14 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await expect(page.getByTestId('video-player')).toBeVisible();
 	await page.getByRole('button', { name: 'Analyze clip' }).click();
 	await expect(page.getByTestId('analysis-timeline')).toBeVisible({ timeout: 20000 });
+
+	// Settings & Pairing tab shows worker nodes, pending job queues, durable work logs, and server status.
+	await page.goto('/settings');
+	await expect(page.getByTestId('workers-panel')).toBeVisible();
+	await expect(page.getByTestId('pending-jobs-panel')).toBeVisible();
+	await expect(page.getByTestId('job-queue-row').first()).toBeVisible();
+	await expect(page.getByTestId('work-log-panel')).toBeVisible();
+	await expect(page.getByTestId('work-log-entry').first()).toBeVisible();
+	await expect(page.getByTestId('server-settings-panel')).toBeVisible();
+	await expect(page.getByTestId('pairing-panel')).toBeVisible();
 });

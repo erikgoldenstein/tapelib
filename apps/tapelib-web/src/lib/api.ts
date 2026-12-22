@@ -31,6 +31,15 @@ export type ClipAnalysis = S['ClipAnalysis'];
 export type ClipAnalysisSummary = S['ClipAnalysisSummary'];
 export type SegmentObservation = S['SegmentObservation'];
 export type QualityBand = S['QualityBand'];
+export type Health = S['Health'];
+export type WorkerNode = S['WorkerNode'];
+export type WorkersStatus = S['WorkersStatus'];
+export type PendingJobQueue = S['PendingJobQueue'];
+export type WorkLogEntry = S['WorkLogEntry'];
+export type WorkOverview = S['WorkOverview'];
+export type Role = S['Role'];
+export type CreateTokenReq = S['CreateTokenReq'];
+export type CreateTokenResp = S['CreateTokenResp'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -56,6 +65,12 @@ async function ok<T>(p: Promise<{ data?: T; error?: unknown; response: Response 
 
 export const api = {
 	shoots: () => ok(client.GET('/v1/shoots')),
+	health: () => ok(client.GET('/v1/health')) as Promise<Health>,
+	workers: () => ok(client.GET('/v1/workers')) as Promise<WorkersStatus>,
+	jobsOverview: (limit = 150) =>
+		ok(client.GET('/v1/jobs/overview', { params: { query: { limit } } })) as Promise<WorkOverview>,
+	createEnrollToken: (req: CreateTokenReq) =>
+		ok(client.POST('/v1/enroll/tokens', { body: req })) as Promise<CreateTokenResp>,
 	// openapi-fetch widens the sidecar tuples to arrays; the schema says [path, content].
 	clips: () => ok(client.GET('/v1/clips')) as Promise<Clip[]>,
 	tags: () => ok(client.GET('/v1/tags')),

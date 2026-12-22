@@ -125,6 +125,62 @@ impl AnalysisOverview {
     }
 }
 
+/// One worker node reported by `GET /v1/workers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerNode {
+    pub name: String,
+    pub serial: String,
+    pub online: bool,
+    pub last_seen_s_ago: u64,
+    pub last_seen_at: String,
+    pub last_route: String,
+    pub encoder: Option<String>,
+    pub capabilities: Vec<String>,
+    pub derivatives_uploaded: u64,
+    pub renders_uploaded: u64,
+}
+
+/// `GET /v1/workers` response: connected worker nodes and server capabilities.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkersStatus {
+    pub host_location: String,
+    pub analysis_mode: String,
+    pub enrollment_enabled: bool,
+    pub workers: Vec<WorkerNode>,
+}
+
+/// One pending job queue from `GET /v1/jobs/overview`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingJobQueue {
+    pub kind: String,
+    pub recipe: String,
+    pub waiting: usize,
+    pub completed: usize,
+    pub executor: String,
+}
+
+/// One durable journal or live operational work log entry from `GET /v1/jobs/overview`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkLogEntry {
+    pub ts: String,
+    pub seq: Option<u64>,
+    pub source: String,
+    pub level: String,
+    pub kind: String,
+    pub actor: String,
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+/// `GET /v1/jobs/overview` response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkOverview {
+    pub pending: Vec<PendingJobQueue>,
+    pub total_waiting: usize,
+    pub quarantined: usize,
+    pub logs: Vec<WorkLogEntry>,
+}
+
 /// Full snapshot fetched for the desktop UI or NLE bridge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
@@ -135,6 +191,10 @@ pub struct LibrarySnapshot {
     pub tags: TagIndex,
     #[serde(default)]
     pub analysis: AnalysisOverview,
+    #[serde(default)]
+    pub workers: WorkersStatus,
+    #[serde(default)]
+    pub work_overview: WorkOverview,
     pub ingests: Vec<IngestStatus>,
     pub projects: Vec<ProjectSent>,
     pub waiting_renders: Vec<ContentId>,
@@ -208,6 +268,14 @@ impl Session {
         Ok(self.client.get("/v1/analysis")?)
     }
 
+    pub fn workers_status(&self) -> Result<WorkersStatus> {
+        Ok(self.client.get("/v1/workers")?)
+    }
+
+    pub fn work_overview(&self) -> Result<WorkOverview> {
+        Ok(self.client.get("/v1/jobs/overview?limit=80")?)
+    }
+
     pub fn fetch_clip_analysis(&self, content: ContentId) -> Result<ClipAnalysis> {
         Ok(self
             .client
@@ -233,6 +301,8 @@ impl Session {
         let clips = self.clips()?;
         let tags = self.tags().unwrap_or_default();
         let analysis = self.analysis_overview().unwrap_or_default();
+        let workers = self.workers_status().unwrap_or_default();
+        let work_overview = self.work_overview().unwrap_or_default();
         let mut ingests = self.ingests()?;
         ingests.sort_by(|a, b| b.id.cmp(&a.id));
         let projects = self.projects()?;
@@ -244,6 +314,8 @@ impl Session {
             clips,
             tags,
             analysis,
+            workers,
+            work_overview,
             ingests,
             projects,
             waiting_renders,

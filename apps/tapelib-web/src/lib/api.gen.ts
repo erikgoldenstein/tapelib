@@ -693,6 +693,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/jobs/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["jobs_overview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/jobs/proxies": {
         parameters: {
             query?: never;
@@ -867,6 +883,22 @@ export interface paths {
         put?: never;
         /** Admin: rebuild views and XMP sidecars. */
         post: operations["views"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workers_status"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1363,6 +1395,15 @@ export interface components {
             /** @description Only return clips with zero tags. */
             untagged_only: boolean;
         };
+        /** @description One job queue summary for the Settings & Workers dashboard. */
+        PendingJobQueue: {
+            completed: number;
+            /** @description `worker`, `host`, `both`, or `off`. */
+            executor: string;
+            kind: string;
+            recipe: string;
+            waiting: number;
+        };
         Plan: {
             /** @description Every asset the edit uses (lineage). */
             assets: components["schemas"]["ContentId"][];
@@ -1782,6 +1823,49 @@ export interface components {
             symlinks: number;
             /** Format: int64 */
             walked: number;
+        };
+        /** @description One durable journal work entry or live operational/error log entry. */
+        WorkLogEntry: {
+            actor: string;
+            detail?: string | null;
+            kind: string;
+            /** @description `"ok"`, `"info"`, `"warn"`, or `"error"`. */
+            level: string;
+            /** Format: int64 */
+            seq?: number | null;
+            /** @description `"journal"` (permanent, survives restarts) or `"live"` (in-memory operational/error log). */
+            source: string;
+            summary: string;
+            ts: string;
+        };
+        /** @description `GET /v1/jobs/overview` response: pending queues + quarantined count + work history & logs. */
+        WorkOverview: {
+            logs: components["schemas"]["WorkLogEntry"][];
+            pending: components["schemas"]["PendingJobQueue"][];
+            quarantined: number;
+            total_waiting: number;
+        };
+        WorkerNode: {
+            capabilities: string[];
+            /** Format: int64 */
+            derivatives_uploaded: number;
+            encoder?: string | null;
+            last_route: string;
+            last_seen_at: string;
+            /** Format: int64 */
+            last_seen_s_ago: number;
+            name: string;
+            /** @description True when the worker checked in within the last 120 seconds. */
+            online: boolean;
+            /** Format: int64 */
+            renders_uploaded: number;
+            serial: string;
+        };
+        WorkersStatus: {
+            analysis_mode: components["schemas"]["AnalysisExecutor"];
+            enrollment_enabled: boolean;
+            host_location: string;
+            workers: components["schemas"]["WorkerNode"][];
         };
     };
     responses: never;
@@ -3363,6 +3447,38 @@ export interface operations {
             };
         };
     };
+    jobs_overview: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of log entries to return (default 120, clamped to 10..=300). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pending job queues, quarantined clip count, and combined durable journal + live work logs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkOverview"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     proxy_jobs: {
         parameters: {
             query: {
@@ -3835,6 +3951,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ViewsReport"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    workers_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Connected/recently seen worker nodes and server capabilities */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkersStatus"];
                 };
             };
             /** @description Error */

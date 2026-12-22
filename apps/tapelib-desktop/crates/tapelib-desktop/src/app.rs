@@ -99,7 +99,7 @@ pub struct ActivePreview {
 }
 
 pub enum BgEvent {
-    Snapshot(Result<LibrarySnapshot, String>),
+    Snapshot(Box<Result<LibrarySnapshot, String>>),
     TagsUpdated(Result<(TagIndex, String), String>),
     Cards(Result<Vec<CardInfo>, String>),
     Thumb(ContentId, Option<Arc<RenderImage>>),
@@ -434,22 +434,25 @@ impl TapelibApp {
 
     fn handle_bg_event(&mut self, ev: BgEvent, cx: &mut Context<Self>) {
         match ev {
-            BgEvent::Snapshot(Ok(snap)) => {
-                self.loading_snapshot = false;
-                self.connection_error = None;
-                if self.selected_shoot.is_none() {
-                    self.selected_shoot = snap.shoots.first().map(|s| s.id);
+            BgEvent::Snapshot(res) => match *res {
+                Ok(snap) => {
+                    self.loading_snapshot = false;
+                    self.connection_error = None;
+                    if self.selected_shoot.is_none() {
+                        self.selected_shoot = snap.shoots.first().map(|s| s.id);
+                    }
+                    let clip_ids: Vec<ContentId> =
+                        snap.clips.iter().take(48).map(|c| c.id).collect();
+                    self.snapshot = Some(snap);
+                    for cid in clip_ids {
+                        self.ensure_thumb(cid);
+                    }
                 }
-                let clip_ids: Vec<ContentId> = snap.clips.iter().take(48).map(|c| c.id).collect();
-                self.snapshot = Some(snap);
-                for cid in clip_ids {
-                    self.ensure_thumb(cid);
+                Err(e) => {
+                    self.loading_snapshot = false;
+                    self.connection_error = Some(e);
                 }
-            }
-            BgEvent::Snapshot(Err(e)) => {
-                self.loading_snapshot = false;
-                self.connection_error = Some(e);
-            }
+            },
             BgEvent::TagsUpdated(Ok((idx, msg))) => {
                 if let Some(snap) = &mut self.snapshot {
                     snap.tags = idx;
@@ -695,7 +698,7 @@ impl TapelibApp {
             let res = Session::connect(cfg)
                 .and_then(|s| s.snapshot())
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::Snapshot(res));
+            let _ = tx.send(BgEvent::Snapshot(Box::new(res)));
         });
         cx.notify();
     }

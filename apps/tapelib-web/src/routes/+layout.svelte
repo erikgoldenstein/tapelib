@@ -16,7 +16,8 @@
 		['/', 'Library'],
 		['/ingests', 'Upload & Ingest'],
 		['/edit', 'Proxies & Edit'],
-		['/devices', 'Devices & Clocks']
+		['/devices', 'Devices & Clocks'],
+		['/settings', 'Settings & Pairing']
 	];
 
 	async function load() {

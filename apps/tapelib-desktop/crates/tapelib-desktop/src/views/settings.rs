@@ -34,6 +34,227 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         }
     };
 
+    let mut workers_card = panel().flex().flex_col().gap(px(10.0)).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(section_label("Connected Worker Nodes"))
+            .child(muted_pill(app.snapshot.as_ref().map_or_else(
+                || "—".into(),
+                |s| format!("Analysis: {}", s.workers.analysis_mode),
+            ))),
+    );
+
+    let worker_list = app
+        .snapshot
+        .as_ref()
+        .map_or(&[][..], |s| s.workers.workers.as_slice());
+    if worker_list.is_empty() {
+        workers_card = workers_card.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(c(INK_SECONDARY))
+                .child("No worker nodes have checked in since the server started. Pair a worker below (role: Worker) or start tapelib-worker on your GPU node."),
+        );
+    } else {
+        for w in worker_list {
+            let mut caps_row = div().flex().flex_wrap().gap(px(4.0));
+            if let Some(enc) = &w.encoder {
+                caps_row = caps_row.child(muted_pill(enc.clone()));
+            }
+            for cap in &w.capabilities {
+                caps_row = caps_row.child(muted_pill(cap.clone()));
+            }
+            workers_card = workers_card.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(c(BG_ELEVATED))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div().size(px(8.0)).rounded(px(999.0)).bg(c(if w.online {
+                                            LEVEL_SAFE
+                                        } else {
+                                            LEVEL_NONE
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(INK_PRIMARY))
+                                            .child(format!("worker:{}", w.name)),
+                                    )
+                                    .child(muted_pill(if w.online { "Online" } else { "Offline" })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c(INK_TERTIARY))
+                                    .child(format!("seen {}s ago", w.last_seen_s_ago)),
+                            ),
+                    )
+                    .child(caps_row)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!(
+                                "Derivatives: {} · Renders: {} · Last: {}",
+                                w.derivatives_uploaded, w.renders_uploaded, w.last_route
+                            )),
+                    ),
+            );
+        }
+    }
+
+    let mut pending_card = panel().flex().flex_col().gap(px(8.0)).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(section_label("Jobs Waiting to Run"))
+            .child(muted_pill(app.snapshot.as_ref().map_or_else(
+                || "—".into(),
+                |s| {
+                    if s.work_overview.quarantined > 0 {
+                        format!(
+                            "{} waiting · {} quarantined",
+                            s.work_overview.total_waiting, s.work_overview.quarantined
+                        )
+                    } else {
+                        format!("{} waiting", s.work_overview.total_waiting)
+                    }
+                },
+            ))),
+    );
+    if let Some(snap) = &app.snapshot {
+        for q in &snap.work_overview.pending {
+            pending_card = pending_card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(c(BG_ELEVATED))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(INK_PRIMARY))
+                                    .child(format!("{} ({})", q.kind, q.recipe)),
+                            )
+                            .child(muted_pill(q.executor.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(if q.waiting > 0 {
+                                c(ACCENT_INK)
+                            } else {
+                                c(INK_SECONDARY)
+                            })
+                            .child(format!("{} waiting · {} done", q.waiting, q.completed)),
+                    ),
+            );
+        }
+    }
+
+    let mut log_card = panel()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_label("Work History & Logs"));
+    if let Some(snap) = &app.snapshot {
+        if snap.work_overview.logs.is_empty() {
+            log_card = log_card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(c(INK_SECONDARY))
+                    .child("No completed work or logs recorded yet."),
+            );
+        } else {
+            for entry in snap.work_overview.logs.iter().take(25) {
+                let badge_hex = match entry.level.as_str() {
+                    "ok" => LEVEL_SAFE,
+                    "error" => LEVEL_NONE,
+                    "warn" => 0xb86e00,
+                    _ => BORDER_SUBTLE,
+                };
+                log_card = log_card.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(c(BG_ELEVATED))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(c(badge_hex))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(INK_PRIMARY))
+                                                .child(entry.kind.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(c(INK_PRIMARY))
+                                                .child(entry.summary.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(c(INK_TERTIARY))
+                                        .child(entry.actor.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+    }
+
     // Connection settings card
     let connection_card = panel()
         .flex()
@@ -268,6 +489,9 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         .flex_col()
         .gap(px(20.0))
         .child(header)
+        .child(workers_card)
+        .child(pending_card)
+        .child(log_card)
         .child(connection_card)
         .child(enroll_card)
         .child(mint_card)
