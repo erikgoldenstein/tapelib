@@ -1,10 +1,25 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import type { AnalysisExecutor, ClipAnalysis, SegmentObservation } from '#lib/api.ts';
 	import { fmtDuration } from '#lib/format.ts';
 	import { PlayerController } from './controller.svelte.ts';
 	import { SPEED_PRESETS, type PlayerConfig } from './types.ts';
 
-	let { config }: { config: PlayerConfig } = $props();
+	let {
+		config,
+		analysis = null,
+		analysisMode = 'both',
+		analyzing = false,
+		onAnalyzeNow
+	}: {
+		config: PlayerConfig;
+		analysis?: ClipAnalysis | null;
+		analysisMode?: AnalysisExecutor;
+		analyzing?: boolean;
+		onAnalyzeNow?: () => void;
+	} = $props();
+
+	let hoveredSeg = $state<SegmentObservation | null>(null);
 	// Initialize controller once; subsequent prop changes flow through `updateConfig`.
 	// svelte-ignore state_referenced_locally
 	const ctrl = new PlayerController(config);
@@ -169,6 +184,55 @@
 				</div>
 			{/if}
 		</div>
+
+		{#if analysis && analysis.segments.length > 0}
+			<div class="qa-timeline" data-testid="analysis-timeline" aria-label="Clip quality segments">
+				<div class="qa-bar">
+					{#each analysis.segments as seg, i (i)}
+						<button
+							type="button"
+							class={`qa-cell qa-${seg.rating}`}
+							class:qa-cut={seg.scene_cut}
+							title={`${fmtDuration(seg.start_s)}–${fmtDuration(seg.end_s)} · ${seg.rating} (${Math.round(seg.quality * 100)}%)${seg.flags?.length ? ' · ' + seg.flags.join(', ') : ''}`}
+							onpointerenter={() => (hoveredSeg = seg)}
+							onpointerleave={() => (hoveredSeg = null)}
+							onclick={() => ctrl.seekTo(seg.start_s)}
+						></button>
+					{/each}
+				</div>
+				<div class="qa-meta">
+					<span class={`qa-pill qa-${analysis.rating}`}>
+						{Math.round(analysis.overall_score * 100)}% {analysis.rating}
+					</span>
+					{#if hoveredSeg}
+						<span class="qa-detail tabular">
+							{fmtDuration(hoveredSeg.start_s)}–{fmtDuration(hoveredSeg.end_s)} · {hoveredSeg.rating} ({Math.round(hoveredSeg.quality * 100)}%)
+							{#if hoveredSeg.flags?.length} · {hoveredSeg.flags.join(', ')}{/if}
+						</span>
+					{:else}
+						<span class="qa-detail">
+							Focus {Math.round(analysis.mean_sharpness * 100)}% · Exposure {Math.round(analysis.mean_exposure * 100)}% · Steady {Math.round(analysis.mean_stability * 100)}%
+						</span>
+					{/if}
+					{#if analysis.best_window}
+						<button
+							type="button"
+							class="text-btn qa-jump"
+							onclick={() => ctrl.seekTo(analysis!.best_window!.start_s)}
+						>
+							Jump to best ({fmtDuration(analysis.best_window.start_s)}–{fmtDuration(analysis.best_window.end_s)})
+						</button>
+					{/if}
+				</div>
+			</div>
+		{:else if onAnalyzeNow && (analysisMode === 'host' || analysisMode === 'both')}
+			<div class="qa-empty">
+				<span class="muted">No clip quality analysis yet.</span>
+				<button type="button" class="text-btn" disabled={analyzing} onclick={onAnalyzeNow}>
+					{analyzing ? 'Analyzing…' : 'Analyze clip'}
+				</button>
+			</div>
+		{/if}
 	</div>
 
 	<!-- Modern control bar -->
@@ -627,5 +691,76 @@
 	}
 	.tabular {
 		font-variant-numeric: tabular-nums;
+	}
+	.qa-timeline {
+		display: grid;
+		gap: 0.3rem;
+		margin-top: 0.3rem;
+	}
+	.qa-bar {
+		display: flex;
+		gap: 1px;
+		height: 10px;
+		border-radius: 4px;
+		overflow: hidden;
+		background: var(--line);
+	}
+	.qa-cell {
+		flex: 1;
+		border: none;
+		padding: 0;
+		margin: 0;
+		height: 100%;
+		cursor: pointer;
+		opacity: 0.88;
+	}
+	.qa-cell:hover {
+		opacity: 1;
+		filter: brightness(1.18);
+	}
+	.qa-cell.qa-good {
+		background: #3b9a6d;
+	}
+	.qa-cell.qa-fair {
+		background: #c98a2e;
+	}
+	.qa-cell.qa-poor {
+		background: #c44b4b;
+	}
+	.qa-cell.qa-cut {
+		box-shadow: inset 2px 0 0 rgba(255, 255, 255, 0.85);
+	}
+	.qa-meta,
+	.qa-empty {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		font-size: 0.78rem;
+		margin-top: 0.15rem;
+	}
+	.qa-pill {
+		font-weight: 600;
+		padding: 0.05rem 0.45rem;
+		border-radius: 999px;
+		text-transform: capitalize;
+	}
+	.qa-pill.qa-good {
+		background: color-mix(in srgb, #3b9a6d 20%, transparent);
+		color: #5fd19a;
+	}
+	.qa-pill.qa-fair {
+		background: color-mix(in srgb, #c98a2e 22%, transparent);
+		color: #f2c16b;
+	}
+	.qa-pill.qa-poor {
+		background: color-mix(in srgb, #c44b4b 22%, transparent);
+		color: #f28b8b;
+	}
+	.qa-detail {
+		color: var(--muted);
+	}
+	.qa-jump {
+		margin-left: auto;
 	}
 </style>

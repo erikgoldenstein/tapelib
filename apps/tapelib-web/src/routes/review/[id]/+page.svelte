@@ -6,6 +6,8 @@
 		api,
 		originalUrl,
 		posterUrl,
+		type AnalysisExecutor,
+		type ClipAnalysis,
 		type ContentMetadata
 	} from '#lib/api.ts';
 	import {
@@ -24,6 +26,9 @@
 
 	const id = $derived(page.params.id ?? '');
 	let meta = $state<ContentMetadata | null>(null);
+	let analysis = $state<ClipAnalysis | null>(null);
+	let analysisMode = $state<AnalysisExecutor>('both');
+	let analyzing = $state(false);
 	let loading = $state(true);
 	let loadError = $state('');
 	let copied = $state('');
@@ -58,12 +63,35 @@
 		if (!id) return;
 		loading = true;
 		loadError = '';
+		analysis = null;
 		try {
-			meta = await api.metadata(id, inspect);
+			const [m, overview] = await Promise.all([
+				api.metadata(id, inspect),
+				api.analysis().catch(() => null)
+			]);
+			meta = m;
+			if (overview) {
+				analysisMode = overview.mode;
+				if (overview.clips[id]) {
+					analysis = await api.clipAnalysis(id).catch(() => null);
+				}
+			}
 		} catch (e) {
 			loadError = (e as Error).message;
 		} finally {
 			loading = false;
+		}
+	}
+
+	async function runAnalyzeNow() {
+		if (!id || analyzing) return;
+		analyzing = true;
+		try {
+			analysis = await api.analyzeClip(id);
+		} catch (e) {
+			loadError = (e as Error).message;
+		} finally {
+			analyzing = false;
 		}
 	}
 
@@ -187,7 +215,13 @@
 
 <section class="panel player-panel" aria-label="Video player" data-testid="player-panel">
 	{#if playerConfig}
-		<VideoPlayer config={playerConfig} />
+		<VideoPlayer
+			config={playerConfig}
+			{analysis}
+			{analysisMode}
+			{analyzing}
+			onAnalyzeNow={runAnalyzeNow}
+		/>
 	{:else if loading}
 		<p class="muted">Inspecting media…</p>
 	{:else}

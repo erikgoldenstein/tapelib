@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/analysis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_overview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/cards": {
         parameters: {
             query?: never;
@@ -137,6 +153,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/contents/{cid}/analysis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["content_analysis"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/analyze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["content_analyze_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/contents/{cid}/hls/index.m3u8": {
         parameters: {
             query?: never;
@@ -209,6 +257,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["content_poster"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/sprite": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["content_sprite"];
         put?: never;
         post?: never;
         delete?: never;
@@ -820,6 +884,18 @@ export interface components {
             offset_ms?: number | null;
             synchronized?: boolean | null;
         };
+        /**
+         * @description Who runs content analysis (`docs/content-analysis.md`): remote workers (e.g. `g0`), the
+         *     archive host itself (`s0`), both cooperating, or disabled.
+         * @enum {string}
+         */
+        AnalysisExecutor: "off" | "worker" | "host" | "both";
+        AnalysisOverview: {
+            clips: {
+                [key: string]: components["schemas"]["ClipAnalysisSummary"];
+            };
+            mode: components["schemas"]["AnalysisExecutor"];
+        };
         /** @description Every error body. */
         ApiError: {
             /** @description `failed`, `offset`, `wrong-state`, `not-found`, `bad-request`, `forbidden`, `read-only`, `internal` */
@@ -829,6 +905,11 @@ export interface components {
             have?: number | null;
             message: string;
         };
+        /**
+         * @description Per-kind apply policy (`docs/content-analysis.md`).
+         * @enum {string}
+         */
+        ApplyPolicy: "suggest" | "fill-missing" | "auto";
         AudioStreamInfo: {
             /** Format: int32 */
             bitrate?: number | null;
@@ -943,6 +1024,67 @@ export interface components {
             ][];
             /** Format: date-time */
             time?: string | null;
+        };
+        /** @description Full clip analysis document stored in `derived/analysis/<cid>/clip-quality-v1.json`. */
+        ClipAnalysis: {
+            analyzer: string;
+            best_window?: components["schemas"]["TimeWindow"] | null;
+            /** Format: double */
+            duration_s: number;
+            /** @description Clip-level flags (e.g. `sharp`, `steady`, `blurry`, `shaky`, `dark`, `overexposed`). */
+            flags?: string[];
+            /** Format: float */
+            mean_exposure: number;
+            /**
+             * Format: float
+             * @description Mean normalized scores across the clip.
+             */
+            mean_sharpness: number;
+            /** Format: float */
+            mean_stability: number;
+            /** Format: float */
+            overall_score: number;
+            /** @description Interpreter proposals derived from these observations. */
+            proposals?: components["schemas"]["Proposal"][];
+            rating: components["schemas"]["QualityBand"];
+            /** @description Timestamps (seconds) of detected shot/scene cuts. */
+            scene_cuts?: number[];
+            /** @description Ordered time windows across the clip (rendered under the video player). */
+            segments: components["schemas"]["SegmentObservation"][];
+            /** @description One-line human-readable takeaway for clip selection. */
+            summary: string;
+            /** Format: int32 */
+            version: number;
+        };
+        /**
+         * @description Compact summary embedded in the catalog's `derivatives.made` JSON so the library overview can
+         *     display quality badges and mini heatmaps for hundreds of clips without reading JSON files.
+         */
+        ClipAnalysisSummary: {
+            analyzer: string;
+            best_window?: components["schemas"]["TimeWindow"] | null;
+            /** Format: double */
+            duration_s: number;
+            flags?: string[];
+            /** Format: float */
+            mean_exposure: number;
+            /** Format: float */
+            mean_sharpness: number;
+            /** Format: float */
+            mean_stability: number;
+            /** Format: float */
+            overall_score: number;
+            rating: components["schemas"]["QualityBand"];
+            /** Format: int32 */
+            scene_cut_count: number;
+            /**
+             * @description Compact per-segment quality bands (downsampled to at most 24 buckets) for library-card
+             *     mini heatmaps.
+             */
+            strip?: components["schemas"]["QualityBand"][];
+            summary: string;
+            /** Format: int32 */
+            version: number;
         };
         /** @description One clip returned by `GET /v1/clips/search` with its tags and proxy status. */
         ClipSearchHit: {
@@ -1253,6 +1395,24 @@ export interface components {
             /** @description Content ID of the project file as sent. */
             project: components["schemas"]["ContentId"];
         };
+        /** @description Stage 2 interpreter proposal derived from observations (`docs/content-analysis.md`). */
+        Proposal: {
+            analyzer: string;
+            /** Format: float */
+            confidence: number;
+            kind: string;
+            policy: components["schemas"]["ApplyPolicy"];
+            reason: string;
+            scope: string;
+            value: unknown;
+            /** Format: int32 */
+            version: number;
+        };
+        /**
+         * @description Coarse usability band for quick visual scanning in the library overview and playback bar.
+         * @enum {string}
+         */
+        QualityBand: "good" | "fair" | "poor";
         RawTime: {
             /** @description Wall-clock digits as the device wrote them. */
             civil: string;
@@ -1356,6 +1516,41 @@ export interface components {
             /** Format: double */
             start_s: number;
         };
+        /** @description One analyzed time window of a video clip (`docs/content-analysis.md` Observation). */
+        SegmentObservation: {
+            /** Format: double */
+            end_s: number;
+            /**
+             * Format: float
+             * @description Exposure balance score in `0.0..=1.0` (penalizes clipped blacks/highlights).
+             */
+            exposure: number;
+            /**
+             * @description Concise tags explaining why this window scored well or poorly (`sharp`, `steady`,
+             *     `blurry`, `shaky`, `dark`, `overexposed`, `scene-cut`).
+             */
+            flags?: string[];
+            /**
+             * Format: float
+             * @description Composite usability score in `0.0..=1.0`.
+             */
+            quality: number;
+            rating: components["schemas"]["QualityBand"];
+            /** @description True when a shot/scene cut occurs at the start of this window. */
+            scene_cut?: boolean;
+            /**
+             * Format: float
+             * @description Focus/sharpness score in `0.0..=1.0` (higher = crisper edges).
+             */
+            sharpness: number;
+            /**
+             * Format: float
+             * @description Camera steadiness in `0.0..=1.0` (higher = steadier framing).
+             */
+            stability: number;
+            /** Format: double */
+            start_s: number;
+        };
         Shoot: {
             clips: components["schemas"]["ContentId"][];
             devices: string[];
@@ -1445,6 +1640,15 @@ export interface components {
             parent?: string | null;
             tag: string;
             total_count: number;
+        };
+        /** @description Best contiguous usable range inside a clip. */
+        TimeWindow: {
+            /** Format: double */
+            end_s: number;
+            /** Format: float */
+            score: number;
+            /** Format: double */
+            start_s: number;
         };
         TransferReport: {
             /** Format: int64 */
@@ -1588,6 +1792,35 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    analysis_overview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Compact clip-quality analysis summaries for the library overview, plus the configured executor mode */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnalysisOverview"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     cards: {
         parameters: {
             query?: never;
@@ -1932,6 +2165,79 @@ export interface operations {
             };
         };
     };
+    content_analysis: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Full clip-quality analysis including per-segment scores, scene cuts, and proposals */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClipAnalysis"];
+                };
+            };
+            /** @description Not analyzed yet */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    content_analyze_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Full clip-quality analysis (returned immediately if cached, or computed on the host) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClipAnalysis"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     content_hls_index: {
         parameters: {
             query?: {
@@ -2089,6 +2395,49 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Cached JPEG preview/poster frame */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": number[];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    content_sprite: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Tile width in pixels (default 220, clamped to 80..=320). Ignored when serving a prebuilt
+                 *     worker sprite sheet.
+                 */
+                width?: number;
+                /**
+                 * @description Maximum number of frames in the contact sheet (default 16, clamped to 4..=32). Ignored
+                 *     when serving a prebuilt worker sprite sheet.
+                 */
+                frames?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Hover-scrub JPEG contact sheet (prebuilt worker sprite or cached on-demand strip); grid geometry in X-Sprite-* headers */
             200: {
                 headers: {
                     [name: string]: unknown;

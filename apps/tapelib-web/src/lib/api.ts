@@ -25,6 +25,12 @@ export type TagIndex = S['TagIndex'];
 export type TagChange = S['TagChange'];
 export type ClipSearchHit = S['ClipSearchHit'];
 export type ParsedQuery = S['ParsedQuery'];
+export type AnalysisExecutor = S['AnalysisExecutor'];
+export type AnalysisOverview = S['AnalysisOverview'];
+export type ClipAnalysis = S['ClipAnalysis'];
+export type ClipAnalysisSummary = S['ClipAnalysisSummary'];
+export type SegmentObservation = S['SegmentObservation'];
+export type QualityBand = S['QualityBand'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -53,6 +59,19 @@ export const api = {
 	// openapi-fetch widens the sidecar tuples to arrays; the schema says [path, content].
 	clips: () => ok(client.GET('/v1/clips')) as Promise<Clip[]>,
 	tags: () => ok(client.GET('/v1/tags')),
+	analysis: () => ok(client.GET('/v1/analysis')) as Promise<AnalysisOverview>,
+	clipAnalysis: (cid: string) =>
+		ok(
+			client.GET('/v1/contents/{cid}/analysis', {
+				params: { path: { cid } }
+			})
+		) as Promise<ClipAnalysis>,
+	analyzeClip: (cid: string) =>
+		ok(
+			client.POST('/v1/contents/{cid}/analyze', {
+				params: { path: { cid } }
+			})
+		) as Promise<ClipAnalysis>,
 	updateTags: (change: TagChange) => ok(client.POST('/v1/tags', { body: change })),
 	searchClips: (q: string, tag?: string) =>
 		ok(

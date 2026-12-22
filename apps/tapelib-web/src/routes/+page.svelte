@@ -1,6 +1,7 @@
 <script lang="ts">
 	import {
 		api,
+		type AnalysisOverview,
 		type Clip,
 		type ClipSearchHit,
 		type Shoot,
@@ -39,6 +40,7 @@
 	let shoots = $state<Shoot[]>([]);
 	let clips = $state<Map<string, Clip>>(new Map());
 	let tagIndex = $state<TagIndex>({ tags: [], by_content: {} });
+	let analysis = $state<AnalysisOverview>({ mode: 'both', clips: {} });
 	let error = $state('');
 	let loading = $state(true);
 	let open = $state<string | null>(null);
@@ -56,10 +58,16 @@
 
 	async function load() {
 		try {
-			const [s, c, t] = await Promise.all([api.shoots(), api.clips(), api.tags()]);
+			const [s, c, t, a] = await Promise.all([
+				api.shoots(),
+				api.clips(),
+				api.tags(),
+				api.analysis().catch(() => ({ mode: 'both' as const, clips: {} }))
+			]);
 			shoots = s.sort((a, b) => b.start.localeCompare(a.start));
 			clips = new Map(c.map((x) => [x.id, x]));
 			tagIndex = t;
+			analysis = a;
 			error = '';
 			if (searchQuery.trim() || activeProjectTag) {
 				searchHits = await api.searchClips(searchQuery.trim(), activeProjectTag ?? undefined);
@@ -260,6 +268,7 @@
 
 			<ul class="clips">
 				{#each searchHits.slice(0, shownHits) as h (h.clip.id)}
+					{@const qa = analysis.clips[h.clip.id]}
 					<li>
 						<input
 							type="checkbox"
@@ -269,11 +278,28 @@
 						/>
 						<Scrub content={h.clip.id} label={fileName(h.clip.primary)} />
 						<div>
-							<a href={`/review/${h.clip.id}`}>{fileName(h.clip.primary)}</a>
+							<div class="clip-title-row">
+								<a href={`/review/${h.clip.id}`}>{fileName(h.clip.primary)}</a>
+								{#if qa}
+									<span class={`qa-badge qa-${qa.rating}`} title={qa.summary}>
+										{Math.round(qa.overall_score * 100)}% {qa.rating}
+									</span>
+								{/if}
+							</div>
 							<div class="muted">
 								{fmtDate(h.clip.time)} · {h.clip.device ?? 'unknown device'}
 								{#if h.clip.duration_s} · {h.clip.duration_s.toFixed(1)} s{/if}
 							</div>
+							{#if qa}
+								{#if qa.strip?.length}
+									<div class="qa-strip" title={qa.summary} aria-label="Clip quality timeline">
+										{#each qa.strip as b, bi (bi)}
+											<span class={`qa-seg qa-${b}`}></span>
+										{/each}
+									</div>
+								{/if}
+								<div class="muted small-text">{qa.summary}</div>
+							{/if}
 							{#if h.tags.length}
 								<div class="clip-tags">
 									{#each h.tags as t (t)}
@@ -339,15 +365,33 @@
 						{@const c = clips.get(id)}
 						{#if c}
 							{@const ctags = tagIndex.by_content[c.id] ?? []}
+							{@const qa = analysis.clips[c.id]}
 							<li>
 								<Scrub content={c.id} label={fileName(c.primary)} />
 								<div>
-									<a href={`/review/${c.id}`}>{fileName(c.primary)}</a>
+									<div class="clip-title-row">
+										<a href={`/review/${c.id}`}>{fileName(c.primary)}</a>
+										{#if qa}
+											<span class={`qa-badge qa-${qa.rating}`} title={qa.summary}>
+												{Math.round(qa.overall_score * 100)}% {qa.rating}
+											</span>
+										{/if}
+									</div>
 									<div class="muted">{fmtDate(c.time)} · {c.device ?? 'unknown device'}</div>
 									<div class="muted">
 										time: {c.confidence}{c.duration_s ? ` · ${c.duration_s.toFixed(1)} s` : ''}
 										{#if c.sidecars.length} · {c.sidecars.length} sidecar(s){/if}
 									</div>
+									{#if qa}
+										{#if qa.strip?.length}
+											<div class="qa-strip" title={qa.summary} aria-label="Clip quality timeline">
+												{#each qa.strip as b, bi (bi)}
+													<span class={`qa-seg qa-${b}`}></span>
+												{/each}
+											</div>
+										{/if}
+										<div class="muted small-text">{qa.summary}</div>
+									{/if}
 									{#if ctags.length}
 										<div class="clip-tags">
 											{#each ctags as t (t)}<span class="mini-tag">#{t}<button type="button" class="untag" aria-label={`Remove #${t}`} title="Remove tag (admin)" onclick={() => removeTag(c.id, t)}>×</button></span>{/each}
@@ -399,6 +443,16 @@
 	.meta { margin: 0.3rem 0 0; }
 	.clips { margin-top: 0.5rem; }
 	.clips li { display: flex; gap: 0.8rem; align-items: flex-start; }
+	.clip-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; }
+	.qa-badge { font-size: 0.72rem; font-weight: 600; padding: 0.06rem 0.45rem; border-radius: 999px; text-transform: capitalize; }
+	.qa-badge.qa-good { background: color-mix(in srgb, #3b9a6d 20%, transparent); color: #5fd19a; }
+	.qa-badge.qa-fair { background: color-mix(in srgb, #c98a2e 22%, transparent); color: #f2c16b; }
+	.qa-badge.qa-poor { background: color-mix(in srgb, #c44b4b 22%, transparent); color: #f28b8b; }
+	.qa-strip { display: flex; gap: 1px; height: 5px; width: min(16rem, 100%); border-radius: 3px; overflow: hidden; margin: 0.25rem 0 0.15rem; background: var(--line); }
+	.qa-seg { flex: 1; height: 100%; }
+	.qa-seg.qa-good { background: #3b9a6d; }
+	.qa-seg.qa-fair { background: #c98a2e; }
+	.qa-seg.qa-poor { background: #c44b4b; }
 	.clip-actions { display: flex; gap: 0.6rem; align-items: center; margin-top: 0.25rem; }
 	.small-link { font-size: 0.82rem; }
 	.bar { display: flex; gap: 0.6rem; align-items: center; }
