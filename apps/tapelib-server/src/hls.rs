@@ -49,6 +49,8 @@ pub struct HlsQualityQuery {
 
 struct ActiveWorker {
     child: Child,
+    /// A slot of `MediaRuntime`'s transcode limit, freed when the worker is dropped.
+    _permit: tokio::sync::OwnedSemaphorePermit,
     start_segment: u32,
     stderr: Arc<Mutex<String>>,
 }
@@ -83,7 +85,9 @@ impl std::fmt::Debug for HlsManager {
 
 impl Default for HlsManager {
     fn default() -> Self {
-        let base_dir = std::env::temp_dir().join(format!("tapelib-hls-{}", std::process::id()));
+        let tmp = std::env::temp_dir();
+        sweep_stale_dirs(&tmp);
+        let base_dir = tmp.join(format!("tapelib-hls-{}", std::process::id()));
         Self {
             base_dir,
             sessions: Mutex::new(HashMap::new()),
@@ -119,6 +123,26 @@ impl HlsManager {
                 }))
             })
             .clone()
+    }
+
+    /// Stops the workers of `cid` in other qualities than `quality` whose session is not in
+    /// use right now (never waits: the caller holds its own session).
+    pub fn stop_other_qualities(&self, cid: ContentId, quality: &str) {
+        let others: Vec<Arc<tokio::sync::Mutex<HlsSession>>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((c, q), _)| *c == cid && q != quality)
+            .map(|(_, s)| s.clone())
+            .collect();
+        for s in others {
+            if let Ok(mut sess) = s.try_lock()
+                && let Some(mut w) = sess.worker.take()
+            {
+                let _ = w.child.start_kill();
+            }
+        }
     }
 
     /// Stops idle transcode workers and prunes old segment directories when over budget.
@@ -515,6 +539,22 @@ pub async fn segment_response(
                     )
                 })?;
 
+                // Every transcode counts against one limit (live streams, posters, HLS). A
+                // viewer switching quality frees the other quality's worker first.
+                let permit = match rt.transcode_permits().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        rt.hls().stop_other_qualities(cid, q);
+                        rt.transcode_permits().try_acquire_owned().map_err(|_| {
+                            api_err(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "busy",
+                                "every transcode slot is in use; retry shortly",
+                            )
+                        })?
+                    }
+                };
+
                 let bin = tapelib_binary();
                 let mut cmd = Command::new(&bin);
                 cmd.arg("hls-stream")
@@ -558,6 +598,7 @@ pub async fn segment_response(
 
                 sess.worker = Some(ActiveWorker {
                     child,
+                    _permit: permit,
                     start_segment: index,
                     stderr: stderr_buf,
                 });
@@ -733,5 +774,44 @@ mod tests {
         assert!(pl.contains("seg/1.ts?quality=720p"));
         assert!(pl.contains("seg/2.ts?quality=720p"));
         assert!(pl.ends_with("#EXT-X-ENDLIST\n"));
+    }
+}
+
+/// Removes `tapelib-hls-<pid>` directories of processes that are gone (a crash or SIGKILL
+/// skips `Drop`, which would leave segments in `$TMPDIR` for good).
+fn sweep_stale_dirs(tmp: &Path) {
+    let Ok(rd) = std::fs::read_dir(tmp) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("tapelib-hls-"))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    #[test]
+    fn stale_segment_dirs_of_dead_processes_are_removed() {
+        let t = tempfile::tempdir().unwrap();
+        // PIDs above the kernel maximum (2^22) never exist.
+        let dead = t.path().join("tapelib-hls-4294967");
+        let mine = t.path().join(format!("tapelib-hls-{}", std::process::id()));
+        let other = t.path().join("unrelated");
+        for d in [&dead, &mine, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        super::sweep_stale_dirs(t.path());
+        assert!(!dead.exists());
+        assert!(mine.exists() && other.exists());
     }
 }

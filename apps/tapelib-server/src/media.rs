@@ -42,8 +42,8 @@ use crate::{ApiFailure, api_err};
 /// Runtime state for isolated media subprocesses: caches immutable `MediaInspection` and poster
 /// JPEG results keyed by `ContentId` and caps concurrent live transcode processes.
 pub struct MediaRuntime {
-    inspect_cache: Mutex<HashMap<ContentId, Result<MediaInspection, String>>>,
-    poster_cache: Mutex<HashMap<(ContentId, Option<u32>, u32), Result<Bytes, String>>>,
+    inspect_cache: Mutex<BoundedCache<ContentId, Result<MediaInspection, String>>>,
+    poster_cache: Mutex<BoundedCache<(ContentId, Option<u32>, u32), Result<Bytes, String>>>,
     transcode_permits: Arc<Semaphore>,
     hls: crate::hls::HlsManager,
 }
@@ -51,8 +51,8 @@ pub struct MediaRuntime {
 impl Default for MediaRuntime {
     fn default() -> Self {
         Self {
-            inspect_cache: Mutex::new(HashMap::new()),
-            poster_cache: Mutex::new(HashMap::new()),
+            inspect_cache: Mutex::new(BoundedCache::new(4096)),
+            poster_cache: Mutex::new(BoundedCache::new(256)),
             transcode_permits: Arc::new(Semaphore::new(4)),
             hls: crate::hls::HlsManager::default(),
         }
@@ -70,6 +70,11 @@ impl MediaRuntime {
         &self.hls
     }
 
+    /// The one limit on concurrent transcode processes.
+    pub fn transcode_permits(&self) -> Arc<Semaphore> {
+        self.transcode_permits.clone()
+    }
+
     fn cached_inspect(&self, cid: ContentId) -> Option<Result<MediaInspection, String>> {
         self.inspect_cache
             .lock()
@@ -83,9 +88,6 @@ impl MediaRuntime {
             .inspect_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.len() > 4096 {
-            g.clear();
-        }
         g.insert(cid, res);
     }
 
@@ -102,9 +104,6 @@ impl MediaRuntime {
             .poster_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.len() > 256 {
-            g.clear();
-        }
         g.insert(key, res);
     }
 }
@@ -1065,4 +1064,68 @@ pub fn finalize_metadata(
         snap.meta.stream_presets = stream_presets_for(snap.meta.media.as_ref());
     }
     snap.meta
+}
+
+/// A map that drops its oldest entries past `cap` (instead of emptying itself, which made
+/// every client recompute everything at the same moment).
+#[derive(Debug)]
+pub struct BoundedCache<K, V> {
+    cap: usize,
+    map: HashMap<K, V>,
+    order: std::collections::VecDeque<K>,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> BoundedCache<K, V> {
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn get(&self, k: &K) -> Option<&V> {
+        self.map.get(k)
+    }
+
+    pub fn insert(&mut self, k: K, v: V) {
+        if self.map.insert(k.clone(), v).is_none() {
+            self.order.push_back(k);
+        }
+        while self.map.len() > self.cap {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::BoundedCache;
+
+    #[test]
+    fn oldest_entries_go_first() {
+        let mut c = BoundedCache::new(2);
+        c.insert(1, "a");
+        c.insert(2, "b");
+        c.insert(1, "a2");
+        c.insert(3, "c");
+        assert_eq!(
+            (c.get(&1), c.get(&2), c.get(&3), c.len()),
+            (None, Some(&"b"), Some(&"c"), 2)
+        );
+    }
 }

@@ -626,6 +626,26 @@ fn live_transcode_and_deep_inspect_stream_mp4() {
         .unwrap();
     assert!(poster.len() > 128, "expected non-empty JPEG poster");
     assert_eq!(&poster[..2], &[0xff, 0xd8], "expected JPEG SOI header");
+
+    // VOD HLS: master and media playlists, then a real MPEG-TS segment (sync byte 0x47).
+    let master = reader
+        .get_bytes(&format!("/v1/contents/{cid}/hls/master.m3u8"))
+        .unwrap();
+    let master = String::from_utf8(master).unwrap();
+    assert!(master.starts_with("#EXTM3U"), "{master}");
+    let index = reader
+        .get_bytes(&format!("/v1/contents/{cid}/hls/index.m3u8?quality=360p"))
+        .unwrap();
+    let index = String::from_utf8(index).unwrap();
+    assert!(index.contains("#EXT-X-ENDLIST"), "{index}");
+    let seg = reader
+        .get_bytes(&format!("/v1/contents/{cid}/hls/seg/0.ts?quality=360p"))
+        .unwrap();
+    assert!(
+        seg.len() >= 188 && seg[0] == 0x47,
+        "expected MPEG-TS, got {} bytes",
+        seg.len()
+    );
 }
 
 #[test]
