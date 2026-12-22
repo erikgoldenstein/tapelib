@@ -14,6 +14,7 @@
 //! ingests are held as `tapelib_core::ingest` typestates, so the order of checks is enforced by
 //! the compiler, and rebuilt from the journal on open (S2.3).
 
+pub mod analysis;
 pub mod derived;
 pub mod drill;
 mod failpoint;

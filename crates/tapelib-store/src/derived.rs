@@ -123,31 +123,13 @@ impl Archive {
         version: u32,
         tool: &str,
     ) -> Result<Vec<ContentId>> {
-        const STILLS: &[&str] = &[
-            "jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "webp", "dng", "cr2", "cr3",
-            "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
-        ];
-        // Video containers GStreamer can decode even when the pure-Rust probe has no parser
-        // for them yet (e.g. MPEG-TS `.ts` from HDZero / broadcast recorders).
-        const VIDEO_FALLBACK: &[&str] = &[
-            "ts", "m2t", "mts", "m2ts", "mkv", "avi", "webm", "mpg", "mpeg",
-        ];
+        use tapelib_analysis::manifest::{MediaClass, classify_media};
         let class = |c: &tapelib_organize::Clip, p: Option<&serde_json::Value>| {
-            let f = p.map(|p| &p["fields"]);
-            let has = |k: &str| f.is_some_and(|f| f[k].is_number());
-            let ext = std::path::Path::new(&c.primary)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            let still = ext.as_deref().is_some_and(|e| STILLS.contains(&e))
-                || (has("width") && !has("duration_s"));
-            let video_fallback = ext.as_deref().is_some_and(|e| VIDEO_FALLBACK.contains(&e));
+            let mc = classify_media(&c.primary, p);
             match kind_ {
-                "proxy" | "sprite" | "hls" | "analysis" => {
-                    !still && ((has("width") && has("duration_s")) || video_fallback)
-                }
-                "waveform" => !still && (has("duration_s") || video_fallback),
-                "thumb" => still,
+                "proxy" | "sprite" | "hls" | "analysis" => mc == MediaClass::Video,
+                "waveform" => matches!(mc, MediaClass::Video | MediaClass::Audio),
+                "thumb" => mc == MediaClass::Image,
                 _ => false,
             }
         };
@@ -191,6 +173,12 @@ impl Archive {
                     fs::remove_file(&p).map_err(io_at(&p))?;
                 }
                 removed += 1;
+            }
+        }
+        if let Ok(mut store) = self.open_analysis_store() {
+            let _ = store.rebuild_from_disk();
+            if let Ok(decs) = self.catalog().annotation_decisions() {
+                let _ = store.reconcile_decisions(&decs);
             }
         }
         Ok((checked, removed))

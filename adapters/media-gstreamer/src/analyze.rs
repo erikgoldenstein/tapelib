@@ -24,9 +24,11 @@ use anyhow::{Result, anyhow};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use tapelib_analysis::observation::{CoverageInfo, CoverageMode, CoverageSpan};
+use tapelib_analysis::quality::projection::clip_analysis_to_observations;
 use tapelib_core::analysis::{
-    ApplyPolicy, CLIP_QUALITY_ANALYZER, CLIP_QUALITY_VERSION, ClipAnalysis, Proposal, QualityBand,
-    SegmentObservation, SelectLens, TimeWindow,
+    ApplyPolicy, CLIP_QUALITY_ANALYZER, CLIP_QUALITY_VERSION, ClipAnalysis, ClipAnalysisSummary,
+    Proposal, QualityBand, SegmentObservation, SelectLens, TimeWindow,
 };
 
 use crate::{ct, discover};
@@ -68,6 +70,89 @@ pub struct FrameSample {
     pub shake: f32,
     /// True when the sample pair was temporally contiguous (valid for flow/jerk).
     pub contiguous: bool,
+}
+
+/// Output metadata printed by `tape analyze --format jsonl` alongside `observations.jsonl`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AnalyzeJsonlMeta {
+    pub duration_us: i64,
+    pub sampled_frames: u64,
+    pub coverage: CoverageInfo,
+    pub observation_count: u64,
+    pub summary: ClipAnalysisSummary,
+}
+
+/// Runs v2 granular clip analysis on `src`, writes generic `observations.jsonl`
+/// (`quality.segment@2`, `quality.impact@1`, `scene.cut@1`) to `out_jsonl`, and returns
+/// accurate coverage & summary metadata.
+pub fn analyze_clip_jsonl(src: &Path, out_jsonl: &Path) -> Result<AnalyzeJsonlMeta> {
+    let info = discover(src)?;
+    let dur = info.duration_s.max(0.1);
+    let tw = SAMPLE_WIDTH.min(info.width.max(32)) & !1;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let th = ((f64::from(tw) * f64::from(info.height) / f64::from(info.width.max(1))).round()
+        as u32)
+        .max(24)
+        & !1;
+
+    let is_sparse = dur > 180.0;
+    let samples = if is_sparse {
+        sample_paired_bursts(src, tw, th, dur)?
+    } else {
+        sample_sequential(src, tw, th, dur)?
+    };
+    let sampled_frames = samples.len() as u64;
+    let analysis = build_clip_analysis(dur, &samples);
+    let observations = clip_analysis_to_observations(&analysis);
+
+    let mut body = String::new();
+    for obs in &observations {
+        body.push_str(&serde_json::to_string(obs)?);
+        body.push('\n');
+    }
+    std::fs::write(out_jsonl, body)?;
+
+    #[allow(clippy::cast_possible_truncation)]
+    let duration_us = (dur * 1_000_000.0).round() as i64;
+    let coverage = if is_sparse {
+        let mut spans: Vec<CoverageSpan> = Vec::new();
+        for seg in &analysis.segments {
+            #[allow(clippy::cast_possible_truncation)]
+            let s_us = (seg.start_s.max(0.0) * 1_000_000.0).round() as i64;
+            #[allow(clippy::cast_possible_truncation)]
+            let e_us = (seg.end_s.max(seg.start_s) * 1_000_000.0).round() as i64;
+            if let Some(last) = spans.last_mut()
+                && s_us <= last.end_us + 250_000
+            {
+                last.end_us = last.end_us.max(e_us);
+            } else {
+                spans.push(CoverageSpan {
+                    start_us: s_us,
+                    end_us: e_us,
+                });
+            }
+        }
+        CoverageInfo {
+            mode: CoverageMode::Sparse,
+            spans,
+        }
+    } else {
+        CoverageInfo {
+            mode: CoverageMode::Full,
+            spans: vec![CoverageSpan {
+                start_us: 0,
+                end_us: duration_us,
+            }],
+        }
+    };
+
+    Ok(AnalyzeJsonlMeta {
+        duration_us,
+        sampled_frames,
+        coverage,
+        observation_count: observations.len() as u64,
+        summary: analysis.to_summary(),
+    })
 }
 
 /// Runs v2 granular clip analysis on `src`, writes the full [`ClipAnalysis`] JSON to `out_json`,
@@ -766,23 +851,51 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         }
     }
 
-    // Group samples into at most MAX_SEGMENTS even timeline windows.
-    let seg_count = samples.len().clamp(1, MAX_SEGMENTS);
-    let mut segments = Vec::with_capacity(seg_count);
+    // Partition samples into contiguous spans first so sparse seek bursts NEVER get aggregated
+    // across uncovered timeline gaps or assigned fabricated intervals.
+    let mut runs: Vec<(usize, usize, u32)> = Vec::new();
+    let mut run_start = 0usize;
+    let mut span_idx = 0u32;
+    for (i, sample) in samples.iter().enumerate().skip(1) {
+        if !sample.contiguous {
+            runs.push((run_start, i, span_idx));
+            run_start = i;
+            span_idx += 1;
+        }
+    }
+    runs.push((run_start, samples.len(), span_idx));
+
+    let is_multi_span = runs.len() > 1;
+    let mut chunks: Vec<(usize, usize, u32, f64, f64)> = Vec::new();
+    if is_multi_span {
+        for (r_lo, r_hi, sp) in runs {
+            let slice = &samples[r_lo..r_hi];
+            let s0 = slice[0].time_s.clamp(0.0, duration_s);
+            let last = slice[slice.len() - 1];
+            let s1 = (last.time_s + last.dt_s.max(0.15)).clamp(s0 + 0.05, duration_s);
+            chunks.push((r_lo, r_hi, sp, s0, s1));
+        }
+    } else {
+        let seg_count = samples.len().clamp(1, MAX_SEGMENTS);
+        for i in 0..seg_count {
+            let lo = i * samples.len() / seg_count;
+            let hi = ((i + 1) * samples.len() / seg_count).max(lo + 1);
+            #[allow(clippy::cast_precision_loss)]
+            let start_s = (i as f64 / seg_count as f64) * duration_s;
+            #[allow(clippy::cast_precision_loss)]
+            let end_s = ((i + 1) as f64 / seg_count as f64) * duration_s;
+            chunks.push((lo, hi, 0, start_s, end_s));
+        }
+    }
+
+    let mut segments = Vec::with_capacity(chunks.len());
     let mut scene_cuts = Vec::new();
     let mut impact_times = Vec::new();
 
-    for i in 0..seg_count {
-        let lo = i * samples.len() / seg_count;
-        let hi = ((i + 1) * samples.len() / seg_count).max(lo + 1);
+    for (lo, hi, coverage_span, start_s, end_s) in chunks {
         let slice = &samples[lo..hi];
         #[allow(clippy::cast_precision_loss)]
         let len_f = slice.len() as f32;
-
-        #[allow(clippy::cast_precision_loss)]
-        let start_s = (i as f64 / seg_count as f64) * duration_s;
-        #[allow(clippy::cast_precision_loss)]
-        let end_s = ((i + 1) as f64 / seg_count as f64) * duration_s;
 
         let sharpness = slice.iter().map(|s| s.sharpness).sum::<f32>() / len_f;
         let exposure = slice.iter().map(|s| s.exposure).sum::<f32>() / len_f;
@@ -892,7 +1005,7 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             contrast,
             scene_cut,
             impact,
-            coverage_span: 0,
+            coverage_span,
             flags,
         });
     }

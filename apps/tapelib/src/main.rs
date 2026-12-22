@@ -239,12 +239,41 @@ enum Cmd {
         frames: u32,
     },
     /// Analyze a video clip for focus sharpness, exposure, stability, and scene cuts; writes
-    /// the full `ClipAnalysis` JSON to `--out` and prints the compact summary JSON on stdout.
+    /// either the legacy `ClipAnalysis` JSON (`--format json`) or generic `observations.jsonl`
+    /// (`--format jsonl`) to `--out` and prints the summary/meta JSON on stdout.
     Analyze {
         path: PathBuf,
-        /// Output JSON path for the full `ClipAnalysis` document.
+        /// Output path for the full `ClipAnalysis` JSON or `observations.jsonl`.
         #[arg(long)]
         out: PathBuf,
+        /// Output format: `json` (legacy `ClipAnalysis`) or `jsonl` (modular `observations.jsonl`).
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    /// Prepare isolated analyzer inputs (e.g. mono 16 kHz WAV audio or head/tail slices)
+    /// using native GStreamer without spawning FFmpeg on the server.
+    PrepareInput {
+        /// Source media file path.
+        #[arg(long)]
+        source: PathBuf,
+        /// Output directory for prepared input file(s).
+        #[arg(long)]
+        output: PathBuf,
+        /// Requested rendition (`audio-only`).
+        #[arg(long, default_value = "audio-only")]
+        rendition: String,
+        /// Target audio sample rate in Hz (for `audio-only`).
+        #[arg(long)]
+        sample_rate: Option<u32>,
+        /// Target audio channel count (for `audio-only`).
+        #[arg(long)]
+        channels: Option<u8>,
+        /// Optional head window in seconds (combined with `--tail-s` for head-tail selection).
+        #[arg(long)]
+        head_s: Option<u32>,
+        /// Optional tail window in seconds.
+        #[arg(long)]
+        tail_s: Option<u32>,
     },
     /// Report the detected hardware/software H.264 video decoder and encoder backends.
     Hw,
@@ -671,10 +700,57 @@ fn run(cli: Cli) -> R {
             let meta = tapelib_media_gstreamer::derive::preview_sprite(&path, width, frames, &out)?;
             println!("{}", serde_json::to_string(&meta)?);
         }
-        Cmd::Analyze { path, out } => {
+        Cmd::Analyze { path, out, format } => {
             tapelib_media_gstreamer::init()?;
-            let analysis = tapelib_media_gstreamer::analyze::analyze_clip(&path, &out)?;
-            println!("{}", serde_json::to_string(&analysis.to_summary())?);
+            if format == "jsonl" {
+                let meta = tapelib_media_gstreamer::analyze::analyze_clip_jsonl(&path, &out)?;
+                println!("{}", serde_json::to_string(&meta)?);
+            } else {
+                let analysis = tapelib_media_gstreamer::analyze::analyze_clip(&path, &out)?;
+                println!("{}", serde_json::to_string(&analysis.to_summary())?);
+            }
+        }
+        Cmd::PrepareInput {
+            source,
+            output,
+            rendition,
+            sample_rate,
+            channels,
+            head_s,
+            tail_s,
+        } => {
+            tapelib_media_gstreamer::init()?;
+            let rend = match rendition.as_str() {
+                "audio-only" => tapelib_analysis::manifest::RenditionKind::AudioOnly,
+                "proxy-preferred" => tapelib_analysis::manifest::RenditionKind::ProxyPreferred,
+                "sampled-frames" => tapelib_analysis::manifest::RenditionKind::SampledFrames,
+                _ => tapelib_analysis::manifest::RenditionKind::Original,
+            };
+            let selection = match (head_s, tail_s) {
+                (Some(h), Some(t)) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
+                    head_s: h,
+                    tail_s: t,
+                },
+                (Some(h), None) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
+                    head_s: h,
+                    tail_s: 0,
+                },
+                (None, Some(t)) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
+                    head_s: 0,
+                    tail_s: t,
+                },
+                (None, None) => tapelib_analysis::manifest::SelectionSpec::Full,
+            };
+            let spec = tapelib_analysis::manifest::InputSpec {
+                stream: tapelib_analysis::manifest::StreamKind::Audio,
+                rendition: rend,
+                selection,
+                sample_rate,
+                channels,
+                require_exact_pts: true,
+            };
+            let files = tapelib_media_gstreamer::inputs::prepare_input(&source, &spec, &output)?;
+            println!("{}", serde_json::to_string(&files)?);
         }
         Cmd::Hw => {
             tapelib_media_gstreamer::init()?;

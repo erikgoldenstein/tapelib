@@ -7,6 +7,7 @@
 pub mod analyze;
 pub mod derive;
 pub mod hw;
+pub mod inputs;
 pub mod inspect;
 pub mod live;
 pub mod player;
