@@ -157,18 +157,18 @@ impl AnalysisRuntime {
                 if !m.media_classes.contains(&mc) {
                     continue;
                 }
-                if m.id == QUALITY_ANALYZER_ID {
-                    let repo = QualityRepository::new(&store, archive.catalog());
-                    if repo.has_current_v2(clip.id).unwrap_or(false) {
-                        continue;
-                    }
-                }
                 let key = AnalysisKey {
                     content_id: clip.id,
                     analyzer_id: m.id.clone(),
                     analyzer_version: m.version,
                     params_hash: params_hash.clone(),
                 };
+                if m.id == QUALITY_ANALYZER_ID {
+                    let repo = QualityRepository::new(&store, archive.catalog());
+                    if repo.has_current_key(&key).unwrap_or(false) {
+                        continue;
+                    }
+                }
                 let _ = store.enqueue(&key, 0, false);
             }
         }

@@ -881,16 +881,36 @@ impl AnalysisStore {
             )?;
         }
         if let Some(sum) = summary_json {
-            tx.execute(
-                "INSERT OR REPLACE INTO analysis_summaries(content_id, analyzer_id, run_id, summary_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    lease.key.content_id.to_string(),
-                    &lease.key.analyzer_id,
-                    &run_id,
-                    serde_json::to_string(&sum)?,
-                ],
-            )?;
+            // Canonical version guard: never allow a lower-version late completion (e.g. v2) to
+            // overwrite an active higher-version summary (e.g. v3) for the same (content, analyzer).
+            let higher_exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM analysis_runs
+                     WHERE content_id = ?1 AND analyzer_id = ?2 AND active = 1
+                       AND (analyzer_version > ?3 OR (analyzer_version = ?3 AND generation > ?4))
+                     LIMIT 1",
+                    params![
+                        lease.key.content_id.to_string(),
+                        &lease.key.analyzer_id,
+                        i64::from(lease.key.analyzer_version),
+                        i64::try_from(lease.generation).unwrap_or(i64::MAX),
+                    ],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !higher_exists {
+                tx.execute(
+                    "INSERT OR REPLACE INTO analysis_summaries(content_id, analyzer_id, run_id, summary_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        lease.key.content_id.to_string(),
+                        &lease.key.analyzer_id,
+                        &run_id,
+                        serde_json::to_string(&sum)?,
+                    ],
+                )?;
+            }
         }
         // Upsert materialized proposals (preserving existing accepted/rejected statuses!).
         for prop in proposals {
@@ -998,7 +1018,8 @@ impl AnalysisStore {
         Ok(())
     }
 
-    /// Looks up the currently active run for one `(content_id, analyzer_id)`.
+    /// Looks up the canonical active run for one `(content_id, analyzer_id)`, preferring the
+    /// highest `analyzer_version` first, then the highest monotonic `generation`.
     pub fn active_run_for(&self, cid: ContentId, analyzer_id: &str) -> Result<Option<RunRow>> {
         self.db
             .query_row(
@@ -1007,9 +1028,29 @@ impl AnalysisStore {
                         active, completed_at
                  FROM analysis_runs
                  WHERE content_id = ?1 AND analyzer_id = ?2 AND active = 1
-                 ORDER BY generation DESC
+                 ORDER BY analyzer_version DESC, generation DESC, completed_at DESC
                  LIMIT 1",
                 params![cid.to_string(), analyzer_id],
+                row_to_run,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Looks up an active run matching an exact [`AnalysisKey`] (`content_id`, `analyzer_id`,
+    /// `analyzer_version`, and `params_hash`).
+    pub fn active_run_for_key(&self, key: &AnalysisKey) -> Result<Option<RunRow>> {
+        let sk = key.storage_key();
+        self.db
+            .query_row(
+                "SELECT run_id, key, content_id, analyzer_id, analyzer_version, params_hash,
+                        generation, manifest_path, observations_path, observations_blake3,
+                        active, completed_at
+                 FROM analysis_runs
+                 WHERE key = ?1 AND active = 1
+                 ORDER BY generation DESC
+                 LIMIT 1",
+                params![&sk],
                 row_to_run,
             )
             .optional()
@@ -1361,17 +1402,35 @@ impl AnalysisStore {
                 )?;
             }
             if manifest.key.analyzer_id == tapelib_analysis::quality::QUALITY_ANALYZER_ID {
-                let sum = project_clip_summary(&manifest, &obs);
-                tx.execute(
-                    "INSERT OR REPLACE INTO analysis_summaries(content_id, analyzer_id, run_id, summary_json)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        manifest.key.content_id.to_string(),
-                        &manifest.key.analyzer_id,
-                        &manifest.run_id,
-                        serde_json::to_string(&sum)?,
-                    ],
-                )?;
+                let higher_exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM analysis_runs
+                         WHERE content_id = ?1 AND analyzer_id = ?2 AND active = 1
+                           AND (analyzer_version > ?3 OR (analyzer_version = ?3 AND generation > ?4))
+                         LIMIT 1",
+                        params![
+                            manifest.key.content_id.to_string(),
+                            &manifest.key.analyzer_id,
+                            i64::from(manifest.key.analyzer_version),
+                            i64::try_from(ptr.generation).unwrap_or(i64::MAX),
+                        ],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !higher_exists {
+                    let sum = project_clip_summary(&manifest, &obs);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO analysis_summaries(content_id, analyzer_id, run_id, summary_json)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            manifest.key.content_id.to_string(),
+                            &manifest.key.analyzer_id,
+                            &manifest.run_id,
+                            serde_json::to_string(&sum)?,
+                        ],
+                    )?;
+                }
             }
             tx.execute(
                 "INSERT OR REPLACE INTO analysis_jobs(
@@ -1602,5 +1661,140 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after.run_id, published.run_id);
+    }
+
+    #[test]
+    fn canonical_run_prefers_higher_analyzer_version_over_older_high_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AnalysisStore::open(dir.path()).unwrap();
+        let cid = ContentId::of(b"fpv-analog-clip");
+
+        // Publish a v2 run at generation 5 (simulating an archive upgraded after several forced v2 runs).
+        let mut m_v2 = clip_quality_manifest();
+        m_v2.version = 2;
+        m_v2.outputs = vec![
+            tapelib_analysis::manifest::OutputSchemaSpec {
+                kind: "quality.segment".into(),
+                schema: 2,
+                required_fields: Vec::new(),
+                allowed_types: std::collections::BTreeMap::new(),
+            },
+            tapelib_analysis::manifest::OutputSchemaSpec {
+                kind: "scene.cut".into(),
+                schema: 1,
+                required_fields: Vec::new(),
+                allowed_types: std::collections::BTreeMap::new(),
+            },
+        ];
+        let key_v2 = AnalysisKey {
+            content_id: cid,
+            analyzer_id: m_v2.id.clone(),
+            analyzer_version: 2,
+            params_hash: compute_params_hash(&m_v2, None).unwrap(),
+        };
+        let v2_jsonl = r#"{"kind":"quality.segment","schema":2,"start_us":0,"end_us":2000000,"payload":{"sharpness":0.9,"exposure":0.9,"motion":0.2,"shake":0.1,"jerk":0.1,"mean_luma":0.5,"shadow_clip":0.0,"highlight_clip":0.0,"contrast":0.6}}"#;
+        for _ in 0..5 {
+            store.enqueue(&key_v2, 0, true).unwrap();
+            let c = store.claim_specific(&key_v2, "w-v2", 60).unwrap().unwrap();
+            store
+                .stage_result(&c.storage_key, "w-v2", &c.lease_token, v2_jsonl.as_bytes())
+                .unwrap();
+            store
+                .complete(
+                    &c.storage_key,
+                    "w-v2",
+                    &c.lease_token,
+                    &m_v2,
+                    CompletionMeta {
+                        duration_us: Some(2_000_000),
+                        ..CompletionMeta::default()
+                    },
+                    Some(2_000_000),
+                    Some(serde_json::json!({"version": 2})),
+                    &[],
+                )
+                .unwrap();
+        }
+
+        // Now publish a v3 run at generation 1.
+        let m_v3 = clip_quality_manifest();
+        assert_eq!(m_v3.version, 3);
+        let key_v3 = AnalysisKey {
+            content_id: cid,
+            analyzer_id: m_v3.id.clone(),
+            analyzer_version: 3,
+            params_hash: compute_params_hash(&m_v3, None).unwrap(),
+        };
+        let v3_jsonl = r#"{"kind":"quality.segment","schema":3,"start_us":0,"end_us":2000000,"payload":{"sharpness":0.7,"exposure":0.8,"motion":0.4,"shake":0.1,"jerk":0.1,"artifacts":0.55,"analog_artifacts":0.55,"digital_artifacts":0.1,"mean_luma":0.5,"shadow_clip":0.0,"highlight_clip":0.0,"contrast":0.6}}"#;
+        store.enqueue(&key_v3, 0, false).unwrap();
+        let c3 = store.claim_specific(&key_v3, "w-v3", 60).unwrap().unwrap();
+        assert_eq!(c3.generation, 1);
+        store
+            .stage_result(
+                &c3.storage_key,
+                "w-v3",
+                &c3.lease_token,
+                v3_jsonl.as_bytes(),
+            )
+            .unwrap();
+        let pub_v3 = store
+            .complete(
+                &c3.storage_key,
+                "w-v3",
+                &c3.lease_token,
+                &m_v3,
+                CompletionMeta {
+                    duration_us: Some(2_000_000),
+                    ..CompletionMeta::default()
+                },
+                Some(2_000_000),
+                Some(serde_json::json!({"version": 3})),
+                &[],
+            )
+            .unwrap();
+
+        // Canonical active run MUST be v3 (gen 1), NOT v2 (gen 5)!
+        let active = store.active_run_for(cid, &m_v3.id).unwrap().unwrap();
+        assert_eq!(active.analyzer_version, 3);
+        assert_eq!(active.run_id, pub_v3.run_id);
+
+        // Even if a late v2 generation 6 arrives, summary MUST NOT downgrade from v3!
+        store.enqueue(&key_v2, 0, true).unwrap();
+        let c2_late = store.claim_specific(&key_v2, "w-v2", 60).unwrap().unwrap();
+        store
+            .stage_result(
+                &c2_late.storage_key,
+                "w-v2",
+                &c2_late.lease_token,
+                v2_jsonl.as_bytes(),
+            )
+            .unwrap();
+        store
+            .complete(
+                &c2_late.storage_key,
+                "w-v2",
+                &c2_late.lease_token,
+                &m_v2,
+                CompletionMeta {
+                    duration_us: Some(2_000_000),
+                    ..CompletionMeta::default()
+                },
+                Some(2_000_000),
+                Some(serde_json::json!({"version": 2})),
+                &[],
+            )
+            .unwrap();
+        let sums = store.summaries_for(&m_v3.id).unwrap();
+        assert_eq!(sums.get(&cid.to_string()).unwrap()["version"], 3);
+
+        // And surviving DB deletion + rebuild_from_disk MUST also pick v3 consistently!
+        drop(store);
+        fs::remove_file(dir.path().join("derived/analysis.db")).unwrap();
+        let mut rebuilt = AnalysisStore::open(dir.path()).unwrap();
+        rebuilt.rebuild_from_disk().unwrap();
+        let active_after = rebuilt.active_run_for(cid, &m_v3.id).unwrap().unwrap();
+        assert_eq!(active_after.analyzer_version, 3);
+        let sums_after = rebuilt.summaries_for(&m_v3.id).unwrap();
+        assert_eq!(sums_after.get(&cid.to_string()).unwrap()["version"], 3);
     }
 }

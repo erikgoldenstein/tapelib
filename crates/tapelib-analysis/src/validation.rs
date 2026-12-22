@@ -12,7 +12,7 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use crate::manifest::{AnalyzerManifest, FieldType, OutputSchemaSpec, is_builtin_schema};
 use crate::observation::{
     AUDIO_ENERGY_SCHEMA, MARKER_DETECTED_SCHEMA, ObservationEnvelope, QUALITY_IMPACT_SCHEMA,
-    QUALITY_SEGMENT_SCHEMA, SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
+    QUALITY_SEGMENT_SCHEMA, QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
 };
 
 /// Operational safety limits enforced while streaming `observations.jsonl`.
@@ -401,8 +401,22 @@ fn validate_builtin_payload(
         Ok(v)
     };
 
+    let opt_unit_f64 = |k: &str| -> Result<(), String> {
+        if let Some(raw) = obj.get(k)
+            && !raw.is_null()
+        {
+            let v = raw
+                .as_f64()
+                .ok_or_else(|| format!("optional field {k:?} must be numeric"))?;
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!("field {k:?} must be in [0, 1], got {v}"));
+            }
+        }
+        Ok(())
+    };
+
     match (kind, schema) {
-        (k, s) if (k, s) == QUALITY_SEGMENT_SCHEMA => {
+        (k, s) if (k, s) == QUALITY_SEGMENT_V2_SCHEMA => {
             for field in [
                 "sharpness",
                 "exposure",
@@ -415,6 +429,35 @@ fn validate_builtin_payload(
                 "contrast",
             ] {
                 req_unit_f64(field)?;
+            }
+            Ok(())
+        }
+        (k, s) if (k, s) == QUALITY_SEGMENT_SCHEMA => {
+            for field in [
+                "sharpness",
+                "exposure",
+                "motion",
+                "shake",
+                "jerk",
+                "artifacts",
+                "analog_artifacts",
+                "digital_artifacts",
+                "mean_luma",
+                "shadow_clip",
+                "highlight_clip",
+                "contrast",
+            ] {
+                req_unit_f64(field)?;
+            }
+            opt_unit_f64("valid_fraction")?;
+            if let Some(conf) = obj.get("confidence").and_then(serde_json::Value::as_object) {
+                for ck in ["sharpness", "exposure", "motion", "shake", "artifacts"] {
+                    if let Some(v) = conf.get(ck).and_then(serde_json::Value::as_f64)
+                        && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+                    {
+                        return Err(format!("confidence.{ck} must be in [0, 1], got {v}"));
+                    }
+                }
             }
             Ok(())
         }

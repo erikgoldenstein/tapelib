@@ -25,7 +25,12 @@ impl Interpreter for QualityInterpreter {
     }
 
     fn consumes(&self) -> &'static [&'static str] {
-        &["quality.segment@2", "quality.impact@1", "scene.cut@1"]
+        &[
+            "quality.segment@3",
+            "quality.segment@2",
+            "quality.impact@1",
+            "scene.cut@1",
+        ]
     }
 
     fn interpret(

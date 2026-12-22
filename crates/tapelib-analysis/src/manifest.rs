@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::observation::{
     AUDIO_ENERGY_SCHEMA, MARKER_DETECTED_SCHEMA, QUALITY_IMPACT_SCHEMA, QUALITY_SEGMENT_SCHEMA,
-    SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
+    QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
 };
 
 /// Broad media category used consistently across analysis, derivatives, and views.
@@ -212,19 +212,19 @@ impl AnalyzerManifest {
     }
 }
 
-/// Built-in manifest for `clip-quality` v2.
+/// Built-in manifest for `clip-quality` v3 (artifact-decoupled visual analysis).
 #[must_use]
 pub fn clip_quality_manifest() -> AnalyzerManifest {
     let mut params = BTreeMap::new();
     params.insert(
         "sampling_policy".into(),
-        serde_json::Value::String("burst-coverage-v2".into()),
+        serde_json::Value::String("artifact-decoupled-v3".into()),
     );
     params.insert("max_segments".into(), serde_json::json!(64));
     AnalyzerManifest {
         id: crate::quality::QUALITY_ANALYZER_ID.to_owned(),
         version: crate::quality::QUALITY_ANALYZER_VERSION,
-        description: "Multi-metric visual analysis: focus, exposure, clipping, 4-quadrant optical-flow motion/shake/impacts, and hard scene cuts".into(),
+        description: "Artifact-decoupled visual analysis: orthogonal analog & digital artifacts, multiscale structural focus, robust exposure, RANSAC similarity motion/shake, impacts, and scene cuts".into(),
         media_classes: vec![MediaClass::Video],
         privacy: PrivacyClass::Local,
         compute: ComputeClass::Cpu,
@@ -269,6 +269,7 @@ pub fn is_builtin_schema(kind: &str, schema: u32) -> bool {
     matches!(
         (kind, schema),
         (k, s) if (k, s) == QUALITY_SEGMENT_SCHEMA
+            || (k, s) == QUALITY_SEGMENT_V2_SCHEMA
             || (k, s) == QUALITY_IMPACT_SCHEMA
             || (k, s) == SCENE_CUT_SCHEMA
             || (k, s) == SPEECH_SEGMENT_SCHEMA

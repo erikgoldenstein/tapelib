@@ -9,7 +9,9 @@ use crate::key::AnalysisKey;
 use crate::manifest::RenditionKind;
 
 /// Reserved built-in observation schemas (`(kind, schema_version)`).
-pub const QUALITY_SEGMENT_SCHEMA: (&str, u32) = ("quality.segment", 2);
+pub const QUALITY_SEGMENT_V2_SCHEMA: (&str, u32) = ("quality.segment", 2);
+pub const QUALITY_SEGMENT_V3_SCHEMA: (&str, u32) = ("quality.segment", 3);
+pub const QUALITY_SEGMENT_SCHEMA: (&str, u32) = QUALITY_SEGMENT_V3_SCHEMA;
 pub const QUALITY_IMPACT_SCHEMA: (&str, u32) = ("quality.impact", 1);
 pub const SCENE_CUT_SCHEMA: (&str, u32) = ("scene.cut", 1);
 pub const SPEECH_SEGMENT_SCHEMA: (&str, u32) = ("speech.segment", 1);

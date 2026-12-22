@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 pub const CLIP_QUALITY_ANALYZER: &str = "clip-quality";
 /// Current schema/algorithm version for `clip-quality`.
 ///
-/// Version 2 replaces the coarse single-MAD heuristic with 320px top-tile subject focus,
-/// 4-quadrant translational optical-flow alignment separating coherent motion from shake/jerk,
-/// explicit shadow/highlight clipping, crash/impact detection, and multi-metric library strips.
-pub const CLIP_QUALITY_VERSION: u32 = 2;
+/// Version 3 adds an orthogonal `artifacts` axis separating analog video degradation (RF snow,
+/// impulse noise, horizontal line tearing, interlacing combing, rolling static bands, signal loss,
+/// chroma dropout) and digital compression artifacts (native-resolution blockiness, macroblock
+/// collapse, ringing, banding), plus per-axis measurement confidence so focus, exposure, motion,
+/// shake, and impacts remain independent of visual noise and compression breakup.
+pub const CLIP_QUALITY_VERSION: u32 = 3;
 /// Derivative recipe name stored under `derived/analysis/<cid>/clip-quality-v1.json`.
 /// Keeping the canonical recipe key while bumping [`CLIP_QUALITY_VERSION`] ensures workers and
 /// hosts automatically upgrade v1 results in place without duplicating derivative entries.
@@ -51,6 +53,74 @@ impl QualityBand {
     }
 }
 
+/// Detailed breakdown of orthogonal analog and digital visual artifacts (`0.0..=1.0`, higher =
+/// more severe). Every field is optional so detectors that didn't run (e.g. chroma on GRAY8) emit
+/// `None` rather than a misleading `0.0`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ArtifactBreakdown {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snow: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impulse: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_tear: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combing: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_band: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_loss: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blockiness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macroblock_collapse: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ringing: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banding: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_noise: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_dropout: Option<f32>,
+}
+
+/// Per-axis measurement confidence in `0.0..=1.0`.
+///
+/// When RF static snow or severe breakup obscures the underlying scene, `artifacts` remains high
+/// with high confidence while `sharpness`/`motion`/`shake` confidence drops near `0.0` so unknown
+/// scene measurements never falsely match clean or static filters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SegmentConfidence {
+    #[serde(default = "default_one")]
+    pub sharpness: f32,
+    #[serde(default = "default_one")]
+    pub exposure: f32,
+    #[serde(default = "default_one")]
+    pub motion: f32,
+    #[serde(default = "default_one")]
+    pub shake: f32,
+    #[serde(default = "default_one")]
+    pub artifacts: f32,
+}
+
+impl Default for SegmentConfidence {
+    fn default() -> Self {
+        Self {
+            sharpness: 1.0,
+            exposure: 1.0,
+            motion: 1.0,
+            shake: 1.0,
+            artifacts: 1.0,
+        }
+    }
+}
+
+const fn default_one() -> f32 {
+    1.0
+}
+
 /// One analyzed time window of a video clip (`docs/content-analysis.md` Observation).
 ///
 /// Every metric is an objective, deterministic measurement in `0.0..=1.0` so editors can
@@ -60,10 +130,10 @@ impl QualityBand {
 pub struct SegmentObservation {
     pub start_s: f64,
     pub end_s: f64,
-    /// Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake).
+    /// Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake + low artifacts).
     pub quality: f32,
     pub rating: QualityBand,
-    /// Subject focus sharpness in `0.0..=1.0` (top-tile edge gradient energy; immune to sky/bokeh).
+    /// Subject focus sharpness in `0.0..=1.0` (multiscale structural sharpness, decoupled from noise).
     pub sharpness: f32,
     /// Exposure balance in `0.0..=1.0` (penalizes clipped shadows/highlights and extreme luma).
     pub exposure: f32,
@@ -78,6 +148,24 @@ pub struct SegmentObservation {
     /// Peak frame-to-frame motion acceleration / direction-reversal spike in `0.0..=1.0`.
     #[serde(default)]
     pub jerk: f32,
+    /// Orthogonal visual degradation severity in `0.0..=1.0` (`max(analog, digital)`). `None` for legacy v1/v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<f32>,
+    /// Analog video artifact family severity (`0.0..=1.0`: RF snow, impulses, line tear, combing, bands, signal loss).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analog_artifacts: Option<f32>,
+    /// Digital compression artifact family severity (`0.0..=1.0`: DCT blockiness, collapse, ringing, banding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digital_artifacts: Option<f32>,
+    /// Per-detector artifact sub-scores for hover diagnostics and compound search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_detail: Option<ArtifactBreakdown>,
+    /// Per-axis measurement confidence (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<SegmentConfidence>,
+    /// Fraction of frame pixels valid/unmasked for scene measurements (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_fraction: Option<f32>,
     /// Mean normalized brightness in `0.0..=1.0`.
     #[serde(default)]
     pub mean_luma: f32,
@@ -102,7 +190,7 @@ pub struct SegmentObservation {
     pub coverage_span: u32,
     /// Concise transparent tags describing observed traits (`sharp`, `soft-focus`, `smooth-motion`,
     /// `fast-motion`, `static`, `shaky`, `impact`, `dark`, `overexposed`, `clipped-highlights`,
-    /// `scene-cut`).
+    /// `scene-cut`, `analog-artifacts`, `digital-artifacts`, `signal-loss`, `noisy`, `blocky`).
     #[serde(default)]
     pub flags: Vec<String>,
 }
@@ -182,6 +270,14 @@ pub struct ClipAnalysis {
     pub mean_shadow_clip: f32,
     #[serde(default)]
     pub mean_highlight_clip: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_artifacts: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_artifacts: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_analog_artifacts: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_digital_artifacts: Option<f32>,
     /// Ordered time windows across the clip (rendered as multi-lane graphs under the player).
     pub segments: Vec<SegmentObservation>,
     /// Interpreter proposals derived from these observations.
@@ -223,6 +319,14 @@ pub struct ClipAnalysisSummary {
     pub mean_shadow_clip: f32,
     #[serde(default)]
     pub mean_highlight_clip: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_artifacts: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_artifacts: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_analog_artifacts: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_digital_artifacts: Option<f32>,
     /// Compact per-segment quality bands (downsampled to at most 24 buckets).
     #[serde(default)]
     pub strip: Vec<QualityBand>,
@@ -244,6 +348,18 @@ pub struct ClipAnalysisSummary {
     /// Quantized `0..=100` per-bucket crushed-shadow fraction strip (≤24 buckets, peak-preserving).
     #[serde(default)]
     pub shadow_strip: Vec<u8>,
+    /// Quantized `0..=100` per-bucket overall artifact severity strip (≤24 buckets, peak-preserving). Empty for legacy v1/v2.
+    #[serde(default)]
+    pub artifact_strip: Vec<u8>,
+    /// Quantized `0..=100` per-bucket analog artifact severity strip (≤24 buckets, peak-preserving).
+    #[serde(default)]
+    pub analog_strip: Vec<u8>,
+    /// Quantized `0..=100` per-bucket digital artifact severity strip (≤24 buckets, peak-preserving).
+    #[serde(default)]
+    pub digital_strip: Vec<u8>,
+    /// Optional per-bucket scene-measurability mask (`false` when RF signal loss obscures scene).
+    #[serde(default)]
+    pub valid_mask: Vec<bool>,
     /// Optional per-bucket coverage mask (`true` = observed, `false` = uncovered temporal gap).
     /// Empty means legacy dense summary (all buckets treated as observed).
     #[serde(default)]
@@ -251,17 +367,84 @@ pub struct ClipAnalysisSummary {
 }
 
 impl ClipAnalysis {
-    /// Extracts the compact catalog summary stored in `event::Derived.made`.
+    /// Extracts the compact catalog summary stored in `analysis_summaries` (or legacy `made`).
     #[must_use]
     pub fn to_summary(&self) -> ClipAnalysisSummary {
-        let strip = downsample_strip(&self.segments, 24);
-        let focus_strip = downsample_metric(&self.segments, 24, |s| s.sharpness, false);
-        let exposure_strip = downsample_metric(&self.segments, 24, |s| s.exposure, false);
-        let motion_strip = downsample_metric(&self.segments, 24, |s| s.motion, false);
-        // Preserve peak shake & clipping per bucket so short spikes never average away!
-        let shake_strip = downsample_metric(&self.segments, 24, |s| s.shake, true);
-        let highlight_strip = downsample_metric(&self.segments, 24, |s| s.highlight_clip, true);
-        let shadow_strip = downsample_metric(&self.segments, 24, |s| s.shadow_clip, true);
+        let buckets = self.segments.len().clamp(1, 24);
+        let strip = downsample_strip_temporal(&self.segments, self.duration_s, buckets);
+        let focus_strip = downsample_metric_temporal(
+            &self.segments,
+            self.duration_s,
+            buckets,
+            |s| s.sharpness,
+            false,
+        );
+        let exposure_strip = downsample_metric_temporal(
+            &self.segments,
+            self.duration_s,
+            buckets,
+            |s| s.exposure,
+            false,
+        );
+        let motion_strip = downsample_metric_temporal(
+            &self.segments,
+            self.duration_s,
+            buckets,
+            |s| s.motion,
+            false,
+        );
+        // Preserve peak shake, clipping, and artifact severity per bucket so short spikes never average away!
+        let shake_strip =
+            downsample_metric_temporal(&self.segments, self.duration_s, buckets, |s| s.shake, true);
+        let highlight_strip = downsample_metric_temporal(
+            &self.segments,
+            self.duration_s,
+            buckets,
+            |s| s.highlight_clip,
+            true,
+        );
+        let shadow_strip = downsample_metric_temporal(
+            &self.segments,
+            self.duration_s,
+            buckets,
+            |s| s.shadow_clip,
+            true,
+        );
+        let has_artifacts = self.segments.iter().any(|s| s.artifacts.is_some());
+        let artifact_strip = if has_artifacts {
+            downsample_metric_temporal(
+                &self.segments,
+                self.duration_s,
+                buckets,
+                |s| s.artifacts.unwrap_or(0.0),
+                true,
+            )
+        } else {
+            Vec::new()
+        };
+        let analog_strip = if has_artifacts {
+            downsample_metric_temporal(
+                &self.segments,
+                self.duration_s,
+                buckets,
+                |s| s.analog_artifacts.unwrap_or(0.0),
+                true,
+            )
+        } else {
+            Vec::new()
+        };
+        let digital_strip = if has_artifacts {
+            downsample_metric_temporal(
+                &self.segments,
+                self.duration_s,
+                buckets,
+                |s| s.digital_artifacts.unwrap_or(0.0),
+                true,
+            )
+        } else {
+            Vec::new()
+        };
+        let valid_mask = compute_valid_mask(&self.segments, self.duration_s, strip.len());
         let coverage_mask = compute_coverage_mask(&self.segments, self.duration_s, strip.len());
         ClipAnalysisSummary {
             analyzer: self.analyzer.clone(),
@@ -283,6 +466,10 @@ impl ClipAnalysis {
             max_shake: self.max_shake,
             mean_shadow_clip: self.mean_shadow_clip,
             mean_highlight_clip: self.mean_highlight_clip,
+            mean_artifacts: self.mean_artifacts,
+            max_artifacts: self.max_artifacts,
+            mean_analog_artifacts: self.mean_analog_artifacts,
+            mean_digital_artifacts: self.mean_digital_artifacts,
             strip,
             focus_strip,
             exposure_strip,
@@ -290,6 +477,10 @@ impl ClipAnalysis {
             shake_strip,
             highlight_strip,
             shadow_strip,
+            artifact_strip,
+            analog_strip,
+            digital_strip,
+            valid_mask,
             coverage_mask,
         }
     }
@@ -309,8 +500,10 @@ pub enum SelectLens {
     DynamicAction,
     /// Inverted shake/impact hunting: crashes, bumps, chaotic/shaky moments.
     CrashAndShake,
-    /// Cutdown classic technical clean keepers: sharp, well-exposed, low shake (any motion).
+    /// Cutdown classic technical clean keepers: sharp, well-exposed, low shake, low artifacts.
     TechnicalClean,
+    /// Hunt analog RF noise, static bands, line tearing, or digital blockiness/breakup.
+    ArtifactHunt,
 }
 
 impl SelectLens {
@@ -320,6 +513,7 @@ impl SelectLens {
         Self::DynamicAction,
         Self::CrashAndShake,
         Self::TechnicalClean,
+        Self::ArtifactHunt,
     ];
 
     #[must_use]
@@ -330,6 +524,7 @@ impl SelectLens {
             Self::DynamicAction => "Fast Action",
             Self::CrashAndShake => "Crash / Shaky",
             Self::TechnicalClean => "Clean Keepers",
+            Self::ArtifactHunt => "Artifacts / Glitch",
         }
     }
 
@@ -341,6 +536,7 @@ impl SelectLens {
             Self::DynamicAction => "Action",
             Self::CrashAndShake => "Crash/Shaky",
             Self::TechnicalClean => "Clean",
+            Self::ArtifactHunt => "Artifacts",
         }
     }
 
@@ -354,6 +550,9 @@ impl SelectLens {
                 shake: MetricRange::new(0.0, 0.28, false),
                 highlights: MetricRange::new(0.0, 0.35, false),
                 shadows: MetricRange::new(0.0, 0.40, false),
+                artifacts: MetricRange::new(0.0, 0.45, false),
+                analog_artifacts: MetricRange::new(0.0, 1.0, false),
+                digital_artifacts: MetricRange::new(0.0, 1.0, false),
                 max_clip: 0.35,
                 min_duration_s: 1.0,
                 handle_s: 0.5,
@@ -366,6 +565,9 @@ impl SelectLens {
                 shake: MetricRange::new(0.0, 0.16, false),
                 highlights: MetricRange::new(0.0, 0.35, false),
                 shadows: MetricRange::new(0.0, 0.40, false),
+                artifacts: MetricRange::new(0.0, 0.35, false),
+                analog_artifacts: MetricRange::new(0.0, 1.0, false),
+                digital_artifacts: MetricRange::new(0.0, 1.0, false),
                 max_clip: 0.35,
                 min_duration_s: 1.0,
                 handle_s: 0.5,
@@ -378,6 +580,9 @@ impl SelectLens {
                 shake: MetricRange::new(0.0, 0.55, false),
                 highlights: MetricRange::new(0.0, 0.45, false),
                 shadows: MetricRange::new(0.0, 0.50, false),
+                artifacts: MetricRange::new(0.0, 0.65, false),
+                analog_artifacts: MetricRange::new(0.0, 1.0, false),
+                digital_artifacts: MetricRange::new(0.0, 1.0, false),
                 max_clip: 0.45,
                 min_duration_s: 0.8,
                 handle_s: 0.5,
@@ -391,6 +596,9 @@ impl SelectLens {
                 shake: MetricRange::new(0.42, 1.0, false),
                 highlights: MetricRange::new(0.0, 1.0, false),
                 shadows: MetricRange::new(0.0, 1.0, false),
+                artifacts: MetricRange::new(0.0, 1.0, false),
+                analog_artifacts: MetricRange::new(0.0, 1.0, false),
+                digital_artifacts: MetricRange::new(0.0, 1.0, false),
                 max_clip: 1.0,
                 min_duration_s: 0.3,
                 handle_s: 1.0,
@@ -403,8 +611,26 @@ impl SelectLens {
                 shake: MetricRange::new(0.0, 0.32, false),
                 highlights: MetricRange::new(0.0, 0.35, false),
                 shadows: MetricRange::new(0.0, 0.40, false),
+                artifacts: MetricRange::new(0.0, 0.30, false),
+                analog_artifacts: MetricRange::new(0.0, 1.0, false),
+                digital_artifacts: MetricRange::new(0.0, 1.0, false),
                 max_clip: 0.35,
                 min_duration_s: 1.0,
+                handle_s: 0.5,
+                impacts_only: false,
+            },
+            Self::ArtifactHunt => SelectFilter {
+                focus: MetricRange::new(0.0, 1.0, false),
+                exposure: MetricRange::new(0.0, 1.0, false),
+                motion: MetricRange::new(0.0, 1.0, false),
+                shake: MetricRange::new(0.0, 1.0, false),
+                highlights: MetricRange::new(0.0, 1.0, false),
+                shadows: MetricRange::new(0.0, 1.0, false),
+                artifacts: MetricRange::new(0.35, 1.0, false),
+                analog_artifacts: MetricRange::new(0.0, 1.0, false),
+                digital_artifacts: MetricRange::new(0.0, 1.0, false),
+                max_clip: 1.0,
+                min_duration_s: 0.3,
                 handle_s: 0.5,
                 impacts_only: false,
             },
@@ -432,6 +658,12 @@ impl MetricRange {
         let inside = v >= self.min - 1e-4 && v <= self.max + 1e-4;
         if self.invert { !inside } else { inside }
     }
+
+    /// True when this range actually constrains values (not the wide-open `0..=1` default).
+    #[must_use]
+    pub fn is_constrained(self) -> bool {
+        self.invert || self.min > 1e-4 || self.max < 1.0 - 1e-4
+    }
 }
 
 /// Full granular Cutdown-style parameter set for selecting moments from a [`ClipAnalysis`].
@@ -448,6 +680,15 @@ pub struct SelectFilter {
     /// Crushed-shadow fraction range (`0.0..=1.0`, e.g. `0.30..=1.0` to hunt dark/underexposed shots).
     #[serde(default = "default_unit_range")]
     pub shadows: MetricRange,
+    /// Overall orthogonal visual artifact severity range (`0.0..=1.0`, higher = more degraded).
+    #[serde(default = "default_unit_range")]
+    pub artifacts: MetricRange,
+    /// Analog artifact family range (`0.0..=1.0`: RF snow, line tear, combing, bands, signal loss).
+    #[serde(default = "default_unit_range")]
+    pub analog_artifacts: MetricRange,
+    /// Digital compression artifact family range (`0.0..=1.0`: blockiness, collapse, ringing, banding).
+    #[serde(default = "default_unit_range")]
+    pub digital_artifacts: MetricRange,
     /// Maximum tolerated shadow or highlight clip fraction (`0.0..=1.0`).
     pub max_clip: f32,
     /// Minimum contiguous moment length in seconds.
@@ -478,12 +719,61 @@ pub struct SelectMoment {
 
 impl SelectFilter {
     /// Returns true when a full [`SegmentObservation`] matches this filter.
+    ///
+    /// Respects per-axis measurement confidence: if a constrained scene metric (focus, exposure,
+    /// motion, or shake) is unmeasurable (confidence < 0.20, e.g. during complete RF snow), the
+    /// segment never falsely matches that constraint.
     #[must_use]
     pub fn matches_segment(&self, seg: &SegmentObservation) -> bool {
         if self.impacts_only && !seg.impact {
             return false;
         }
-        let shake = if seg.shake > 0.0 || seg.motion > 0.0 {
+        let conf = seg.confidence.unwrap_or_default();
+        if self.focus.is_constrained() && conf.sharpness < 0.20 {
+            return false;
+        }
+        if self.exposure.is_constrained() && conf.exposure < 0.20 {
+            return false;
+        }
+        if self.motion.is_constrained() && conf.motion < 0.20 {
+            return false;
+        }
+        if self.shake.is_constrained() && conf.shake < 0.20 && !seg.impact {
+            return false;
+        }
+        if self.artifacts.is_constrained() {
+            match seg.artifacts {
+                Some(a) => {
+                    if !self.artifacts.matches(a) {
+                        return false;
+                    }
+                }
+                // Explicit artifact hunting requires measured v3 artifact data; clean-lens upper
+                // ceilings degrade gracefully on un-migrated v2 runs.
+                None => {
+                    if self.artifacts.min > 1e-4 || self.artifacts.invert {
+                        return false;
+                    }
+                }
+            }
+        }
+        if self.analog_artifacts.is_constrained() {
+            let Some(a) = seg.analog_artifacts else {
+                return false;
+            };
+            if !self.analog_artifacts.matches(a) {
+                return false;
+            }
+        }
+        if self.digital_artifacts.is_constrained() {
+            let Some(d) = seg.digital_artifacts else {
+                return false;
+            };
+            if !self.digital_artifacts.matches(d) {
+                return false;
+            }
+        }
+        let shake = if seg.shake > 0.0 || seg.motion > 0.0 || seg.confidence.is_some() {
             seg.shake
         } else {
             // Backwards-compatible fallback for v1 records lacking `shake`.
@@ -508,6 +798,10 @@ impl SelectFilter {
             let len = sum.focus_strip.len().max(sum.strip.len()).max(1);
             return (vec![false; len], 0.0);
         }
+        let scene_constrained = self.focus.is_constrained()
+            || self.exposure.is_constrained()
+            || self.motion.is_constrained()
+            || self.shake.is_constrained();
         let n = sum
             .focus_strip
             .len()
@@ -517,11 +811,26 @@ impl SelectFilter {
         if n == 0 {
             // Graceful fallback for v1 summaries before re-analysis completes.
             let shake = (1.0 - sum.mean_stability).clamp(0.0, 1.0);
+            let art_ok = match sum.mean_artifacts {
+                Some(a) => self.artifacts.matches(a),
+                None => !self.artifacts.invert && self.artifacts.min <= 1e-4,
+            };
+            let an_ok = !self.analog_artifacts.is_constrained()
+                || sum
+                    .mean_analog_artifacts
+                    .is_some_and(|a| self.analog_artifacts.matches(a));
+            let dig_ok = !self.digital_artifacts.is_constrained()
+                || sum
+                    .mean_digital_artifacts
+                    .is_some_and(|d| self.digital_artifacts.matches(d));
             let ok = self.focus.matches(sum.mean_sharpness)
                 && self.exposure.matches(sum.mean_exposure)
                 && self.shake.matches(shake)
                 && self.highlights.matches(sum.mean_highlight_clip)
-                && self.shadows.matches(sum.mean_shadow_clip);
+                && self.shadows.matches(sum.mean_shadow_clip)
+                && art_ok
+                && an_ok
+                && dig_ok;
             let flags = vec![ok; sum.strip.len().max(1)];
             return (flags, if ok { 1.0 } else { 0.0 });
         }
@@ -534,6 +843,10 @@ impl SelectFilter {
                 continue;
             }
             covered += 1;
+            if scene_constrained && sum.valid_mask.get(i).copied() == Some(false) {
+                flags.push(false);
+                continue;
+            }
             let focus = f32::from(sum.focus_strip[i]) / 100.0;
             let exposure = f32::from(sum.exposure_strip[i]) / 100.0;
             let motion = f32::from(sum.motion_strip[i]) / 100.0;
@@ -546,12 +859,37 @@ impl SelectFilter {
                 .shadow_strip
                 .get(i)
                 .map_or(sum.mean_shadow_clip, |&v| f32::from(v) / 100.0);
+            let art_ok = if self.artifacts.is_constrained() {
+                match sum.artifact_strip.get(i) {
+                    Some(&v) => self.artifacts.matches(f32::from(v) / 100.0),
+                    None => !self.artifacts.invert && self.artifacts.min <= 1e-4,
+                }
+            } else {
+                true
+            };
+            let an_ok = if self.analog_artifacts.is_constrained() {
+                sum.analog_strip
+                    .get(i)
+                    .is_some_and(|&v| self.analog_artifacts.matches(f32::from(v) / 100.0))
+            } else {
+                true
+            };
+            let dig_ok = if self.digital_artifacts.is_constrained() {
+                sum.digital_strip
+                    .get(i)
+                    .is_some_and(|&v| self.digital_artifacts.matches(f32::from(v) / 100.0))
+            } else {
+                true
+            };
             let ok = self.focus.matches(focus)
                 && self.exposure.matches(exposure)
                 && self.motion.matches(motion)
                 && self.shake.matches(shake)
                 && self.highlights.matches(hi)
-                && self.shadows.matches(sh);
+                && self.shadows.matches(sh)
+                && art_ok
+                && an_ok
+                && dig_ok;
             if ok {
                 hits += 1;
             }
@@ -617,53 +955,140 @@ impl SelectFilter {
     }
 }
 
-fn downsample_strip(segments: &[SegmentObservation], max_buckets: usize) -> Vec<QualityBand> {
-    if segments.is_empty() || max_buckets == 0 {
+fn downsample_strip_temporal(
+    segments: &[SegmentObservation],
+    duration_s: f64,
+    buckets: usize,
+) -> Vec<QualityBand> {
+    if segments.is_empty() || buckets == 0 {
         return Vec::new();
     }
-    if segments.len() <= max_buckets {
+    if duration_s <= 0.0 || segments.len() <= buckets && is_dense(segments, duration_s) {
         return segments.iter().map(|s| s.rating).collect();
     }
-    let mut out = Vec::with_capacity(max_buckets);
-    for i in 0..max_buckets {
-        let lo = i * segments.len() / max_buckets;
-        let hi = ((i + 1) * segments.len() / max_buckets).max(lo + 1);
+    #[allow(clippy::cast_precision_loss)]
+    let bucket_w = duration_s / buckets as f64;
+    let mut out = Vec::with_capacity(buckets);
+    for i in 0..buckets {
         #[allow(clippy::cast_precision_loss)]
-        let mean = segments[lo..hi].iter().map(|s| s.quality).sum::<f32>() / (hi - lo) as f32;
+        let b0 = i as f64 * bucket_w;
+        let b1 = b0 + bucket_w;
+        let mut w_sum = 0.0_f64;
+        let mut v_sum = 0.0_f64;
+        for s in segments {
+            let ov = (s.end_s.min(b1) - s.start_s.max(b0)).max(0.0);
+            if ov > 0.0 {
+                w_sum += ov;
+                v_sum += ov * f64::from(s.quality);
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let mean = if w_sum > 0.0 {
+            (v_sum / w_sum) as f32
+        } else {
+            0.0
+        };
         out.push(QualityBand::from_score(mean));
     }
     out
 }
 
-fn downsample_metric(
+fn downsample_metric_temporal(
     segments: &[SegmentObservation],
-    max_buckets: usize,
+    duration_s: f64,
+    buckets: usize,
     get: impl Fn(&SegmentObservation) -> f32,
     use_max: bool,
 ) -> Vec<u8> {
-    if segments.is_empty() || max_buckets == 0 {
+    if segments.is_empty() || buckets == 0 {
         return Vec::new();
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let quant = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as u8;
-    if segments.len() <= max_buckets {
+    if duration_s <= 0.0 || segments.len() <= buckets && is_dense(segments, duration_s) {
         return segments.iter().map(|s| quant(get(s))).collect();
     }
-    let mut out = Vec::with_capacity(max_buckets);
-    for i in 0..max_buckets {
-        let lo = i * segments.len() / max_buckets;
-        let hi = ((i + 1) * segments.len() / max_buckets).max(lo + 1);
-        let val = if use_max {
-            segments[lo..hi].iter().map(&get).fold(0.0_f32, f32::max)
-        } else {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                segments[lo..hi].iter().map(&get).sum::<f32>() / (hi - lo) as f32
+    #[allow(clippy::cast_precision_loss)]
+    let bucket_w = duration_s / buckets as f64;
+    let mut out = Vec::with_capacity(buckets);
+    for i in 0..buckets {
+        #[allow(clippy::cast_precision_loss)]
+        let b0 = i as f64 * bucket_w;
+        let b1 = b0 + bucket_w;
+        let mut w_sum = 0.0_f64;
+        let mut v_sum = 0.0_f64;
+        let mut v_max = 0.0_f32;
+        for s in segments {
+            let ov = (s.end_s.min(b1) - s.start_s.max(b0)).max(0.0);
+            if ov > 0.0 {
+                let v = get(s);
+                w_sum += ov;
+                v_sum += ov * f64::from(v);
+                v_max = v_max.max(v);
             }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let val = if w_sum <= 0.0 {
+            0.0
+        } else if use_max {
+            v_max
+        } else {
+            (v_sum / w_sum) as f32
         };
         out.push(quant(val));
     }
     out
+}
+
+fn is_dense(segments: &[SegmentObservation], duration_s: f64) -> bool {
+    let span_count = segments
+        .iter()
+        .map(|s| s.coverage_span)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let covered_s: f64 = segments
+        .iter()
+        .map(|s| (s.end_s - s.start_s).max(0.0))
+        .sum();
+    span_count <= 1 && covered_s >= duration_s * 0.85
+}
+
+fn compute_valid_mask(
+    segments: &[SegmentObservation],
+    duration_s: f64,
+    buckets: usize,
+) -> Vec<bool> {
+    if segments.is_empty() || buckets == 0 || duration_s <= 0.0 {
+        return Vec::new();
+    }
+    let has_any_invalid = segments.iter().any(|s| {
+        s.confidence.is_some_and(|c| {
+            c.sharpness < 0.20 && c.exposure < 0.20 && c.motion < 0.20 && c.shake < 0.20
+        }) || s.valid_fraction.is_some_and(|vf| vf < 0.15)
+    });
+    if !has_any_invalid {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let bucket_w = duration_s / buckets as f64;
+    (0..buckets)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let b0 = i as f64 * bucket_w;
+            let b1 = b0 + bucket_w;
+            segments.iter().any(|s| {
+                s.end_s > b0
+                    && s.start_s < b1
+                    && s.valid_fraction.unwrap_or(1.0) >= 0.15
+                    && s.confidence.is_none_or(|c| {
+                        c.sharpness >= 0.20
+                            || c.exposure >= 0.20
+                            || c.motion >= 0.20
+                            || c.shake >= 0.20
+                    })
+            })
+        })
+        .collect()
 }
 
 fn compute_coverage_mask(
@@ -674,17 +1099,8 @@ fn compute_coverage_mask(
     if segments.is_empty() || buckets == 0 || duration_s <= 0.0 {
         return Vec::new();
     }
-    let span_count = segments
-        .iter()
-        .map(|s| s.coverage_span)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    let covered_s: f64 = segments
-        .iter()
-        .map(|s| (s.end_s - s.start_s).max(0.0))
-        .sum();
     // Dense coverage: omit mask to keep legacy summaries compact.
-    if span_count <= 1 && covered_s >= duration_s * 0.85 {
+    if is_dense(segments, duration_s) {
         return Vec::new();
     }
     #[allow(clippy::cast_precision_loss)]
@@ -727,6 +1143,12 @@ mod tests {
             motion,
             shake,
             jerk: shake,
+            artifacts: None,
+            analog_artifacts: None,
+            digital_artifacts: None,
+            artifact_detail: None,
+            confidence: None,
+            valid_fraction: None,
             mean_luma: 0.5,
             shadow_clip: 0.0,
             highlight_clip: 0.0,
@@ -765,6 +1187,10 @@ mod tests {
             mean_luma: 0.5,
             mean_shadow_clip: 0.0,
             mean_highlight_clip: 0.0,
+            mean_artifacts: None,
+            max_artifacts: None,
+            mean_analog_artifacts: None,
+            mean_digital_artifacts: None,
             segments: vec![s1, s2],
             proposals: Vec::new(),
         };
@@ -813,6 +1239,10 @@ mod tests {
             mean_luma: 0.5,
             mean_shadow_clip: 0.0,
             mean_highlight_clip: 0.0,
+            mean_artifacts: None,
+            max_artifacts: None,
+            mean_analog_artifacts: None,
+            mean_digital_artifacts: None,
             segments: segs,
             proposals: Vec::new(),
         };

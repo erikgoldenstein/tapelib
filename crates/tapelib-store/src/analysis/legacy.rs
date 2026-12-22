@@ -71,18 +71,17 @@ impl<'a> QualityRepository<'a> {
         Ok(out)
     }
 
-    /// Returns whether `cid` already has a current v2 result (either in `AnalysisStore` or a
-    /// verified legacy v2 `clip-quality-v1.json` artifact).
-    pub fn has_current_v2(&self, cid: ContentId) -> Result<bool> {
-        if self
-            .store
-            .active_run_for(cid, QUALITY_ANALYZER_ID)?
-            .is_some()
-        {
+    /// Returns whether `key` already has an active run for this exact `(content, analyzer,
+    /// version, params_hash)` (or a verified legacy derivative at `>= key.analyzer_version`).
+    pub fn has_current_key(&self, key: &tapelib_analysis::key::AnalysisKey) -> Result<bool> {
+        if self.store.active_run_for_key(key)?.is_some() {
             return Ok(true);
         }
-        if let Ok(Some(d)) = self.catalog.derivative_for(cid, CLIP_QUALITY_RECIPE)
-            && d.recipes_version >= tapelib_analysis::quality::QUALITY_ANALYZER_VERSION
+        if key.analyzer_id == QUALITY_ANALYZER_ID
+            && let Ok(Some(d)) = self
+                .catalog
+                .derivative_for(key.content_id, CLIP_QUALITY_RECIPE)
+            && d.recipes_version >= key.analyzer_version
             && self.store.archive_root().join(&d.path).is_file()
         {
             return Ok(true);

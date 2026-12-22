@@ -952,6 +952,10 @@ mod tests {
             max_shake: 0.7,
             mean_shadow_clip: 0.05,
             mean_highlight_clip: 0.25,
+            mean_artifacts: None,
+            max_artifacts: None,
+            mean_analog_artifacts: None,
+            mean_digital_artifacts: None,
             strip: vec![QualityBand::Fair; focus.len()],
             focus_strip: focus,
             exposure_strip: exposure,
@@ -959,6 +963,10 @@ mod tests {
             shake_strip: shake,
             highlight_strip: highlights,
             shadow_strip: shadows,
+            artifact_strip: Vec::new(),
+            analog_strip: Vec::new(),
+            digital_strip: Vec::new(),
+            valid_mask: Vec::new(),
             coverage_mask: Vec::new(),
         }
     }
