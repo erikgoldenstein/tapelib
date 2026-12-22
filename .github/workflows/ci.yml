@@ -70,3 +70,23 @@ jobs:
         run: |
           nix develop -c cargo build -p tapelib -p tapelib-server --locked
           TAPELIB_BIN=$GITHUB_WORKSPACE/target/debug nix develop -c npx playwright test
+
+  # The GPUI desktop app is a separate workspace (ADR 0013): built, linted and its UI-free
+  # crate tested here, so changes to shared crates cannot silently break it.
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: fmt
+        working-directory: apps/tapelib-desktop
+        run: nix develop ../..#desktop -c cargo fmt --all --check
+      - name: clippy
+        working-directory: apps/tapelib-desktop
+        run: nix develop ../..#desktop -c cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: tests
+        working-directory: apps/tapelib-desktop
+        run: nix develop ../..#desktop -c cargo test --workspace --locked
