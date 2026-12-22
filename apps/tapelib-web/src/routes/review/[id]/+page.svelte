@@ -8,8 +8,11 @@
 		posterUrl,
 		type AnalysisExecutor,
 		type ClipAnalysis,
-		type ContentMetadata
+		type ClipFields,
+		type ContentMetadata,
+		type Proposal
 	} from '#lib/api.ts';
+	import { live } from '#lib/live.svelte.ts';
 	import {
 		cameraConfidenceText,
 		cardStatusText,
@@ -27,6 +30,9 @@
 	const id = $derived(page.params.id ?? '');
 	let meta = $state<ContentMetadata | null>(null);
 	let analysis = $state<ClipAnalysis | null>(null);
+	let clipFields = $state<ClipFields | null>(null);
+	let clipProposals = $state<Proposal[]>([]);
+	let proposalBusy = $state<string | null>(null);
 	let analysisMode = $state<AnalysisExecutor>('both');
 	let analyzing = $state(false);
 	let loading = $state(true);
@@ -59,17 +65,35 @@
 		}
 	}
 
+	async function refreshAnalysisAndProposals() {
+		if (!id) return;
+		const [a, f, p] = await Promise.all([
+			api.clipAnalysis(id).catch(() => null),
+			api.clipFields(id).catch(() => null),
+			api.proposals(id).catch(() => [] as Proposal[])
+		]);
+		if (a) analysis = a;
+		if (f) clipFields = f;
+		clipProposals = p;
+	}
+
 	async function load(inspect = true) {
 		if (!id) return;
 		loading = true;
 		loadError = '';
 		analysis = null;
+		clipFields = null;
+		clipProposals = [];
 		try {
-			const [m, overview] = await Promise.all([
+			const [m, overview, f, p] = await Promise.all([
 				api.metadata(id, inspect),
-				api.analysis().catch(() => null)
+				api.analysis().catch(() => null),
+				api.clipFields(id).catch(() => null),
+				api.proposals(id).catch(() => [] as Proposal[])
 			]);
 			meta = m;
+			clipFields = f;
+			clipProposals = p;
 			if (overview) {
 				analysisMode = overview.mode;
 				if (overview.clips[id]) {
@@ -88,6 +112,7 @@
 		analyzing = true;
 		try {
 			analysis = await api.analyzeClip(id, force);
+			await refreshAnalysisAndProposals();
 		} catch (e) {
 			loadError = (e as Error).message;
 		} finally {
@@ -95,9 +120,33 @@
 		}
 	}
 
+	async function decideProposal(pid: string, accept: boolean) {
+		if (proposalBusy) return;
+		proposalBusy = pid;
+		try {
+			if (accept) {
+				await api.acceptProposal(pid);
+			} else {
+				await api.rejectProposal(pid);
+			}
+			await refreshAnalysisAndProposals();
+		} catch (e) {
+			loadError = (e as Error).message;
+		} finally {
+			proposalBusy = null;
+		}
+	}
+
 	$effect(() => {
 		void id;
 		load(true);
+	});
+
+	$effect(() => {
+		const rev = live.analysis;
+		if (rev > 0 && id && (!live.lastAnalysisContent || live.lastAnalysisContent === id)) {
+			void refreshAnalysisAndProposals();
+		}
 	});
 
 	const proxyDerivative = $derived(
@@ -234,6 +283,111 @@
 
 {#if meta}
 	<div class="meta-grid" data-testid="metadata-inspector">
+		<!-- Modular Analysis Proposals & Field Candidates -->
+		{#if clipProposals.length > 0 || clipFields}
+			<section class="panel meta-card" data-testid="proposals-and-fields">
+				<div class="card-head">
+					<h2>Field Candidates &amp; Proposals</h2>
+					{#if clipProposals.length > 0}
+						<span class="pill-muted tabular">{clipProposals.filter((p) => p.status === 'pending').length} pending</span>
+					{/if}
+				</div>
+
+				{#if clipFields}
+					{@const timeCands = clipFields.capture_time.candidates ?? []}
+					{@const timeConfs = clipFields.capture_time.conflicts ?? []}
+					{@const locCands = clipFields.location.candidates ?? []}
+					{@const locConfs = clipFields.location.conflicts ?? []}
+					{@const projCands = clipFields.project.candidates ?? []}
+					<dl class="kv">
+						<dt>Capture time ({timeCands.length})</dt>
+						<dd>
+							{#each timeCands as c (c.id)}
+								<div class="cand-row">
+									<code class="tabular">{fmtDate(c.value)}</code>
+									<span class="chip small">{c.source.tier}</span>
+									{#if clipFields.capture_time.effective === c.id}
+										<span class="chip small ok-chip">effective</span>
+									{/if}
+								</div>
+							{/each}
+							{#each timeConfs as conf, i (i)}
+								<div class="conflict-note">Conflict: {conf.reason}</div>
+							{/each}
+						</dd>
+
+						{#if locCands.length > 0}
+							<dt>Location ({locCands.length})</dt>
+							<dd>
+								{#each locCands as c (c.id)}
+									<div class="cand-row">
+										<code class="tabular">{c.value.lat.toFixed(5)}, {c.value.lon.toFixed(5)}</code>
+										<span class="chip small">{c.source.tier}</span>
+										{#if clipFields.location.effective === c.id}
+											<span class="chip small ok-chip">effective</span>
+										{/if}
+									</div>
+								{/each}
+								{#each locConfs as conf, i (i)}
+									<div class="conflict-note">Conflict: {conf.reason}</div>
+								{/each}
+							</dd>
+						{/if}
+
+						{#if projCands.length > 0}
+							<dt>Project</dt>
+							<dd>
+								{#each projCands as c (c.id)}
+									<div class="cand-row">
+										<span>{c.value}</span>
+										<span class="chip small">{c.source.tier}</span>
+										{#if clipFields.project.effective === c.id}
+											<span class="chip small ok-chip">effective</span>
+										{/if}
+									</div>
+								{/each}
+							</dd>
+						{/if}
+					</dl>
+				{/if}
+
+				{#if clipProposals.length > 0}
+					<div class="proposals-list" data-testid="proposals-list">
+						<h3>Stage-2 Proposals</h3>
+						{#each clipProposals as prop (prop.id)}
+							<div class="proposal-row" data-testid="proposal-row">
+								<div class="proposal-info">
+									<strong>{prop.kind}</strong>
+									<span class="muted small">{prop.reason}</span>
+									<span class="chip small">{prop.status ?? 'pending'}</span>
+								</div>
+								{#if (prop.status ?? 'pending') === 'pending'}
+									<div class="proposal-actions">
+										<button
+											type="button"
+											class="small"
+											disabled={proposalBusy === prop.id}
+											onclick={() => decideProposal(prop.id, true)}
+										>
+											Accept
+										</button>
+										<button
+											type="button"
+											class="small"
+											disabled={proposalBusy === prop.id}
+											onclick={() => decideProposal(prop.id, false)}
+										>
+											Reject
+										</button>
+									</div>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</section>
+		{/if}
+
 		<!-- 1. Media & Streams (GStreamer Discoverer) -->
 		<section class="panel meta-card">
 			<div class="card-head">
@@ -640,6 +794,51 @@
 	.note-list { margin: 0.25rem 0 0; padding-left: 1.1rem; font-size: 0.85rem; }
 	.step-line { font-size: 0.85rem; margin-bottom: 0.15rem; }
 	.ok-badge { color: var(--l-safe); font-weight: 600; }
+	.cand-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+		font-size: 0.84rem;
+		margin-bottom: 0.2rem;
+	}
+	.ok-chip {
+		border-color: color-mix(in srgb, var(--l-safe) 45%, transparent);
+		color: var(--l-safe);
+	}
+	.conflict-note {
+		margin-top: 0.2rem;
+		font-size: 0.82rem;
+		color: var(--warn, #e5a93c);
+	}
+	.proposals-list {
+		display: flex;
+		flex-direction: column;
+		gap: 0.45rem;
+	}
+	.proposal-row {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 0.75rem;
+		padding: 0.45rem 0.6rem;
+		border: 1px solid var(--line);
+		border-radius: 6px;
+		background: var(--bg);
+	}
+	.proposal-info {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+		font-size: 0.84rem;
+		min-width: 0;
+	}
+	.proposal-actions {
+		display: flex;
+		gap: 0.35rem;
+		flex-shrink: 0;
+	}
 
 	.raw-json summary {
 		display: flex;

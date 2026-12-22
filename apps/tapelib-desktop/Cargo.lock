@@ -6664,6 +6664,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapelib-analysis"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tapelib-api"
 version = "0.0.0"
 dependencies = [
@@ -6706,6 +6718,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tapelib-analysis",
  "tapelib-api",
  "tapelib-core",
  "tapelib-edit",
@@ -6768,6 +6781,7 @@ dependencies = [
  "gstreamer-pbutils",
  "serde",
  "serde_json",
+ "tapelib-analysis",
  "tapelib-core",
  "tapelib-edit",
  "tapelib-media",
@@ -6780,6 +6794,8 @@ version = "0.0.0"
 dependencies = [
  "jiff",
  "serde",
+ "serde_json",
+ "tapelib-analysis",
  "tapelib-core",
  "tapelib-media",
  "toml",
@@ -6826,6 +6842,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+ "tapelib-analysis",
  "tapelib-api",
  "tapelib-core",
  "tapelib-edit",

@@ -124,6 +124,57 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         }
     }
 
+    let mut analyzers_card = panel().flex().flex_col().gap(px(8.0)).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(section_label("Modular Content Analyzers"))
+            .child(muted_pill(app.snapshot.as_ref().map_or_else(
+                || "—".into(),
+                |s| format!("{} registered", s.analyzers.analyzers.len()),
+            ))),
+    );
+    if let Some(snap) = &app.snapshot {
+        for a in &snap.analyzers.analyzers {
+            analyzers_card = analyzers_card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(c(BG_ELEVATED))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(INK_PRIMARY))
+                                    .child(format!("{} v{}", a.manifest.id, a.manifest.version)),
+                            )
+                            .child(muted_pill(format!("{:?}", a.manifest.input.rendition)))
+                            .child(muted_pill(format!("{:?}", a.manifest.privacy))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!(
+                                "{} pending · {} leased · {} done · {} fail",
+                                a.queue.pending, a.queue.leased, a.queue.completed, a.queue.failed
+                            )),
+                    ),
+            );
+        }
+    }
+
     let mut pending_card = panel().flex().flex_col().gap(px(8.0)).child(
         div()
             .flex()
@@ -340,6 +391,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         (Role::Agent, "Agent (Ingest)"),
         (Role::Reader, "Reader"),
         (Role::Worker, "Worker"),
+        (Role::Analyzer, "Analyzer"),
     ];
     let mut role_row = div().flex().gap(px(6.0));
     for (idx, (r, label)) in roles.into_iter().enumerate() {
@@ -490,6 +542,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         .gap(px(20.0))
         .child(header)
         .child(workers_card)
+        .child(analyzers_card)
         .child(pending_card)
         .child(log_card)
         .child(connection_card)

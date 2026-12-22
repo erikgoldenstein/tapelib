@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tapelib_analysis::manifest::AnalyzerManifest;
+use tapelib_analysis::proposal::Proposal;
 use tapelib_api::enroll::{CreateTokenReq, CreateTokenResp, Enrolled, redeem_to_dir};
 use tapelib_api::{Client, Health, IngestStatus, Role};
 use tapelib_core::analysis::{ClipAnalysis, ClipAnalysisSummary};
 use tapelib_core::event::{ProjectSent, ShootDecision, TagChange};
 use tapelib_core::id::ContentId;
 use tapelib_core::protection::Level;
+use tapelib_organize::resolve::ClipFields;
 use tapelib_organize::tags::TagSummary;
 use tapelib_organize::{Clip, Shoot};
 
@@ -195,6 +198,37 @@ pub struct WorkOverview {
     pub logs: Vec<WorkLogEntry>,
 }
 
+/// Per-analyzer queue counts returned inside `GET /v1/analysis/analyzers`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnalyzerQueueCounts {
+    #[serde(default)]
+    pub analyzer_id: String,
+    #[serde(default)]
+    pub pending: u64,
+    #[serde(default)]
+    pub leased: u64,
+    #[serde(default)]
+    pub completed: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub unsupported: u64,
+}
+
+/// One registered analyzer entry from `GET /v1/analysis/analyzers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyzerInfo {
+    pub manifest: AnalyzerManifest,
+    pub queue: AnalyzerQueueCounts,
+}
+
+/// `GET /v1/analysis/analyzers` response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnalyzersOverview {
+    pub mode: String,
+    pub analyzers: Vec<AnalyzerInfo>,
+}
+
 /// Full snapshot fetched for the desktop UI or NLE bridge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
@@ -205,6 +239,8 @@ pub struct LibrarySnapshot {
     pub tags: TagIndex,
     #[serde(default)]
     pub analysis: AnalysisOverview,
+    #[serde(default)]
+    pub analyzers: AnalyzersOverview,
     #[serde(default)]
     pub workers: WorkersStatus,
     #[serde(default)]
@@ -282,6 +318,34 @@ impl Session {
         Ok(self.client.get("/v1/analysis")?)
     }
 
+    pub fn analyzers_overview(&self) -> Result<AnalyzersOverview> {
+        Ok(self.client.get("/v1/analysis/analyzers")?)
+    }
+
+    pub fn fetch_clip_fields(&self, content: ContentId) -> Result<ClipFields> {
+        Ok(self.client.get(&format!("/v1/contents/{content}/fields"))?)
+    }
+
+    pub fn fetch_proposals(&self, content: ContentId) -> Result<Vec<Proposal>> {
+        Ok(self
+            .client
+            .get(&format!("/v1/proposals?content={content}"))?)
+    }
+
+    pub fn accept_proposal(&self, proposal_id: &str) -> Result<Proposal> {
+        Ok(self.client.post_json(
+            &format!("/v1/proposals/{proposal_id}/accept"),
+            &serde_json::json!({}),
+        )?)
+    }
+
+    pub fn reject_proposal(&self, proposal_id: &str, reason: Option<&str>) -> Result<Proposal> {
+        Ok(self.client.post_json(
+            &format!("/v1/proposals/{proposal_id}/reject"),
+            &serde_json::json!({ "reason": reason }),
+        )?)
+    }
+
     pub fn workers_status(&self) -> Result<WorkersStatus> {
         Ok(self.client.get("/v1/workers")?)
     }
@@ -317,6 +381,7 @@ impl Session {
         let clips = self.clips()?;
         let tags = self.tags().unwrap_or_default();
         let analysis = self.analysis_overview().unwrap_or_default();
+        let analyzers = self.analyzers_overview().unwrap_or_default();
         let workers = self.workers_status().unwrap_or_default();
         let work_overview = self.work_overview().unwrap_or_default();
         let mut ingests = self.ingests()?;
@@ -330,6 +395,7 @@ impl Session {
             clips,
             tags,
             analysis,
+            analyzers,
             workers,
             work_overview,
             ingests,

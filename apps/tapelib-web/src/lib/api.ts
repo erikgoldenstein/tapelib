@@ -27,8 +27,14 @@ export type ClipSearchHit = S['ClipSearchHit'];
 export type ParsedQuery = S['ParsedQuery'];
 export type AnalysisExecutor = S['AnalysisExecutor'];
 export type AnalysisOverview = S['AnalysisOverview'];
+export type AnalyzersOverview = S['AnalyzersOverview'];
+export type AnalyzerInfo = S['AnalyzerInfo'];
 export type ClipAnalysis = S['ClipAnalysis'];
 export type ClipAnalysisSummary = S['ClipAnalysisSummary'];
+export type ClipFields = S['ClipFields'];
+export type ContentObservationsResponse = S['ContentObservationsResponse'];
+export type Proposal = S['Proposal'];
+export type ProposalStatus = S['ProposalStatus'];
 export type SegmentObservation = S['SegmentObservation'];
 export type QualityBand = S['QualityBand'];
 export type Health = S['Health'];
@@ -75,12 +81,47 @@ export const api = {
 	clips: () => ok(client.GET('/v1/clips')) as Promise<Clip[]>,
 	tags: () => ok(client.GET('/v1/tags')),
 	analysis: () => ok(client.GET('/v1/analysis')) as Promise<AnalysisOverview>,
+	analyzers: () => ok(client.GET('/v1/analysis/analyzers')) as Promise<AnalyzersOverview>,
+	enqueueAnalysis: (content: string, analyzer: string, force = false) =>
+		ok(client.POST('/v1/analyses', { body: { content, analyzer, force, priority: 20 } })),
 	clipAnalysis: (cid: string) =>
 		ok(
 			client.GET('/v1/contents/{cid}/analysis', {
 				params: { path: { cid } }
 			})
 		) as Promise<ClipAnalysis>,
+	clipFields: (cid: string) =>
+		ok(
+			client.GET('/v1/contents/{cid}/fields', {
+				params: { path: { cid } }
+			})
+		) as Promise<ClipFields>,
+	clipObservations: (cid: string, analyzer?: string) =>
+		ok(
+			client.GET('/v1/contents/{cid}/observations', {
+				params: { path: { cid }, ...(analyzer ? { query: { analyzer } } : {}) }
+			})
+		) as Promise<ContentObservationsResponse>,
+	proposals: (content?: string, status?: ProposalStatus) =>
+		ok(
+			client.GET('/v1/proposals', {
+				params: {
+					query: {
+						...(content ? { content } : {}),
+						...(status ? { status } : {})
+					}
+				}
+			})
+		) as Promise<Proposal[]>,
+	acceptProposal: (id: string) =>
+		ok(client.POST('/v1/proposals/{id}/accept', { params: { path: { id } } })) as Promise<Proposal>,
+	rejectProposal: (id: string, reason?: string) =>
+		ok(
+			client.POST('/v1/proposals/{id}/reject', {
+				params: { path: { id } },
+				body: { reason: reason ?? null }
+			})
+		) as Promise<Proposal>,
 	analyzeClip: (cid: string, force = false) =>
 		ok(
 			client.POST('/v1/contents/{cid}/analyze', {
@@ -243,6 +284,10 @@ export function onJournal(
 	if (typeof EventSource === 'undefined') return () => {};
 	const es = new EventSource('/v1/events');
 	es.addEventListener('journal', (ev) => f(JSON.parse((ev as MessageEvent).data)));
+	es.addEventListener('analysis.updated', (ev) => {
+		const data = JSON.parse((ev as MessageEvent).data);
+		f({ seq: 0, kind: 'analysis.updated', payload: data });
+	});
 	es.addEventListener('lagged', () => f({ seq: -1, kind: 'lagged', payload: null }));
 	return () => es.close();
 }

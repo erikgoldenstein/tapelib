@@ -10,6 +10,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, div, img, px, relative,
 };
+use tapelib_analysis::proposal::ProposalStatus;
 use tapelib_core::analysis::{MetricRange, SelectLens};
 use tapelib_core::id::ContentId;
 use tapelib_organize::Clip;
@@ -1774,6 +1775,119 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     )),
             )
             .child(tags_block);
+
+        // Field Candidates & Proposals (unified with Web Review inspector)
+        let clip_fields = app.clip_fields.get(&cid);
+        let clip_proposals = app
+            .clip_proposals
+            .get(&cid)
+            .map_or(&[][..], Vec::as_slice);
+        if clip_fields.is_some() || !clip_proposals.is_empty() {
+            let mut fp_card = div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(c(BG_ELEVATED))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(section_label("Field Candidates & Proposals"));
+            if let Some(cf) = clip_fields {
+                if !cf.capture_time.candidates.is_empty() {
+                    let chosen = cf
+                        .capture_time
+                        .effective_value()
+                        .map_or("—", String::as_str);
+                    fp_card = fp_card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!(
+                                "Time: {chosen} ({} candidate(s))",
+                                cf.capture_time.candidates.len()
+                            )),
+                    );
+                }
+                for conflict in &cf.capture_time.conflicts {
+                    fp_card = fp_card.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(c(0xeab55a))
+                            .child(format!("Conflict: {}", conflict.reason)),
+                    );
+                }
+                if let Some(loc) = cf.location.effective_value() {
+                    fp_card = fp_card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!(
+                                "GPS: {:.5}, {:.5} ({} candidate(s))",
+                                loc.lat,
+                                loc.lon,
+                                cf.location.candidates.len()
+                            )),
+                    );
+                }
+                if let Some(proj) = cf.project.effective_value() {
+                    fp_card = fp_card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!("Project: {proj}")),
+                    );
+                }
+            }
+            for (pidx, prop) in clip_proposals.iter().take(6).enumerate() {
+                let pid_acc = prop.id.clone();
+                let pid_rej = prop.id.clone();
+                let is_pending = prop.status == ProposalStatus::Pending;
+                let status_lbl = match prop.status {
+                    ProposalStatus::Pending => "pending",
+                    ProposalStatus::Accepted => "accepted",
+                    ProposalStatus::Rejected => "rejected",
+                    ProposalStatus::Superseded => "superseded",
+                };
+                fp_card = fp_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c(INK_PRIMARY))
+                                .child(format!(
+                                    "{} · {:.0}% ({status_lbl})",
+                                    prop.kind,
+                                    prop.confidence * 100.0
+                                )),
+                        )
+                        .when(is_pending, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        chip_button(("prop-acc", pidx), "Accept", true).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.accept_proposal(cid, pid_acc.clone(), cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        chip_button(("prop-rej", pidx), "Reject", false).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.reject_proposal(cid, pid_rej.clone(), cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
+                );
+            }
+            p = p.child(fp_card);
+        }
 
         if let Some(local) = local_entry {
             p = p.child(

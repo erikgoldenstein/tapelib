@@ -156,6 +156,7 @@
 
 	$effect(() => {
 		void live.library;
+		void live.analysis;
 		load();
 	});
 

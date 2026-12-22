@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import {
 		api,
+		type AnalyzersOverview,
 		type Health,
 		type Role,
 		type WorkOverview,
@@ -12,6 +13,7 @@
 
 	let workersStatus = $state<WorkersStatus | null>(null);
 	let workOverview = $state<WorkOverview | null>(null);
+	let analyzersOverview = $state<AnalyzersOverview | null>(null);
 	let health = $state<Health | null>(null);
 	let loading = $state(true);
 	let error = $state('');
@@ -30,6 +32,7 @@
 
 	const roles: { value: Role; label: string }[] = [
 		{ value: 'worker', label: 'Worker' },
+		{ value: 'analyzer', label: 'Analyzer (Least-Privilege)' },
 		{ value: 'admin', label: 'Admin' },
 		{ value: 'agent', label: 'Agent (Ingest)' },
 		{ value: 'reader', label: 'Reader' }
@@ -44,10 +47,16 @@
 
 	async function load() {
 		try {
-			const [w, o, h] = await Promise.all([api.workers(), api.jobsOverview(150), api.health()]);
+			const [w, o, h, an] = await Promise.all([
+				api.workers(),
+				api.jobsOverview(150),
+				api.health(),
+				api.analyzers().catch(() => null)
+			]);
 			workersStatus = w;
 			workOverview = o;
 			health = h;
+			analyzersOverview = an;
 			error = '';
 		} catch (e) {
 			error = (e as Error).message;
@@ -85,6 +94,7 @@
 	$effect(() => {
 		void live.custody;
 		void live.library;
+		void live.analysis;
 		void load();
 	});
 
@@ -239,6 +249,36 @@
 		</div>
 	{/if}
 </section>
+
+{#if analyzersOverview}
+	<section class="panel stack" aria-label="Registered content analyzers" data-testid="analyzers-panel">
+		<div class="section-head">
+			<h2>Modular Content Analyzers</h2>
+			<span class="pill-muted tabular">
+				rev {analyzersOverview.revision.revision} · {analyzersOverview.analyzers.length} registered
+			</span>
+		</div>
+		<div class="queue-grid">
+			{#each analyzersOverview.analyzers as a (a.manifest.id)}
+				<div class="queue-card" data-testid="analyzer-card">
+					<div class="queue-top">
+						<div class="queue-name">
+							<strong>{a.manifest.id}</strong>
+							<span class="muted small">v{a.manifest.version} · {a.manifest.input?.rendition ?? 'original'}</span>
+						</div>
+						<span class="cap-pill">{a.manifest.compute}</span>
+					</div>
+					<div class="queue-counts tabular">
+						<span class:waiting-hot={a.queue.pending + a.queue.leased > 0}>
+							{a.queue.pending} pending · {a.queue.leased} leased
+						</span>
+						<span class="muted">{a.queue.completed} done</span>
+					</div>
+				</div>
+			{/each}
+		</div>
+	</section>
+{/if}
 
 <section class="panel stack" aria-label="Work history and logs" data-testid="work-log-panel">
 	<div class="section-head">

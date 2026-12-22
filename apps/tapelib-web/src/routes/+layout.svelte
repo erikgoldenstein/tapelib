@@ -36,7 +36,7 @@
 	});
 
 	onMount(() => {
-		const stop = onJournal((e) => noteEvent(e.kind));
+		const stop = onJournal((e) => noteEvent(e.kind, e.payload));
 		live.connected = true;
 		return stop;
 	});

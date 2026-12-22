@@ -57,6 +57,13 @@
 		activeLens === 'custom' ? 'Custom' : lensPreset(activeLens).label
 	);
 
+	function segPosStyle(seg: SegmentObservation): string {
+		const dur = Math.max(analysis?.duration_s ?? 0, 0.01);
+		const left = Math.max(0, Math.min(100, (seg.start_s / dur) * 100));
+		const width = Math.max(0.6, Math.min(100 - left, ((seg.end_s - seg.start_s) / dur) * 100));
+		return `left:${left.toFixed(3)}%;width:${width.toFixed(3)}%`;
+	}
+
 	function exportSelectsOtio() {
 		if (!analysis || matchedMoments.length === 0) return;
 		const json = buildSelectsOtio(
@@ -362,6 +369,7 @@
 									class:hit
 									class:impact-mark={Boolean(seg.impact)}
 									class:cut-mark={seg.scene_cut}
+									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -379,6 +387,7 @@
 								<button
 									type="button"
 									class="bar-cell"
+									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -399,6 +408,7 @@
 								<button
 									type="button"
 									class="bar-cell"
+									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -424,6 +434,7 @@
 								<button
 									type="button"
 									class="bar-cell"
+									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -444,6 +455,7 @@
 								<button
 									type="button"
 									class="bar-cell"
+									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -1086,9 +1098,7 @@
 		letter-spacing: 0.03em;
 	}
 	.lane-track {
-		display: flex;
-		align-items: flex-end;
-		gap: 1px;
+		position: relative;
 		height: 18px;
 		border-radius: 3px;
 		overflow: hidden;
@@ -1096,11 +1106,14 @@
 	}
 	.lane-track.lane-selects {
 		height: 11px;
-		align-items: stretch;
 	}
 	.lane-cell {
-		flex: 1;
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		box-sizing: border-box;
 		border: none;
+		border-right: 1px solid rgba(0, 0, 0, 0.25);
 		padding: 0;
 		margin: 0;
 		background: rgba(255, 255, 255, 0.06);
@@ -1116,9 +1129,12 @@
 		box-shadow: inset 2px 0 0 rgba(255, 255, 255, 0.85);
 	}
 	.bar-cell {
-		flex: 1;
-		height: 100%;
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		box-sizing: border-box;
 		border: none;
+		border-right: 1px solid rgba(0, 0, 0, 0.2);
 		padding: 0;
 		margin: 0;
 		background: transparent;

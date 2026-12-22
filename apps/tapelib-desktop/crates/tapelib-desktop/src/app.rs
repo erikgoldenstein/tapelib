@@ -15,10 +15,12 @@ use gpui::{
     Window, div, px,
 };
 use smallvec::SmallVec;
+use tapelib_analysis::proposal::Proposal;
 use tapelib_api::Role;
 use tapelib_core::analysis::{ClipAnalysis, MetricRange, SelectFilter, SelectLens};
 use tapelib_core::event::TagChange;
 use tapelib_core::id::ContentId;
+use tapelib_organize::resolve::ClipFields;
 use tapelib_organize::tags::parse_tag_list;
 use tapelib_workbench::bridge::BridgeHandle;
 use tapelib_workbench::cards::{self, CardCheckReport, CardInfo};
@@ -106,6 +108,8 @@ pub enum BgEvent {
     Thumb(ContentId, Option<Arc<RenderImage>>),
     Sprite(ContentId, Option<ScrubSprite>),
     ClipAnalysis(ContentId, Result<ClipAnalysis, String>),
+    ClipExtras(ContentId, Option<ClipFields>, Vec<Proposal>),
+    ProposalDecided(ContentId, Result<Proposal, String>),
     PreviewStarted(
         ContentId,
         u64,
@@ -157,6 +161,9 @@ pub struct TapelibApp {
     pub sprites_in_flight: HashSet<ContentId>,
     pub clip_analyses: HashMap<ContentId, Option<ClipAnalysis>>,
     pub analysis_in_flight: HashSet<ContentId>,
+    pub clip_fields: HashMap<ContentId, ClipFields>,
+    pub clip_proposals: HashMap<ContentId, Vec<Proposal>>,
+    pub extras_in_flight: HashSet<ContentId>,
     pub hover_scrub: Option<HoverScrub>,
     pub inspector_scrub_frac: Option<f32>,
     pub preview_player: Option<ActivePreview>,
@@ -310,6 +317,9 @@ impl TapelibApp {
             sprites_in_flight: HashSet::new(),
             clip_analyses: HashMap::new(),
             analysis_in_flight: HashSet::new(),
+            clip_fields: HashMap::new(),
+            clip_proposals: HashMap::new(),
+            extras_in_flight: HashSet::new(),
             hover_scrub: None,
             inspector_scrub_frac: None,
             preview_player: None,
@@ -462,9 +472,20 @@ impl TapelibApp {
                     }
                     let clip_ids: Vec<ContentId> =
                         snap.clips.iter().take(48).map(|c| c.id).collect();
+                    let selected_ready = self.selected_clip.filter(|cid| {
+                        snap.analysis.of(*cid).is_some()
+                            && !matches!(self.clip_analyses.get(cid), Some(Some(_)))
+                    });
+                    let selected_for_extras = self.selected_clip;
                     self.snapshot = Some(snap);
                     for cid in clip_ids {
                         self.ensure_thumb(cid);
+                    }
+                    if let Some(cid) = selected_ready {
+                        self.ensure_clip_analysis(cid);
+                    }
+                    if let Some(cid) = selected_for_extras {
+                        self.ensure_clip_extras(cid, true);
                     }
                 }
                 Err(e) => {
@@ -514,15 +535,38 @@ impl TapelibApp {
                             snap.analysis.clips.insert(cid.to_string(), a.to_summary());
                         }
                         self.clip_analyses.insert(cid, Some(a));
+                        self.ensure_clip_extras(cid, true);
                     }
                     Err(e) => {
-                        self.clip_analyses.insert(cid, None);
+                        // Do not permanently negative-cache 404/not-analyzed clips so that once
+                        // a worker or host completes analysis, the next snapshot refresh loads it.
+                        self.clip_analyses.remove(&cid);
                         if !e.contains("404") && !e.contains("not analyzed") {
                             self.notice = Some(Notice::Error(format!("Clip analysis failed: {e}")));
                         }
                     }
                 }
             }
+            BgEvent::ClipExtras(cid, fields, proposals) => {
+                self.extras_in_flight.remove(&cid);
+                if let Some(f) = fields {
+                    self.clip_fields.insert(cid, f);
+                }
+                self.clip_proposals.insert(cid, proposals);
+            }
+            BgEvent::ProposalDecided(cid, res) => match res {
+                Ok(p) => {
+                    self.notice = Some(Notice::Info(format!(
+                        "Proposal '{}' marked {:?}",
+                        p.kind, p.status
+                    )));
+                    self.ensure_clip_extras(cid, true);
+                    self.refresh_snapshot(cx);
+                }
+                Err(e) => {
+                    self.notice = Some(Notice::Error(format!("Proposal decision failed: {e}")));
+                }
+            },
             BgEvent::PreviewStarted(cid, generation, res) => {
                 if let Some(p) = &mut self.preview_player
                     && p.cid == cid
@@ -871,12 +915,15 @@ impl TapelibApp {
             self.ensure_thumb(cid);
             self.ensure_sprite(cid);
             self.ensure_clip_analysis(cid);
+            self.ensure_clip_extras(cid, false);
             cx.notify();
         }
     }
 
     pub fn ensure_clip_analysis(&mut self, cid: ContentId) {
-        if self.clip_analyses.contains_key(&cid) || self.analysis_in_flight.contains(&cid) {
+        if matches!(self.clip_analyses.get(&cid), Some(Some(_)))
+            || self.analysis_in_flight.contains(&cid)
+        {
             return;
         }
         let has_summary = self
@@ -895,6 +942,52 @@ impl TapelibApp {
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::ClipAnalysis(cid, res));
         });
+    }
+
+    pub fn ensure_clip_extras(&mut self, cid: ContentId, force: bool) {
+        if self.extras_in_flight.contains(&cid) {
+            return;
+        }
+        if !force && self.clip_fields.contains_key(&cid) && self.clip_proposals.contains_key(&cid) {
+            return;
+        }
+        self.extras_in_flight.insert(cid);
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let (fields, proposals) = match Session::connect(cfg) {
+                Ok(s) => (
+                    s.fetch_clip_fields(cid).ok(),
+                    s.fetch_proposals(cid).unwrap_or_default(),
+                ),
+                Err(_) => (None, Vec::new()),
+            };
+            let _ = tx.send(BgEvent::ClipExtras(cid, fields, proposals));
+        });
+    }
+
+    pub fn accept_proposal(&mut self, cid: ContentId, proposal_id: String, cx: &mut Context<Self>) {
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.accept_proposal(&proposal_id))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ProposalDecided(cid, res));
+        });
+        cx.notify();
+    }
+
+    pub fn reject_proposal(&mut self, cid: ContentId, proposal_id: String, cx: &mut Context<Self>) {
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.reject_proposal(&proposal_id, None))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ProposalDecided(cid, res));
+        });
+        cx.notify();
     }
 
     pub fn set_select_lens(&mut self, lens: SelectLens, cx: &mut Context<Self>) {

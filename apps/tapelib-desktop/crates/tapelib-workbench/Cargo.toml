@@ -22,6 +22,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 toml = "1"
 tracing = "0.1"
 
+tapelib-analysis = { path = "../../../../crates/tapelib-analysis" }
 tapelib-api = { path = "../../../../crates/tapelib-api" }
 tapelib-core = { path = "../../../../crates/tapelib-core" }
 tapelib-edit = { path = "../../../../crates/tapelib-edit" }

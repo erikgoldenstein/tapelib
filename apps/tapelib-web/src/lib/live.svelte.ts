@@ -2,7 +2,13 @@
 // ingest, a fixity run, a worker finishing proxies), so each counter is bumped at most once
 // per burst (trailing debounce, never later than MAX_WAIT_MS), and only for the kinds that can
 // change what a page shows.
-export const live = $state({ library: 0, custody: 0, connected: false });
+export const live = $state({
+	library: 0,
+	custody: 0,
+	analysis: 0,
+	lastAnalysisContent: '',
+	connected: false
+});
 
 /// Kinds that change shoots, clips, tags, devices, projects or renders.
 export const LIBRARY_KINDS = new Set([
@@ -15,7 +21,9 @@ export const LIBRARY_KINDS = new Set([
 	'derivative.created',
 	'shoot.decision',
 	'project.sent',
-	'render.created'
+	'render.created',
+	'annotation.accepted',
+	'annotation.rejected'
 ]);
 
 /// Kinds that change ingests, copies and protection levels.
@@ -37,10 +45,11 @@ export const CUSTODY_KINDS = new Set([
 const QUIET_MS = 750;
 const MAX_WAIT_MS = 3000;
 
-type Counter = 'library' | 'custody';
+type Counter = 'library' | 'custody' | 'analysis';
 const timers: Record<Counter, { t?: ReturnType<typeof setTimeout>; first?: number }> = {
 	library: {},
-	custody: {}
+	custody: {},
+	analysis: {}
 };
 
 function bump(c: Counter) {
@@ -56,9 +65,18 @@ function bump(c: Counter) {
 	}, wait);
 }
 
-/// Feeds one journal event (`lagged` when events were missed: everything may have changed).
-export function noteEvent(kind: string) {
+/// Feeds one server event (`journal`, `analysis.updated`, or `lagged`).
+export function noteEvent(kind: string, payload?: unknown) {
 	const all = kind === 'lagged';
+	if (kind === 'analysis.updated') {
+		if (payload && typeof payload === 'object' && 'content' in payload) {
+			const c = (payload as { content?: unknown }).content;
+			if (typeof c === 'string') live.lastAnalysisContent = c;
+		}
+		bump('analysis');
+		return;
+	}
 	if (all || LIBRARY_KINDS.has(kind)) bump('library');
 	if (all || CUSTODY_KINDS.has(kind)) bump('custody');
+	if (all || kind === 'annotation.accepted' || kind === 'annotation.rejected') bump('analysis');
 }

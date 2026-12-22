@@ -296,6 +296,7 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await qaPanel.getByRole('button', { name: 'Clean' }).click();
 	await qaPanel.getByRole('button', { name: /Tune/ }).click();
 	await expect(page.getByTestId('analysis-tune-grid')).toBeVisible();
+	await expect(page.getByTestId('proposals-and-fields')).toBeVisible();
 
 	// Back on Library overview, the Selects Lens bar, custom metric scales, and compound search
 	// (including overexposed + shaking + date + camera + future speech phrase) all work cleanly.
@@ -313,9 +314,10 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await expect(parsedBox).toContainText('shaking');
 	await expect(parsedBox).toContainText('speech "i was there"');
 
-	// Settings & Pairing tab shows worker nodes, pending job queues, durable work logs, and server status.
+	// Settings & Pairing tab shows worker nodes, modular analyzers, pending job queues, durable work logs, and server status.
 	await page.goto('/settings');
 	await expect(page.getByTestId('workers-panel')).toBeVisible();
+	await expect(page.getByTestId('analyzers-panel')).toBeVisible();
 	await expect(page.getByTestId('pending-jobs-panel')).toBeVisible();
 	await expect(page.getByTestId('job-queue-row').first()).toBeVisible();
 	await expect(page.getByTestId('work-log-panel')).toBeVisible();

@@ -237,6 +237,7 @@ export interface SelectMoment {
 }
 
 export function extractMoments(analysis: ClipAnalysis, f: SelectFilter): SelectMoment[] {
+	const GAP_TOLERANCE_S = 0.25;
 	const segs = analysis.segments;
 	const out: SelectMoment[] = [];
 	let i = 0;
@@ -246,7 +247,15 @@ export function extractMoments(analysis: ClipAnalysis, f: SelectFilter): SelectM
 			continue;
 		}
 		const start = i;
-		while (i < segs.length && matchesSegment(segs[i], f)) i++;
+		i++;
+		while (
+			i < segs.length &&
+			matchesSegment(segs[i], f) &&
+			(segs[i].coverage_span ?? 0) === (segs[i - 1].coverage_span ?? 0) &&
+			segs[i].start_s <= segs[i - 1].end_s + GAP_TOLERANCE_S
+		) {
+			i++;
+		}
 		const slice = segs.slice(start, i);
 		const startS = slice[0].start_s;
 		const endS = slice[slice.length - 1].end_s;
@@ -312,9 +321,16 @@ export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): Summ
 			hasMetrics: false
 		};
 	}
+	const mask = sum.coverage_mask ?? [];
 	const matchedBuckets: boolean[] = [];
 	let hits = 0;
+	let covered = 0;
 	for (let i = 0; i < n; i++) {
+		if (mask[i] === false) {
+			matchedBuckets.push(false);
+			continue;
+		}
+		covered++;
 		const hi = hs[i] !== undefined ? hs[i] / 100 : (sum.mean_highlight_clip ?? 0);
 		const sh = shs[i] !== undefined ? shs[i] / 100 : (sum.mean_shadow_clip ?? 0);
 		const ok =
@@ -327,7 +343,7 @@ export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): Summ
 		if (ok) hits++;
 		matchedBuckets.push(ok);
 	}
-	const matchRatio = hits / n;
+	const matchRatio = covered > 0 ? hits / covered : 0;
 	return {
 		matchedBuckets,
 		matchRatio,
