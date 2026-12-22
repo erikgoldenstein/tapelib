@@ -152,6 +152,8 @@ pub struct Archive {
     signing_key: Option<PathBuf>,
     /// Called after every journaled event (the server streams them as SSE).
     on_event: Option<Box<dyn Fn(&tapelib_journal::Entry) + Send>>,
+    /// Who asked for the operation in progress (a server request), appended to the actor.
+    request_actor: Option<String>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -294,6 +296,7 @@ impl Archive {
             },
             signing_key: None,
             on_event: None,
+            request_actor: None,
         };
         if a.read_only.is_none() {
             a.declare_location()?;
@@ -308,9 +311,11 @@ impl Archive {
             return Err(Error::ReadOnly(why.clone()));
         }
         let now = self.clock.now();
-        let appended = self
-            .journal
-            .append_at(now, &self.cfg.actor, kind, payload)?;
+        let actor = match &self.request_actor {
+            Some(r) => format!("{} for {r}", self.cfg.actor),
+            None => self.cfg.actor.clone(),
+        };
+        let appended = self.journal.append_at(now, &actor, kind, payload)?;
         // Read the entry back as written (the catalog consumes journal entries only).
         let raw =
             serde_json::value::to_raw_value(payload).map_err(tapelib_journal::Error::Payload)?;
@@ -318,7 +323,7 @@ impl Archive {
             v: tapelib_journal::VERSION,
             seq: appended.seq,
             ts: now,
-            actor: self.cfg.actor.clone(),
+            actor,
             kind: kind.to_owned(),
             payload: raw,
             prev: String::new(),
@@ -346,6 +351,12 @@ impl Archive {
             self.record(kind::LOCATION, &p)?;
         }
         Ok(())
+    }
+
+    /// Sets who the following operations are done for (`user:alice via admin:web`): journal
+    /// entries get actor `<server actor> for <who>`. `None` after the request.
+    pub fn set_request_actor(&mut self, who: Option<String>) {
+        self.request_actor = who;
     }
 
     /// Declares another location (replica, offline disk, travel store) this archive counts.

@@ -74,6 +74,8 @@ fn start_with(dir: &Path, pki: &Path, revoked: Vec<String>) -> Server {
             cert: pki.join("server.pem"),
             key: pki.join("server.key"),
             revoked,
+            revoked_file: None,
+            trusted_proxies: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {
@@ -349,6 +351,8 @@ fn csr_enrollment_issues_working_mtls_cert_and_rejects_replay_and_unauth() {
             cert: pki.join("server.pem"),
             key: pki.join("server.key"),
             revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {

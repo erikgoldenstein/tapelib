@@ -53,6 +53,15 @@ pub struct Tls {
     /// e.g. a stolen laptop's. Refused before any route runs.
     #[serde(default)]
     pub revoked: Vec<String>,
+    /// A file of revoked serials, one per line (`#` comments), re-read when it changes: revoke
+    /// without restarting the server.
+    #[serde(default)]
+    pub revoked_file: Option<PathBuf>,
+    /// Client certificate names (the `<name>` of `<role>:<name>`) allowed to say which signed-in
+    /// person a request is for, in the `X-Tapelib-User` header (the web UI's nginx, which
+    /// takes it from the forward-auth response). Journal entries then name that person.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 /// Fixity scheduling (D5): full pass period and daily sample.

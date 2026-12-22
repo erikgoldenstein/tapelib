@@ -43,7 +43,7 @@ pkgs.testers.runNixOSTest {
         numcopies = 2;
         immutability = "none";
         location = { id = "nas"; device = "nas"; domain = "home"; max_age_days = 7; };
-        tls = { ca = "${pki}/ca.pem"; cert = "${pki}/server.pem"; key = "${pki}/server.key"; };
+        tls = { ca = "${pki}/ca.pem"; cert = "${pki}/server.pem"; key = "${pki}/server.key"; trusted_proxies = [ "web" ]; };
         fixity.interval_s = 0;
       };
     };
@@ -123,7 +123,10 @@ pkgs.testers.runNixOSTest {
     with subtest("journal events stream through unbuffered (SSE)"):
         machine.succeed(f"(timeout 30 {c} -N -b /tmp/jar https://tapelib.test/v1/events > /tmp/events &) ; sleep 1")
         body = json.dumps({"device": "cam-a", "from": "2026-07-14T09:00:00", "to": None, "offset": "PT5S", "tz": "UTC", "source": "user"})
-        machine.succeed(f"{c} -f -b /tmp/jar -H 'content-type: application/json' -d '{body}' https://tapelib.test/v1/clock-periods")
+        # A header the browser sends is replaced by nginx: the journal names the signed-in person.
+        machine.succeed(f"{c} -f -b /tmp/jar -H 'X-Tapelib-User: mallory' -H 'content-type: application/json' -d '{body}' https://tapelib.test/v1/clock-periods")
         machine.wait_until_succeeds("grep -q 'event: journal' /tmp/events && grep -q cam-a /tmp/events", timeout=20)
+        events = machine.succeed("cat /tmp/events")
+        assert "for user:me via admin:web" in events and "mallory" not in events, events
   '';
 }

@@ -86,6 +86,8 @@ fn every_kind_is_made_and_served() {
             cert: p.join("server.pem"),
             key: p.join("server.key"),
             revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {

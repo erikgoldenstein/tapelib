@@ -62,6 +62,8 @@ pub struct AppState {
     pub reader: Arc<ReadPool>,
     /// Organized library and card sessions, per journal position.
     pub library: Arc<LibraryMemo>,
+    /// Revoked certificate serials.
+    pub revocations: Arc<Revocations>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -143,9 +145,12 @@ async fn with_archive<T: Send + 'static>(
 ) -> Result<T, ApiFailure> {
     let a = st.archive.clone();
     let snap = st.snapshot.clone();
+    let actor = ACTOR.try_with(Clone::clone).ok();
     tokio::task::spawn_blocking(move || {
         let mut g = a.lock().map_err(poisoned)?;
+        g.set_request_actor(actor);
         let r = f(&mut g);
+        g.set_request_actor(None);
         snap.refresh(&g);
         r
     })
@@ -346,21 +351,7 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
         )
         .into_response();
     };
-    let norm = |s: &str| {
-        s.chars()
-            .filter(char::is_ascii_hexdigit)
-            .collect::<String>()
-            .to_ascii_lowercase()
-            .trim_start_matches('0')
-            .to_owned()
-    };
-    if st
-        .cfg
-        .tls
-        .revoked
-        .iter()
-        .any(|r| norm(r) == norm(&peer.serial))
-    {
+    if st.revocations.is_revoked(&st.cfg.tls, &peer.serial) {
         tracing::warn!(
             "refused revoked certificate {} ({})",
             peer.serial,
@@ -387,7 +378,8 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
         )
         .into_response();
     }
-    next.run(req).await
+    let actor = actor_of(&st.cfg, &peer, req.headers());
+    ACTOR.scope(actor, next.run(req)).await
 }
 
 #[utoipa::path(get, path = "/v1/health", tag = "ops", responses((status = 200, body = Health), (status = "default", description = "Error", body = ApiError)))]
@@ -805,6 +797,7 @@ pub async fn serve(
         snapshot: Arc::default(),
         reader: Arc::new(ReadPool::new(cfg.root.join("catalog/catalog.db"), 4)),
         library: Arc::default(),
+        revocations: Arc::default(),
     };
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
@@ -1905,3 +1898,184 @@ impl LibraryMemo {
 /// Card sessions also depend on media inspections made after the last entry: recomputed when
 /// the journal moves or after this long.
 const CARDS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+tokio::task_local! {
+    /// Who the request in progress is for (`admin:me`, `user:alice via admin:web`).
+    static ACTOR: String;
+}
+
+/// The header a trusted proxy sets to the signed-in person's name.
+pub const USER_HEADER: &str = "x-tapelib-user";
+
+/// The request's actor: the certificate, and the signed-in person when a trusted proxy names
+/// one. A name from anyone else, or not made of `[A-Za-z0-9._@+-]` (at most 64), is ignored.
+fn actor_of(cfg: &Config, peer: &Peer, headers: &axum::http::HeaderMap) -> String {
+    let role = serde_json::to_value(peer.role)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let cert = format!("{role}:{}", peer.name);
+    let user = headers
+        .get(USER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|u| {
+            !u.is_empty()
+                && u.len() <= 64
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b))
+        });
+    match user {
+        Some(u) if cfg.tls.trusted_proxies.contains(&peer.name) => {
+            format!("user:{u} via {cert}")
+        }
+        Some(_) => {
+            tracing::warn!("ignored {USER_HEADER} from {cert}: not a trusted proxy");
+            cert
+        }
+        None => cert,
+    }
+}
+
+#[cfg(test)]
+mod actor_tests {
+    use super::*;
+
+    fn cfg(trusted: &[&str]) -> Config {
+        let mut c: Config = toml::from_str(
+            r#"listen = "127.0.0.1:0"
+root = "/x"
+[location]
+id = "nas"
+device = "nas"
+domain = "home"
+[tls]
+ca = "/ca"
+cert = "/c"
+key = "/k"
+"#,
+        )
+        .unwrap();
+        c.tls.trusted_proxies = trusted.iter().map(|s| (*s).to_owned()).collect();
+        c
+    }
+
+    fn peer(name: &str) -> Peer {
+        Peer {
+            role: Role::Admin,
+            name: name.into(),
+            serial: "1".into(),
+        }
+    }
+
+    fn headers(user: &str) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(USER_HEADER, user.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn only_trusted_proxies_may_name_the_person() {
+        let c = cfg(&["web"]);
+        assert_eq!(
+            actor_of(&c, &peer("web"), &headers("alice")),
+            "user:alice via admin:web"
+        );
+        assert_eq!(
+            actor_of(&c, &peer("laptop"), &headers("alice")),
+            "admin:laptop"
+        );
+        assert_eq!(
+            actor_of(&c, &peer("web"), &headers("al ice;rm")),
+            "admin:web"
+        );
+        assert_eq!(
+            actor_of(&c, &peer("web"), &axum::http::HeaderMap::new()),
+            "admin:web"
+        );
+    }
+}
+
+fn norm_serial(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .trim_start_matches('0')
+        .to_owned()
+}
+
+/// Revoked serials: `tls.revoked` plus `tls.revoked_file`, which is re-read whenever it
+/// changes, so revoking a stolen laptop's certificate needs no restart.
+#[derive(Debug, Default)]
+pub struct Revocations(Mutex<(Option<std::time::SystemTime>, Vec<String>)>);
+
+impl Revocations {
+    fn is_revoked(&self, tls: &config::Tls, serial: &str) -> bool {
+        let s = norm_serial(serial);
+        if tls.revoked.iter().any(|r| norm_serial(r) == s) {
+            return true;
+        }
+        let Some(path) = &tls.revoked_file else {
+            return false;
+        };
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if mtime.is_some() && mtime != g.0 {
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    g.1 = text
+                        .lines()
+                        .map(|l| l.split('#').next().unwrap_or("").trim())
+                        .filter(|l| !l.is_empty())
+                        .map(norm_serial)
+                        .collect();
+                    g.0 = mtime;
+                    tracing::info!("revocation list {}: {} serials", path.display(), g.1.len());
+                }
+                // Keep the last list read: never forget a revocation because of a bad read.
+                Err(e) => tracing::error!("revocation list {}: {e}", path.display()),
+            }
+        } else if mtime.is_none() && g.0.is_some() {
+            tracing::error!(
+                "revocation list {} is gone; keeping the last one read",
+                path.display()
+            );
+        }
+        g.1.contains(&s)
+    }
+}
+
+#[cfg(test)]
+mod revocation_tests {
+    use super::*;
+
+    #[test]
+    fn the_revocation_file_is_reread_when_it_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("revoked");
+        let tls = config::Tls {
+            ca: "/ca".into(),
+            ca_key: None,
+            cert: "/c".into(),
+            key: "/k".into(),
+            revoked: vec!["0A".into()],
+            revoked_file: Some(file.clone()),
+            trusted_proxies: vec![],
+        };
+        let r = Revocations::default();
+        assert!(r.is_revoked(&tls, "0a"));
+        assert!(!r.is_revoked(&tls, "1b"));
+        std::fs::write(&file, "# stolen laptop\n1B:00\n").unwrap();
+        assert!(!r.is_revoked(&tls, "1b"));
+        assert!(r.is_revoked(&tls, "1b00"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            r.is_revoked(&tls, "1b00"),
+            "a vanished list keeps its revocations"
+        );
+    }
+}

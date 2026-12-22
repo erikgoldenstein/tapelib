@@ -79,6 +79,8 @@ fn proxies_are_made_and_broken_files_quarantined() {
             cert: p.join("server.pem"),
             key: p.join("server.key"),
             revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {

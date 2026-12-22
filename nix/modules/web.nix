@@ -1,7 +1,9 @@
 # NixOS module: the web UI behind nginx. Every request (the page and /v1) first passes a
 # forward-auth check (nginx `auth_request`; Authelia's `/api/authz/auth-request` by default,
 # any compatible service works). /v1 is forwarded to tapelib-server with this host's client
-# certificate, so the certificate's role is what every signed-in person can do.
+# certificate, so the certificate's role is what every signed-in person can do; the person
+# (forward auth's `Remote-User`) is passed as `X-Tapelib-User` and named in the journal when the
+# server lists this certificate in `tls.trusted_proxies`.
 { config, lib, pkgs, ... }:
 
 let
@@ -52,8 +54,13 @@ in
       recommendedProxySettings = true;
       virtualHosts.${cfg.hostName} = {
         root = cfg.package;
-        extraConfig = lib.optionalString cfg.auth.enable ''
+        extraConfig = ''
+          # The signed-in person, for tapelib-server's journal (`tls.trusted_proxies` there must
+          # name this host's certificate). Empty without forward auth; never what the client sent.
+          set $tapelib_user "";
+        '' + lib.optionalString cfg.auth.enable ''
           auth_request ${authz};
+          auth_request_set $tapelib_user $upstream_http_remote_user;
           error_page 401 =302 ${cfg.auth.portal}?rd=$scheme://$http_host$request_uri;
         '';
         locations = {
@@ -69,6 +76,7 @@ in
               proxy_ssl_verify_depth 2;
               proxy_ssl_server_name on;
               proxy_ssl_name ${cfg.server.name};
+              proxy_set_header X-Tapelib-User $tapelib_user;
               # Uploads (project files) stream through; SSE must not be buffered.
               client_max_body_size 0;
               proxy_request_buffering off;

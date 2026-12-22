@@ -103,6 +103,8 @@ fn travel_then_sync_then_reclaim() {
             cert: p.join("server.pem"),
             key: p.join("server.key"),
             revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {

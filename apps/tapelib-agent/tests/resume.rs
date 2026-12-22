@@ -124,6 +124,8 @@ fn a_card_that_breaks_off_resumes_the_same_ingest() {
             cert: p.join("server.pem"),
             key: p.join("server.key"),
             revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
         },
         immutability: "none".into(),
         fixity: Fixity {
