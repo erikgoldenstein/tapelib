@@ -111,7 +111,10 @@ two devices but one failure domain.
     times live in the journal/catalog and generated outputs, never in the originals.
 13. **Never fail silently.** Anything that breaks an invariant or reduces a guarantee is
     surfaced (log + metric + UI + report), never quietly worked around.
-14. **Native at runtime.** No per-job shelling out. External tools (exiftool, ffprobe,
+14. **Native at runtime.** No external programs at runtime. tapelib's own binary may run as an
+    isolated child (`tapelib inspect|poster|hls-stream|live-stream`) so untrusted media parsing
+    cannot crash or hang the custody process: with a timeout, killed with its parent, returning
+    data only (ADR 0015). External tools (exiftool, ffprobe,
     MediaInfo, ascmhl, b3sum, xxhsum, ffmpeg) only in tests, as oracles and fixture
     generators. External applications (renderer, zrepl, Immich) are integrated through
     documented APIs/protocols as supervised services. One opt-in exception, off by default:
@@ -169,7 +172,7 @@ phase; `cargo-deny` keeps every licence option open.
  │ editor ── project ─ send ─┼─────────►│        ├─► fixity scheduler, hash-list export     │
  └───────────────────────────┘          │        └─► syncoid ─► replica + tapelib-verifier   │
                                         └───────────────────────────────────────────────────┘
- Out-of-process clients of the API (OpenAPI v1, SSE): web UI · Tauri app · editor/renderer
+ Out-of-process clients of the API (OpenAPI v1, SSE): web UI · GPUI desktop app · editor/renderer
  adapters · Immich adapter · import CLI · scripts.
 ```
 
@@ -726,11 +729,13 @@ Built from the shoot log (0.6). Thin client of the v1 API.
   - Devices: clock periods with the QR measurement helper; time confidence per asset.
   - Deep links into Immich.
 - [~] **5.3** Auth via Authelia (OIDC) over WireGuard.
-- [ ] **5.4** Tauri 2 desktop app embedding the agent; Android/iOS for review and monitoring.
+- [~] **5.4** Native GPUI desktop workbench (ADR 0013; was: Tauri 2). The web UI stays the reference
+  client; mobile review through the responsive web UI, no native mobile app.
 - [~] **5.5** Playwright e2e against the simulation, then real infrastructure.
 
 ### Gate 5
-- [ ] Playwright green; J0–J6 performed through the desktop app.
+- [ ] Playwright green; J0–J6 performed through the web UI, and through the desktop app where it
+  offers the journey (ADR 0013).
 
 ---
 
@@ -786,7 +791,7 @@ MHL; `numcopies` = 2 on independent devices with a recorded override; ZFS replic
 (syncoid or zrepl) to a NixOS + ZFS replica, counted via `tapelib-verifier` + native file replication for non-ZFS targets; ZFS
 snapshot + hold after each seal; Authelia; native WireGuard; GStreamer + nom-exif + own
 parsers behind ports (no GPL linking; exiv2 only as an opt-in external program); FilmCraft
-only as first adapter and test target; SvelteKit + Tauri 2; NixOS VM tests + optional
+only as first adapter and test target; SvelteKit + a native GPUI desktop app (ADR 0013; was Tauri 2); NixOS VM tests + optional
 microvm.nix; CI on GitHub (VM tests with KVM or a self-hosted NixOS runner).
 
 ---

@@ -40,7 +40,7 @@ Payload JSON:
    - If `enroll_url` is present (e.g. `https://tape.erik.gdn`), posts `{ token, csr_pem }` over standard WebPKI HTTPS; otherwise fetches `GET /v1/enroll/ca`, verifies `sha256(ca_der) == ca_fp`, and then posts `{ token, csr_pem }` over a strict rustls connection pinned exclusively to that CA.
    - Verifies `sha256(resp.ca_pem) == ca_fp`.
    - Writes `ca.pem`, `<name>.pem`, and `<name>.key` (`0600`) to `~/.config/tapelib/pki` and switches the client to direct mTLS.
-4. **Revocation:** To revoke a lost device, add its certificate serial to `tls.revoked` in `server.toml` (already enforced before any route runs).
+4. **Revocation:** To revoke a lost device, add its certificate serial to `tls.revoked_file` (one serial per line, `#` comments; re-read on change, no restart) or to `tls.revoked` in `server.toml` (needs a restart). Enforced before any route runs; see `docs/security.md`.
 
 ## Enabling on `s0`
 
