@@ -215,3 +215,19 @@ test('a shoot offers a one-click checkout; without folder access it lists downlo
 	// The fixture archive has no proxies yet: the missing ones are named, not dropped.
 	await expect(co).toContainText(/proxies ready|no proxy yet/);
 });
+
+test('an admin removes a tag from a clip and it stays removed', async ({ page }) => {
+	await page.goto('/');
+	await page.getByLabel('Search clips').fill('untagged');
+	await page.getByRole('button', { name: 'Search' }).click();
+	const results = page.getByTestId('search-results');
+	await results.locator('input[type="checkbox"]').first().check();
+	await results.getByLabel('Project tag for selected clips').fill('to-remove');
+	await results.getByRole('button', { name: /Add .* selected to project/ }).click();
+	await expect(page.getByTestId('project-tags')).toContainText('to-remove');
+
+	await page.getByTestId('shoot').first().locator('button.title').click();
+	await page.getByRole('button', { name: 'Remove #to-remove' }).click();
+	await page.reload();
+	await expect(page.getByTestId('project-tags')).not.toContainText('to-remove');
+});
