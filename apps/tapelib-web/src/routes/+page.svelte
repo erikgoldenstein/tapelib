@@ -96,7 +96,7 @@
 		const scaleTokens = filterToQueryTokens(customFilter);
 		// Strip any prior metric tokens from the query box, keeping date/camera/tag/speech clauses.
 		const kept = searchQuery
-			.replace(/\b(focus|exposure|exp|motion|shake|highlights|shadows):[^\s]+/gi, '')
+			.replace(/\b(focus|exposure|exp|motion|shake|highlights|shadows|artifacts|artifact|analog|digital):[^\s]+/gi, '')
 			.trim();
 		searchQuery = [kept, scaleTokens].filter(Boolean).join(' ');
 		runSearch();
@@ -406,9 +406,21 @@
 											{/each}
 										</div>
 									{/if}
+									{#if qa.artifact_strip?.length}
+										<div class="qa-strip qa-strip-motion">
+											{#each qa.artifact_strip as art, bi (bi)}
+												{@const dig = qa.digital_strip?.[bi] ?? 0}
+												{@const an = qa.analog_strip?.[bi] ?? 0}
+												<span
+													class="qa-seg"
+													style={`background:${art < 15 ? 'rgba(255,255,255,0.08)' : dig > an ? '#e89744' : '#d962b0'};opacity:${art < 15 ? 0.5 : Math.max(0.35, art / 100)}`}
+												></span>
+											{/each}
+										</div>
+									{/if}
 								</div>
 								<div class="muted small-text tabular">
-									F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%
+									F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%{#if qa.mean_artifacts != null} · Art {Math.round(qa.mean_artifacts * 100)}%{/if}
 								</div>
 							{/if}
 							{#if h.tags.length}
@@ -514,6 +526,12 @@
 				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.shadows.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.shadows.max * 100)}%</span></label>
 				<label class="inv"><input type="checkbox" bind:checked={customFilter.shadows.invert} onchange={touchCustomScale} /> Invert</label>
 			</div>
+			<div class="scale-row">
+				<span class="scale-lbl s-art">Artifacts</span>
+				<label>min <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.artifacts.min} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.artifacts.min * 100)}%</span></label>
+				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.artifacts.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.artifacts.max * 100)}%</span></label>
+				<label class="inv"><input type="checkbox" bind:checked={customFilter.artifacts.invert} onchange={touchCustomScale} /> Invert</label>
+			</div>
 			<div class="scale-footer">
 				<label class="inv small-text"><input type="checkbox" bind:checked={customFilter.impactsOnly} onchange={touchCustomScale} /> Impacts / crashes only</label>
 				<span class="muted small-text">Audio/speech (<code>said:"…"</code>): planned later</span>
@@ -606,9 +624,21 @@
 													{/each}
 												</div>
 											{/if}
+											{#if qa.artifact_strip?.length}
+												<div class="qa-strip qa-strip-motion">
+													{#each qa.artifact_strip as art, bi (bi)}
+														{@const dig = qa.digital_strip?.[bi] ?? 0}
+														{@const an = qa.analog_strip?.[bi] ?? 0}
+														<span
+															class="qa-seg"
+															style={`background:${art < 15 ? 'rgba(255,255,255,0.08)' : dig > an ? '#e89744' : '#d962b0'};opacity:${art < 15 ? 0.5 : Math.max(0.35, art / 100)}`}
+														></span>
+													{/each}
+												</div>
+											{/if}
 										</div>
 										<div class="muted small-text tabular">
-											F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%
+											F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%{#if qa.mean_artifacts != null} · Art {Math.round(qa.mean_artifacts * 100)}%{/if}
 										</div>
 									{/if}
 									{#if ctags.length}
@@ -688,6 +718,7 @@
 	.s-exp { color: #eab55a; }
 	.s-motion { color: #b58ef5; }
 	.s-shake { color: #f07b75; }
+	.s-art { color: #e879c2; }
 	.scale-row label { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--muted); }
 	.scale-row input[type='range'] { width: 5.5rem; accent-color: var(--accent); }
 	.inv { cursor: pointer; display: inline-flex; align-items: center; gap: 0.3rem; }

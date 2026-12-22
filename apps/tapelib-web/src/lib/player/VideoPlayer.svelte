@@ -8,6 +8,8 @@
 		extractMoments,
 		lensPreset,
 		matchesSegment,
+		segArtifactTags,
+		segArtifacts,
 		segMotion,
 		segShake,
 		type SelectFilter,
@@ -51,6 +53,9 @@
 
 	const matchedSegFlags = $derived(
 		analysis ? analysis.segments.map((s) => matchesSegment(s, filter)) : []
+	);
+	const hasArtifacts = $derived(
+		Boolean(analysis && analysis.segments.some((s) => s.artifacts != null))
 	);
 	const matchedMoments = $derived(analysis ? extractMoments(analysis, filter) : []);
 	const activeLensLabel = $derived(
@@ -297,10 +302,10 @@
 								type="button"
 								class="text-btn"
 								disabled={analyzing}
-								title={analysis.version < 2 ? 'Upgrade legacy v1 analysis to v2 granular motion/shake metrics' : 'Re-run granular clip analysis'}
+								title={analysis.version < 3 ? 'Upgrade to v3 orthogonal analog/digital artifact & OSD-aware analysis' : 'Re-run granular clip analysis'}
 								onclick={() => onAnalyzeNow?.(true)}
 							>
-								{analyzing ? 'Analyzing…' : analysis.version < 2 ? 'Upgrade to v2' : 'Re-analyze'}
+								{analyzing ? 'Analyzing…' : analysis.version < 3 ? 'Upgrade to v3' : 'Re-analyze'}
 							</button>
 						{/if}
 					</div>
@@ -345,6 +350,12 @@
 							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.shadows.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.shadows.max * 100)}%</span></label>
 							<label class="inv-chk"><input type="checkbox" bind:checked={filter.shadows.invert} onchange={markCustom} /> Invert</label>
 						</div>
+						<div class="tune-row">
+							<span class="tune-lbl lane-art-txt">Artifacts</span>
+							<label>min <input type="range" min="0" max="1" step="0.05" bind:value={filter.artifacts.min} oninput={markCustom} /> <span class="tabular">{Math.round(filter.artifacts.min * 100)}%</span></label>
+							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.artifacts.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.artifacts.max * 100)}%</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.artifacts.invert} onchange={markCustom} /> Invert</label>
+						</div>
 						<div class="tune-extras">
 							<label>Min length <input type="range" min="0.2" max="5" step="0.2" bind:value={filter.minDurationS} oninput={markCustom} /> <span class="tabular">{filter.minDurationS.toFixed(1)}s</span></label>
 							<label>Handles <input type="range" min="0" max="3" step="0.5" bind:value={filter.handleS} oninput={markCustom} /> <span class="tabular">±{filter.handleS.toFixed(1)}s</span></label>
@@ -384,9 +395,11 @@
 						<span class="lane-label lane-focus-txt">Focus</span>
 						<div class="lane-track">
 							{#each analysis.segments as seg, i (i)}
+								{@const lowConf = (seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.sharpness ?? 1) < 0.2}
 								<button
 									type="button"
 									class="bar-cell"
+									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -405,9 +418,11 @@
 						<div class="lane-track">
 							{#each analysis.segments as seg, i (i)}
 								{@const clipped = (seg.highlight_clip ?? 0) > 0.22 || (seg.shadow_clip ?? 0) > 0.35}
+								{@const lowConf = (seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.exposure ?? 1) < 0.2}
 								<button
 									type="button"
 									class="bar-cell"
+									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -431,9 +446,11 @@
 						<div class="lane-track">
 							{#each analysis.segments as seg, i (i)}
 								{@const m = segMotion(seg)}
+								{@const lowConf = (seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.motion ?? 1) < 0.2}
 								<button
 									type="button"
 									class="bar-cell"
+									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -452,9 +469,11 @@
 						<div class="lane-track">
 							{#each analysis.segments as seg, i (i)}
 								{@const s = segShake(seg)}
+								{@const lowConf = !seg.impact && ((seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.shake ?? 1) < 0.2)}
 								<button
 									type="button"
 									class="bar-cell"
+									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -470,26 +489,69 @@
 							{/each}
 						</div>
 					</div>
+
+					<!-- 6. Orthogonal Artifacts lane (analog RF snow/tear/combing vs digital blockiness/banding) -->
+					{#if hasArtifacts}
+						<div class="lane-row" data-testid="artifacts-lane">
+							<span class="lane-label lane-art-txt">Artifacts</span>
+							<div class="lane-track">
+								{#each analysis.segments as seg, i (i)}
+									{@const a = segArtifacts(seg) ?? 0}
+									{@const isDigital = (seg.digital_artifacts ?? 0) > (seg.analog_artifacts ?? 0)}
+									<button
+										type="button"
+										class="bar-cell"
+										style={segPosStyle(seg)}
+										onpointerenter={() => (hoveredSeg = seg)}
+										onpointerleave={() => (hoveredSeg = null)}
+										onclick={() => ctrl.seekTo(seg.start_s)}
+										aria-label={`Artifacts ${Math.round(a * 100)}% at ${fmtDuration(seg.start_s)}`}
+									>
+										<span
+											class="bar-fill"
+											class:lane-art-bg={!isDigital}
+											class:lane-dig-bg={isDigital}
+											style={`height:${Math.max(5, Math.round(a * 100))}%`}
+										></span>
+									</button>
+								{/each}
+							</div>
+						</div>
+					{/if}
 				</div>
 
 				<!-- Transparent hover readout + matched moment jump chips -->
 				<div class="qa-readout">
 					{#if hoveredSeg}
+						{@const artTags = segArtifactTags(hoveredSeg)}
+						{@const unmeasurable = (hoveredSeg.valid_fraction ?? 1) < 0.2}
 						<span class="tabular">
 							<strong>{fmtDuration(hoveredSeg.start_s)}–{fmtDuration(hoveredSeg.end_s)}</strong>
-							· <span class="lane-focus-txt">Focus {Math.round(hoveredSeg.sharpness * 100)}%</span>
-							· <span class="lane-exp-txt">Exp {Math.round(hoveredSeg.exposure * 100)}%</span>
-							{#if (hoveredSeg.highlight_clip ?? 0) > 0.05 || (hoveredSeg.shadow_clip ?? 0) > 0.1}
-								<span class="muted">(clip {Math.round(Math.max(hoveredSeg.highlight_clip ?? 0, hoveredSeg.shadow_clip ?? 0) * 100)}%)</span>
+							{#if unmeasurable}
+								· <span class="art-pill">SIGNAL LOSS / UNMEASURABLE</span>
+							{:else}
+								· <span class="lane-focus-txt">Focus {Math.round(hoveredSeg.sharpness * 100)}%</span>
+								· <span class="lane-exp-txt">Exp {Math.round(hoveredSeg.exposure * 100)}%</span>
+								{#if (hoveredSeg.highlight_clip ?? 0) > 0.05 || (hoveredSeg.shadow_clip ?? 0) > 0.1}
+									<span class="muted">(clip {Math.round(Math.max(hoveredSeg.highlight_clip ?? 0, hoveredSeg.shadow_clip ?? 0) * 100)}%)</span>
+								{/if}
+								· <span class="lane-motion-txt">Motion {Math.round(segMotion(hoveredSeg) * 100)}%</span>
+								· <span class="lane-shake-txt">Shake {Math.round(segShake(hoveredSeg) * 100)}%</span>
 							{/if}
-							· <span class="lane-motion-txt">Motion {Math.round(segMotion(hoveredSeg) * 100)}%</span>
-							· <span class="lane-shake-txt">Shake {Math.round(segShake(hoveredSeg) * 100)}%</span>
+							{#if hoveredSeg.artifacts != null}
+								· <span class="lane-art-txt">Artifacts {Math.round(hoveredSeg.artifacts * 100)}%</span>
+								<span class="muted">(Analog {Math.round((hoveredSeg.analog_artifacts ?? 0) * 100)}% · Digital {Math.round((hoveredSeg.digital_artifacts ?? 0) * 100)}%{#if artTags.length} · {artTags.join(', ')}{/if})</span>
+							{/if}
 							{#if hoveredSeg.impact}<span class="impact-pill">IMPACT</span>{/if}
 							{#if hoveredSeg.flags?.length}<span class="muted">· {hoveredSeg.flags.join(', ')}</span>{/if}
 						</span>
 					{:else}
 						<span class="muted tabular">
 							Mean: Focus {Math.round(analysis.mean_sharpness * 100)}% · Exp {Math.round(analysis.mean_exposure * 100)}% · Motion {Math.round((analysis.mean_motion ?? 0) * 100)}% · Peak Shake {Math.round((analysis.max_shake ?? (1 - analysis.mean_stability)) * 100)}%
+							{#if analysis.mean_artifacts != null}
+								· <span class="lane-art-txt">Artifacts {Math.round(analysis.mean_artifacts * 100)}%</span>
+								(pk {Math.round((analysis.max_artifacts ?? analysis.mean_artifacts) * 100)}%, Analog {Math.round((analysis.mean_analog_artifacts ?? 0) * 100)}% · Digital {Math.round((analysis.mean_digital_artifacts ?? 0) * 100)}%)
+							{/if}
 							{#if (analysis.impact_times?.length ?? 0) > 0}
 								· <span class="impact-pill">{analysis.impact_times!.length} impact(s)</span>
 							{/if}
@@ -1160,10 +1222,34 @@
 	.lane-motion-bg { background: #9364e8; }
 	.lane-shake-txt { color: #f07b75; }
 	.lane-shake-bg { background: #d95750; }
+	.lane-art-txt { color: #e879c2; }
+	.lane-art-bg { background: #d962b0; }
+	.lane-dig-bg { background: #e89744; }
+	.bar-cell.low-conf {
+		background: repeating-linear-gradient(
+			-45deg,
+			rgba(255, 255, 255, 0.03),
+			rgba(255, 255, 255, 0.03) 3px,
+			rgba(0, 0, 0, 0.18) 3px,
+			rgba(0, 0, 0, 0.18) 6px
+		);
+	}
+	.bar-cell.low-conf .bar-fill {
+		opacity: 0.25;
+	}
 	.impact-spike { background: #ff3b30; opacity: 1; }
 	.qa-readout {
 		font-size: 0.76rem;
 		line-height: 1.35;
+	}
+	.art-pill {
+		display: inline-block;
+		font-size: 0.68rem;
+		font-weight: 700;
+		padding: 0.02rem 0.35rem;
+		border-radius: 4px;
+		background: color-mix(in srgb, #e879c2 22%, transparent);
+		color: #f3a4d9;
 	}
 	.impact-pill {
 		display: inline-block;

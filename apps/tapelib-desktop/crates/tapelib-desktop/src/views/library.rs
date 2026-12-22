@@ -731,6 +731,14 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         lens_filter.shadows,
                         cx,
                     ))
+                    .child(scale_row(
+                        6,
+                        "artifacts",
+                        "Artifacts",
+                        0xe879c2,
+                        lens_filter.artifacts,
+                        cx,
+                    ))
                     .child(
                         div()
                             .pt(px(4.0))
@@ -1087,10 +1095,35 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         motion_strip = motion_strip.child(div().flex_1().h_full().bg(c(col)));
                     }
                 }
+                let mut art_strip = div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded(px(2.0))
+                    .overflow_hidden()
+                    .flex()
+                    .gap(px(1.0));
+                if !s.artifact_strip.is_empty() {
+                    for (bi, &art) in s.artifact_strip.iter().enumerate() {
+                        let dig = s.digital_strip.get(bi).copied().unwrap_or(0);
+                        let an = s.analog_strip.get(bi).copied().unwrap_or(0);
+                        let col = if art < 15 {
+                            0x232321
+                        } else if dig > an {
+                            0xf29f4b
+                        } else {
+                            0xe879c2
+                        };
+                        art_strip = art_strip.child(div().flex_1().h_full().bg(c(col)));
+                    }
+                }
                 let f_pct = (s.mean_sharpness * 100.0).round() as u32;
                 let e_pct = (s.mean_exposure * 100.0).round() as u32;
                 let m_pct = (s.mean_motion * 100.0).round() as u32;
                 let sh_pct = (s.max_shake.max(1.0 - s.mean_stability) * 100.0).round() as u32;
+                let art_suffix = s
+                    .mean_artifacts
+                    .map(|a| format!(" · Art {}%", (a * 100.0).round() as u32))
+                    .unwrap_or_default();
                 d.child(
                     div()
                         .flex()
@@ -1098,6 +1131,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .gap(px(2.0))
                         .child(match_strip)
                         .when(!s.shake_strip.is_empty(), |d2| d2.child(motion_strip))
+                        .when(!s.artifact_strip.is_empty(), |d2| d2.child(art_strip))
                         .child(
                             div()
                                 .text_size(px(10.0))
@@ -1105,7 +1139,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .child(format!(
-                                    "F {f_pct}% · E {e_pct}% · M {m_pct}% · Shake {sh_pct}%"
+                                    "F {f_pct}% · E {e_pct}% · M {m_pct}% · Shake {sh_pct}%{art_suffix}"
                                 )),
                         ),
                 )
@@ -1406,10 +1440,20 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .items_end()
                 .gap(px(1.0))
                 .bg(c(0x1b1b19));
+            let has_artifacts = analysis.segments.iter().any(|s| s.artifacts.is_some());
+            let mut art_lane = div()
+                .w_full()
+                .h(px(14.0))
+                .flex()
+                .items_end()
+                .gap(px(1.0))
+                .bg(c(0x1b1b19));
 
             for (sidx, seg) in analysis.segments.iter().enumerate() {
                 let start_s = seg.start_s;
                 let hit = lens_filter.matches_segment(seg);
+                let conf = seg.confidence.unwrap_or_default();
+                let low_valid = seg.valid_fraction.is_some_and(|v| v < 0.20);
                 let mut scell = div()
                     .id(("insp-qseg", sidx))
                     .flex_1()
@@ -1428,6 +1472,11 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 sel_lane = sel_lane.child(scell);
 
                 let f_h = (seg.sharpness.clamp(0.08, 1.0) * 14.0).round();
+                let f_col = if low_valid || conf.sharpness < 0.20 {
+                    0x2e4b56
+                } else {
+                    0x38a9d4
+                };
                 focus_lane = focus_lane.child(
                     div()
                         .id(("insp-fseg", sidx))
@@ -1439,11 +1488,18 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump_preview_to_time(cid, start_s, insp_dur, cx);
                         }))
-                        .child(div().w_full().h(px(f_h)).bg(c(0x38a9d4))),
+                        .child(div().w_full().h(px(f_h)).bg(c(f_col))),
                 );
 
                 let e_h = (seg.exposure.clamp(0.08, 1.0) * 14.0).round();
                 let clipped = seg.highlight_clip > 0.22 || seg.shadow_clip > 0.35;
+                let e_col = if low_valid || conf.exposure < 0.20 {
+                    0x54482e
+                } else if clipped {
+                    0xe05252
+                } else {
+                    0xd49a35
+                };
                 exp_lane = exp_lane.child(
                     div()
                         .id(("insp-eseg", sidx))
@@ -1455,15 +1511,15 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump_preview_to_time(cid, start_s, insp_dur, cx);
                         }))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(e_h))
-                                .bg(c(if clipped { 0xe05252 } else { 0xd49a35 })),
-                        ),
+                        .child(div().w_full().h(px(e_h)).bg(c(e_col))),
                 );
 
                 let m_h = (seg.motion.clamp(0.06, 1.0) * 14.0).round();
+                let m_col = if low_valid || conf.motion < 0.20 {
+                    0x44355e
+                } else {
+                    0x9364e8
+                };
                 motion_lane = motion_lane.child(
                     div()
                         .id(("insp-mseg", sidx))
@@ -1475,15 +1531,22 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump_preview_to_time(cid, start_s, insp_dur, cx);
                         }))
-                        .child(div().w_full().h(px(m_h)).bg(c(0x9364e8))),
+                        .child(div().w_full().h(px(m_h)).bg(c(m_col))),
                 );
 
-                let sh_val = if seg.shake > 0.0 || seg.motion > 0.0 {
+                let sh_val = if seg.shake > 0.0 || seg.motion > 0.0 || seg.confidence.is_some() {
                     seg.shake
                 } else {
                     1.0 - seg.stability
                 };
                 let sh_h = (sh_val.clamp(0.06, 1.0) * 14.0).round();
+                let sh_col = if seg.impact {
+                    0xff3b30
+                } else if low_valid || conf.shake < 0.20 {
+                    0x573331
+                } else {
+                    0xd95750
+                };
                 shake_lane = shake_lane.child(
                     div()
                         .id(("insp-shseg", sidx))
@@ -1495,13 +1558,33 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump_preview_to_time(cid, start_s, insp_dur, cx);
                         }))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(sh_h))
-                                .bg(c(if seg.impact { 0xff3b30 } else { 0xd95750 })),
-                        ),
+                        .child(div().w_full().h(px(sh_h)).bg(c(sh_col))),
                 );
+
+                if has_artifacts {
+                    let a_val = seg.artifacts.unwrap_or(0.0);
+                    let a_h = (a_val.clamp(0.06, 1.0) * 14.0).round();
+                    let a_col = if seg.digital_artifacts.unwrap_or(0.0)
+                        > seg.analog_artifacts.unwrap_or(0.0)
+                    {
+                        0xf29f4b
+                    } else {
+                        0xe879c2
+                    };
+                    art_lane = art_lane.child(
+                        div()
+                            .id(("insp-aseg", sidx))
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_end()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                            }))
+                            .child(div().w_full().h(px(a_h)).bg(c(a_col))),
+                    );
+                }
             }
 
             let lane_row = |lbl: &'static str, col: u32, lane: gpui::Div| {
@@ -1544,6 +1627,21 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             let mot_pct = (analysis.mean_motion * 100.0).round() as u32;
             let sh_pct =
                 (analysis.max_shake.max(1.0 - analysis.mean_stability) * 100.0).round() as u32;
+            let art_summary = analysis
+                .mean_artifacts
+                .map(|a| {
+                    let mean_a = (a * 100.0).round() as u32;
+                    let peak_a = (analysis.max_artifacts.unwrap_or(a) * 100.0).round() as u32;
+                    let an = (analysis.mean_analog_artifacts.unwrap_or(0.0) * 100.0).round() as u32;
+                    let dig =
+                        (analysis.mean_digital_artifacts.unwrap_or(0.0) * 100.0).round() as u32;
+                    if mean_a >= 5 || peak_a >= 15 {
+                        format!(" · Art {mean_a}% (pk {peak_a}%, A {an}%/D {dig}%)")
+                    } else {
+                        format!(" · Art {mean_a}%")
+                    }
+                })
+                .unwrap_or_default();
 
             div()
                 .flex()
@@ -1572,8 +1670,8 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             d.child(
                                 chip_button(
                                     "insp-reanalyze",
-                                    if analysis.version < 2 {
-                                        "Upgrade v2"
+                                    if analysis.version < tapelib_core::analysis::CLIP_QUALITY_VERSION {
+                                        "Upgrade v3"
                                     } else {
                                         "Re-analyze"
                                     },
@@ -1590,12 +1688,15 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .child(lane_row("EXPOS", 0xeab55a, exp_lane))
                 .child(lane_row("MOTION", 0xb58ef5, motion_lane))
                 .child(lane_row("SHAKE", 0xf07b75, shake_lane))
+                .when(has_artifacts, |d| {
+                    d.child(lane_row("ARTIFACTS", 0xe879c2, art_lane))
+                })
                 .child(
                     div()
                         .text_size(px(10.0))
                         .text_color(c(INK_SECONDARY))
                         .child(format!(
-                            "Focus {sharp_pct}% · Exp {exp_pct}% · Motion {mot_pct}% · Peak Shake {sh_pct}%"
+                            "Focus {sharp_pct}% · Exp {exp_pct}% · Motion {mot_pct}% · Peak Shake {sh_pct}%{art_summary}"
                         )),
                 )
                 .when(!moments.is_empty(), |d| d.child(moment_row))

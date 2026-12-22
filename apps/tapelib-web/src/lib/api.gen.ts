@@ -1274,6 +1274,37 @@ export interface components {
          * @enum {string}
          */
         ApplyPolicy: "suggest" | "fill-missing" | "auto";
+        /**
+         * @description Detailed breakdown of orthogonal analog and digital visual artifacts (`0.0..=1.0`, higher =
+         *     more severe). Every field is optional so detectors that didn't run (e.g. chroma on GRAY8) emit
+         *     `None` rather than a misleading `0.0`.
+         */
+        ArtifactBreakdown: {
+            /** Format: float */
+            banding?: number | null;
+            /** Format: float */
+            blockiness?: number | null;
+            /** Format: float */
+            chroma_noise?: number | null;
+            /** Format: float */
+            color_dropout?: number | null;
+            /** Format: float */
+            combing?: number | null;
+            /** Format: float */
+            impulse?: number | null;
+            /** Format: float */
+            line_tear?: number | null;
+            /** Format: float */
+            macroblock_collapse?: number | null;
+            /** Format: float */
+            ringing?: number | null;
+            /** Format: float */
+            signal_loss?: number | null;
+            /** Format: float */
+            snow?: number | null;
+            /** Format: float */
+            static_band?: number | null;
+        };
         AudioStreamInfo: {
             /** Format: int32 */
             bitrate?: number | null;
@@ -1466,9 +1497,17 @@ export interface components {
             /** @description Timestamps (seconds) of detected crash/impact spikes. */
             impact_times?: number[];
             /** Format: float */
+            max_artifacts?: number | null;
+            /** Format: float */
             max_motion?: number;
             /** Format: float */
             max_shake?: number;
+            /** Format: float */
+            mean_analog_artifacts?: number | null;
+            /** Format: float */
+            mean_artifacts?: number | null;
+            /** Format: float */
+            mean_digital_artifacts?: number | null;
             /** Format: float */
             mean_exposure: number;
             /** Format: float */
@@ -1508,13 +1547,19 @@ export interface components {
          *     under any creative intent lens without extra requests.
          */
         ClipAnalysisSummary: {
+            /** @description Quantized `0..=100` per-bucket analog artifact severity strip (≤24 buckets, peak-preserving). */
+            analog_strip?: number[];
             analyzer: string;
+            /** @description Quantized `0..=100` per-bucket overall artifact severity strip (≤24 buckets, peak-preserving). Empty for legacy v1/v2. */
+            artifact_strip?: number[];
             best_window?: components["schemas"]["TimeWindow"] | null;
             /**
              * @description Optional per-bucket coverage mask (`true` = observed, `false` = uncovered temporal gap).
              *     Empty means legacy dense summary (all buckets treated as observed).
              */
             coverage_mask?: boolean[];
+            /** @description Quantized `0..=100` per-bucket digital artifact severity strip (≤24 buckets, peak-preserving). */
+            digital_strip?: number[];
             /** Format: double */
             duration_s: number;
             /** @description Quantized `0..=100` per-bucket exposure strip (≤24 buckets). */
@@ -1527,9 +1572,17 @@ export interface components {
             /** Format: int32 */
             impact_count?: number;
             /** Format: float */
+            max_artifacts?: number | null;
+            /** Format: float */
             max_motion?: number;
             /** Format: float */
             max_shake?: number;
+            /** Format: float */
+            mean_analog_artifacts?: number | null;
+            /** Format: float */
+            mean_artifacts?: number | null;
+            /** Format: float */
+            mean_digital_artifacts?: number | null;
             /** Format: float */
             mean_exposure: number;
             /** Format: float */
@@ -1558,6 +1611,8 @@ export interface components {
             /** @description Compact per-segment quality bands (downsampled to at most 24 buckets). */
             strip?: components["schemas"]["QualityBand"][];
             summary: string;
+            /** @description Optional per-bucket scene-measurability mask (`false` when RF signal loss obscures scene). */
+            valid_mask?: boolean[];
             /** Format: int32 */
             version: number;
         };
@@ -2455,12 +2510,43 @@ export interface components {
             transform?: components["schemas"]["ClipTransform"] | null;
         };
         /**
+         * @description Per-axis measurement confidence in `0.0..=1.0`.
+         *
+         *     When RF static snow or severe breakup obscures the underlying scene, `artifacts` remains high
+         *     with high confidence while `sharpness`/`motion`/`shake` confidence drops near `0.0` so unknown
+         *     scene measurements never falsely match clean or static filters.
+         */
+        SegmentConfidence: {
+            /** Format: float */
+            artifacts?: number;
+            /** Format: float */
+            exposure?: number;
+            /** Format: float */
+            motion?: number;
+            /** Format: float */
+            shake?: number;
+            /** Format: float */
+            sharpness?: number;
+        };
+        /**
          * @description One analyzed time window of a video clip (`docs/content-analysis.md` Observation).
          *
          *     Every metric is an objective, deterministic measurement in `0.0..=1.0` so editors can
          *     dynamically filter, invert, and extract moments for any creative intent without re-analyzing.
          */
         SegmentObservation: {
+            /**
+             * Format: float
+             * @description Analog video artifact family severity (`0.0..=1.0`: RF snow, impulses, line tear, combing, bands, signal loss).
+             */
+            analog_artifacts?: number | null;
+            artifact_detail?: components["schemas"]["ArtifactBreakdown"] | null;
+            /**
+             * Format: float
+             * @description Orthogonal visual degradation severity in `0.0..=1.0` (`max(analog, digital)`). `None` for legacy v1/v2.
+             */
+            artifacts?: number | null;
+            confidence?: components["schemas"]["SegmentConfidence"] | null;
             /**
              * Format: float
              * @description Normalized 10th–90th percentile luma contrast spread in `0.0..=1.0`.
@@ -2472,6 +2558,11 @@ export interface components {
              *     span IDs and are never merged across uncovered temporal gaps).
              */
             coverage_span?: number;
+            /**
+             * Format: float
+             * @description Digital compression artifact family severity (`0.0..=1.0`: DCT blockiness, collapse, ringing, banding).
+             */
+            digital_artifacts?: number | null;
             /** Format: double */
             end_s: number;
             /**
@@ -2482,7 +2573,7 @@ export interface components {
             /**
              * @description Concise transparent tags describing observed traits (`sharp`, `soft-focus`, `smooth-motion`,
              *     `fast-motion`, `static`, `shaky`, `impact`, `dark`, `overexposed`, `clipped-highlights`,
-             *     `scene-cut`).
+             *     `scene-cut`, `analog-artifacts`, `digital-artifacts`, `signal-loss`, `noisy`, `blocky`).
              */
             flags?: string[];
             /**
@@ -2509,7 +2600,7 @@ export interface components {
             motion?: number;
             /**
              * Format: float
-             * @description Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake).
+             * @description Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake + low artifacts).
              */
             quality: number;
             rating: components["schemas"]["QualityBand"];
@@ -2527,7 +2618,7 @@ export interface components {
             shake?: number;
             /**
              * Format: float
-             * @description Subject focus sharpness in `0.0..=1.0` (top-tile edge gradient energy; immune to sky/bokeh).
+             * @description Subject focus sharpness in `0.0..=1.0` (multiscale structural sharpness, decoupled from noise).
              */
             sharpness: number;
             /**
@@ -2537,6 +2628,11 @@ export interface components {
             stability: number;
             /** Format: double */
             start_s: number;
+            /**
+             * Format: float
+             * @description Fraction of frame pixels valid/unmasked for scene measurements (`0.0..=1.0`).
+             */
+            valid_fraction?: number | null;
         };
         /** @description Which temporal portion of the asset an analyzer inspects. */
         SelectionSpec: {
@@ -3652,6 +3748,8 @@ export interface operations {
                  *     when serving a prebuilt worker sprite sheet.
                  */
                 frames?: number;
+                /** @description Optional cache-busting sprite schema version (e.g. `v=3`). */
+                v?: number;
             };
             header?: never;
             path: {

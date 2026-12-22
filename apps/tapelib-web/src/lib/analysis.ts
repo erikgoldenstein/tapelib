@@ -11,6 +11,7 @@ export type SelectLensId =
 	| 'dynamic-action'
 	| 'crash-and-shake'
 	| 'technical-clean'
+	| 'artifact-hunt'
 	| 'custom';
 
 export interface MetricRange {
@@ -26,6 +27,9 @@ export interface SelectFilter {
 	shake: MetricRange;
 	highlights: MetricRange;
 	shadows: MetricRange;
+	artifacts: MetricRange;
+	analogArtifacts: MetricRange;
+	digitalArtifacts: MetricRange;
 	maxClip: number; // 0..1
 	minDurationS: number;
 	handleS: number;
@@ -45,7 +49,7 @@ export const LENS_PRESETS: LensPreset[] = [
 		id: 'cinematic-smooth',
 		label: 'Cinematic Smooth',
 		shortLabel: 'Cinematic',
-		hint: 'Smooth FPV glides & gimbal pans — sharp, low shake, active motion (rejects crashes & dead-still grass)',
+		hint: 'Smooth FPV glides & gimbal pans — sharp, low shake, active motion, low artifacts',
 		filter: {
 			focus: { min: 0.45, max: 1.0, invert: false },
 			exposure: { min: 0.42, max: 1.0, invert: false },
@@ -53,6 +57,9 @@ export const LENS_PRESETS: LensPreset[] = [
 			shake: { min: 0.0, max: 0.28, invert: false },
 			highlights: { min: 0.0, max: 0.35, invert: false },
 			shadows: { min: 0.0, max: 0.4, invert: false },
+			artifacts: { min: 0.0, max: 0.45, invert: false },
+			analogArtifacts: { min: 0.0, max: 1.0, invert: false },
+			digitalArtifacts: { min: 0.0, max: 1.0, invert: false },
 			maxClip: 0.35,
 			minDurationS: 1.0,
 			handleS: 0.5,
@@ -63,7 +70,7 @@ export const LENS_PRESETS: LensPreset[] = [
 		id: 'static-clean',
 		label: 'Static / Locked',
 		shortLabel: 'Static',
-		hint: 'Tripod, talking heads & locked-off B-roll — sharp, balanced, minimal motion & shake',
+		hint: 'Tripod, talking heads & locked-off B-roll — sharp, balanced, minimal motion, shake & artifacts',
 		filter: {
 			focus: { min: 0.5, max: 1.0, invert: false },
 			exposure: { min: 0.45, max: 1.0, invert: false },
@@ -71,6 +78,9 @@ export const LENS_PRESETS: LensPreset[] = [
 			shake: { min: 0.0, max: 0.16, invert: false },
 			highlights: { min: 0.0, max: 0.35, invert: false },
 			shadows: { min: 0.0, max: 0.4, invert: false },
+			artifacts: { min: 0.0, max: 0.35, invert: false },
+			analogArtifacts: { min: 0.0, max: 1.0, invert: false },
+			digitalArtifacts: { min: 0.0, max: 1.0, invert: false },
 			maxClip: 0.35,
 			minDurationS: 1.0,
 			handleS: 0.5,
@@ -81,7 +91,7 @@ export const LENS_PRESETS: LensPreset[] = [
 		id: 'dynamic-action',
 		label: 'Fast Action',
 		shortLabel: 'Action',
-		hint: 'High-speed flight, sports & whip-pans — high movement, tolerates handheld energy',
+		hint: 'High-speed flight, sports & whip-pans — high movement, tolerates handheld energy & mild RF noise',
 		filter: {
 			focus: { min: 0.32, max: 1.0, invert: false },
 			exposure: { min: 0.35, max: 1.0, invert: false },
@@ -89,6 +99,9 @@ export const LENS_PRESETS: LensPreset[] = [
 			shake: { min: 0.0, max: 0.55, invert: false },
 			highlights: { min: 0.0, max: 0.45, invert: false },
 			shadows: { min: 0.0, max: 0.5, invert: false },
+			artifacts: { min: 0.0, max: 0.65, invert: false },
+			analogArtifacts: { min: 0.0, max: 1.0, invert: false },
+			digitalArtifacts: { min: 0.0, max: 1.0, invert: false },
 			maxClip: 0.45,
 			minDurationS: 0.8,
 			handleS: 0.5,
@@ -107,6 +120,9 @@ export const LENS_PRESETS: LensPreset[] = [
 			shake: { min: 0.42, max: 1.0, invert: false },
 			highlights: { min: 0.0, max: 1.0, invert: false },
 			shadows: { min: 0.0, max: 1.0, invert: false },
+			artifacts: { min: 0.0, max: 1.0, invert: false },
+			analogArtifacts: { min: 0.0, max: 1.0, invert: false },
+			digitalArtifacts: { min: 0.0, max: 1.0, invert: false },
 			maxClip: 1.0,
 			minDurationS: 0.3,
 			handleS: 1.0,
@@ -117,7 +133,7 @@ export const LENS_PRESETS: LensPreset[] = [
 		id: 'technical-clean',
 		label: 'Clean Keepers',
 		shortLabel: 'Clean',
-		hint: 'Cutdown classic — sharp focus, balanced exposure, low shake regardless of motion speed',
+		hint: 'Cutdown classic — sharp focus, balanced exposure, low shake, low artifacts regardless of motion speed',
 		filter: {
 			focus: { min: 0.5, max: 1.0, invert: false },
 			exposure: { min: 0.45, max: 1.0, invert: false },
@@ -125,8 +141,32 @@ export const LENS_PRESETS: LensPreset[] = [
 			shake: { min: 0.0, max: 0.32, invert: false },
 			highlights: { min: 0.0, max: 0.35, invert: false },
 			shadows: { min: 0.0, max: 0.4, invert: false },
+			artifacts: { min: 0.0, max: 0.3, invert: false },
+			analogArtifacts: { min: 0.0, max: 1.0, invert: false },
+			digitalArtifacts: { min: 0.0, max: 1.0, invert: false },
 			maxClip: 0.35,
 			minDurationS: 1.0,
+			handleS: 0.5,
+			impactsOnly: false
+		}
+	},
+	{
+		id: 'artifact-hunt',
+		label: 'Artifacts / Glitch',
+		shortLabel: 'Artifacts',
+		hint: 'Isolate analog RF noise, static bands, line tearing, dropouts, or digital blockiness & breakup',
+		filter: {
+			focus: { min: 0.0, max: 1.0, invert: false },
+			exposure: { min: 0.0, max: 1.0, invert: false },
+			motion: { min: 0.0, max: 1.0, invert: false },
+			shake: { min: 0.0, max: 1.0, invert: false },
+			highlights: { min: 0.0, max: 1.0, invert: false },
+			shadows: { min: 0.0, max: 1.0, invert: false },
+			artifacts: { min: 0.35, max: 1.0, invert: false },
+			analogArtifacts: { min: 0.0, max: 1.0, invert: false },
+			digitalArtifacts: { min: 0.0, max: 1.0, invert: false },
+			maxClip: 1.0,
+			minDurationS: 0.3,
 			handleS: 0.5,
 			impactsOnly: false
 		}
@@ -141,6 +181,9 @@ export function cloneFilter(f: SelectFilter): SelectFilter {
 		shake: { ...f.shake },
 		highlights: { ...f.highlights },
 		shadows: { ...f.shadows },
+		artifacts: { ...f.artifacts },
+		analogArtifacts: { ...f.analogArtifacts },
+		digitalArtifacts: { ...f.digitalArtifacts },
 		maxClip: f.maxClip,
 		minDurationS: f.minDurationS,
 		handleS: f.handleS,
@@ -156,6 +199,9 @@ export function openFilter(): SelectFilter {
 		shake: { min: 0, max: 1, invert: false },
 		highlights: { min: 0, max: 1, invert: false },
 		shadows: { min: 0, max: 1, invert: false },
+		artifacts: { min: 0, max: 1, invert: false },
+		analogArtifacts: { min: 0, max: 1, invert: false },
+		digitalArtifacts: { min: 0, max: 1, invert: false },
 		maxClip: 1,
 		minDurationS: 0.5,
 		handleS: 0.5,
@@ -182,12 +228,19 @@ export function filterToQueryTokens(f: SelectFilter): string {
 	push('shake', f.shake);
 	push('highlights', f.highlights);
 	push('shadows', f.shadows);
+	push('artifacts', f.artifacts);
+	push('analog', f.analogArtifacts);
+	push('digital', f.digitalArtifacts);
 	if (f.impactsOnly) parts.push('impact');
 	return parts.join(' ');
 }
 
 export function lensPreset(id: SelectLensId): LensPreset {
 	return LENS_PRESETS.find((p) => p.id === id) ?? LENS_PRESETS[0];
+}
+
+export function rangeIsConstrained(r: MetricRange): boolean {
+	return r.invert || r.min > 1e-4 || r.max < 1 - 1e-4;
 }
 
 export function rangeMatches(r: MetricRange, v: number): boolean {
@@ -198,7 +251,7 @@ export function rangeMatches(r: MetricRange, v: number): boolean {
 export function segShake(seg: SegmentObservation): number {
 	const s = seg.shake ?? 0;
 	const m = seg.motion ?? 0;
-	if (s > 0 || m > 0) return s;
+	if (s > 0 || m > 0 || seg.confidence != null) return s;
 	return Math.max(0, Math.min(1, 1 - seg.stability));
 }
 
@@ -206,13 +259,71 @@ export function segMotion(seg: SegmentObservation): number {
 	return seg.motion ?? 0;
 }
 
+export function segArtifacts(seg: SegmentObservation): number | null {
+	return seg.artifacts ?? null;
+}
+
+/** Top active analog/digital breakdown tags for hover readout. */
+export function segArtifactTags(seg: SegmentObservation): string[] {
+	const d = seg.artifact_detail;
+	if (!d) return [];
+	const pairs: [string, number][] = [
+		['signal loss', d.signal_loss ?? 0],
+		['RF snow', d.snow ?? 0],
+		['sparks', d.impulse ?? 0],
+		['line tear', d.line_tear ?? 0],
+		['combing', d.combing ?? 0],
+		['static bands', d.static_band ?? 0],
+		['chroma noise', d.chroma_noise ?? 0],
+		['color drop', d.color_dropout ?? 0],
+		['blocky', d.blockiness ?? 0],
+		['macroblock', d.macroblock_collapse ?? 0],
+		['ringing', d.ringing ?? 0],
+		['banding', d.banding ?? 0]
+	];
+	return pairs
+		.filter(([, v]) => v >= 0.25)
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, 3)
+		.map(([k, v]) => `${k} ${Math.round(v * 100)}%`);
+}
+
 export function matchesSegment(seg: SegmentObservation, f: SelectFilter): boolean {
 	if (f.impactsOnly && !seg.impact) return false;
+	const conf = seg.confidence;
+	if (rangeIsConstrained(f.focus) && (conf?.sharpness ?? 1) < 0.2) return false;
+	if (rangeIsConstrained(f.exposure) && (conf?.exposure ?? 1) < 0.2) return false;
+	if (rangeIsConstrained(f.motion) && (conf?.motion ?? 1) < 0.2) return false;
+	if (rangeIsConstrained(f.shake) && (conf?.shake ?? 1) < 0.2 && !seg.impact) return false;
+
+	if (rangeIsConstrained(f.artifacts)) {
+		if (seg.artifacts != null) {
+			if (!rangeMatches(f.artifacts, seg.artifacts)) return false;
+		} else if (f.artifacts.min > 1e-4 || f.artifacts.invert) {
+			return false;
+		}
+	}
+	if (rangeIsConstrained(f.analogArtifacts)) {
+		if (seg.analog_artifacts == null || !rangeMatches(f.analogArtifacts, seg.analog_artifacts)) {
+			return false;
+		}
+	}
+	if (rangeIsConstrained(f.digitalArtifacts)) {
+		if (seg.digital_artifacts == null || !rangeMatches(f.digitalArtifacts, seg.digital_artifacts)) {
+			return false;
+		}
+	}
+
 	const shake = segShake(seg);
 	const motion = segMotion(seg);
 	const shadowClip = seg.shadow_clip ?? 0;
 	const highlightClip = seg.highlight_clip ?? 0;
-	if (!rangeMatches(f.highlights, highlightClip) || !rangeMatches(f.shadows, shadowClip)) {
+	if (
+		shadowClip > f.maxClip + 1e-4 ||
+		highlightClip > f.maxClip + 1e-4 ||
+		!rangeMatches(f.highlights, highlightClip) ||
+		!rangeMatches(f.shadows, shadowClip)
+	) {
 		return false;
 	}
 	const shakeOk = rangeMatches(f.shake, shake) || (f.shake.min >= 0.4 && Boolean(seg.impact));
@@ -304,15 +415,40 @@ export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): Summ
 	const ss = sum.shake_strip ?? [];
 	const hs = sum.highlight_strip ?? [];
 	const shs = sum.shadow_strip ?? [];
+	const as_ = sum.artifact_strip ?? [];
+	const ans = sum.analog_strip ?? [];
+	const digs = sum.digital_strip ?? [];
+	const valid = sum.valid_mask ?? [];
+	const sceneConstrained =
+		rangeIsConstrained(f.focus) ||
+		rangeIsConstrained(f.exposure) ||
+		rangeIsConstrained(f.motion) ||
+		rangeIsConstrained(f.shake);
 	const n = Math.min(fs.length, es.length, ms.length, ss.length);
 	if (n === 0) {
 		const shake = Math.max(0, Math.min(1, 1 - sum.mean_stability));
+		const artOk =
+			!rangeIsConstrained(f.artifacts) ||
+			(sum.mean_artifacts != null
+				? rangeMatches(f.artifacts, sum.mean_artifacts)
+				: !f.artifacts.invert && f.artifacts.min <= 1e-4);
+		const anOk =
+			!rangeIsConstrained(f.analogArtifacts) ||
+			(sum.mean_analog_artifacts != null &&
+				rangeMatches(f.analogArtifacts, sum.mean_analog_artifacts));
+		const digOk =
+			!rangeIsConstrained(f.digitalArtifacts) ||
+			(sum.mean_digital_artifacts != null &&
+				rangeMatches(f.digitalArtifacts, sum.mean_digital_artifacts));
 		const ok =
 			rangeMatches(f.focus, sum.mean_sharpness) &&
 			rangeMatches(f.exposure, sum.mean_exposure) &&
 			rangeMatches(f.shake, shake) &&
 			rangeMatches(f.highlights, sum.mean_highlight_clip ?? 0) &&
-			rangeMatches(f.shadows, sum.mean_shadow_clip ?? 0);
+			rangeMatches(f.shadows, sum.mean_shadow_clip ?? 0) &&
+			artOk &&
+			anOk &&
+			digOk;
 		const len = Math.max(1, sum.strip?.length ?? 1);
 		return {
 			matchedBuckets: Array.from({ length: len }, () => ok),
@@ -331,15 +467,35 @@ export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): Summ
 			continue;
 		}
 		covered++;
+		if (sceneConstrained && valid[i] === false) {
+			matchedBuckets.push(false);
+			continue;
+		}
 		const hi = hs[i] !== undefined ? hs[i] / 100 : (sum.mean_highlight_clip ?? 0);
 		const sh = shs[i] !== undefined ? shs[i] / 100 : (sum.mean_shadow_clip ?? 0);
+		const artOk = !rangeIsConstrained(f.artifacts)
+			? true
+			: as_[i] !== undefined
+				? rangeMatches(f.artifacts, as_[i] / 100)
+				: !f.artifacts.invert && f.artifacts.min <= 1e-4;
+		const anOk =
+			!rangeIsConstrained(f.analogArtifacts) ||
+			(ans[i] !== undefined && rangeMatches(f.analogArtifacts, ans[i] / 100));
+		const digOk =
+			!rangeIsConstrained(f.digitalArtifacts) ||
+			(digs[i] !== undefined && rangeMatches(f.digitalArtifacts, digs[i] / 100));
 		const ok =
+			hi <= f.maxClip + 1e-4 &&
+			sh <= f.maxClip + 1e-4 &&
 			rangeMatches(f.focus, fs[i] / 100) &&
 			rangeMatches(f.exposure, es[i] / 100) &&
 			rangeMatches(f.motion, ms[i] / 100) &&
 			rangeMatches(f.shake, ss[i] / 100) &&
 			rangeMatches(f.highlights, hi) &&
-			rangeMatches(f.shadows, sh);
+			rangeMatches(f.shadows, sh) &&
+			artOk &&
+			anOk &&
+			digOk;
 		if (ok) hits++;
 		matchedBuckets.push(ok);
 	}
@@ -347,7 +503,7 @@ export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): Summ
 	return {
 		matchedBuckets,
 		matchRatio,
-		matchedSeconds: matchRatio * sum.duration_s,
+		matchedSeconds: (hits / n) * sum.duration_s,
 		hasMetrics: true
 	};
 }

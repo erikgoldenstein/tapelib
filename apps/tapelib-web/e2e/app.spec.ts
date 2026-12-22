@@ -283,8 +283,10 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await page.mouse.move(box!.x + box!.width * 0.7, box!.y + box!.height / 2);
 	await expect(scrub.getByTestId('scrub-badge')).toContainText('70%');
 
-	// Open review page, run on-demand host analysis, and verify the granular multi-lane panel & intent lenses appear.
+	// Open review page cold (without pre-fetching HLS), verify metadata renders immediately, then run
+	// on-demand host analysis and verify the granular multi-lane panel (including Artifacts) & intent lenses appear.
 	await page.goto(`/review/${clip!.id}`);
+	await expect(page.getByTestId('metadata-summary')).toBeVisible({ timeout: 5000 });
 	await expect(page.getByTestId('video-player')).toBeVisible();
 	await page.getByRole('button', { name: 'Analyze clip' }).click();
 	const qaPanel = page.getByTestId('analysis-timeline');
@@ -292,7 +294,10 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await expect(qaPanel).toContainText('Focus');
 	await expect(qaPanel).toContainText('Motion');
 	await expect(qaPanel).toContainText('Shake');
+	await expect(qaPanel).toContainText('Artifacts');
+	await expect(page.getByTestId('artifacts-lane')).toBeVisible();
 	await qaPanel.getByRole('button', { name: 'Crash/Shaky' }).click();
+	await qaPanel.getByRole('button', { name: 'Artifacts', exact: true }).click();
 	await qaPanel.getByRole('button', { name: 'Clean' }).click();
 	await qaPanel.getByRole('button', { name: /Tune/ }).click();
 	await expect(page.getByTestId('analysis-tune-grid')).toBeVisible();

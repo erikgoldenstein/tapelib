@@ -1027,6 +1027,9 @@ impl TapelibApp {
             "shake" => &mut self.custom_filter.shake,
             "highlights" => &mut self.custom_filter.highlights,
             "shadows" => &mut self.custom_filter.shadows,
+            "artifacts" => &mut self.custom_filter.artifacts,
+            "analog_artifacts" => &mut self.custom_filter.analog_artifacts,
+            "digital_artifacts" => &mut self.custom_filter.digital_artifacts,
             _ => return,
         };
         if delta_min != 0.0 {

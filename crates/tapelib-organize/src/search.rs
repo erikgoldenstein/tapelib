@@ -273,6 +273,11 @@ fn canonical_metric_name(key: &str) -> Option<&'static str> {
             Some("highlights")
         }
         "shadows" | "shadow" | "shadow_clip" | "darkness" | "crushed" => Some("shadows"),
+        "artifacts" | "artifact" | "degraded" | "corruption" | "glitch" => Some("artifacts"),
+        "analog" | "analog_artifacts" | "snow" | "rf" | "noise" | "noisy" => Some("analog"),
+        "digital" | "digital_artifacts" | "blockiness" | "blocky" | "compression" => {
+            Some("digital")
+        }
         _ => None,
     }
 }
@@ -372,6 +377,9 @@ fn parse_lens_name(name: &str) -> Option<&'static str> {
         "action" | "dynamic" | "dynamic-action" | "fast" => Some("dynamic-action"),
         "crash" | "crash-and-shake" | "shaky" | "impact" => Some("crash-and-shake"),
         "clean" | "technical-clean" | "keepers" => Some("technical-clean"),
+        "artifacts" | "artifact-hunt" | "artifact" | "glitch" | "glitches" | "degraded" => {
+            Some("artifact-hunt")
+        }
         _ => None,
     }
 }
@@ -383,6 +391,7 @@ fn lens_from_slug(slug: &str) -> Option<SelectLens> {
         "dynamic-action" => Some(SelectLens::DynamicAction),
         "crash-and-shake" => Some(SelectLens::CrashAndShake),
         "technical-clean" => Some(SelectLens::TechnicalClean),
+        "artifact-hunt" => Some(SelectLens::ArtifactHunt),
         _ => None,
     }
 }
@@ -539,6 +548,62 @@ fn parse_visual_keyword(low: &str, out: &mut ParsedQuery) -> bool {
             });
             true
         }
+        "clean" => {
+            out.metrics.push(MetricConstraint {
+                metric: "artifacts".to_owned(),
+                min: None,
+                max: Some(20),
+                invert,
+                label: if invert {
+                    "not clean (artifacts > 20%)".to_owned()
+                } else {
+                    "clean (artifacts ≤ 20%)".to_owned()
+                },
+            });
+            true
+        }
+        "noisy" | "snowy" | "analog-static" | "glitchy" => {
+            out.metrics.push(MetricConstraint {
+                metric: "analog".to_owned(),
+                min: Some(40),
+                max: None,
+                invert,
+                label: if invert {
+                    "clean RF (analog < 40%)".to_owned()
+                } else {
+                    "analog noise (analog ≥ 40%)".to_owned()
+                },
+            });
+            true
+        }
+        "blocky" | "compressed" | "macroblocking" => {
+            out.metrics.push(MetricConstraint {
+                metric: "digital".to_owned(),
+                min: Some(40),
+                max: None,
+                invert,
+                label: if invert {
+                    "not blocky (digital < 40%)".to_owned()
+                } else {
+                    "blocky (digital ≥ 40%)".to_owned()
+                },
+            });
+            true
+        }
+        "degraded" | "corrupted" | "artifacted" => {
+            out.metrics.push(MetricConstraint {
+                metric: "artifacts".to_owned(),
+                min: Some(35),
+                max: None,
+                invert,
+                label: if invert {
+                    "not degraded (artifacts < 35%)".to_owned()
+                } else {
+                    "degraded (artifacts ≥ 35%)".to_owned()
+                },
+            });
+            true
+        }
         _ => false,
     }
 }
@@ -678,17 +743,11 @@ pub fn matches_analysis(parsed: &ParsedQuery, analysis: Option<&ClipAnalysisSumm
     if parsed.impacts_only && sum.impact_count == 0 {
         return false;
     }
-    if let Some(lens_slug) = &parsed.lens
-        && let Some(lens) = lens_from_slug(lens_slug)
-    {
-        let (_, ratio) = lens.filter().evaluate_summary(sum);
-        if ratio <= 0.0 {
-            return false;
-        }
-    }
-    if parsed.metrics.is_empty() {
-        return true;
-    }
+    let lens_flags = parsed
+        .lens
+        .as_deref()
+        .and_then(lens_from_slug)
+        .map(|lens| lens.filter().evaluate_summary(sum).0);
 
     let n = sum
         .focus_strip
@@ -701,45 +760,82 @@ pub fn matches_analysis(parsed: &ParsedQuery, analysis: Option<&ClipAnalysisSumm
     let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as u8;
 
     if n == 0 {
+        if let Some(lf) = &lens_flags
+            && !lf.iter().any(|&b| b)
+        {
+            return false;
+        }
         // Fallback for legacy v1 summaries lacking multi-metric strips.
-        let clip_vals = |metric: &str| -> u8 {
+        let clip_vals = |metric: &str| -> Option<u8> {
             match metric {
-                "focus" => pct(sum.mean_sharpness),
-                "exposure" => pct(sum.mean_exposure),
-                "motion" => pct(sum.mean_motion),
-                "shake" => pct(sum.max_shake.max(1.0 - sum.mean_stability)),
-                "highlights" => pct(sum.mean_highlight_clip),
-                "shadows" => pct(sum.mean_shadow_clip),
-                _ => 50,
+                "focus" => Some(pct(sum.mean_sharpness)),
+                "exposure" => Some(pct(sum.mean_exposure)),
+                "motion" => Some(pct(sum.mean_motion)),
+                "shake" => Some(pct(sum.max_shake.max(1.0 - sum.mean_stability))),
+                "highlights" => Some(pct(sum.mean_highlight_clip)),
+                "shadows" => Some(pct(sum.mean_shadow_clip)),
+                "artifacts" => sum.mean_artifacts.map(pct),
+                "analog" => sum.mean_analog_artifacts.map(pct),
+                "digital" => sum.mean_digital_artifacts.map(pct),
+                _ => Some(50),
             }
         };
         return parsed
             .metrics
             .iter()
-            .all(|mc| mc.matches_pct(clip_vals(&mc.metric)));
+            .all(|mc| clip_vals(&mc.metric).is_some_and(|v| mc.matches_pct(v)));
     }
 
-    // Check if AT LEAST ONE timeline bucket simultaneously satisfies EVERY metric constraint!
+    if parsed.metrics.is_empty() {
+        return lens_flags.is_none_or(|lf| lf.iter().any(|&b| b));
+    }
+
+    let has_scene_metric = parsed.metrics.iter().any(|mc| {
+        matches!(
+            mc.metric.as_str(),
+            "focus" | "exposure" | "motion" | "shake" | "highlights" | "shadows"
+        )
+    });
+
+    // Check if AT LEAST ONE covered timeline bucket simultaneously satisfies the optional lens
+    // AND every metric constraint (respecting per-bucket scene validity for scene metrics).
     for i in 0..n {
+        if sum.coverage_mask.get(i).copied() == Some(false) {
+            continue;
+        }
+        if let Some(lf) = &lens_flags
+            && !lf.get(i).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        if has_scene_metric && sum.valid_mask.get(i).copied() == Some(false) {
+            continue;
+        }
         let bucket_ok = parsed.metrics.iter().all(|mc| {
             let val = match mc.metric.as_str() {
-                "focus" => sum.focus_strip[i],
-                "exposure" => sum.exposure_strip[i],
-                "motion" => sum.motion_strip[i],
-                "shake" => sum.shake_strip[i],
-                "highlights" => sum
-                    .highlight_strip
-                    .get(i)
-                    .copied()
-                    .unwrap_or_else(|| pct(sum.mean_highlight_clip)),
-                "shadows" => sum
-                    .shadow_strip
-                    .get(i)
-                    .copied()
-                    .unwrap_or_else(|| pct(sum.mean_shadow_clip)),
-                _ => 50,
+                "focus" => Some(sum.focus_strip[i]),
+                "exposure" => Some(sum.exposure_strip[i]),
+                "motion" => Some(sum.motion_strip[i]),
+                "shake" => Some(sum.shake_strip[i]),
+                "highlights" => Some(
+                    sum.highlight_strip
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(|| pct(sum.mean_highlight_clip)),
+                ),
+                "shadows" => Some(
+                    sum.shadow_strip
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(|| pct(sum.mean_shadow_clip)),
+                ),
+                // Explicit artifact queries require measured v3 strips rather than guessing 0 on legacy v2.
+                "artifacts" => sum.artifact_strip.get(i).copied(),
+                "analog" => sum.analog_strip.get(i).copied(),
+                "digital" => sum.digital_strip.get(i).copied(),
+                _ => Some(50),
             };
-            mc.matches_pct(val)
+            val.is_some_and(|v| mc.matches_pct(v))
         });
         if bucket_ok {
             return true;
@@ -1167,6 +1263,106 @@ mod tests {
             summary_with_buckets(vec![75], vec![50], vec![40], vec![15], vec![30], vec![0], 0);
         assert!(matches_analysis(&q, Some(&ok)));
         assert!(!matches_analysis(&q, Some(&too_steady)));
+    }
+
+    #[test]
+    fn orthogonal_artifact_queries_enforce_temporal_cooccurrence_and_validity() {
+        // `static` stays locked-camera (motion/shake), while `analog-static` targets analog RF noise.
+        let static_q = parse_query("static");
+        assert!(static_q.metrics.iter().any(|m| m.metric == "motion"));
+        assert!(static_q.metrics.iter().any(|m| m.metric == "shake"));
+
+        let analog_q = parse_query("analog-static");
+        assert!(
+            analog_q
+                .metrics
+                .iter()
+                .any(|m| m.metric == "analog" && m.min == Some(40))
+        );
+
+        let blocky_q = parse_query("blocky");
+        assert!(
+            blocky_q
+                .metrics
+                .iter()
+                .any(|m| m.metric == "digital" && m.min == Some(40))
+        );
+
+        let clean_q = parse_query("focus:>=70 clean");
+        assert!(
+            clean_q
+                .metrics
+                .iter()
+                .any(|m| m.metric == "artifacts" && m.max == Some(20))
+        );
+
+        // Disjoint buckets: bucket 0 is sharp (80%) but noisy (60% artifacts);
+        // bucket 1 is clean (5% artifacts) but blurry (30% focus). Must NOT match!
+        let mut disjoint = summary_with_buckets(
+            vec![80, 30],
+            vec![75, 75],
+            vec![30, 30],
+            vec![10, 10],
+            vec![2, 2],
+            vec![2, 2],
+            0,
+        );
+        disjoint.artifact_strip = vec![60, 5];
+        disjoint.analog_strip = vec![60, 5];
+        disjoint.digital_strip = vec![5, 5];
+        disjoint.valid_mask = vec![true, true];
+        assert!(!matches_analysis(&clean_q, Some(&disjoint)));
+
+        // Co-occurring bucket 1 is both sharp (82%) and clean (8% artifacts) -> MATCH!
+        let mut co_ok = disjoint.clone();
+        co_ok.focus_strip = vec![80, 82];
+        assert!(matches_analysis(&clean_q, Some(&co_ok)));
+
+        // Signal-loss bucket (valid_mask = false) must NOT satisfy scene constraints (`focus:>=70`),
+        // even if its raw strip number happened to be high, while `analog:>=50` still finds it!
+        let mut signal_loss =
+            summary_with_buckets(vec![90], vec![80], vec![10], vec![10], vec![0], vec![0], 0);
+        signal_loss.artifact_strip = vec![92];
+        signal_loss.analog_strip = vec![92];
+        signal_loss.digital_strip = vec![5];
+        signal_loss.valid_mask = vec![false];
+        assert!(!matches_analysis(
+            &parse_query("focus:>=70"),
+            Some(&signal_loss)
+        ));
+        assert!(matches_analysis(
+            &parse_query("analog:>=50"),
+            Some(&signal_loss)
+        ));
+        assert!(matches_analysis(
+            &parse_query("lens:artifacts"),
+            Some(&signal_loss)
+        ));
+
+        // Lens + metric co-occurrence: lens:cinematic matches bucket 0, analog:>=50 matches bucket 1 -> NO MATCH!
+        let mut lens_disjoint = summary_with_buckets(
+            vec![75, 75],
+            vec![75, 75],
+            vec![35, 35],
+            vec![12, 12],
+            vec![5, 5],
+            vec![5, 5],
+            0,
+        );
+        lens_disjoint.artifact_strip = vec![10, 60];
+        lens_disjoint.analog_strip = vec![10, 60];
+        lens_disjoint.digital_strip = vec![5, 5];
+        lens_disjoint.valid_mask = vec![true, true];
+        assert!(!matches_analysis(
+            &parse_query("lens:cinematic analog:>=50"),
+            Some(&lens_disjoint)
+        ));
+
+        // Legacy v2 summary (empty artifact_strip) must NOT falsely satisfy explicit artifact queries.
+        let legacy_v2 =
+            summary_with_buckets(vec![80], vec![75], vec![30], vec![10], vec![2], vec![2], 0);
+        assert!(!matches_analysis(&clean_q, Some(&legacy_v2)));
+        assert!(!matches_analysis(&analog_q, Some(&legacy_v2)));
     }
 }
 

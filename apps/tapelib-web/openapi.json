@@ -1095,6 +1095,17 @@
               "format": "int32",
               "minimum": 0
             }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "description": "Optional cache-busting sprite schema version (e.g. `v=3`).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
@@ -4000,6 +4011,96 @@
           "auto"
         ]
       },
+      "ArtifactBreakdown": {
+        "type": "object",
+        "description": "Detailed breakdown of orthogonal analog and digital visual artifacts (`0.0..=1.0`, higher =\nmore severe). Every field is optional so detectors that didn't run (e.g. chroma on GRAY8) emit\n`None` rather than a misleading `0.0`.",
+        "properties": {
+          "banding": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "blockiness": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "chroma_noise": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "color_dropout": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "combing": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "impulse": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "line_tear": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "macroblock_collapse": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "ringing": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "signal_loss": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "snow": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "static_band": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          }
+        }
+      },
       "AudioStreamInfo": {
         "type": "object",
         "required": [
@@ -4717,12 +4818,40 @@
             },
             "description": "Timestamps (seconds) of detected crash/impact spikes."
           },
+          "max_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
           "max_motion": {
             "type": "number",
             "format": "float"
           },
           "max_shake": {
             "type": "number",
+            "format": "float"
+          },
+          "mean_analog_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "mean_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "mean_digital_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
             "format": "float"
           },
           "mean_exposure": {
@@ -4814,8 +4943,26 @@
           "mean_stability"
         ],
         "properties": {
+          "analog_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket analog artifact severity strip (≤24 buckets, peak-preserving)."
+          },
           "analyzer": {
             "type": "string"
+          },
+          "artifact_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket overall artifact severity strip (≤24 buckets, peak-preserving). Empty for legacy v1/v2."
           },
           "best_window": {
             "oneOf": [
@@ -4833,6 +4980,15 @@
               "type": "boolean"
             },
             "description": "Optional per-bucket coverage mask (`true` = observed, `false` = uncovered temporal gap).\nEmpty means legacy dense summary (all buckets treated as observed)."
+          },
+          "digital_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket digital artifact severity strip (≤24 buckets, peak-preserving)."
           },
           "duration_s": {
             "type": "number",
@@ -4876,12 +5032,40 @@
             "format": "int32",
             "minimum": 0
           },
+          "max_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
           "max_motion": {
             "type": "number",
             "format": "float"
           },
           "max_shake": {
             "type": "number",
+            "format": "float"
+          },
+          "mean_analog_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "mean_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "mean_digital_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
             "format": "float"
           },
           "mean_exposure": {
@@ -4960,6 +5144,13 @@
           },
           "summary": {
             "type": "string"
+          },
+          "valid_mask": {
+            "type": "array",
+            "items": {
+              "type": "boolean"
+            },
+            "description": "Optional per-bucket scene-measurability mask (`false` when RF signal loss obscures scene)."
           },
           "version": {
             "type": "integer",
@@ -7723,6 +7914,32 @@
         ],
         "description": "One render step of the first video track, in output frames."
       },
+      "SegmentConfidence": {
+        "type": "object",
+        "description": "Per-axis measurement confidence in `0.0..=1.0`.\n\nWhen RF static snow or severe breakup obscures the underlying scene, `artifacts` remains high\nwith high confidence while `sharpness`/`motion`/`shake` confidence drops near `0.0` so unknown\nscene measurements never falsely match clean or static filters.",
+        "properties": {
+          "artifacts": {
+            "type": "number",
+            "format": "float"
+          },
+          "exposure": {
+            "type": "number",
+            "format": "float"
+          },
+          "motion": {
+            "type": "number",
+            "format": "float"
+          },
+          "shake": {
+            "type": "number",
+            "format": "float"
+          },
+          "sharpness": {
+            "type": "number",
+            "format": "float"
+          }
+        }
+      },
       "SegmentObservation": {
         "type": "object",
         "description": "One analyzed time window of a video clip (`docs/content-analysis.md` Observation).\n\nEvery metric is an objective, deterministic measurement in `0.0..=1.0` so editors can\ndynamically filter, invert, and extract moments for any creative intent without re-analyzing.",
@@ -7736,6 +7953,44 @@
           "stability"
         ],
         "properties": {
+          "analog_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Analog video artifact family severity (`0.0..=1.0`: RF snow, impulses, line tear, combing, bands, signal loss)."
+          },
+          "artifact_detail": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArtifactBreakdown",
+                "description": "Per-detector artifact sub-scores for hover diagnostics and compound search."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Orthogonal visual degradation severity in `0.0..=1.0` (`max(analog, digital)`). `None` for legacy v1/v2."
+          },
+          "confidence": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SegmentConfidence",
+                "description": "Per-axis measurement confidence (`0.0..=1.0`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "contrast": {
             "type": "number",
             "format": "float",
@@ -7746,6 +8001,14 @@
             "format": "int32",
             "description": "Contiguous sampling span index (segments across disjoint sparse bursts have distinct\nspan IDs and are never merged across uncovered temporal gaps).",
             "minimum": 0
+          },
+          "digital_artifacts": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Digital compression artifact family severity (`0.0..=1.0`: DCT blockiness, collapse, ringing, banding)."
           },
           "end_s": {
             "type": "number",
@@ -7761,7 +8024,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Concise transparent tags describing observed traits (`sharp`, `soft-focus`, `smooth-motion`,\n`fast-motion`, `static`, `shaky`, `impact`, `dark`, `overexposed`, `clipped-highlights`,\n`scene-cut`)."
+            "description": "Concise transparent tags describing observed traits (`sharp`, `soft-focus`, `smooth-motion`,\n`fast-motion`, `static`, `shaky`, `impact`, `dark`, `overexposed`, `clipped-highlights`,\n`scene-cut`, `analog-artifacts`, `digital-artifacts`, `signal-loss`, `noisy`, `blocky`)."
           },
           "highlight_clip": {
             "type": "number",
@@ -7790,7 +8053,7 @@
           "quality": {
             "type": "number",
             "format": "float",
-            "description": "Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake)."
+            "description": "Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake + low artifacts)."
           },
           "rating": {
             "$ref": "#/components/schemas/QualityBand"
@@ -7812,7 +8075,7 @@
           "sharpness": {
             "type": "number",
             "format": "float",
-            "description": "Subject focus sharpness in `0.0..=1.0` (top-tile edge gradient energy; immune to sky/bokeh)."
+            "description": "Subject focus sharpness in `0.0..=1.0` (multiscale structural sharpness, decoupled from noise)."
           },
           "stability": {
             "type": "number",
@@ -7822,6 +8085,14 @@
           "start_s": {
             "type": "number",
             "format": "double"
+          },
+          "valid_fraction": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Fraction of frame pixels valid/unmasked for scene measurements (`0.0..=1.0`)."
           }
         }
       },
