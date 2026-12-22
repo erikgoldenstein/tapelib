@@ -1785,6 +1785,9 @@ struct CheckoutQ {
     contents: String,
     /// Comma-separated recipes in preference order.
     recipes: Option<String>,
+    /// Optional resolution target (`auto-540p`, `auto-720p`, `auto-1080p`, or `fixed-full|half|quarter|eighth`).
+    /// When set, resolves the optimal proxy scale per clip from its probed original dimensions.
+    target: Option<String>,
 }
 
 #[utoipa::path(get, path = "/v1/checkout", tag = "edit", params(CheckoutQ), responses((status = 200, body = tapelib_store::projects::Checkout), (status = "default", description = "Error", body = ApiError)))]
@@ -1799,12 +1802,22 @@ async fn checkout(
         .map(content_id)
         .collect::<Result<Vec<_>, _>>()?;
     let recipes: Vec<String> = q.recipes.map_or_else(
-        || vec!["h264-gop12-half".into(), "h264-gop12-quarter".into()],
+        || {
+            vec![
+                "h264-intra-quarter".into(),
+                "h264-intra-half".into(),
+                "h264-gop12-half".into(),
+                "h264-gop12-quarter".into(),
+            ]
+        },
         |r| r.split(',').map(str::to_owned).collect(),
     );
-    with_archive(&st, move |a| Ok(a.checkout(&contents, &recipes)?))
-        .await
-        .map(Json)
+    let target = q.target;
+    with_archive(&st, move |a| {
+        Ok(a.checkout_with_target(&contents, target.as_deref(), &recipes)?)
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]

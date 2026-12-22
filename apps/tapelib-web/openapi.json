@@ -136,6 +136,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "description": "Optional resolution target (`auto-540p`, `auto-720p`, `auto-1080p`, or `fixed-full|half|quarter|eighth`).\nWhen set, resolves the optimal proxy scale per clip from its probed original dimensions.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -3317,7 +3326,7 @@
       },
       "CheckoutItem": {
         "type": "object",
-        "description": "One file of a checkout (J4): which proxy to fetch and the name it gets in the working folder.",
+        "description": "One file of a checkout (J4): which proxy to fetch and the name it gets in the working folder.\nCarries both original and proxy geometry so offline editing, mid-edit proxy quality switching,\nand resolution-independent conforming never need original footage on the editing machine.",
         "required": [
           "content",
           "original",
@@ -3337,6 +3346,60 @@
           "original": {
             "type": "string",
             "description": "The original's path on its carrier."
+          },
+          "original_duration_s": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "original_fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "original_height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "original_start_tc": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Camera original pixel dimensions (preserved offline for resolution-independent conform).",
+            "minimum": 0
+          },
+          "proxy_height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "proxy_width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Actual pixel dimensions of the checked-out proxy file.",
+            "minimum": 0
           },
           "recipe": {
             "type": "string"
@@ -3630,6 +3693,93 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ClipTransform": {
+        "type": "object",
+        "description": "Canonical resolution-independent clip transform (static values + optional keyframes).",
+        "properties": {
+          "anchor": {
+            "type": "array",
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              }
+            ],
+            "description": "Normalized anchor / pivot point in source frame (`(0.5, 0.5)` = center).",
+            "default": [
+              0.5,
+              0.5
+            ]
+          },
+          "crop": {
+            "$ref": "#/components/schemas/Crop",
+            "description": "Normalized inward edge crop (`0.0..1.0`).",
+            "default": {
+              "bottom": 0.0,
+              "left": 0.0,
+              "right": 0.0,
+              "top": 0.0
+            }
+          },
+          "keyframes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TransformKeyframe"
+            },
+            "description": "Optional animated keyframes sorted by `time_s`.",
+            "default": []
+          },
+          "position": {
+            "type": "array",
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              }
+            ],
+            "description": "Normalized offset from frame center (`(0.0, 0.0)` = centered).",
+            "default": [
+              0.0,
+              0.0
+            ]
+          },
+          "rotation_deg": {
+            "type": "number",
+            "format": "double",
+            "description": "Clockwise rotation in degrees.",
+            "default": 0.0
+          },
+          "scale": {
+            "type": "array",
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              }
+            ],
+            "description": "Resolution-independent scale (`(1.0, 1.0)` = 100% fill).",
+            "default": [
+              1.0,
+              1.0
+            ]
           }
         }
       },
@@ -3947,6 +4097,32 @@
           },
           "uri": {
             "type": "string"
+          }
+        }
+      },
+      "Crop": {
+        "type": "object",
+        "description": "Normalized crop fractions (`0.0..1.0`) measured inward from each edge of the source frame.",
+        "properties": {
+          "bottom": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          },
+          "left": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          },
+          "right": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          },
+          "top": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
           }
         }
       },
@@ -5148,6 +5324,17 @@
               "start_s": {
                 "type": "number",
                 "format": "double"
+              },
+              "transform": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ClipTransform",
+                    "description": "Optional resolution-independent normalized spatial transform (zoom, pan, anchor, rotation, crop, keyframes)."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           }
@@ -5702,6 +5889,87 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "TransformKeyframe": {
+        "type": "object",
+        "description": "A single keyframe on a clip's normalized transform at `time_s` seconds into the clip.",
+        "required": [
+          "time_s"
+        ],
+        "properties": {
+          "anchor": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              }
+            ]
+          },
+          "crop": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Crop"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "position": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              }
+            ]
+          },
+          "rotation_deg": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "scale": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "number",
+                "format": "double"
+              },
+              {
+                "type": "number",
+                "format": "double"
+              }
+            ]
+          },
+          "time_s": {
+            "type": "number",
+            "format": "double"
           }
         }
       },

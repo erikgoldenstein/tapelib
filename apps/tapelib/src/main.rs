@@ -135,7 +135,7 @@ enum Cmd {
         cmd: ImportCmd,
     },
     /// J4: proxies of a shoot or selection into a working folder, with manifest.json; works
-    /// offline afterwards. Run again to switch travel proxies for standard ones in place.
+    /// offline afterwards. Run again to switch proxy quality in place.
     Checkout {
         #[command(flatten)]
         remote: Remote,
@@ -146,8 +146,14 @@ enum Cmd {
         /// Content IDs, comma-separated.
         #[arg(long)]
         contents: Option<String>,
+        /// Resolution target (`auto-540p`, `auto-720p`, `auto-1080p`, or `fixed-full|half|quarter|eighth`).
+        #[arg(long)]
+        target: Option<String>,
         /// Recipes in preference order.
-        #[arg(long, default_value = "h264-gop12-half,h264-gop12-quarter")]
+        #[arg(
+            long,
+            default_value = "h264-intra-quarter,h264-intra-half,h264-gop12-half,h264-gop12-quarter"
+        )]
         recipes: String,
     },
     /// J5: send an edit (OTIO, FCP7 XML or CMX EDL) for rendering; refused with every
@@ -240,8 +246,14 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Report the detected hardware/software H.264 video encoder backend.
+    /// Report the detected hardware/software H.264 video decoder and encoder backends.
     Hw,
+    /// Run a quick (~2–4 s) local benchmark and recommend optimal proxy settings for this machine.
+    Bench {
+        /// Output full benchmark report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -519,8 +531,16 @@ fn run(cli: Cli) -> R {
             out,
             shoot,
             contents,
+            target,
             recipes,
-        } => checkout(&remote.client()?, &out, shoot, contents, &recipes)?,
+        } => checkout(
+            &remote.client()?,
+            &out,
+            shoot,
+            contents,
+            target.as_deref(),
+            &recipes,
+        )?,
         Cmd::Send {
             remote,
             project,
@@ -658,14 +678,51 @@ fn run(cli: Cli) -> R {
         }
         Cmd::Hw => {
             tapelib_media_gstreamer::init()?;
-            let backend = tapelib_media_gstreamer::hw::detect_h264();
+            let dec = tapelib_media_gstreamer::hw::detect_h264_decoder();
+            let enc = tapelib_media_gstreamer::hw::detect_h264();
             println!(
-                "h264_encoder={} factory={} raw_format={} hardware={}",
-                backend.label(),
-                backend.factory_name(),
-                backend.raw_format(),
-                backend.is_hardware()
+                "h264_decoder={} hw_decode={} h264_encoder={} factory={} raw_format={} hardware={}",
+                dec.label(),
+                dec.is_hardware(),
+                enc.label(),
+                enc.factory_name(),
+                enc.raw_format(),
+                enc.is_hardware()
             );
+        }
+        Cmd::Bench { json } => {
+            let report = tapelib_media_gstreamer::sysbench::run()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "System: {} ({} threads, {} GiB RAM)",
+                    report.system.cpu_model, report.system.cpu_cores, report.system.ram_gib
+                );
+                println!(
+                    "H.264 decode: {} | encode: {}",
+                    report.system.h264_decoder, report.system.h264_encoder
+                );
+                for m in &report.measurements {
+                    println!(
+                        "  {:24} decode {:6.1} fps ({:4.1}x RT) · scrub {:5.1} ms · encode {:4.1}x RT",
+                        m.label,
+                        m.decode_fps,
+                        m.decode_x_realtime,
+                        m.scrub_median_ms,
+                        m.encode_x_realtime
+                    );
+                }
+                println!(
+                    "Recommended: {} · {} (4K -> {}, 1080p -> {})",
+                    report.recommended_target.label(),
+                    report.recommended_spec.summary(),
+                    report.example_4k_recipe,
+                    report.example_1080p_recipe
+                );
+                println!("Why: {}", report.rationale);
+                println!("Completed in {} ms", report.elapsed_ms);
+            }
         }
     }
     Ok(())
@@ -876,6 +933,7 @@ fn checkout(
     out: &Path,
     shoot: Option<String>,
     contents: Option<String>,
+    target: Option<&str>,
     recipes: &str,
 ) -> R {
     let contents = match (shoot, contents) {
@@ -896,9 +954,13 @@ fn checkout(
         (None, Some(cs)) => cs,
         (None, None) => return Err("--shoot or --contents".into()),
     };
-    let co: tapelib_store::projects::Checkout = c.get(&format!(
-        "/v1/checkout?contents={contents}&recipes={recipes}"
-    ))?;
+    let q = match target {
+        Some(t) if !t.is_empty() => {
+            format!("/v1/checkout?contents={contents}&target={t}&recipes={recipes}")
+        }
+        _ => format!("/v1/checkout?contents={contents}&recipes={recipes}"),
+    };
+    let co: tapelib_store::projects::Checkout = c.get(&q)?;
     std::fs::create_dir_all(out)?;
     let old: Option<tapelib_store::projects::Checkout> = std::fs::read(out.join("manifest.json"))
         .ok()
