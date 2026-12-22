@@ -634,8 +634,8 @@ pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput
 }
 
 /// Builds the hierarchical tag tree and per-content direct tag map.
-pub fn tag_index(a: &Archive) -> Result<TagIndex, Error> {
-    let by_cid = a.catalog().tags_by_content()?;
+pub fn tag_index(cat: &tapelib_catalog::Catalog) -> Result<TagIndex, Error> {
+    let by_cid = cat.tags_by_content()?;
     let tags = build_tag_tree(&by_cid);
     let by_content = by_cid
         .into_iter()
@@ -646,15 +646,19 @@ pub fn tag_index(a: &Archive) -> Result<TagIndex, Error> {
 
 /// Searches all clips with natural-language dates, camera/device terms, and hierarchical project
 /// tags (e.g. `animal-documentary-part-10` matches `animal-documentary`).
-pub fn search_clips(a: &Archive, q: &ClipSearchQuery) -> Result<Vec<ClipSearchHit>, Error> {
-    let cat = a.catalog();
-    let (clips, shoots) = a.organize(&tapelib_organize::Settings::default())?;
+/// Search over an organized library (`clips`, `shoots` from the organizer).
+pub fn search_clips(
+    cat: &tapelib_catalog::Catalog,
+    clips: &[Clip],
+    shoots: &[tapelib_organize::Shoot],
+    q: &ClipSearchQuery,
+) -> Result<Vec<ClipSearchHit>, Error> {
     let tags_map = cat.tags_by_content()?;
     let probes = cat.probes()?;
     let derivatives = cat.derivatives()?;
 
     let mut shoot_for: HashMap<ContentId, (ContentId, Option<String>)> = HashMap::new();
-    for sh in &shoots {
+    for sh in shoots {
         let name = sh.name.clone().or_else(|| sh.suggested_name.clone());
         for &cid in &sh.clips {
             shoot_for.insert(cid, (sh.id, name.clone()));
@@ -667,6 +671,7 @@ pub fn search_clips(a: &Archive, q: &ClipSearchQuery) -> Result<Vec<ClipSearchHi
 
     let mut hits = Vec::new();
     for clip in clips {
+        let clip = clip.clone();
         let clip_tags = tags_map.get(&clip.id).cloned().unwrap_or_default();
         if let Some(req_tag) = &explicit_tag
             && !clip_tags.iter().any(|ct| tag_matches(ct, req_tag))

@@ -166,6 +166,17 @@ fn ts(t: Timestamp) -> String {
 }
 
 impl Catalog {
+    /// A read-only connection beside the writer (WAL: it sees every committed entry and never
+    /// blocks the writer). Queries only; `apply` fails.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(Self { db })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;

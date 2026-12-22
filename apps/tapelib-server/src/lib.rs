@@ -57,6 +57,10 @@ pub struct AppState {
     pub fixity_gate: Arc<tokio::sync::Mutex<()>>,
     /// Health facts, readable without the archive lock.
     pub snapshot: Arc<SnapshotCell>,
+    /// Read-only catalog connections for library queries.
+    pub reader: Arc<ReadPool>,
+    /// Organized library and card sessions, per journal position.
+    pub library: Arc<LibraryMemo>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -822,6 +826,8 @@ pub async fn serve(
         media: Arc::new(media::MediaRuntime::default()),
         fixity_gate: Arc::default(),
         snapshot: Arc::default(),
+        reader: Arc::new(ReadPool::new(cfg.root.join("catalog/catalog.db"), 4)),
+        library: Arc::default(),
     };
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
@@ -1013,9 +1019,22 @@ async fn content_poster(
 #[utoipa::path(get, path = "/v1/cards", tag = "library", responses((status = 200, description = "Inferred SD card sessions across sealed ingests", body = Vec<tapelib_organize::cards::CardSession>), (status = "default", description = "Error", body = ApiError)))]
 async fn cards(State(st): State<AppState>) -> ApiResult<Vec<tapelib_organize::cards::CardSession>> {
     let rt = st.media.clone();
-    with_archive(&st, move |a| Ok(media::all_cards(a, &rt)?))
-        .await
-        .map(Json)
+    let memo = st.library.clone();
+    with_archive(&st, move |a| {
+        let seq = a.journal_seq();
+        let mut g = memo.cards.lock().map_err(poisoned)?;
+        if let Some((s, at, c)) = g.as_ref()
+            && *s == seq
+            && at.elapsed() < CARDS_TTL
+        {
+            return Ok((**c).clone());
+        }
+        let c = media::all_cards(a, &rt)?;
+        *g = Some((seq, std::time::Instant::now(), Arc::new(c.clone())));
+        Ok(c)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(post, path = "/v1/cards/infer", tag = "ingest", request_body = tapelib_organize::cards::UploadInferRequest, responses((status = 200, description = "Inferred SD card status and camera for a pending upload", body = tapelib_organize::cards::UploadCardInference), (status = "default", description = "Error", body = ApiError)))]
@@ -1031,7 +1050,7 @@ async fn infer_cards_route(
 
 #[utoipa::path(get, path = "/v1/tags", tag = "library", responses((status = 200, description = "Hierarchical project tag tree and per-content tags", body = media::TagIndex), (status = "default", description = "Error", body = ApiError)))]
 async fn list_tags(State(st): State<AppState>) -> ApiResult<media::TagIndex> {
-    with_archive(&st, |a| Ok(media::tag_index(a)?))
+    with_reader(&st, |c| Ok(media::tag_index(c)?))
         .await
         .map(Json)
 }
@@ -1043,7 +1062,7 @@ async fn update_tags(
 ) -> ApiResult<media::TagIndex> {
     with_archive(&st, move |a| {
         a.update_tags(&change)?;
-        Ok(media::tag_index(a)?)
+        Ok(media::tag_index(a.catalog())?)
     })
     .await
     .map(Json)
@@ -1054,27 +1073,29 @@ async fn clips_search(
     State(st): State<AppState>,
     Query(q): Query<media::ClipSearchQuery>,
 ) -> ApiResult<Vec<media::ClipSearchHit>> {
-    with_archive(&st, move |a| Ok(media::search_clips(a, &q)?))
-        .await
-        .map(Json)
+    let memo = st.library.clone();
+    with_reader(&st, move |c| {
+        let o = memo.organized(c)?;
+        Ok(media::search_clips(c, &o.clips, &o.shoots, &q)?)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(get, path = "/v1/clips", tag = "library", responses((status = 200, body = Vec<tapelib_organize::Clip>), (status = "default", description = "Error", body = ApiError)))]
 async fn clips(State(st): State<AppState>) -> ApiResult<Vec<tapelib_organize::Clip>> {
-    with_archive(&st, |a| {
-        Ok(a.organize(&tapelib_organize::Settings::default())?.0)
-    })
-    .await
-    .map(Json)
+    let memo = st.library.clone();
+    with_reader(&st, move |c| Ok(memo.organized(c)?.clips.clone()))
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(get, path = "/v1/shoots", tag = "library", responses((status = 200, body = Vec<tapelib_organize::Shoot>), (status = "default", description = "Error", body = ApiError)))]
 async fn shoots(State(st): State<AppState>) -> ApiResult<Vec<tapelib_organize::Shoot>> {
-    with_archive(&st, |a| {
-        Ok(a.organize(&tapelib_organize::Settings::default())?.1)
-    })
-    .await
-    .map(Json)
+    let memo = st.library.clone();
+    with_reader(&st, move |c| Ok(memo.organized(c)?.shoots.clone()))
+        .await
+        .map(Json)
 }
 
 /// Admin: a measured or entered clock period; every derived time is recomputed from it.
@@ -1799,3 +1820,102 @@ mod sse_tests {
         assert_eq!(r["payload"]["contents"], serde_json::json!([]));
     }
 }
+
+/// Read-only catalog connections for library queries, so browsing never waits for the archive
+/// lock (WAL: readers see every committed entry and do not block the writer).
+#[derive(Debug)]
+pub struct ReadPool {
+    path: std::path::PathBuf,
+    conns: Vec<Mutex<Option<tapelib_catalog::Catalog>>>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadPool {
+    #[must_use]
+    pub fn new(path: std::path::PathBuf, size: usize) -> Self {
+        Self {
+            path,
+            conns: (0..size.max(1)).map(|_| Mutex::new(None)).collect(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Runs `f` on a free connection (opened on first use; blocking: call off the runtime).
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&tapelib_catalog::Catalog) -> Result<T, ApiFailure>,
+    ) -> Result<T, ApiFailure> {
+        let free = self.conns.iter().find_map(|c| c.try_lock().ok());
+        let mut g = match free {
+            Some(g) => g,
+            None => {
+                let i =
+                    self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.conns.len();
+                self.conns[i].lock().map_err(poisoned)?
+            }
+        };
+        if g.is_none() {
+            *g = Some(tapelib_catalog::Catalog::open_read_only(&self.path).map_err(Error::from)?);
+        }
+        match g.as_ref() {
+            Some(c) => f(c),
+            None => Err(api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "no catalog connection",
+            )),
+        }
+    }
+}
+
+/// Runs `f` on a read-only catalog connection on a blocking thread.
+async fn with_reader<T: Send + 'static>(
+    st: &AppState,
+    f: impl FnOnce(&tapelib_catalog::Catalog) -> Result<T, ApiFailure> + Send + 'static,
+) -> Result<T, ApiFailure> {
+    let pool = st.reader.clone();
+    tokio::task::spawn_blocking(move || pool.with(f))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
+}
+
+/// Derived library views, computed once per journal position instead of on every request.
+#[derive(Debug, Default)]
+pub struct LibraryMemo {
+    organized: Mutex<Option<(u64, Arc<Organized>)>>,
+    cards: Mutex<
+        Option<(
+            u64,
+            std::time::Instant,
+            Arc<Vec<tapelib_organize::cards::CardSession>>,
+        )>,
+    >,
+}
+
+/// The organizer's output.
+#[derive(Debug)]
+pub struct Organized {
+    pub clips: Vec<tapelib_organize::Clip>,
+    pub shoots: Vec<tapelib_organize::Shoot>,
+}
+
+impl LibraryMemo {
+    /// The organized library for the catalog's current journal position.
+    fn organized(&self, cat: &tapelib_catalog::Catalog) -> Result<Arc<Organized>, ApiFailure> {
+        let seq = cat.last_seq().map_err(Error::from)?;
+        if let Some((s, o)) = self.organized.lock().map_err(poisoned)?.as_ref()
+            && *s == seq
+        {
+            return Ok(o.clone());
+        }
+        let (clips, shoots) =
+            tapelib_store::library::organize_catalog(cat, &tapelib_organize::Settings::default())?;
+        let o = Arc::new(Organized { clips, shoots });
+        *self.organized.lock().map_err(poisoned)? = Some((seq, o.clone()));
+        Ok(o)
+    }
+}
+
+/// Card sessions also depend on media inspections made after the last entry: recomputed when
+/// the journal moves or after this long.
+const CARDS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
