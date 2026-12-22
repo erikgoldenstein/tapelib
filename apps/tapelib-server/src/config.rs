@@ -132,7 +132,22 @@ impl AnalysisExecutor {
     }
 }
 
-/// Content analysis scheduling and executor selection (`server.toml` `[analysis]`).
+/// Per-worker analyzer ACL (`[analysis.workers.<name>]` in `server.toml`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzerWorkerAcl {
+    /// Analyzer IDs this worker identity is permitted to claim.
+    #[serde(default)]
+    pub allowed_analyzers: Vec<String>,
+    /// Input renditions this worker identity is permitted to receive (e.g. `["audio-only"]`).
+    /// Empty means only the analyzer's own declared rendition is allowed when `Role::Worker`;
+    /// for `Role::Analyzer`, at least one authorized rendition should be listed (or defaults to
+    /// the analyzer's declared rendition when explicitly listed in `allowed_analyzers`).
+    #[serde(default)]
+    pub allowed_renditions: Vec<tapelib_analysis::manifest::RenditionKind>,
+}
+
+/// Content analysis scheduling, registry, worker ACLs, and annotation policies (`server.toml` `[analysis]`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Analysis {
@@ -145,6 +160,15 @@ pub struct Analysis {
     /// Maximum clips analyzed by the host per wake-up.
     #[serde(default = "default_analysis_batch")]
     pub batch_size: usize,
+    /// Additional external/custom analyzer manifests registered alongside built-in `clip-quality`.
+    #[serde(default)]
+    pub analyzers: Vec<tapelib_analysis::manifest::AnalyzerManifest>,
+    /// Least-privilege ACLs keyed by certificate `<name>` (from `analyzer:<name>` or `worker:<name>`).
+    #[serde(default)]
+    pub workers: std::collections::BTreeMap<String, AnalyzerWorkerAcl>,
+    /// Per-kind annotation auto-apply policies (`suggest` | `fill-missing` | `auto`).
+    #[serde(default)]
+    pub policies: tapelib_analysis::policy::AnalysisPolicyConfig,
 }
 
 impl Default for Analysis {
@@ -153,6 +177,9 @@ impl Default for Analysis {
             mode: AnalysisExecutor::Both,
             interval_s: default_analysis_interval(),
             batch_size: default_analysis_batch(),
+            analyzers: Vec::new(),
+            workers: std::collections::BTreeMap::new(),
+            policies: tapelib_analysis::policy::AnalysisPolicyConfig::default(),
         }
     }
 }

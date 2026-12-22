@@ -167,7 +167,21 @@ fn every_kind_is_made_and_served() {
     assert_eq!(w_list[0]["name"], "gpu");
     assert_eq!(w_list[0]["online"], true);
     assert!(w_list[0]["encoder"].as_str().is_some_and(|s| !s.is_empty()));
-    assert_eq!(w_list[0]["derivatives_uploaded"], 6);
+    assert_eq!(w_list[0]["derivatives_uploaded"], 5);
+    assert!(
+        w_list[0]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "analysis"),
+        "expected worker analysis capability: {workers_json}"
+    );
+    let analysis_overview: serde_json::Value = viewer.get("/v1/analysis").unwrap();
+    assert_eq!(
+        analysis_overview["clips"].as_object().unwrap().len(),
+        1,
+        "expected clip-quality v2 summary via modular analysis store: {analysis_overview}"
+    );
 
     // /v1/jobs/overview reports zero waiting jobs now, 1 quarantined HEIC, and durable work logs.
     let overview: serde_json::Value = viewer.get("/v1/jobs/overview").unwrap();

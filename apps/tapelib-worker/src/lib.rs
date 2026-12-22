@@ -5,6 +5,7 @@
 //! the results. A file that fails to decode is reported once (quarantine: not offered again
 //! to the same tool version) and never blocks the queue.
 
+pub mod analysis;
 pub mod thumb;
 
 use std::collections::BTreeMap;
@@ -161,9 +162,20 @@ impl Worker {
     /// One pass: every recipe's queue, grouped per original (fetched and checked once).
     pub fn pass(&self) -> Res<Pass> {
         let mut todo: BTreeMap<ContentId, Vec<Job>> = BTreeMap::new();
+        let mut run_clip_quality = false;
         for name in &self.cfg.recipes {
+            if name == tapelib_core::analysis::CLIP_QUALITY_RECIPE
+                || name == tapelib_analysis::quality::QUALITY_ANALYZER_ID
+            {
+                run_clip_quality = true;
+                continue;
+            }
             let job = Job::find(name).ok_or_else(|| format!("unknown recipe {name}"))?;
             let (kind, version, _) = job.kind();
+            if kind == "analysis" {
+                run_clip_quality = true;
+                continue;
+            }
             let jobs: Vec<ContentId> = self.client.get(&format!(
                 "/v1/jobs/derived?kind={kind}&recipe={name}&version={version}&tool={}",
                 TOOL.replace(' ', "%20")
@@ -205,6 +217,11 @@ impl Worker {
         let mut p = total
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if run_clip_quality {
+            let (a_made, a_errs) = analysis::run_analysis_pass(&self.client, &self.cfg.scratch);
+            p.made += a_made;
+            p.errors.extend(a_errs);
+        }
         p.errors.sort();
         Ok(p)
     }

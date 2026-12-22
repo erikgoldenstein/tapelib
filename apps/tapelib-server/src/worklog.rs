@@ -7,9 +7,9 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tapelib_core::analysis::{CLIP_QUALITY_RECIPE, CLIP_QUALITY_VERSION};
 use tapelib_store::Archive;
 
+use crate::analysis::AnalysisRuntime;
 use crate::config::AnalysisExecutor;
 
 const MAX_LIVE_LOGS: usize = 200;
@@ -91,10 +91,11 @@ impl LiveLog {
     }
 }
 
-/// Computes pending + completed counts for every standard derivative & render job queue.
+/// Computes pending + completed counts for every standard derivative, render, and modular analysis queue.
 pub fn compute_pending_queues(
     archive: &Archive,
     analysis_mode: AnalysisExecutor,
+    analysis_rt: &AnalysisRuntime,
 ) -> tapelib_store::Result<(Vec<PendingJobQueue>, usize)> {
     const WORKER_TOOL: &str = concat!("tapelib-worker ", env!("CARGO_PKG_VERSION"));
     let derivs = archive.catalog().derivatives()?;
@@ -113,16 +114,10 @@ pub fn compute_pending_queues(
         ("sprite", "sprite-160", 2, "worker"),
         ("hls", "hls-720", 1, "worker"),
         ("waveform", "waveform", 1, "worker"),
-        (
-            "analysis",
-            CLIP_QUALITY_RECIPE,
-            CLIP_QUALITY_VERSION,
-            analysis_exec,
-        ),
         ("thumb", "thumb-512", 1, "worker"),
     ];
 
-    let mut pending = Vec::with_capacity(specs.len() + 1);
+    let mut pending = Vec::with_capacity(specs.len() + analysis_rt.registry.len() + 1);
     for &(kind, recipe, version, executor) in specs {
         let completed = derivs
             .iter()
@@ -142,6 +137,27 @@ pub fn compute_pending_queues(
             completed,
             executor: executor.to_owned(),
         });
+    }
+
+    // Modular analyzers from `derived/analysis.db` (+ legacy v2 count fallback).
+    if let Ok(store) = analysis_rt.store.lock() {
+        let counts = store.queue_counts().unwrap_or_default();
+        for m in &analysis_rt.registry {
+            let c = counts.iter().find(|x| x.analyzer_id == m.id);
+            let waiting = if analysis_exec == "off" {
+                0
+            } else {
+                c.map_or(0, |x| usize::try_from(x.pending + x.leased).unwrap_or(0))
+            };
+            let completed = c.map_or(0, |x| usize::try_from(x.completed).unwrap_or(0));
+            pending.push(PendingJobQueue {
+                kind: "analysis".to_owned(),
+                recipe: format!("{}@v{}", m.id, m.version),
+                waiting,
+                completed,
+                executor: analysis_exec.to_owned(),
+            });
+        }
     }
 
     let renders_waiting = archive.render_jobs()?.len();
@@ -222,14 +238,22 @@ fn parse_journal_line(line: &str) -> Option<WorkLogEntry> {
     let payload = v.get("payload").unwrap_or(&Value::Null);
 
     let (level, summary) = summarize_event(&kind, payload);
-    let detail_raw = serde_json::to_string(payload).ok();
-    let detail = detail_raw.map(|s| {
-        if s.len() > 600 {
-            format!("{}…", &s[..600])
-        } else {
-            s
-        }
-    });
+    // Redact raw annotation payloads (person names, notes, coordinates) from operational worklogs.
+    let detail = if matches!(
+        kind.as_str(),
+        tapelib_core::event::kind::ANNOTATION_ACCEPTED
+            | tapelib_core::event::kind::ANNOTATION_REJECTED
+    ) {
+        None
+    } else {
+        serde_json::to_string(payload).ok().map(|s| {
+            if s.len() > 600 {
+                format!("{}…", &s[..600])
+            } else {
+                s
+            }
+        })
+    };
 
     Some(WorkLogEntry {
         ts,
@@ -311,6 +335,22 @@ fn summarize_event(kind: &str, p: &Value) -> (&'static str, String) {
             let id = p.get("ingest").and_then(Value::as_str).unwrap_or("?");
             let n = p.get("store_reread").and_then(Value::as_u64).unwrap_or(0);
             ("ok", format!("Verified ingest {id} ({n} file(s) re-read)"))
+        }
+        k::ANNOTATION_ACCEPTED => {
+            let ak = p
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("annotation");
+            let pid = p.get("proposal_id").and_then(Value::as_str).unwrap_or("?");
+            ("ok", format!("Accepted {ak} proposal ({pid})"))
+        }
+        k::ANNOTATION_REJECTED => {
+            let ak = p
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("annotation");
+            let pid = p.get("proposal_id").and_then(Value::as_str).unwrap_or("?");
+            ("info", format!("Rejected {ak} proposal ({pid})"))
         }
         k::FAILED => {
             let id = p.get("ingest").and_then(Value::as_str).unwrap_or("?");

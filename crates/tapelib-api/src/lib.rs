@@ -25,6 +25,9 @@ pub enum Role {
     Admin,
     /// Makes derivatives: reads originals, adds derivatives and health facts only.
     Worker,
+    /// Least-privilege external content-analysis worker: may only call `/v1/jobs/analyze/*`
+    /// for its configured analyzers and authorized input renditions; no blanket GET/HEAD access.
+    Analyzer,
 }
 
 impl Role {
@@ -37,6 +40,7 @@ impl Role {
             "reader" => Self::Reader,
             "admin" => Self::Admin,
             "worker" => Self::Worker,
+            "analyzer" => Self::Analyzer,
             _ => return None,
         };
         Some((role, name.to_owned()))

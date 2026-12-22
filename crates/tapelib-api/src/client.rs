@@ -181,6 +181,60 @@ impl Client {
         Self::check(r)?.json().map_err(err)
     }
 
+    /// POSTs JSON and returns `Ok(None)` on `204 No Content`, otherwise parses `T`.
+    pub fn post_json_optional<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        p: &str,
+        body: &B,
+    ) -> Result<Option<T>> {
+        let r = self.http.post(self.url(p)).json(body).send().map_err(err)?;
+        if r.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        Self::check(r)?.json().map(Some).map_err(err)
+    }
+
+    /// Streams a local file to `PUT p` with an extra request header (e.g. `x-tapelib-lease-token`).
+    pub fn put_file_with_header(
+        &self,
+        p: &str,
+        file: &Path,
+        header_name: &str,
+        header_val: &str,
+    ) -> Result<()> {
+        let f = std::fs::File::open(file).map_err(err)?;
+        let len = f.metadata().map_err(err)?.len();
+        let r = self
+            .http
+            .put(self.url(p))
+            .header(header_name, header_val)
+            .header("content-type", "application/octet-stream")
+            .body(Body::sized(f, len))
+            .send()
+            .map_err(err)?;
+        Self::check(r)?;
+        Ok(())
+    }
+
+    /// Downloads `GET p` with an extra request header into `dest`.
+    pub fn download_with_header(
+        &self,
+        p: &str,
+        dest: &Path,
+        header_name: &str,
+        header_val: &str,
+    ) -> Result<u64> {
+        let mut r = Self::check(
+            self.http
+                .get(self.url(p))
+                .header(header_name, header_val)
+                .send()
+                .map_err(err)?,
+        )?;
+        let mut out = std::fs::File::create(dest).map_err(err)?;
+        std::io::copy(&mut r, &mut out).map_err(err)
+    }
+
     /// POSTs raw bytes (a project file as sent, hashed by the server as is).
     pub fn post_bytes<T: DeserializeOwned>(&self, p: &str, body: Vec<u8>) -> Result<T> {
         let r = self

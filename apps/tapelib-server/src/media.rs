@@ -870,6 +870,10 @@ pub fn search_clips(
     clips: &[Clip],
     shoots: &[tapelib_organize::Shoot],
     q: &ClipSearchQuery,
+    extra_analyses: &std::collections::BTreeMap<
+        String,
+        tapelib_core::analysis::ClipAnalysisSummary,
+    >,
 ) -> Result<Vec<ClipSearchHit>, Error> {
     let tags_map = cat.tags_by_content()?;
     let probes = cat.probes()?;
@@ -884,6 +888,11 @@ pub fn search_clips(
             )
         {
             analyses.insert(*cid, sum);
+        }
+    }
+    for (cid_s, sum) in extra_analyses {
+        if let Ok(cid) = cid_s.parse::<ContentId>() {
+            analyses.insert(cid, sum.clone());
         }
     }
 

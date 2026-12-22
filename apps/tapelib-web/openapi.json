@@ -9,6 +9,45 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/v1/analyses": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "`POST /v1/analyses`: asynchronously enqueues (or forces a new generation of) any registered analyzer.",
+        "operationId": "enqueue_analysis",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnqueueAnalysisReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStatusRow"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/analysis": {
       "get": {
         "tags": [
@@ -28,6 +67,35 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/analysis/analyzers": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "`GET /v1/analysis/analyzers`: registered analyzer manifests, queue counts, and analysis revision.",
+        "operationId": "list_analyzers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyzersOverview"
+                }
+              }
+            }
+          },
+          "default": {
             "content": {
               "application/json": {
                 "schema": {
@@ -612,6 +680,55 @@
         }
       }
     },
+    "/v1/contents/{cid}/fields": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`GET /v1/contents/{cid}/fields`: resolved field candidates (time, GPS, project, note, tags)\nwith provenance source, confidence, and explicit multi-source conflicts.",
+        "operationId": "content_fields",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClipFields"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/contents/{cid}/hls/index.m3u8": {
       "get": {
         "tags": [
@@ -806,6 +923,63 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/observations": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`GET /v1/contents/{cid}/observations`: lists active analyzer runs + optional observation stream.",
+        "operationId": "content_observations",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "analyzer",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContentObservationsResponse"
+                }
+              }
+            }
+          },
+          "default": {
             "content": {
               "application/json": {
                 "schema": {
@@ -2100,6 +2274,362 @@
         }
       }
     },
+    "/v1/jobs/analyze/claim": {
+      "post": {
+        "tags": [
+          "derived"
+        ],
+        "summary": "`POST /v1/jobs/analyze/claim`: atomically claims compatible work for a worker or least-privilege analyzer.",
+        "operationId": "claim_job",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimResponse"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "No compatible work available"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/analyze/{id}/complete": {
+      "post": {
+        "tags": [
+          "derived"
+        ],
+        "summary": "`POST /v1/jobs/analyze/{id}/complete`: validates staged JSONL, runs stage-2 interpreters,\nevaluates auto-apply policies, publishes immutable run + `active.json`, and emits SSE.",
+        "operationId": "complete_job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/analyze/{id}/fail": {
+      "post": {
+        "tags": [
+          "derived"
+        ],
+        "summary": "`POST /v1/jobs/analyze/{id}/fail`: reports classified failure while preserving previous active runs.",
+        "operationId": "fail_job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/analyze/{id}/heartbeat": {
+      "post": {
+        "tags": [
+          "derived"
+        ],
+        "summary": "`POST /v1/jobs/analyze/{id}/heartbeat`: renews an active job lease (`409` on stale lease).",
+        "operationId": "heartbeat_job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeartbeatReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/analyze/{id}/input/{idx}": {
+      "get": {
+        "tags": [
+          "derived"
+        ],
+        "summary": "`GET /v1/jobs/analyze/{id}/input/{idx}`: streams the authorized input rendition for an active lease.",
+        "description": "Enforces rendition boundaries strictly: if an analyzer is configured for `audio-only`,\nextraction failure returns `422` and NEVER falls back to streaming the original video!",
+        "operationId": "get_job_input",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "idx",
+            "in": "path",
+            "description": "Input index",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "lease_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/analyze/{id}/result": {
+      "put": {
+        "tags": [
+          "derived"
+        ],
+        "summary": "`PUT /v1/jobs/analyze/{id}/result`: streams `observations.jsonl` into per-attempt staging dir.",
+        "operationId": "put_job_result",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lease_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/jobs/derived": {
       "get": {
         "tags": [
@@ -2471,6 +3001,164 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/proposals": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "`GET /v1/proposals`: lists stage-2 interpreter proposals reconciled against journaled decisions.",
+        "operationId": "list_proposals",
+        "parameters": [
+          {
+            "name": "content",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ProposalStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/proposals/{id}/accept": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "`POST /v1/proposals/{id}/accept`: admin accepts a proposal, journaling `annotation.accepted`.",
+        "operationId": "accept_proposal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proposal ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/proposals/{id}/reject": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "`POST /v1/proposals/{id}/reject`: admin rejects a proposal, journaling `annotation.rejected`.",
+        "operationId": "reject_proposal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proposal ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectProposalReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
             "content": {
               "application/json": {
                 "schema": {
@@ -2931,6 +3619,342 @@
             "$ref": "#/components/schemas/AnalysisExecutor"
           }
         }
+      },
+      "AnalysisRevision": {
+        "type": "object",
+        "description": "Monotonic revision + epoch identifying the current visible state of `derived/analysis.db`.",
+        "required": [
+          "epoch",
+          "revision"
+        ],
+        "properties": {
+          "epoch": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AnalyzerInfo": {
+        "type": "object",
+        "required": [
+          "manifest",
+          "queue"
+        ],
+        "properties": {
+          "manifest": {
+            "$ref": "#/components/schemas/AnalyzerManifest"
+          },
+          "queue": {
+            "$ref": "#/components/schemas/AnalyzerQueueCounts"
+          }
+        }
+      },
+      "AnalyzerManifest": {
+        "type": "object",
+        "description": "Server-owned declarative manifest for one registered analyzer.",
+        "required": [
+          "id",
+          "version",
+          "media_classes"
+        ],
+        "properties": {
+          "compute": {
+            "$ref": "#/components/schemas/ComputeClass"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether this analyzer is enabled for automatic background scheduling."
+          },
+          "id": {
+            "type": "string"
+          },
+          "input": {
+            "$ref": "#/components/schemas/InputSpec"
+          },
+          "media_classes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaClass"
+            }
+          },
+          "model_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional model/weights revision included in `params_hash`."
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutputSchemaSpec"
+            }
+          },
+          "parameters": {
+            "type": "object",
+            "description": "Default parameters merged into canonical `params_hash` computation.",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "privacy": {
+            "$ref": "#/components/schemas/PrivacyClass"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "AnalyzerQueueCounts": {
+        "type": "object",
+        "description": "Queue counts grouped by analyzer.",
+        "required": [
+          "analyzer_id",
+          "pending",
+          "leased",
+          "completed",
+          "failed",
+          "unsupported"
+        ],
+        "properties": {
+          "analyzer_id": {
+            "type": "string"
+          },
+          "completed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "leased": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unsupported": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AnalyzersOverview": {
+        "type": "object",
+        "required": [
+          "mode",
+          "revision",
+          "analyzers",
+          "recent_jobs"
+        ],
+        "properties": {
+          "analyzers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnalyzerInfo"
+            }
+          },
+          "mode": {
+            "$ref": "#/components/schemas/AnalysisExecutor"
+          },
+          "recent_jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobStatusRow"
+            }
+          },
+          "revision": {
+            "$ref": "#/components/schemas/AnalysisRevision"
+          }
+        }
+      },
+      "AnnotationEvidence": {
+        "type": "object",
+        "description": "Reference to one validated observation record that backed an annotation decision.",
+        "required": [
+          "run_id",
+          "ordinal"
+        ],
+        "properties": {
+          "ordinal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "run_id": {
+            "type": "string"
+          }
+        }
+      },
+      "AnnotationSource": {
+        "type": "string",
+        "description": "Provenance authority tier for a durable annotation fact.\nKept distinct from confidence and from who accepted it (an auto-accepted marker measurement\nremains `Measurement`, never acquiring `User` authority).",
+        "enum": [
+          "inferred",
+          "metadata",
+          "measurement",
+          "user"
+        ]
+      },
+      "AnnotationTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "content",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "clip"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "content",
+              "start_us",
+              "end_us",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              "end_us": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "start_us": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "range"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "device",
+              "first_occurrence",
+              "type"
+            ],
+            "properties": {
+              "device": {
+                "type": "string"
+              },
+              "first_occurrence": {
+                "$ref": "#/components/schemas/OccurrenceKey"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "session"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "start",
+              "end",
+              "type"
+            ],
+            "properties": {
+              "devices": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "end": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "start": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "window"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "shoot",
+              "type"
+            ],
+            "properties": {
+              "shoot": {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "shoot"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "points",
+              "type"
+            ],
+            "properties": {
+              "points": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MediaPointRef"
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "relation"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Durable target scope of an accepted or rejected annotation decision.\nSelf-contained so catalog replay never depends on derived analysis artifacts."
       },
       "ApiError": {
         "type": "object",
@@ -3415,6 +4439,161 @@
           }
         }
       },
+      "ClaimReq": {
+        "type": "object",
+        "properties": {
+          "analyzers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "lease_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ClaimResponse": {
+        "type": "object",
+        "required": [
+          "protocol",
+          "job_id",
+          "lease_token",
+          "lease_seconds",
+          "generation",
+          "attempt",
+          "content_id",
+          "analyzer_id",
+          "analyzer_version",
+          "params_hash",
+          "parameters",
+          "inputs",
+          "output_schemas"
+        ],
+        "properties": {
+          "analyzer_id": {
+            "type": "string"
+          },
+          "analyzer_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "attempt": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "content_id": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClaimedInputDesc"
+            }
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "lease_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lease_token": {
+            "type": "string"
+          },
+          "output_schemas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "parameters": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "params_hash": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ClaimedInputDesc": {
+        "type": "object",
+        "required": [
+          "index",
+          "url",
+          "rendition",
+          "stream",
+          "mime",
+          "source_start_us",
+          "exact_pts"
+        ],
+        "properties": {
+          "channels": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "exact_pts": {
+            "type": "boolean"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mime": {
+            "type": "string"
+          },
+          "rendition": {
+            "$ref": "#/components/schemas/RenditionKind"
+          },
+          "sample_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "source_end_us": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "source_start_us": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "stream": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "Clip": {
         "type": "object",
         "required": [
@@ -3648,6 +4827,13 @@
               }
             ]
           },
+          "coverage_mask": {
+            "type": "array",
+            "items": {
+              "type": "boolean"
+            },
+            "description": "Optional per-bucket coverage mask (`true` = observed, `false` = uncovered temporal gap).\nEmpty means legacy dense summary (all buckets treated as observed)."
+          },
           "duration_s": {
             "type": "number",
             "format": "double"
@@ -3779,6 +4965,50 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "ClipFields": {
+        "type": "object",
+        "description": "Complete resolved field view for one clip (served by `GET /v1/contents/{cid}/fields` and\nconsumed by inspectors, XMP sidecars, and search).",
+        "required": [
+          "content",
+          "capture_time",
+          "location",
+          "project",
+          "note",
+          "tags"
+        ],
+        "properties": {
+          "capture_time": {
+            "$ref": "#/components/schemas/ResolvedField_String",
+            "description": "RFC 3339 capture time candidates with source, confidence, and conflicts."
+          },
+          "content": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "ingested_upper_bound": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Separate ingest upper bound: footage existed no later than this server timestamp."
+          },
+          "location": {
+            "$ref": "#/components/schemas/ResolvedField_LocationValue"
+          },
+          "note": {
+            "$ref": "#/components/schemas/ResolvedField_String"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ResolvedField_String"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -3950,6 +5180,58 @@
             "description": "IANA zone the device clock was set to."
           }
         }
+      },
+      "CompleteReq": {
+        "type": "object",
+        "required": [
+          "lease_token"
+        ],
+        "properties": {
+          "coverage": {
+            "$ref": "#/components/schemas/CoverageInfo"
+          },
+          "duration_us": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineMapping"
+            }
+          },
+          "lease_token": {
+            "type": "string"
+          },
+          "sampled_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "source_frame_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ComputeClass": {
+        "type": "string",
+        "description": "Compute class for worker scheduling.",
+        "enum": [
+          "cpu",
+          "gpu-preferred",
+          "gpu-required"
+        ]
       },
       "Confidence": {
         "type": "string",
@@ -4175,6 +5457,79 @@
           }
         }
       },
+      "ContentObservationsResponse": {
+        "type": "object",
+        "required": [
+          "content",
+          "runs"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "observations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ObservationEnvelope"
+            }
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunRow"
+            }
+          }
+        }
+      },
+      "CoverageInfo": {
+        "type": "object",
+        "description": "Explicit timeline coverage recorded on every published `RunManifest`.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/CoverageMode"
+          },
+          "spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CoverageSpan"
+            }
+          }
+        }
+      },
+      "CoverageMode": {
+        "type": "string",
+        "description": "Coverage mode describing how completely the analyzer inspected the original timeline.",
+        "enum": [
+          "full",
+          "sparse",
+          "head-tail",
+          "legacy-estimated"
+        ]
+      },
+      "CoverageSpan": {
+        "type": "object",
+        "description": "One half-open observed interval `[start_us, end_us)` in original media microseconds.",
+        "required": [
+          "start_us",
+          "end_us"
+        ],
+        "properties": {
+          "end_us": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "start_us": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "CreateTokenReq": {
         "type": "object",
         "description": "`POST /v1/enroll/tokens` request body (Admin only).",
@@ -4377,6 +5732,28 @@
           }
         }
       },
+      "EnqueueAnalysisReq": {
+        "type": "object",
+        "required": [
+          "content",
+          "analyzer"
+        ],
+        "properties": {
+          "analyzer": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "EnrollmentBundle": {
         "type": "object",
         "description": "The single trusted artifact handed to a new device (`tapelib-enroll://v1/<base64url>`).",
@@ -4422,6 +5799,127 @@
           }
         }
       },
+      "EvidenceRef": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "content",
+              "field",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              "field": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "probe"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "ingest",
+              "path",
+              "type"
+            ],
+            "properties": {
+              "ingest": {
+                "$ref": "#/components/schemas/IngestId"
+              },
+              "path": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "occurrence"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "run_id",
+              "ordinal",
+              "type"
+            ],
+            "properties": {
+              "ordinal": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "observation"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "seq",
+              "type"
+            ],
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "decision"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Evidence backing a field candidate (either archive metadata, observation, or journal decision)."
+      },
+      "FailKind": {
+        "type": "string",
+        "description": "Failure classification reported by a worker on `POST /v1/jobs/analyze/{id}/fail`.",
+        "enum": [
+          "retryable",
+          "unsupported",
+          "permanent"
+        ]
+      },
+      "FailReq": {
+        "type": "object",
+        "required": [
+          "lease_token",
+          "kind",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FailKind"
+          },
+          "lease_token": {
+            "type": "string"
+          }
+        }
+      },
       "Failure": {
         "type": "object",
         "description": "Why an ingest stopped. `resumable` failures continue from the last journaled state.",
@@ -4450,6 +5948,248 @@
             "type": "boolean"
           }
         }
+      },
+      "FieldCandidate_LocationValue": {
+        "type": "object",
+        "description": "One candidate value for a clip's time, location, project, note, or person field.",
+        "required": [
+          "id",
+          "value",
+          "source",
+          "confidence"
+        ],
+        "properties": {
+          "confidence": {
+            "$ref": "#/components/schemas/FieldConfidence"
+          },
+          "decision_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Journal sequence number if this candidate came from an accepted decision.",
+            "minimum": 0
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceRef"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/FieldSource"
+          },
+          "value": {
+            "type": "object",
+            "description": "Atomic geographic coordinate value (never resolve lat and lon from different sources!).",
+            "required": [
+              "lat",
+              "lon"
+            ],
+            "properties": {
+              "accuracy_m": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "format": "double"
+              },
+              "alt_m": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "format": "double"
+              },
+              "lat": {
+                "type": "number",
+                "format": "double"
+              },
+              "lon": {
+                "type": "number",
+                "format": "double"
+              }
+            }
+          }
+        }
+      },
+      "FieldCandidate_String": {
+        "type": "object",
+        "description": "One candidate value for a clip's time, location, project, note, or person field.",
+        "required": [
+          "id",
+          "value",
+          "source",
+          "confidence"
+        ],
+        "properties": {
+          "confidence": {
+            "$ref": "#/components/schemas/FieldConfidence"
+          },
+          "decision_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Journal sequence number if this candidate came from an accepted decision.",
+            "minimum": 0
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceRef"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/FieldSource"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "FieldConfidence": {
+        "type": "object",
+        "description": "Confidence & optional quantitative uncertainty for one field candidate.",
+        "required": [
+          "score"
+        ],
+        "properties": {
+          "score": {
+            "type": "number",
+            "format": "float",
+            "description": "Reliability in `0.0..=1.0`."
+          },
+          "uncertainty": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional quantitative uncertainty (milliseconds for time, meters for GPS)."
+          }
+        }
+      },
+      "FieldConflict": {
+        "type": "object",
+        "description": "A recorded disagreement between two candidates for the same field.",
+        "required": [
+          "winner_id",
+          "other_id",
+          "reason"
+        ],
+        "properties": {
+          "other_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "winner_id": {
+            "type": "string"
+          }
+        }
+      },
+      "FieldSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "actor",
+              "tier"
+            ],
+            "properties": {
+              "actor": {
+                "type": "string"
+              },
+              "tier": {
+                "type": "string",
+                "enum": [
+                  "user"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "method",
+              "tier"
+            ],
+            "properties": {
+              "method": {
+                "type": "string"
+              },
+              "tier": {
+                "type": "string",
+                "enum": [
+                  "measurement"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "reader",
+              "field",
+              "tier"
+            ],
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "reader": {
+                "type": "string"
+              },
+              "tier": {
+                "type": "string",
+                "enum": [
+                  "metadata"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "rule",
+              "tier"
+            ],
+            "properties": {
+              "rule": {
+                "type": "string"
+              },
+              "tier": {
+                "type": "string",
+                "enum": [
+                  "inferred"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Provenance of one candidate field value."
+      },
+      "FieldType": {
+        "type": "string",
+        "description": "Primitive JSON value type for lightweight declarative validation of external schemas.",
+        "enum": [
+          "string",
+          "number",
+          "integer",
+          "boolean",
+          "array",
+          "object"
+        ]
       },
       "Health": {
         "type": "object",
@@ -4516,6 +6256,22 @@
             "type": "boolean"
           },
           "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "HeartbeatReq": {
+        "type": "object",
+        "required": [
+          "lease_token"
+        ],
+        "properties": {
+          "lease_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lease_token": {
             "type": "string"
           }
         }
@@ -4626,6 +6382,107 @@
           }
         }
       },
+      "InputSpec": {
+        "type": "object",
+        "description": "Input preparation contract for an analyzer.",
+        "properties": {
+          "channels": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional target channel count when `rendition == AudioOnly` (e.g. 1 for mono).",
+            "minimum": 0
+          },
+          "rendition": {
+            "$ref": "#/components/schemas/RenditionKind"
+          },
+          "require_exact_pts": {
+            "type": "boolean",
+            "description": "When true, VFR-conformed proxies without exact original PTS mapping are rejected."
+          },
+          "sample_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional target audio sample rate when `rendition == AudioOnly` (e.g. 16000 for Whisper).",
+            "minimum": 0
+          },
+          "selection": {
+            "$ref": "#/components/schemas/SelectionSpec"
+          },
+          "stream": {
+            "$ref": "#/components/schemas/StreamKind"
+          }
+        }
+      },
+      "JobStatusRow": {
+        "type": "object",
+        "description": "Summary row of one job in the analysis queue (for Settings / Jobs overview).",
+        "required": [
+          "key",
+          "content_id",
+          "analyzer_id",
+          "analyzer_version",
+          "state",
+          "requested_generation",
+          "published_generation",
+          "attempt",
+          "updated_at"
+        ],
+        "properties": {
+          "analyzer_id": {
+            "type": "string"
+          },
+          "analyzer_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "attempt": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "content_id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease_owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "published_generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "requested_generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
       "Level": {
         "type": "string",
         "description": "What the user is told. Ordered: a higher level implies every lower one.",
@@ -4717,6 +6574,16 @@
           }
         }
       },
+      "MediaClass": {
+        "type": "string",
+        "description": "Broad media category used consistently across analysis, derivatives, and views.",
+        "enum": [
+          "video",
+          "audio",
+          "image",
+          "data"
+        ]
+      },
       "MediaInspection": {
         "type": "object",
         "description": "Deep container and stream metadata discovered by an isolated GStreamer subprocess.",
@@ -4770,6 +6637,24 @@
             "items": {
               "$ref": "#/components/schemas/VideoStreamInfo"
             }
+          }
+        }
+      },
+      "MediaPointRef": {
+        "type": "object",
+        "description": "A point in one recording's original-relative media timeline.",
+        "required": [
+          "content",
+          "media_us"
+        ],
+        "properties": {
+          "content": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "media_us": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Microseconds from the start of the recording's original timeline."
           }
         }
       },
@@ -4831,6 +6716,48 @@
           "clones"
         ]
       },
+      "ObservationEnvelope": {
+        "type": "object",
+        "description": "One validated observation line in `observations.jsonl`.\n\nTime semantics (normalized original-relative microseconds):\n- `start_us: None, end_us: None` → whole-asset observation\n- `start_us: Some(t), end_us: Some(t)` → point event at `t`\n- `start_us: Some(a), end_us: Some(b)` with `a < b` → half-open interval `[a, b)`",
+        "required": [
+          "kind",
+          "schema",
+          "payload"
+        ],
+        "properties": {
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "end_us": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "payload": {},
+          "schema": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "start_us": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "OccurrenceDetail": {
         "type": "object",
         "required": [
@@ -4867,6 +6794,28 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "OccurrenceKey": {
+        "type": "object",
+        "description": "Byte-safe identifier of one file occurrence within a sealed ingest manifest.",
+        "required": [
+          "ingest",
+          "path"
+        ],
+        "properties": {
+          "ingest": {
+            "$ref": "#/components/schemas/IngestId"
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Raw path bytes from the carrier manifest (lossless for non-UTF-8 paths)."
           }
         }
       },
@@ -4912,6 +6861,39 @@
           "size": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "OutputSchemaSpec": {
+        "type": "object",
+        "description": "Declarative output observation schema declared by an analyzer manifest.",
+        "required": [
+          "kind",
+          "schema"
+        ],
+        "properties": {
+          "allowed_types": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/FieldType"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string"
+          },
+          "required_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "schema": {
+            "type": "integer",
+            "format": "int32",
             "minimum": 0
           }
         }
@@ -5060,6 +7042,15 @@
           }
         }
       },
+      "PrivacyClass": {
+        "type": "string",
+        "description": "Privacy classification for opt-in and notification redaction.",
+        "enum": [
+          "local",
+          "sensitive",
+          "biometric-opt-in"
+        ]
+      },
       "ProbeDetail": {
         "type": "object",
         "required": [
@@ -5141,44 +7132,83 @@
       },
       "Proposal": {
         "type": "object",
-        "description": "Stage 2 interpreter proposal derived from observations (`docs/content-analysis.md`).",
+        "description": "One deterministic proposal generated by a pure [`crate::interpreter::Interpreter`].\n\nCrucially, a proposal does NOT carry an `ApplyPolicy`: workers and interpreters never decide\nwhether the archive auto-applies a result. Policy belongs exclusively to the server/archive.",
         "required": [
+          "id",
+          "semantic_key",
           "kind",
-          "scope",
+          "schema",
+          "target",
           "value",
+          "source",
           "confidence",
-          "reason",
-          "analyzer",
-          "version",
-          "policy"
+          "evidence",
+          "interpreter",
+          "reason"
         ],
         "properties": {
-          "analyzer": {
-            "type": "string"
-          },
           "confidence": {
             "type": "number",
             "format": "float"
           },
-          "kind": {
-            "type": "string"
+          "decision_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           },
-          "policy": {
-            "$ref": "#/components/schemas/ApplyPolicy"
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnnotationEvidence"
+            }
+          },
+          "id": {
+            "type": "string",
+            "description": "Deterministic ID over `(interpreter.id, interpreter.version, kind, target, canonical_value, evidence)`."
+          },
+          "interpreter": {
+            "$ref": "#/components/schemas/RuleRef"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Kind: `clock-offset`, `location`, `project`, `note`, `tag`, `person`, `chapter`, `best-window`, `impact-moment`, ..."
           },
           "reason": {
             "type": "string"
           },
-          "scope": {
-            "type": "string"
-          },
-          "value": {},
-          "version": {
+          "schema": {
             "type": "integer",
             "format": "int32",
             "minimum": 0
-          }
+          },
+          "semantic_key": {
+            "type": "string",
+            "description": "Stable semantic fingerprint across equivalent interpreter revisions so rejections stay suppressed."
+          },
+          "source": {
+            "$ref": "#/components/schemas/AnnotationSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProposalStatus"
+          },
+          "target": {
+            "$ref": "#/components/schemas/AnnotationTarget"
+          },
+          "value": {}
         }
+      },
+      "ProposalStatus": {
+        "type": "string",
+        "description": "Lifecycle state of a materialized proposal in `derived/analysis.db`.",
+        "enum": [
+          "pending",
+          "accepted",
+          "rejected",
+          "superseded"
+        ]
       },
       "QualityBand": {
         "type": "string",
@@ -5253,6 +7283,17 @@
           }
         }
       },
+      "RejectProposalReq": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "RenderCreated": {
         "type": "object",
         "required": [
@@ -5296,6 +7337,64 @@
           }
         }
       },
+      "RenditionKind": {
+        "type": "string",
+        "description": "Which media rendition an analyzer prefers or requires.",
+        "enum": [
+          "original",
+          "proxy-preferred",
+          "audio-only",
+          "sampled-frames"
+        ]
+      },
+      "ResolvedField_LocationValue": {
+        "type": "object",
+        "description": "Resolved scalar field carrying the effective winner, every alternative candidate, and any\nmaterial conflicts between sources.",
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldCandidate_LocationValue"
+            }
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldConflict"
+            }
+          },
+          "effective": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ResolvedField_String": {
+        "type": "object",
+        "description": "Resolved scalar field carrying the effective winner, every alternative candidate, and any\nmaterial conflicts between sources.",
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldCandidate_String"
+            }
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldConflict"
+            }
+          },
+          "effective": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "Role": {
         "type": "string",
         "enum": [
@@ -5303,8 +7402,27 @@
           "verifier",
           "reader",
           "admin",
-          "worker"
+          "worker",
+          "analyzer"
         ]
+      },
+      "RuleRef": {
+        "type": "object",
+        "description": "Versioned identity of an interpreter rule that produced a proposal.",
+        "required": [
+          "id",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "RunOptions": {
         "type": "object",
@@ -5410,6 +7528,66 @@
           "seal_checked": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "RunRow": {
+        "type": "object",
+        "description": "Summary of one published run in `analysis_runs`.",
+        "required": [
+          "run_id",
+          "key",
+          "content_id",
+          "analyzer_id",
+          "analyzer_version",
+          "params_hash",
+          "generation",
+          "manifest_path",
+          "observations_path",
+          "observations_blake3",
+          "active",
+          "completed_at"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "analyzer_id": {
+            "type": "string"
+          },
+          "analyzer_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "completed_at": {
+            "type": "string"
+          },
+          "content_id": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "key": {
+            "type": "string"
+          },
+          "manifest_path": {
+            "type": "string"
+          },
+          "observations_blake3": {
+            "type": "string"
+          },
+          "observations_path": {
+            "type": "string"
+          },
+          "params_hash": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
           }
         }
       },
@@ -5552,6 +7730,12 @@
             "format": "float",
             "description": "Normalized 10th–90th percentile luma contrast spread in `0.0..=1.0`."
           },
+          "coverage_span": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Contiguous sampling span index (segments across disjoint sparse bursts have distinct\nspan IDs and are never merged across uncovered temporal gaps).",
+            "minimum": 0
+          },
           "end_s": {
             "type": "number",
             "format": "double"
@@ -5629,6 +7813,79 @@
             "format": "double"
           }
         }
+      },
+      "SelectionSpec": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "full"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "First `head_s` and last `tail_s` seconds (merged into one input if overlapping).",
+            "required": [
+              "head_s",
+              "tail_s",
+              "mode"
+            ],
+            "properties": {
+              "head_s": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "head-tail"
+                ]
+              },
+              "tail_s": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Uniformly sampled frames at `fps` (capped at `max_frames`).",
+            "required": [
+              "fps_milli",
+              "max_frames",
+              "mode"
+            ],
+            "properties": {
+              "fps_milli": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "max_frames": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "sampled"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Which temporal portion of the asset an analyzer inspects."
       },
       "Shoot": {
         "type": "object",
@@ -5850,6 +8107,16 @@
         ],
         "description": "Where a content's bytes are kept."
       },
+      "StreamKind": {
+        "type": "string",
+        "description": "Which logical stream(s) an analyzer consumes.",
+        "enum": [
+          "video",
+          "audio",
+          "image",
+          "container"
+        ]
+      },
       "StreamPreset": {
         "type": "object",
         "required": [
@@ -6011,6 +8278,46 @@
           "start_s": {
             "type": "number",
             "format": "double"
+          }
+        }
+      },
+      "TimelineMapping": {
+        "type": "object",
+        "description": "Maps a prepared or proxy input stream back onto the original media timeline.",
+        "required": [
+          "rendition",
+          "source_start_us",
+          "exact_pts"
+        ],
+        "properties": {
+          "exact_pts": {
+            "type": "boolean",
+            "description": "True when the input preserves original presentation timestamps accurately."
+          },
+          "rendition": {
+            "$ref": "#/components/schemas/RenditionKind"
+          },
+          "source_content": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ContentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_end_us": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "source_start_us": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Offset in original media microseconds where input timestamp 0 begins."
           }
         }
       },

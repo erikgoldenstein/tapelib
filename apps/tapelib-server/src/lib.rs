@@ -4,6 +4,7 @@
 //! their own staging object); everything else takes the exclusive one.
 
 pub mod access;
+pub mod analysis;
 pub mod config;
 pub mod enroll;
 pub mod fixity;
@@ -45,16 +46,30 @@ pub struct Peer {
     pub serial: String,
 }
 
+/// Typed live notification broadcast to `GET /v1/events` (SSE).
+#[derive(Debug, Clone)]
+pub enum LiveEvent {
+    Journal(String),
+    AnalysisUpdated {
+        content: ContentId,
+        analyzer: String,
+        run_id: String,
+        revision: u64,
+    },
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub archive: Arc<Mutex<Archive>>,
-    /// Journal events as JSON lines, for `GET /v1/events` (SSE).
-    pub events: tokio::sync::broadcast::Sender<String>,
+    /// Typed events for `GET /v1/events` (SSE): journal entries and analysis completions.
+    pub events: tokio::sync::broadcast::Sender<LiveEvent>,
     pub staging: tapelib_store::Staging,
     pub incoming: tapelib_store::derived::Incoming,
     pub cfg: Arc<Config>,
     pub enroll: Arc<enroll::EnrollmentStore>,
     pub media: Arc<media::MediaRuntime>,
+    /// Independent modular content-analysis runtime (`derived/analysis.db` + registry + leases).
+    pub analysis: Arc<analysis::AnalysisRuntime>,
     /// One fixity run at a time (API and scheduler).
     pub fixity_gate: Arc<tokio::sync::Mutex<()>>,
     /// Health facts, readable without the archive lock.
@@ -65,7 +80,7 @@ pub struct AppState {
     pub library: Arc<LibraryMemo>,
     /// Revoked certificate serials.
     pub revocations: Arc<Revocations>,
-    /// Active/recently seen worker nodes (recorded from authenticated `Role::Worker` mTLS traffic).
+    /// Active/recently seen worker nodes (recorded from authenticated `Role::Worker` / `Role::Analyzer` mTLS traffic).
     pub workers: Arc<WorkerTracker>,
     /// Live operational/error log ring buffer merged into `GET /v1/jobs/overview`.
     pub live_log: Arc<worklog::LiveLog>,
@@ -100,7 +115,7 @@ impl WorkerTracker {
         headers: &axum::http::HeaderMap,
         ok: bool,
     ) -> bool {
-        if peer.role != Role::Worker {
+        if !matches!(peer.role, Role::Worker | Role::Analyzer) {
             return false;
         }
         let hw = headers
@@ -135,6 +150,13 @@ impl WorkerTracker {
         match route {
             "/v1/jobs/derived" | "/v1/jobs/proxies" | "/v1/derived/{cid}/{recipe}" => {
                 entry.capabilities.insert("derivatives".to_owned());
+            }
+            "/v1/jobs/analyze/claim"
+            | "/v1/jobs/analyze/{id}/complete"
+            | "/v1/jobs/analyze/{id}/heartbeat"
+            | "/v1/jobs/analyze/{id}/result"
+            | "/v1/jobs/analyze/{id}/input/{idx}" => {
+                entry.capabilities.insert("analysis".to_owned());
             }
             "/v1/jobs/renders" | "/v1/renders/{id}" => {
                 entry.capabilities.insert("render".to_owned());
@@ -408,6 +430,19 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(content_analysis))
         .routes(routes!(content_analyze_now))
         .routes(routes!(analysis_overview))
+        .routes(routes!(analysis::list_analyzers))
+        .routes(routes!(analysis::enqueue_analysis))
+        .routes(routes!(analysis::claim_job))
+        .routes(routes!(analysis::heartbeat_job))
+        .routes(routes!(analysis::get_job_input))
+        .routes(routes!(analysis::put_job_result))
+        .routes(routes!(analysis::complete_job))
+        .routes(routes!(analysis::fail_job))
+        .routes(routes!(analysis::content_observations))
+        .routes(routes!(analysis::content_fields))
+        .routes(routes!(analysis::list_proposals))
+        .routes(routes!(analysis::accept_proposal))
+        .routes(routes!(analysis::reject_proposal))
         .routes(routes!(have))
         .routes(routes!(verifications))
         .routes(routes!(hashlist))
@@ -574,8 +609,14 @@ async fn jobs_overview(
 ) -> ApiResult<worklog::WorkOverview> {
     let limit = q.limit.unwrap_or(120).clamp(10, 300);
     let analysis_mode = st.cfg.analysis.mode;
+    let analysis_rt = st.analysis.clone();
     let (pending, quarantined) = with_archive(&st, move |a| {
-        Ok(worklog::compute_pending_queues(a, analysis_mode)?)
+        analysis_rt.sync_pending_jobs(a);
+        Ok(worklog::compute_pending_queues(
+            a,
+            analysis_mode,
+            &analysis_rt,
+        )?)
     })
     .await?;
     let total_waiting = pending.iter().map(|p| p.waiting).sum();
@@ -997,8 +1038,9 @@ pub async fn serve(
     let (events, _) = tokio::sync::broadcast::channel(1024);
     let tx = events.clone();
     archive.on_event(move |e| {
-        let _ = tx.send(sse_record(e));
+        let _ = tx.send(LiveEvent::Journal(sse_record(e)));
     });
+    let analysis_rt = Arc::new(analysis::AnalysisRuntime::open(&cfg)?);
     let state = AppState {
         events,
         staging: archive.staging(),
@@ -1007,6 +1049,7 @@ pub async fn serve(
         cfg: cfg.clone(),
         enroll: Arc::new(enroll::EnrollmentStore::default()),
         media: Arc::new(media::MediaRuntime::default()),
+        analysis: analysis_rt,
         fixity_gate: Arc::default(),
         snapshot: Arc::default(),
         reader: Arc::new(ReadPool::new(cfg.root.join("catalog/catalog.db"), 4)),
@@ -1234,8 +1277,6 @@ async fn content_sprite(
     media::sprite_response(&st.media, c, &path, prebuilt, &q).await
 }
 
-const HOST_ANALYSIS_TOOL: &str = concat!("tapelib-server ", env!("CARGO_PKG_VERSION"));
-
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 struct AnalysisOverview {
     mode: config::AnalysisExecutor,
@@ -1245,19 +1286,18 @@ struct AnalysisOverview {
 #[utoipa::path(get, path = "/v1/analysis", tag = "library", responses((status = 200, description = "Compact clip-quality analysis summaries for the library overview, plus the configured executor mode", body = AnalysisOverview), (status = "default", description = "Error", body = ApiError)))]
 async fn analysis_overview(State(st): State<AppState>) -> ApiResult<AnalysisOverview> {
     let mode = st.cfg.analysis.mode;
+    let analysis = st.analysis.clone();
     let clips = with_reader(&st, move |cat| {
-        let derivs = cat.derivatives().map_err(Error::from)?;
-        let mut out = std::collections::BTreeMap::new();
-        for ((cid, recipe), d) in derivs {
-            if d.kind == "analysis"
-                && recipe == tapelib_core::analysis::CLIP_QUALITY_RECIPE
-                && let Ok(summary) =
-                    serde_json::from_value::<tapelib_core::analysis::ClipAnalysisSummary>(d.made)
-            {
-                out.insert(cid.to_string(), summary);
-            }
-        }
-        Ok(out)
+        let store = analysis.store.lock().map_err(|_| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock",
+                "analysis store poisoned",
+            )
+        })?;
+        let repo = tapelib_store::analysis::legacy::QualityRepository::new(&store, cat);
+        repo.all_summaries()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "analysis-error", e))
     })
     .await?;
     Ok(Json(AnalysisOverview { mode, clips }))
@@ -1269,16 +1309,21 @@ async fn content_analysis(
     UrlPath(cid): UrlPath<String>,
 ) -> ApiResult<tapelib_core::analysis::ClipAnalysis> {
     let c = content_id(&cid)?;
-    let path = with_archive(&st, move |a| {
-        a.derivative_path(c, tapelib_core::analysis::CLIP_QUALITY_RECIPE)?
+    let analysis = st.analysis.clone();
+    let parsed = with_reader(&st, move |cat| {
+        let store = analysis.store.lock().map_err(|_| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock",
+                "analysis store poisoned",
+            )
+        })?;
+        let repo = tapelib_store::analysis::legacy::QualityRepository::new(&store, cat);
+        repo.get_analysis(c)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "analysis-error", e))?
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not-found", "clip not analyzed yet"))
     })
     .await?;
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "io", e))?;
-    let parsed: tapelib_core::analysis::ClipAnalysis = serde_json::from_slice(&bytes)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "corrupt-analysis", e))?;
     Ok(Json(parsed))
 }
 
@@ -1296,7 +1341,9 @@ async fn content_analyze_now(
     Query(q): Query<AnalyzeQ>,
 ) -> ApiResult<tapelib_core::analysis::ClipAnalysis> {
     let c = content_id(&cid)?;
-    let (orig_path, existing) = with_archive(&st, move |a| {
+    let force = q.force.unwrap_or(false);
+    let analysis_rt = st.analysis.clone();
+    let (orig_path, cached) = with_archive(&st, move |a| {
         let orig = a.content_path(c)?.ok_or_else(|| {
             api_err(
                 StatusCode::NOT_FOUND,
@@ -1304,18 +1351,28 @@ async fn content_analyze_now(
                 format!("content {c} is not stored here"),
             )
         })?;
-        let existing = a.derivative_path(c, tapelib_core::analysis::CLIP_QUALITY_RECIPE)?;
-        Ok((orig, existing))
+        let cached = if force {
+            None
+        } else {
+            let store = analysis_rt.store.lock().map_err(|_| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lock",
+                    "analysis store poisoned",
+                )
+            })?;
+            let repo = tapelib_store::analysis::legacy::QualityRepository::new(&store, a.catalog());
+            repo.get_analysis(c)
+                .ok()
+                .flatten()
+                .filter(|doc| doc.version >= tapelib_core::analysis::CLIP_QUALITY_VERSION)
+        };
+        Ok((orig, cached))
     })
     .await?;
 
-    if !q.force.unwrap_or(false)
-        && let Some(p) = existing
-        && let Ok(bytes) = tokio::fs::read(&p).await
-        && let Ok(parsed) = serde_json::from_slice::<tapelib_core::analysis::ClipAnalysis>(&bytes)
-        && parsed.version >= tapelib_core::analysis::CLIP_QUALITY_VERSION
-    {
-        return Ok(Json(parsed));
+    if let Some(doc) = cached {
+        return Ok(Json(doc));
     }
 
     if !st.cfg.analysis.mode.allows_host() {
@@ -1329,48 +1386,8 @@ async fn content_analyze_now(
         ));
     }
 
-    let analysis = run_and_store_host_analysis(&st, c, &orig_path).await?;
-    Ok(Json(analysis))
-}
-
-async fn run_and_store_host_analysis(
-    st: &AppState,
-    c: ContentId,
-    orig_path: &std::path::Path,
-) -> Result<tapelib_core::analysis::ClipAnalysis, ApiFailure> {
-    let (full_bytes, summary) = media::run_host_analysis(&st.media, c, orig_path)
-        .await
-        .map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, "analysis-failed", e))?;
-    let parsed: tapelib_core::analysis::ClipAnalysis = serde_json::from_slice(&full_bytes)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid-analysis", e))?;
-    let incoming = st.incoming.clone();
-    let bytes_for_write = full_bytes;
-    tokio::task::spawn_blocking(move || {
-        incoming
-            .receive(
-                c,
-                tapelib_core::analysis::CLIP_QUALITY_RECIPE,
-                bytes_for_write.as_slice(),
-            )
-            .map_err(ApiFailure::from)
-    })
-    .await
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
-
-    with_archive(st, move |a| {
-        a.add_derivative(
-            c,
-            "analysis",
-            tapelib_core::analysis::CLIP_QUALITY_RECIPE,
-            tapelib_core::analysis::CLIP_QUALITY_VERSION,
-            "json",
-            summary,
-            HOST_ANALYSIS_TOOL,
-        )?;
-        Ok(())
-    })
-    .await?;
-    Ok(parsed)
+    let doc = analysis::run_host_clip_quality(&st, c, &orig_path, force).await?;
+    Ok(Json(doc))
 }
 
 async fn analysis_scheduler(st: AppState) {
@@ -1379,26 +1396,37 @@ async fn analysis_scheduler(st: AppState) {
     // Let the server settle before starting background work.
     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     loop {
-        let jobs = with_archive(&st, move |a| {
-            let todo = a.derivative_jobs(
-                "analysis",
-                tapelib_core::analysis::CLIP_QUALITY_RECIPE,
-                tapelib_core::analysis::CLIP_QUALITY_VERSION,
-                HOST_ANALYSIS_TOOL,
-            )?;
+        let analysis_rt = st.analysis.clone();
+        let todo = with_archive(&st, move |a| {
+            analysis_rt.sync_pending_jobs(a);
+            let store = analysis_rt.store.lock().map_err(|_| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lock",
+                    "analysis store poisoned",
+                )
+            })?;
+            let jobs = store.list_jobs(batch * 4).unwrap_or_default();
             let mut out = Vec::new();
-            for c in todo.into_iter().take(batch) {
-                if let Some(p) = a.content_path(c)? {
-                    out.push((c, p));
+            for j in jobs {
+                if j.analyzer_id == tapelib_analysis::quality::QUALITY_ANALYZER_ID
+                    && j.state == "pending"
+                    && let Ok(cid) = j.content_id.parse::<ContentId>()
+                    && let Some(p) = a.content_path(cid)?
+                {
+                    out.push((cid, p));
+                    if out.len() >= batch {
+                        break;
+                    }
                 }
             }
             Ok(out)
         })
         .await;
 
-        if let Ok(list) = jobs {
+        if let Ok(list) = todo {
             for (c, path) in list {
-                if let Err(e) = run_and_store_host_analysis(&st, c, &path).await {
+                if let Err(e) = analysis::run_host_clip_quality(&st, c, &path, false).await {
                     tracing::warn!("host analysis failed for {c}: {e:?}");
                     st.live_log.push(
                         "error",
@@ -1488,9 +1516,20 @@ async fn clips_search(
     Query(q): Query<media::ClipSearchQuery>,
 ) -> ApiResult<Vec<media::ClipSearchHit>> {
     let memo = st.library.clone();
+    let analysis_rt = st.analysis.clone();
     with_reader(&st, move |c| {
         let o = memo.organized(c)?;
-        Ok(media::search_clips(c, &o.clips, &o.shoots, &q)?)
+        let extra = analysis_rt
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| {
+                tapelib_store::analysis::legacy::QualityRepository::new(&s, c)
+                    .all_summaries()
+                    .ok()
+            })
+            .unwrap_or_default();
+        Ok(media::search_clips(c, &o.clips, &o.shoots, &q, &extra)?)
     })
     .await
     .map(Json)
@@ -1660,7 +1699,8 @@ async fn derived_jobs(
     State(st): State<AppState>,
     Query(q): Query<DerivedJobsQ>,
 ) -> ApiResult<Vec<ContentId>> {
-    if q.kind == "analysis" && !st.cfg.analysis.mode.allows_worker() {
+    // Analysis jobs are owned exclusively by the leased `/v1/jobs/analyze/*` queue.
+    if q.kind == "analysis" {
         return Ok(Json(Vec::new()));
     }
     with_archive(&st, move |a| {
@@ -1733,6 +1773,13 @@ async fn put_derived(
     UrlPath((cid, recipe)): UrlPath<(String, String)>,
     body: Body,
 ) -> ApiResult<serde_json::Value> {
+    if recipe == tapelib_core::analysis::CLIP_QUALITY_RECIPE {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "use-analyze-protocol",
+            "analysis uploads moved to the leased /v1/jobs/analyze/* protocol",
+        ));
+    }
     let c = content_id(&cid)?;
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = SyncIoBridge::new(StreamReader::new(stream));
@@ -1763,6 +1810,13 @@ async fn add_derived(
     UrlPath((cid, recipe)): UrlPath<(String, String)>,
     Json(d): Json<DerivedDone>,
 ) -> ApiResult<tapelib_core::event::Derived> {
+    if d.kind == "analysis" || recipe == tapelib_core::analysis::CLIP_QUALITY_RECIPE {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "use-analyze-protocol",
+            "analysis completion moved to the leased /v1/jobs/analyze/* protocol",
+        ));
+    }
     let c = content_id(&cid)?;
     with_archive(&st, move |a| {
         Ok(a.add_derivative(
@@ -2001,7 +2055,22 @@ async fn events(
     let rx = st.events.subscribe();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         let ev = match rx.recv().await {
-            Ok(data) => Event::default().event("journal").data(data),
+            Ok(LiveEvent::Journal(data)) => Event::default().event("journal").data(data),
+            Ok(LiveEvent::AnalysisUpdated {
+                content,
+                analyzer,
+                run_id,
+                revision,
+            }) => {
+                let data = serde_json::json!({
+                    "content": content.to_string(),
+                    "analyzer": analyzer,
+                    "run_id": run_id,
+                    "revision": revision,
+                })
+                .to_string();
+                Event::default().event("analysis.updated").data(data)
+            }
             Err(RecvError::Lagged(n)) => Event::default().event("lagged").data(n.to_string()),
             Err(RecvError::Closed) => return None,
         };

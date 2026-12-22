@@ -9,11 +9,25 @@
 use axum::http::Method;
 use tapelib_api::Role;
 
-use Role::{Agent, Verifier, Worker};
+use Role::{Agent, Analyzer, Verifier, Worker};
+
+/// Exact routes permitted for least-privilege `Role::Analyzer` workers.
+/// Checked STRICTLY BEFORE the blanket `GET | HEAD` rule so external analyzers can NEVER
+/// read arbitrary originals, catalog dumps, SSE streams, or other jobs' inputs.
+pub const ANALYZER_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/v1/jobs/analyze/claim"),
+    ("POST", "/v1/jobs/analyze/{id}/heartbeat"),
+    ("GET", "/v1/jobs/analyze/{id}/input/{idx}"),
+    ("HEAD", "/v1/jobs/analyze/{id}/input/{idx}"),
+    ("PUT", "/v1/jobs/analyze/{id}/result"),
+    ("POST", "/v1/jobs/analyze/{id}/complete"),
+    ("POST", "/v1/jobs/analyze/{id}/fail"),
+];
 
 /// Write routes (anything but GET) that roles other than admin may call. Admin may call every
-/// route; every role may call every GET route.
+/// route; every non-`Analyzer` role may call every GET route.
 pub const WRITES: &[(&str, &str, &[Role])] = &[
+    ("POST", "/v1/analyses", &[]),
     ("POST", "/v1/cards/infer", &[Role::Reader, Agent]),
     ("POST", "/v1/clock-periods", &[]),
     ("DELETE", "/v1/contents/{cid}", &[]),
@@ -36,7 +50,22 @@ pub const WRITES: &[(&str, &str, &[Role])] = &[
     ("POST", "/v1/ingests/{id}/seal", &[Agent]),
     ("POST", "/v1/ingests/{id}/staged", &[Agent]),
     ("POST", "/v1/ingests/{id}/verify", &[Agent]),
+    ("POST", "/v1/jobs/analyze/claim", &[Worker, Analyzer]),
+    (
+        "POST",
+        "/v1/jobs/analyze/{id}/complete",
+        &[Worker, Analyzer],
+    ),
+    ("POST", "/v1/jobs/analyze/{id}/fail", &[Worker, Analyzer]),
+    (
+        "POST",
+        "/v1/jobs/analyze/{id}/heartbeat",
+        &[Worker, Analyzer],
+    ),
+    ("PUT", "/v1/jobs/analyze/{id}/result", &[Worker, Analyzer]),
     ("POST", "/v1/projects", &[Agent]),
+    ("POST", "/v1/proposals/{id}/accept", &[]),
+    ("POST", "/v1/proposals/{id}/reject", &[]),
     ("POST", "/v1/renders/{id}", &[Worker]),
     ("PUT", "/v1/renders/{id}", &[Worker]),
     ("POST", "/v1/shoot-decisions", &[]),
@@ -54,6 +83,11 @@ pub const PUBLIC: &[(&str, &str)] = &[("GET", "/v1/enroll/ca"), ("POST", "/v1/en
 /// Whether `role` may call `method` on the route `template`.
 #[must_use]
 pub fn allowed(role: Role, method: &Method, template: &str) -> bool {
+    if role == Role::Analyzer {
+        return ANALYZER_ROUTES
+            .iter()
+            .any(|(m, t)| *m == method.as_str() && *t == template);
+    }
     if role == Role::Admin || method == Method::GET || method == Method::HEAD {
         return true;
     }
@@ -121,5 +155,21 @@ mod tests {
         assert!(!allowed(Verifier, &Method::DELETE, "/v1/contents/{cid}"));
         assert!(allowed(Role::Reader, &Method::GET, "/v1/hashlist"));
         assert!(allowed(Role::Admin, &post, "/v1/views"));
+        // Least-privilege Role::Analyzer: allowed ONLY on /v1/jobs/analyze/*, NEVER blanket GET!
+        assert!(allowed(Analyzer, &post, "/v1/jobs/analyze/claim"));
+        assert!(allowed(
+            Analyzer,
+            &Method::GET,
+            "/v1/jobs/analyze/{id}/input/{idx}"
+        ));
+        assert!(allowed(
+            Analyzer,
+            &Method::PUT,
+            "/v1/jobs/analyze/{id}/result"
+        ));
+        assert!(!allowed(Analyzer, &Method::GET, "/v1/contents/{cid}"));
+        assert!(!allowed(Analyzer, &Method::GET, "/v1/hashlist"));
+        assert!(!allowed(Analyzer, &Method::GET, "/v1/events"));
+        assert!(!allowed(Analyzer, &post, "/v1/proposals/{id}/accept"));
     }
 }

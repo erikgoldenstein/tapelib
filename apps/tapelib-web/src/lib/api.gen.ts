@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/v1/analyses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v1/analyses`: asynchronously enqueues (or forces a new generation of) any registered analyzer. */
+        post: operations["enqueue_analysis"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/analysis": {
         parameters: {
             query?: never;
@@ -12,6 +29,23 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_overview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/analysis/analyzers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/analysis/analyzers`: registered analyzer manifests, queue counts, and analysis revision. */
+        get: operations["list_analyzers"];
         put?: never;
         post?: never;
         delete?: never;
@@ -185,6 +219,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/contents/{cid}/fields": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /v1/contents/{cid}/fields`: resolved field candidates (time, GPS, project, note, tags)
+         *     with provenance source, confidence, and explicit multi-source conflicts.
+         */
+        get: operations["content_fields"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/contents/{cid}/hls/index.m3u8": {
         parameters: {
             query?: never;
@@ -241,6 +295,23 @@ export interface paths {
             cookie?: never;
         };
         get: operations["content_metadata"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/observations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/contents/{cid}/observations`: lists active analyzer runs + optional observation stream. */
+        get: operations["content_observations"];
         put?: never;
         post?: never;
         delete?: never;
@@ -677,6 +748,115 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/jobs/analyze/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v1/jobs/analyze/claim`: atomically claims compatible work for a worker or least-privilege analyzer. */
+        post: operations["claim_job"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/jobs/analyze/{id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /v1/jobs/analyze/{id}/complete`: validates staged JSONL, runs stage-2 interpreters,
+         *     evaluates auto-apply policies, publishes immutable run + `active.json`, and emits SSE.
+         */
+        post: operations["complete_job"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/jobs/analyze/{id}/fail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v1/jobs/analyze/{id}/fail`: reports classified failure while preserving previous active runs. */
+        post: operations["fail_job"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/jobs/analyze/{id}/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v1/jobs/analyze/{id}/heartbeat`: renews an active job lease (`409` on stale lease). */
+        post: operations["heartbeat_job"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/jobs/analyze/{id}/input/{idx}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /v1/jobs/analyze/{id}/input/{idx}`: streams the authorized input rendition for an active lease.
+         * @description Enforces rendition boundaries strictly: if an analyzer is configured for `audio-only`,
+         *     extraction failure returns `422` and NEVER falls back to streaming the original video!
+         */
+        get: operations["get_job_input"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/jobs/analyze/{id}/result": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** `PUT /v1/jobs/analyze/{id}/result`: streams `observations.jsonl` into per-attempt staging dir. */
+        put: operations["put_job_result"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/jobs/derived": {
         parameters: {
             query?: never;
@@ -785,6 +965,57 @@ export interface paths {
         get: operations["project_plan"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/proposals`: lists stage-2 interpreter proposals reconciled against journaled decisions. */
+        get: operations["list_proposals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/proposals/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v1/proposals/{id}/accept`: admin accepts a proposal, journaling `annotation.accepted`. */
+        post: operations["accept_proposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/proposals/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v1/proposals/{id}/reject`: admin rejects a proposal, journaling `annotation.rejected`. */
+        post: operations["reject_proposal"];
         delete?: never;
         options?: never;
         head?: never;
@@ -928,6 +1159,107 @@ export interface components {
             };
             mode: components["schemas"]["AnalysisExecutor"];
         };
+        /** @description Monotonic revision + epoch identifying the current visible state of `derived/analysis.db`. */
+        AnalysisRevision: {
+            epoch: string;
+            /** Format: int64 */
+            revision: number;
+        };
+        AnalyzerInfo: {
+            manifest: components["schemas"]["AnalyzerManifest"];
+            queue: components["schemas"]["AnalyzerQueueCounts"];
+        };
+        /** @description Server-owned declarative manifest for one registered analyzer. */
+        AnalyzerManifest: {
+            compute?: components["schemas"]["ComputeClass"];
+            description?: string;
+            /** @description Whether this analyzer is enabled for automatic background scheduling. */
+            enabled?: boolean;
+            id: string;
+            input?: components["schemas"]["InputSpec"];
+            media_classes: components["schemas"]["MediaClass"][];
+            /** @description Optional model/weights revision included in `params_hash`. */
+            model_revision?: string | null;
+            outputs?: components["schemas"]["OutputSchemaSpec"][];
+            /** @description Default parameters merged into canonical `params_hash` computation. */
+            parameters?: {
+                [key: string]: unknown;
+            };
+            privacy?: components["schemas"]["PrivacyClass"];
+            /** Format: int32 */
+            version: number;
+        };
+        /** @description Queue counts grouped by analyzer. */
+        AnalyzerQueueCounts: {
+            analyzer_id: string;
+            /** Format: int64 */
+            completed: number;
+            /** Format: int64 */
+            failed: number;
+            /** Format: int64 */
+            leased: number;
+            /** Format: int64 */
+            pending: number;
+            /** Format: int64 */
+            unsupported: number;
+        };
+        AnalyzersOverview: {
+            analyzers: components["schemas"]["AnalyzerInfo"][];
+            mode: components["schemas"]["AnalysisExecutor"];
+            recent_jobs: components["schemas"]["JobStatusRow"][];
+            revision: components["schemas"]["AnalysisRevision"];
+        };
+        /** @description Reference to one validated observation record that backed an annotation decision. */
+        AnnotationEvidence: {
+            /** Format: int64 */
+            ordinal: number;
+            run_id: string;
+        };
+        /**
+         * @description Provenance authority tier for a durable annotation fact.
+         *     Kept distinct from confidence and from who accepted it (an auto-accepted marker measurement
+         *     remains `Measurement`, never acquiring `User` authority).
+         * @enum {string}
+         */
+        AnnotationSource: "inferred" | "metadata" | "measurement" | "user";
+        /**
+         * @description Durable target scope of an accepted or rejected annotation decision.
+         *     Self-contained so catalog replay never depends on derived analysis artifacts.
+         */
+        AnnotationTarget: {
+            content: components["schemas"]["ContentId"];
+            /** @enum {string} */
+            type: "clip";
+        } | {
+            content: components["schemas"]["ContentId"];
+            /** Format: int64 */
+            end_us: number;
+            /** Format: int64 */
+            start_us: number;
+            /** @enum {string} */
+            type: "range";
+        } | {
+            device: string;
+            first_occurrence: components["schemas"]["OccurrenceKey"];
+            /** @enum {string} */
+            type: "session";
+        } | {
+            devices?: string[];
+            /** Format: date-time */
+            end: string;
+            /** Format: date-time */
+            start: string;
+            /** @enum {string} */
+            type: "window";
+        } | {
+            shoot: components["schemas"]["ContentId"];
+            /** @enum {string} */
+            type: "shoot";
+        } | {
+            points: components["schemas"]["MediaPointRef"][];
+            /** @enum {string} */
+            type: "relation";
+        };
         /** @description Every error body. */
         ApiError: {
             /** @description `failed`, `offset`, `wrong-state`, `not-found`, `bad-request`, `forbidden`, `read-only`, `internal` */
@@ -1063,6 +1395,49 @@ export interface components {
             proxy_width?: number | null;
             recipe: string;
         };
+        ClaimReq: {
+            analyzers?: string[];
+            /** Format: int64 */
+            lease_seconds?: number;
+        };
+        ClaimResponse: {
+            analyzer_id: string;
+            /** Format: int32 */
+            analyzer_version: number;
+            /** Format: int64 */
+            attempt: number;
+            content_id: string;
+            /** Format: int64 */
+            generation: number;
+            inputs: components["schemas"]["ClaimedInputDesc"][];
+            job_id: string;
+            /** Format: int64 */
+            lease_seconds: number;
+            lease_token: string;
+            output_schemas: string[];
+            parameters: {
+                [key: string]: unknown;
+            };
+            params_hash: string;
+            /** Format: int32 */
+            protocol: number;
+        };
+        ClaimedInputDesc: {
+            /** Format: int32 */
+            channels?: number | null;
+            exact_pts: boolean;
+            index: number;
+            mime: string;
+            rendition: components["schemas"]["RenditionKind"];
+            /** Format: int32 */
+            sample_rate?: number | null;
+            /** Format: int64 */
+            source_end_us?: number | null;
+            /** Format: int64 */
+            source_start_us: number;
+            stream: string;
+            url: string;
+        };
         Clip: {
             confidence: components["schemas"]["Confidence"];
             device?: string | null;
@@ -1135,6 +1510,11 @@ export interface components {
         ClipAnalysisSummary: {
             analyzer: string;
             best_window?: components["schemas"]["TimeWindow"] | null;
+            /**
+             * @description Optional per-bucket coverage mask (`true` = observed, `false` = uncovered temporal gap).
+             *     Empty means legacy dense summary (all buckets treated as observed).
+             */
+            coverage_mask?: boolean[];
             /** Format: double */
             duration_s: number;
             /** @description Quantized `0..=100` per-bucket exposure strip (≤24 buckets). */
@@ -1180,6 +1560,24 @@ export interface components {
             summary: string;
             /** Format: int32 */
             version: number;
+        };
+        /**
+         * @description Complete resolved field view for one clip (served by `GET /v1/contents/{cid}/fields` and
+         *     consumed by inspectors, XMP sidecars, and search).
+         */
+        ClipFields: {
+            /** @description RFC 3339 capture time candidates with source, confidence, and conflicts. */
+            capture_time: components["schemas"]["ResolvedField_String"];
+            content: components["schemas"]["ContentId"];
+            /**
+             * Format: date-time
+             * @description Separate ingest upper bound: footage existed no later than this server timestamp.
+             */
+            ingested_upper_bound?: string | null;
+            location: components["schemas"]["ResolvedField_LocationValue"];
+            note: components["schemas"]["ResolvedField_String"];
+            project: components["schemas"]["ResolvedField_String"];
+            tags: string[];
         };
         /** @description One clip returned by `GET /v1/clips/search` with its tags and proxy status. */
         ClipSearchHit: {
@@ -1265,6 +1663,22 @@ export interface components {
             /** @description IANA zone the device clock was set to. */
             tz: string;
         };
+        CompleteReq: {
+            coverage?: components["schemas"]["CoverageInfo"];
+            /** Format: int64 */
+            duration_us?: number | null;
+            inputs?: components["schemas"]["TimelineMapping"][];
+            lease_token: string;
+            /** Format: int64 */
+            sampled_frames?: number | null;
+            /** Format: int64 */
+            source_frame_count?: number | null;
+        };
+        /**
+         * @description Compute class for worker scheduling.
+         * @enum {string}
+         */
+        ComputeClass: "cpu" | "gpu-preferred" | "gpu-required";
         /**
          * @description Ordered worst → best.
          * @enum {string}
@@ -1307,6 +1721,28 @@ export interface components {
             tags: string[];
             verifications: components["schemas"]["VerificationDetail"][];
             xxh64?: string | null;
+        };
+        ContentObservationsResponse: {
+            content: string;
+            observations?: components["schemas"]["ObservationEnvelope"][] | null;
+            runs: components["schemas"]["RunRow"][];
+        };
+        /** @description Explicit timeline coverage recorded on every published `RunManifest`. */
+        CoverageInfo: {
+            mode: components["schemas"]["CoverageMode"];
+            spans?: components["schemas"]["CoverageSpan"][];
+        };
+        /**
+         * @description Coverage mode describing how completely the analyzer inspected the original timeline.
+         * @enum {string}
+         */
+        CoverageMode: "full" | "sparse" | "head-tail" | "legacy-estimated";
+        /** @description One half-open observed interval `[start_us, end_us)` in original media microseconds. */
+        CoverageSpan: {
+            /** Format: int64 */
+            end_us: number;
+            /** Format: int64 */
+            start_us: number;
         };
         /** @description `POST /v1/enroll/tokens` request body (Admin only). */
         CreateTokenReq: {
@@ -1393,6 +1829,13 @@ export interface components {
              */
             xxh64: number;
         };
+        EnqueueAnalysisReq: {
+            analyzer: string;
+            content: string;
+            force?: boolean;
+            /** Format: int32 */
+            priority?: number;
+        };
         /** @description The single trusted artifact handed to a new device (`tapelib-enroll://v1/<base64url>`). */
         EnrollmentBundle: {
             /** @description Lowercase hex SHA-256 fingerprint of the tapelib CA certificate DER. */
@@ -1410,6 +1853,39 @@ export interface components {
             /** @description 128-bit cryptographically random single-use secret (base64url, unpadded). */
             token: string;
         };
+        /** @description Evidence backing a field candidate (either archive metadata, observation, or journal decision). */
+        EvidenceRef: {
+            content: components["schemas"]["ContentId"];
+            field: string;
+            /** @enum {string} */
+            type: "probe";
+        } | {
+            ingest: components["schemas"]["IngestId"];
+            path: string;
+            /** @enum {string} */
+            type: "occurrence";
+        } | {
+            /** Format: int64 */
+            ordinal: number;
+            run_id: string;
+            /** @enum {string} */
+            type: "observation";
+        } | {
+            /** Format: int64 */
+            seq: number;
+            /** @enum {string} */
+            type: "decision";
+        };
+        /**
+         * @description Failure classification reported by a worker on `POST /v1/jobs/analyze/{id}/fail`.
+         * @enum {string}
+         */
+        FailKind: "retryable" | "unsupported" | "permanent";
+        FailReq: {
+            error: string;
+            kind: components["schemas"]["FailKind"];
+            lease_token: string;
+        };
         /** @description Why an ingest stopped. `resumable` failures continue from the last journaled state. */
         Failure: {
             /** @description Carrier paths concerned (bytes). */
@@ -1417,6 +1893,85 @@ export interface components {
             reason: string;
             resumable: boolean;
         };
+        /** @description One candidate value for a clip's time, location, project, note, or person field. */
+        FieldCandidate_LocationValue: {
+            confidence: components["schemas"]["FieldConfidence"];
+            /**
+             * Format: int64
+             * @description Journal sequence number if this candidate came from an accepted decision.
+             */
+            decision_seq?: number | null;
+            evidence?: components["schemas"]["EvidenceRef"][];
+            id: string;
+            source: components["schemas"]["FieldSource"];
+            /** @description Atomic geographic coordinate value (never resolve lat and lon from different sources!). */
+            value: {
+                /** Format: double */
+                accuracy_m?: number | null;
+                /** Format: double */
+                alt_m?: number | null;
+                /** Format: double */
+                lat: number;
+                /** Format: double */
+                lon: number;
+            };
+        };
+        /** @description One candidate value for a clip's time, location, project, note, or person field. */
+        FieldCandidate_String: {
+            confidence: components["schemas"]["FieldConfidence"];
+            /**
+             * Format: int64
+             * @description Journal sequence number if this candidate came from an accepted decision.
+             */
+            decision_seq?: number | null;
+            evidence?: components["schemas"]["EvidenceRef"][];
+            id: string;
+            source: components["schemas"]["FieldSource"];
+            value: string;
+        };
+        /** @description Confidence & optional quantitative uncertainty for one field candidate. */
+        FieldConfidence: {
+            /**
+             * Format: float
+             * @description Reliability in `0.0..=1.0`.
+             */
+            score: number;
+            /**
+             * Format: double
+             * @description Optional quantitative uncertainty (milliseconds for time, meters for GPS).
+             */
+            uncertainty?: number | null;
+        };
+        /** @description A recorded disagreement between two candidates for the same field. */
+        FieldConflict: {
+            other_id: string;
+            reason: string;
+            winner_id: string;
+        };
+        /** @description Provenance of one candidate field value. */
+        FieldSource: {
+            actor: string;
+            /** @enum {string} */
+            tier: "user";
+        } | {
+            method: string;
+            /** @enum {string} */
+            tier: "measurement";
+        } | {
+            field: string;
+            reader: string;
+            /** @enum {string} */
+            tier: "metadata";
+        } | {
+            rule: string;
+            /** @enum {string} */
+            tier: "inferred";
+        };
+        /**
+         * @description Primitive JSON value type for lightweight declarative validation of external schemas.
+         * @enum {string}
+         */
+        FieldType: "string" | "number" | "integer" | "boolean" | "array" | "object";
         /** @description `GET /v1/health` */
         Health: {
             /** Format: int64 */
@@ -1435,6 +1990,11 @@ export interface components {
             frames: number;
             ok: boolean;
             tool: string;
+        };
+        HeartbeatReq: {
+            /** Format: int64 */
+            lease_seconds?: number;
+            lease_token: string;
         };
         /**
          * @description Ingest ID: time-sortable, 26 Crockford base32 characters
@@ -1461,6 +2021,42 @@ export interface components {
             source_kind?: string | null;
             state: string;
         };
+        /** @description Input preparation contract for an analyzer. */
+        InputSpec: {
+            /**
+             * Format: int32
+             * @description Optional target channel count when `rendition == AudioOnly` (e.g. 1 for mono).
+             */
+            channels?: number | null;
+            rendition?: components["schemas"]["RenditionKind"];
+            /** @description When true, VFR-conformed proxies without exact original PTS mapping are rejected. */
+            require_exact_pts?: boolean;
+            /**
+             * Format: int32
+             * @description Optional target audio sample rate when `rendition == AudioOnly` (e.g. 16000 for Whisper).
+             */
+            sample_rate?: number | null;
+            selection?: components["schemas"]["SelectionSpec"];
+            stream?: components["schemas"]["StreamKind"];
+        };
+        /** @description Summary row of one job in the analysis queue (for Settings / Jobs overview). */
+        JobStatusRow: {
+            analyzer_id: string;
+            /** Format: int32 */
+            analyzer_version: number;
+            /** Format: int64 */
+            attempt: number;
+            content_id: string;
+            key: string;
+            last_error?: string | null;
+            lease_owner?: string | null;
+            /** Format: int64 */
+            published_generation: number;
+            /** Format: int64 */
+            requested_generation: number;
+            state: string;
+            updated_at: string;
+        };
         /**
          * @description What the user is told. Ordered: a higher level implies every lower one.
          * @enum {string}
@@ -1485,6 +2081,11 @@ export interface components {
              */
             xxh64?: number | null;
         };
+        /**
+         * @description Broad media category used consistently across analysis, derivatives, and views.
+         * @enum {string}
+         */
+        MediaClass: "video" | "audio" | "image" | "data";
         /** @description Deep container and stream metadata discovered by an isolated GStreamer subprocess. */
         MediaInspection: {
             audio: components["schemas"]["AudioStreamInfo"][];
@@ -1497,6 +2098,15 @@ export interface components {
                 [key: string]: string;
             };
             video: components["schemas"]["VideoStreamInfo"][];
+        };
+        /** @description A point in one recording's original-relative media timeline. */
+        MediaPointRef: {
+            content: components["schemas"]["ContentId"];
+            /**
+             * Format: int64
+             * @description Microseconds from the start of the recording's original timeline.
+             */
+            media_us: number;
         };
         /** @enum {string} */
         Method: "read-back" | "sample" | "full" | "copy" | "drill" | "seal-check";
@@ -1521,6 +2131,26 @@ export interface components {
         };
         /** @enum {string} */
         Mode: "links" | "clones";
+        /**
+         * @description One validated observation line in `observations.jsonl`.
+         *
+         *     Time semantics (normalized original-relative microseconds):
+         *     - `start_us: None, end_us: None` → whole-asset observation
+         *     - `start_us: Some(t), end_us: Some(t)` → point event at `t`
+         *     - `start_us: Some(a), end_us: Some(b)` with `a < b` → half-open interval `[a, b)`
+         */
+        ObservationEnvelope: {
+            /** Format: double */
+            confidence?: number | null;
+            /** Format: int64 */
+            end_us?: number | null;
+            kind: string;
+            payload: unknown;
+            /** Format: int32 */
+            schema: number;
+            /** Format: int64 */
+            start_us?: number | null;
+        };
         OccurrenceDetail: {
             error?: string | null;
             ingest: string;
@@ -1529,6 +2159,12 @@ export interface components {
             /** Format: int64 */
             size: number;
             stored_in?: string | null;
+        };
+        /** @description Byte-safe identifier of one file occurrence within a sealed ingest manifest. */
+        OccurrenceKey: {
+            ingest: components["schemas"]["IngestId"];
+            /** @description Raw path bytes from the carrier manifest (lossless for non-UTF-8 paths). */
+            path: number[];
         };
         /** @description One file offered by the agent, with the hashes of its first read. */
         Offered: {
@@ -1539,6 +2175,16 @@ export interface components {
             path: number[];
             /** Format: int64 */
             size: number;
+        };
+        /** @description Declarative output observation schema declared by an analyzer manifest. */
+        OutputSchemaSpec: {
+            allowed_types?: {
+                [key: string]: components["schemas"]["FieldType"];
+            };
+            kind: string;
+            required_fields?: string[];
+            /** Format: int32 */
+            schema: number;
         };
         /** @description Parsed representation of a compound clip search query. */
         ParsedQuery: {
@@ -1590,6 +2236,11 @@ export interface components {
             rate: number;
             segments: components["schemas"]["Segment"][];
         };
+        /**
+         * @description Privacy classification for opt-in and notification redaction.
+         * @enum {string}
+         */
+        PrivacyClass: "local" | "sensitive" | "biometric-opt-in";
         ProbeDetail: {
             errors: [
                 string,
@@ -1612,19 +2263,38 @@ export interface components {
             /** @description Content ID of the project file as sent. */
             project: components["schemas"]["ContentId"];
         };
-        /** @description Stage 2 interpreter proposal derived from observations (`docs/content-analysis.md`). */
+        /**
+         * @description One deterministic proposal generated by a pure [`crate::interpreter::Interpreter`].
+         *
+         *     Crucially, a proposal does NOT carry an `ApplyPolicy`: workers and interpreters never decide
+         *     whether the archive auto-applies a result. Policy belongs exclusively to the server/archive.
+         */
         Proposal: {
-            analyzer: string;
             /** Format: float */
             confidence: number;
+            /** Format: int64 */
+            decision_seq?: number | null;
+            evidence: components["schemas"]["AnnotationEvidence"][];
+            /** @description Deterministic ID over `(interpreter.id, interpreter.version, kind, target, canonical_value, evidence)`. */
+            id: string;
+            interpreter: components["schemas"]["RuleRef"];
+            /** @description Kind: `clock-offset`, `location`, `project`, `note`, `tag`, `person`, `chapter`, `best-window`, `impact-moment`, ... */
             kind: string;
-            policy: components["schemas"]["ApplyPolicy"];
             reason: string;
-            scope: string;
-            value: unknown;
             /** Format: int32 */
-            version: number;
+            schema: number;
+            /** @description Stable semantic fingerprint across equivalent interpreter revisions so rejections stay suppressed. */
+            semantic_key: string;
+            source: components["schemas"]["AnnotationSource"];
+            status?: components["schemas"]["ProposalStatus"];
+            target: components["schemas"]["AnnotationTarget"];
+            value: unknown;
         };
+        /**
+         * @description Lifecycle state of a materialized proposal in `derived/analysis.db`.
+         * @enum {string}
+         */
+        ProposalStatus: "pending" | "accepted" | "rejected" | "superseded";
         /**
          * @description Coarse technical usability band (retained for backwards compatibility; prefer intent lenses).
          * @enum {string}
@@ -1652,6 +2322,9 @@ export interface components {
             name: string;
             role: components["schemas"]["Role"];
         };
+        RejectProposalReq: {
+            reason?: string | null;
+        };
         RenderCreated: {
             derived: components["schemas"]["ContentId"];
             made: unknown;
@@ -1665,8 +2338,37 @@ export interface components {
             made: unknown;
             tool: string;
         };
+        /**
+         * @description Which media rendition an analyzer prefers or requires.
+         * @enum {string}
+         */
+        RenditionKind: "original" | "proxy-preferred" | "audio-only" | "sampled-frames";
+        /**
+         * @description Resolved scalar field carrying the effective winner, every alternative candidate, and any
+         *     material conflicts between sources.
+         */
+        ResolvedField_LocationValue: {
+            candidates?: components["schemas"]["FieldCandidate_LocationValue"][];
+            conflicts?: components["schemas"]["FieldConflict"][];
+            effective?: string | null;
+        };
+        /**
+         * @description Resolved scalar field carrying the effective winner, every alternative candidate, and any
+         *     material conflicts between sources.
+         */
+        ResolvedField_String: {
+            candidates?: components["schemas"]["FieldCandidate_String"][];
+            conflicts?: components["schemas"]["FieldConflict"][];
+            effective?: string | null;
+        };
         /** @enum {string} */
-        Role: "agent" | "verifier" | "reader" | "admin" | "worker";
+        Role: "agent" | "verifier" | "reader" | "admin" | "worker" | "analyzer";
+        /** @description Versioned identity of an interpreter rule that produced a proposal. */
+        RuleRef: {
+            id: string;
+            /** Format: int32 */
+            version: number;
+        };
         RunOptions: {
             /** @description Re-hash everything now, ignoring pacing and budget (drills, `tape verify --all`). */
             everything?: boolean;
@@ -1703,6 +2405,23 @@ export interface components {
                 string
             ][];
             seal_checked: number;
+        };
+        /** @description Summary of one published run in `analysis_runs`. */
+        RunRow: {
+            active: boolean;
+            analyzer_id: string;
+            /** Format: int32 */
+            analyzer_version: number;
+            completed_at: string;
+            content_id: string;
+            /** Format: int64 */
+            generation: number;
+            key: string;
+            manifest_path: string;
+            observations_blake3: string;
+            observations_path: string;
+            params_hash: string;
+            run_id: string;
         };
         /** @description `POST /v1/ingests/{id}/scanned` */
         ScannedBody: {
@@ -1746,6 +2465,12 @@ export interface components {
              * @description Normalized 10th–90th percentile luma contrast spread in `0.0..=1.0`.
              */
             contrast?: number;
+            /**
+             * Format: int32
+             * @description Contiguous sampling span index (segments across disjoint sparse bursts have distinct
+             *     span IDs and are never merged across uncovered temporal gaps).
+             */
+            coverage_span?: number;
             /** Format: double */
             end_s: number;
             /**
@@ -1812,6 +2537,25 @@ export interface components {
             /** Format: double */
             start_s: number;
         };
+        /** @description Which temporal portion of the asset an analyzer inspects. */
+        SelectionSpec: {
+            /** @enum {string} */
+            mode: "full";
+        } | {
+            /** Format: int32 */
+            head_s: number;
+            /** @enum {string} */
+            mode: "head-tail";
+            /** Format: int32 */
+            tail_s: number;
+        } | {
+            /** Format: int32 */
+            fps_milli: number;
+            /** Format: int32 */
+            max_frames: number;
+            /** @enum {string} */
+            mode: "sampled";
+        };
         Shoot: {
             clips: components["schemas"]["ContentId"][];
             devices: string[];
@@ -1864,6 +2608,11 @@ export interface components {
             /** @description Already held, verified, by an earlier ingest (have-list, S2.4). */
             in: components["schemas"]["IngestId"];
         };
+        /**
+         * @description Which logical stream(s) an analyzer consumes.
+         * @enum {string}
+         */
+        StreamKind: "video" | "audio" | "image" | "container";
         StreamPreset: {
             description: string;
             id: string;
@@ -1910,6 +2659,20 @@ export interface components {
             score: number;
             /** Format: double */
             start_s: number;
+        };
+        /** @description Maps a prepared or proxy input stream back onto the original media timeline. */
+        TimelineMapping: {
+            /** @description True when the input preserves original presentation timestamps accurately. */
+            exact_pts: boolean;
+            rendition: components["schemas"]["RenditionKind"];
+            source_content?: components["schemas"]["ContentId"] | null;
+            /** Format: int64 */
+            source_end_us?: number | null;
+            /**
+             * Format: int64
+             * @description Offset in original media microseconds where input timestamp 0 begins.
+             */
+            source_start_us: number;
         };
         TransferReport: {
             /** Format: int64 */
@@ -2116,6 +2879,37 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    enqueue_analysis: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnqueueAnalysisReq"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStatusRow"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     analysis_overview: {
         parameters: {
             query?: never;
@@ -2135,6 +2929,33 @@ export interface operations {
                 };
             };
             /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_analyzers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnalyzersOverview"];
+                };
+            };
             default: {
                 headers: {
                     [name: string]: unknown;
@@ -2570,6 +3391,44 @@ export interface operations {
             };
         };
     };
+    content_fields: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClipFields"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     content_hls_index: {
         parameters: {
             query?: {
@@ -2699,6 +3558,39 @@ export interface operations {
                 };
             };
             /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    content_observations: {
+        parameters: {
+            query?: {
+                analyzer?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContentObservationsResponse"];
+                };
+            };
             default: {
                 headers: {
                     [name: string]: unknown;
@@ -3660,6 +4552,256 @@ export interface operations {
             };
         };
     };
+    claim_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaimResponse"];
+                };
+            };
+            /** @description No compatible work available */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    complete_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Job key */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompleteReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    fail_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Job key */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FailReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    heartbeat_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Job key */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeartbeatReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_job_input: {
+        parameters: {
+            query?: {
+                lease_token?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Job key */
+                id: string;
+                /** @description Input index */
+                idx: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": number[];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    put_job_result: {
+        parameters: {
+            query?: {
+                lease_token?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Job key */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     derived_jobs: {
         parameters: {
             query: {
@@ -3913,6 +5055,116 @@ export interface operations {
                 };
             };
             /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_proposals: {
+        parameters: {
+            query?: {
+                content?: string;
+                status?: components["schemas"]["ProposalStatus"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"][];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    accept_proposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    reject_proposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RejectProposalReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             default: {
                 headers: {
                     [name: string]: unknown;
