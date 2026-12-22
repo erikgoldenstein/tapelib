@@ -16,6 +16,7 @@ use gpui::{
 };
 use smallvec::SmallVec;
 use tapelib_api::Role;
+use tapelib_core::analysis::ClipAnalysis;
 use tapelib_core::event::TagChange;
 use tapelib_core::id::ContentId;
 use tapelib_organize::tags::parse_tag_list;
@@ -103,6 +104,7 @@ pub enum BgEvent {
     Cards(Result<Vec<CardInfo>, String>),
     Thumb(ContentId, Option<Arc<RenderImage>>),
     Sprite(ContentId, Option<ScrubSprite>),
+    ClipAnalysis(ContentId, Result<ClipAnalysis, String>),
     PreviewStarted(
         ContentId,
         u64,
@@ -144,6 +146,8 @@ pub struct TapelibApp {
     pub sprites: HashMap<ContentId, Option<ScrubSprite>>,
     pub sprite_lru: VecDeque<ContentId>,
     pub sprites_in_flight: HashSet<ContentId>,
+    pub clip_analyses: HashMap<ContentId, Option<ClipAnalysis>>,
+    pub analysis_in_flight: HashSet<ContentId>,
     pub hover_scrub: Option<HoverScrub>,
     pub inspector_scrub_frac: Option<f32>,
     pub preview_player: Option<ActivePreview>,
@@ -287,6 +291,8 @@ impl TapelibApp {
             sprites: HashMap::new(),
             sprite_lru: VecDeque::new(),
             sprites_in_flight: HashSet::new(),
+            clip_analyses: HashMap::new(),
+            analysis_in_flight: HashSet::new(),
             hover_scrub: None,
             inspector_scrub_frac: None,
             preview_player: None,
@@ -475,6 +481,23 @@ impl TapelibApp {
                         && self.selected_clip != Some(old)
                     {
                         self.sprites.remove(&old);
+                    }
+                }
+            }
+            BgEvent::ClipAnalysis(cid, res) => {
+                self.analysis_in_flight.remove(&cid);
+                match res {
+                    Ok(a) => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.analysis.clips.insert(cid.to_string(), a.to_summary());
+                        }
+                        self.clip_analyses.insert(cid, Some(a));
+                    }
+                    Err(e) => {
+                        self.clip_analyses.insert(cid, None);
+                        if !e.contains("404") && !e.contains("not analyzed") {
+                            self.notice = Some(Notice::Error(format!("Clip analysis failed: {e}")));
+                        }
                     }
                 }
             }
@@ -778,8 +801,63 @@ impl TapelibApp {
             }
             self.ensure_thumb(cid);
             self.ensure_sprite(cid);
+            self.ensure_clip_analysis(cid);
             cx.notify();
         }
+    }
+
+    pub fn ensure_clip_analysis(&mut self, cid: ContentId) {
+        if self.clip_analyses.contains_key(&cid) || self.analysis_in_flight.contains(&cid) {
+            return;
+        }
+        let has_summary = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.analysis.of(cid).is_some());
+        if !has_summary {
+            return;
+        }
+        self.analysis_in_flight.insert(cid);
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.fetch_clip_analysis(cid))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ClipAnalysis(cid, res));
+        });
+    }
+
+    pub fn run_clip_analysis(&mut self, cid: ContentId, cx: &mut Context<Self>) {
+        if self.analysis_in_flight.contains(&cid) {
+            return;
+        }
+        self.analysis_in_flight.insert(cid);
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.analyze_clip(cid))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ClipAnalysis(cid, res));
+        });
+        cx.notify();
+    }
+
+    pub fn jump_preview_to_time(
+        &mut self,
+        cid: ContentId,
+        target_s: f64,
+        duration_s: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dur) = duration_s
+            && dur > 0.0
+        {
+            self.inspector_scrub_frac = Some((target_s / dur).clamp(0.0, 1.0) as f32);
+        }
+        let muted = self.preview_player.as_ref().is_some_and(|p| p.muted);
+        self.start_preview_at(cid, target_s.max(0.0), muted, cx);
     }
 
     pub fn set_inspector_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {

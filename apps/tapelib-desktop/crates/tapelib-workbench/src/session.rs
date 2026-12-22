@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tapelib_api::enroll::{CreateTokenReq, CreateTokenResp, Enrolled, redeem_to_dir};
 use tapelib_api::{Client, Health, IngestStatus, Role};
+use tapelib_core::analysis::{ClipAnalysis, ClipAnalysisSummary};
 use tapelib_core::event::{ProjectSent, ShootDecision, TagChange};
 use tapelib_core::id::ContentId;
 use tapelib_core::protection::Level;
@@ -110,6 +111,20 @@ pub struct SpriteSheet {
     pub source: String,
 }
 
+/// `GET /v1/analysis` response: compact clip-quality summaries for the library overview.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnalysisOverview {
+    pub mode: String,
+    pub clips: BTreeMap<String, ClipAnalysisSummary>,
+}
+
+impl AnalysisOverview {
+    #[must_use]
+    pub fn of(&self, cid: ContentId) -> Option<&ClipAnalysisSummary> {
+        self.clips.get(&cid.to_string())
+    }
+}
+
 /// Full snapshot fetched for the desktop UI or NLE bridge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
@@ -118,6 +133,8 @@ pub struct LibrarySnapshot {
     pub shoots: Vec<Shoot>,
     pub clips: Vec<Clip>,
     pub tags: TagIndex,
+    #[serde(default)]
+    pub analysis: AnalysisOverview,
     pub ingests: Vec<IngestStatus>,
     pub projects: Vec<ProjectSent>,
     pub waiting_renders: Vec<ContentId>,
@@ -187,6 +204,23 @@ impl Session {
         Ok(self.client.get("/v1/tags")?)
     }
 
+    pub fn analysis_overview(&self) -> Result<AnalysisOverview> {
+        Ok(self.client.get("/v1/analysis")?)
+    }
+
+    pub fn fetch_clip_analysis(&self, content: ContentId) -> Result<ClipAnalysis> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/analysis"))?)
+    }
+
+    pub fn analyze_clip(&self, content: ContentId) -> Result<ClipAnalysis> {
+        Ok(self.client.post_json(
+            &format!("/v1/contents/{content}/analyze"),
+            &serde_json::json!({}),
+        )?)
+    }
+
     pub fn update_tags(&self, change: &TagChange) -> Result<TagIndex> {
         Ok(self.client.post_json("/v1/tags", change)?)
     }
@@ -198,6 +232,7 @@ impl Session {
         shoots.sort_by_key(|a| std::cmp::Reverse(a.start));
         let clips = self.clips()?;
         let tags = self.tags().unwrap_or_default();
+        let analysis = self.analysis_overview().unwrap_or_default();
         let mut ingests = self.ingests()?;
         ingests.sort_by(|a, b| b.id.cmp(&a.id));
         let projects = self.projects()?;
@@ -208,6 +243,7 @@ impl Session {
             shoots,
             clips,
             tags,
+            analysis,
             ingests,
             projects,
             waiting_renders,

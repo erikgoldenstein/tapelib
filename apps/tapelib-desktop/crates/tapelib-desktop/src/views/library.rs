@@ -10,6 +10,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, div, img, px, relative,
 };
+use tapelib_core::analysis::QualityBand;
 use tapelib_core::id::ContentId;
 use tapelib_organize::Clip;
 use tapelib_organize::search::{SearchableClip, matches_clip, parse_query};
@@ -559,6 +560,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         let is_checked = app.selected_clips.contains(&cid);
         let has_local = app.local_proxies.iter().any(|p| p.content == Some(cid));
         let clip_tags = snap.tags.tags_of(cid);
+        let clip_summary = snap.analysis.of(cid);
 
         let active_hover = app
             .hover_scrub
@@ -700,9 +702,53 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             this.toggle_clip_selected(cid, cx);
                         })),
                     )
-                    .when(has_local, |d| d.child(muted_pill("Proxy"))),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when_some(clip_summary, |d, s| {
+                                let pct = (s.overall_score * 100.0).round() as u32;
+                                let (bg_hex, fg_hex) = quality_colors(s.rating);
+                                d.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(c(bg_hex))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(fg_hex))
+                                        .child(format!("{pct}% {}", s.rating.label())),
+                                )
+                            })
+                            .when(has_local, |d| d.child(muted_pill("Proxy"))),
+                    ),
             )
             .child(thumb_box)
+            .when_some(clip_summary.filter(|s| !s.strip.is_empty()), |d, s| {
+                let mut strip = div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded(px(2.0))
+                    .overflow_hidden()
+                    .flex()
+                    .gap(px(1.0));
+                for &band in &s.strip {
+                    strip = strip.child(div().flex_1().h_full().bg(c(quality_bar_hex(band))));
+                }
+                d.child(strip)
+            })
+            .when_some(clip_summary, |d, s| {
+                d.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(INK_SECONDARY))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(s.summary.clone()),
+                )
+            })
             .child(
                 div()
                     .text_size(px(13.0))
@@ -955,12 +1001,141 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             );
 
         let preview_error = active_preview.and_then(|p| p.error.clone());
+        let full_analysis = app.clip_analyses.get(&cid).and_then(Option::as_ref);
+        let summary_analysis = snap.analysis.of(cid);
+        let analyzing_now = app.analysis_in_flight.contains(&cid);
+        let host_can_analyze =
+            snap.analysis.mode == "host" || snap.analysis.mode == "both";
+
+        let quality_section = if let Some(analysis) = full_analysis {
+            let mut seg_bar = div()
+                .w_full()
+                .h(px(10.0))
+                .rounded(px(4.0))
+                .overflow_hidden()
+                .flex()
+                .gap(px(1.0))
+                .bg(c(BG_ELEVATED));
+            for (sidx, seg) in analysis.segments.iter().enumerate() {
+                let start_s = seg.start_s;
+                let bar_hex = quality_bar_hex(seg.rating);
+                let mut cell = div()
+                    .id(("insp-qseg", sidx))
+                    .flex_1()
+                    .h_full()
+                    .bg(c(bar_hex))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                    }));
+                if seg.scene_cut {
+                    cell = cell.border_l_1().border_color(c(WHITE));
+                }
+                seg_bar = seg_bar.child(cell);
+            }
+            let (bg_hex, fg_hex) = quality_colors(analysis.rating);
+            let pct = (analysis.overall_score * 100.0).round() as u32;
+            let sharp_pct = (analysis.mean_sharpness * 100.0).round() as u32;
+            let exp_pct = (analysis.mean_exposure * 100.0).round() as u32;
+            let stab_pct = (analysis.mean_stability * 100.0).round() as u32;
+            let best_win = analysis.best_window;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(c(BG_ELEVATED))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .bg(c(bg_hex))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(fg_hex))
+                                .child(format!("{pct}% {}", analysis.rating.label())),
+                        )
+                        .when_some(best_win, |d, win| {
+                            d.child(
+                                chip_button(
+                                    "insp-jump-best",
+                                    format!(
+                                        "Best {}–{}",
+                                        fmt_duration(Some(win.start_s)),
+                                        fmt_duration(Some(win.end_s))
+                                    ),
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_preview_to_time(cid, win.start_s, insp_dur, cx);
+                                })),
+                            )
+                        }),
+                )
+                .child(seg_bar)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(INK_SECONDARY))
+                        .child(format!(
+                            "Focus {sharp_pct}% · Exposure {exp_pct}% · Steady {stab_pct}%"
+                        )),
+                )
+                .into_any_element()
+        } else if let Some(sum) = summary_analysis {
+            let pct = (sum.overall_score * 100.0).round() as u32;
+            div()
+                .text_size(px(11.0))
+                .text_color(c(INK_SECONDARY))
+                .child(format!("Loading analysis segments ({pct}%)…"))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c(INK_TERTIARY))
+                        .child(if analyzing_now {
+                            "Analyzing clip quality…".to_owned()
+                        } else if snap.analysis.mode == "worker" {
+                            "Waiting for worker analysis…".to_owned()
+                        } else if snap.analysis.mode == "off" {
+                            "Clip analysis disabled".to_owned()
+                        } else {
+                            "Not analyzed yet".to_owned()
+                        }),
+                )
+                .when(host_can_analyze && !analyzing_now, |d| {
+                    d.child(
+                        chip_button("insp-analyze-now", "Analyze", false).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.run_clip_analysis(cid, cx);
+                            },
+                        )),
+                    )
+                })
+                .into_any_element()
+        };
+
         let preview_panel = div()
             .flex()
             .flex_col()
             .gap(px(6.0))
             .child(preview_viewport)
             .child(timeline_bar)
+            .child(quality_section)
             .child(
                 div()
                     .flex()
@@ -1164,4 +1339,20 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .children(inspector),
         )
         .into_any_element()
+}
+
+const fn quality_bar_hex(band: QualityBand) -> u32 {
+    match band {
+        QualityBand::Good => 0x3b9a6d,
+        QualityBand::Fair => 0xc98a2e,
+        QualityBand::Poor => 0xc44b4b,
+    }
+}
+
+const fn quality_colors(band: QualityBand) -> (u32, u32) {
+    match band {
+        QualityBand::Good => (0x1b3629, 0x7be0ad),
+        QualityBand::Fair => (0x382a16, 0xf2c16b),
+        QualityBand::Poor => (0x3a1c1c, 0xf28b8b),
+    }
 }
