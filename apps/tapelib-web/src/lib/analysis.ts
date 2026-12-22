@@ -24,6 +24,8 @@ export interface SelectFilter {
 	exposure: MetricRange;
 	motion: MetricRange;
 	shake: MetricRange;
+	highlights: MetricRange;
+	shadows: MetricRange;
 	maxClip: number; // 0..1
 	minDurationS: number;
 	handleS: number;
@@ -49,6 +51,8 @@ export const LENS_PRESETS: LensPreset[] = [
 			exposure: { min: 0.42, max: 1.0, invert: false },
 			motion: { min: 0.12, max: 0.85, invert: false },
 			shake: { min: 0.0, max: 0.28, invert: false },
+			highlights: { min: 0.0, max: 0.35, invert: false },
+			shadows: { min: 0.0, max: 0.4, invert: false },
 			maxClip: 0.35,
 			minDurationS: 1.0,
 			handleS: 0.5,
@@ -65,6 +69,8 @@ export const LENS_PRESETS: LensPreset[] = [
 			exposure: { min: 0.45, max: 1.0, invert: false },
 			motion: { min: 0.0, max: 0.16, invert: false },
 			shake: { min: 0.0, max: 0.16, invert: false },
+			highlights: { min: 0.0, max: 0.35, invert: false },
+			shadows: { min: 0.0, max: 0.4, invert: false },
 			maxClip: 0.35,
 			minDurationS: 1.0,
 			handleS: 0.5,
@@ -81,6 +87,8 @@ export const LENS_PRESETS: LensPreset[] = [
 			exposure: { min: 0.35, max: 1.0, invert: false },
 			motion: { min: 0.35, max: 1.0, invert: false },
 			shake: { min: 0.0, max: 0.55, invert: false },
+			highlights: { min: 0.0, max: 0.45, invert: false },
+			shadows: { min: 0.0, max: 0.5, invert: false },
 			maxClip: 0.45,
 			minDurationS: 0.8,
 			handleS: 0.5,
@@ -97,6 +105,8 @@ export const LENS_PRESETS: LensPreset[] = [
 			exposure: { min: 0.0, max: 1.0, invert: false },
 			motion: { min: 0.0, max: 1.0, invert: false },
 			shake: { min: 0.42, max: 1.0, invert: false },
+			highlights: { min: 0.0, max: 1.0, invert: false },
+			shadows: { min: 0.0, max: 1.0, invert: false },
 			maxClip: 1.0,
 			minDurationS: 0.3,
 			handleS: 1.0,
@@ -113,6 +123,8 @@ export const LENS_PRESETS: LensPreset[] = [
 			exposure: { min: 0.45, max: 1.0, invert: false },
 			motion: { min: 0.0, max: 1.0, invert: false },
 			shake: { min: 0.0, max: 0.32, invert: false },
+			highlights: { min: 0.0, max: 0.35, invert: false },
+			shadows: { min: 0.0, max: 0.4, invert: false },
 			maxClip: 0.35,
 			minDurationS: 1.0,
 			handleS: 0.5,
@@ -127,11 +139,51 @@ export function cloneFilter(f: SelectFilter): SelectFilter {
 		exposure: { ...f.exposure },
 		motion: { ...f.motion },
 		shake: { ...f.shake },
+		highlights: { ...f.highlights },
+		shadows: { ...f.shadows },
 		maxClip: f.maxClip,
 		minDurationS: f.minDurationS,
 		handleS: f.handleS,
 		impactsOnly: f.impactsOnly
 	};
+}
+
+export function openFilter(): SelectFilter {
+	return {
+		focus: { min: 0, max: 1, invert: false },
+		exposure: { min: 0, max: 1, invert: false },
+		motion: { min: 0, max: 1, invert: false },
+		shake: { min: 0, max: 1, invert: false },
+		highlights: { min: 0, max: 1, invert: false },
+		shadows: { min: 0, max: 1, invert: false },
+		maxClip: 1,
+		minDurationS: 0.5,
+		handleS: 0.5,
+		impactsOnly: false
+	};
+}
+
+/** Serializes any non-default custom metric scale bounds into composable search query tokens. */
+export function filterToQueryTokens(f: SelectFilter): string {
+	const parts: string[] = [];
+	const push = (name: string, r: MetricRange) => {
+		const lo = Math.round(r.min * 100);
+		const hi = Math.round(r.max * 100);
+		if (!r.invert && lo === 0 && hi === 100) return;
+		const inv = r.invert ? '!' : '';
+		if (lo > 0 && hi < 100) parts.push(`${name}:${inv}${lo}..${hi}`);
+		else if (lo > 0) parts.push(`${name}:${inv}>=${lo}`);
+		else if (hi < 100) parts.push(`${name}:${inv}<=${hi}`);
+		else if (r.invert) parts.push(`${name}:!0..100`);
+	};
+	push('focus', f.focus);
+	push('exposure', f.exposure);
+	push('motion', f.motion);
+	push('shake', f.shake);
+	push('highlights', f.highlights);
+	push('shadows', f.shadows);
+	if (f.impactsOnly) parts.push('impact');
+	return parts.join(' ');
 }
 
 export function lensPreset(id: SelectLensId): LensPreset {
@@ -160,7 +212,9 @@ export function matchesSegment(seg: SegmentObservation, f: SelectFilter): boolea
 	const motion = segMotion(seg);
 	const shadowClip = seg.shadow_clip ?? 0;
 	const highlightClip = seg.highlight_clip ?? 0;
-	if (shadowClip > f.maxClip || highlightClip > f.maxClip) return false;
+	if (!rangeMatches(f.highlights, highlightClip) || !rangeMatches(f.shadows, shadowClip)) {
+		return false;
+	}
 	const shakeOk = rangeMatches(f.shake, shake) || (f.shake.min >= 0.4 && Boolean(seg.impact));
 	return (
 		rangeMatches(f.focus, seg.sharpness) &&
@@ -226,17 +280,30 @@ export interface SummaryLensResult {
 }
 
 export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): SummaryLensResult {
+	if (f.impactsOnly && (sum.impact_count ?? 0) === 0) {
+		const len = Math.max(1, sum.focus_strip?.length ?? sum.strip?.length ?? 1);
+		return {
+			matchedBuckets: Array.from({ length: len }, () => false),
+			matchRatio: 0,
+			matchedSeconds: 0,
+			hasMetrics: Boolean(sum.focus_strip?.length)
+		};
+	}
 	const fs = sum.focus_strip ?? [];
 	const es = sum.exposure_strip ?? [];
 	const ms = sum.motion_strip ?? [];
 	const ss = sum.shake_strip ?? [];
+	const hs = sum.highlight_strip ?? [];
+	const shs = sum.shadow_strip ?? [];
 	const n = Math.min(fs.length, es.length, ms.length, ss.length);
 	if (n === 0) {
 		const shake = Math.max(0, Math.min(1, 1 - sum.mean_stability));
 		const ok =
 			rangeMatches(f.focus, sum.mean_sharpness) &&
 			rangeMatches(f.exposure, sum.mean_exposure) &&
-			rangeMatches(f.shake, shake);
+			rangeMatches(f.shake, shake) &&
+			rangeMatches(f.highlights, sum.mean_highlight_clip ?? 0) &&
+			rangeMatches(f.shadows, sum.mean_shadow_clip ?? 0);
 		const len = Math.max(1, sum.strip?.length ?? 1);
 		return {
 			matchedBuckets: Array.from({ length: len }, () => ok),
@@ -248,11 +315,15 @@ export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): Summ
 	const matchedBuckets: boolean[] = [];
 	let hits = 0;
 	for (let i = 0; i < n; i++) {
+		const hi = hs[i] !== undefined ? hs[i] / 100 : (sum.mean_highlight_clip ?? 0);
+		const sh = shs[i] !== undefined ? shs[i] / 100 : (sum.mean_shadow_clip ?? 0);
 		const ok =
 			rangeMatches(f.focus, fs[i] / 100) &&
 			rangeMatches(f.exposure, es[i] / 100) &&
 			rangeMatches(f.motion, ms[i] / 100) &&
-			rangeMatches(f.shake, ss[i] / 100);
+			rangeMatches(f.shake, ss[i] / 100) &&
+			rangeMatches(f.highlights, hi) &&
+			rangeMatches(f.shadows, sh);
 		if (ok) hits++;
 		matchedBuckets.push(ok);
 	}

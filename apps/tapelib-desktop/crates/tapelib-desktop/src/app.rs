@@ -16,7 +16,7 @@ use gpui::{
 };
 use smallvec::SmallVec;
 use tapelib_api::Role;
-use tapelib_core::analysis::{ClipAnalysis, SelectLens};
+use tapelib_core::analysis::{ClipAnalysis, MetricRange, SelectFilter, SelectLens};
 use tapelib_core::event::TagChange;
 use tapelib_core::id::ContentId;
 use tapelib_organize::tags::parse_tag_list;
@@ -139,6 +139,10 @@ pub struct TapelibApp {
     // Library view state
     pub library_filter: LibraryFilter,
     pub active_lens: SelectLens,
+    pub custom_filter: SelectFilter,
+    pub use_custom_scales: bool,
+    pub show_custom_scales: bool,
+    pub filter_by_scales: bool,
     pub sort_by_lens: bool,
     pub library_search: Entity<TextInput>,
     pub project_tag_input: Entity<TextInput>,
@@ -247,7 +251,7 @@ impl TapelibApp {
         let library_search = cx.new(|cx| {
             TextInput::new(
                 "",
-                "Search clips (e.g. all shots made on 19.12.2026 by dji osmo pocket, #animal-documentary, untagged)",
+                "Search (e.g. overexposed shaking footage on 19.12.2026 from dji where \"i was there\" is said · shake:>=45 · #project)",
                 cx,
             )
         });
@@ -288,6 +292,10 @@ impl TapelibApp {
             loading_snapshot: false,
             library_filter: LibraryFilter::All,
             active_lens: SelectLens::CinematicSmooth,
+            custom_filter: SelectLens::CinematicSmooth.filter(),
+            use_custom_scales: false,
+            show_custom_scales: false,
+            filter_by_scales: false,
             sort_by_lens: false,
             library_search,
             project_tag_input,
@@ -891,11 +899,79 @@ impl TapelibApp {
 
     pub fn set_select_lens(&mut self, lens: SelectLens, cx: &mut Context<Self>) {
         self.active_lens = lens;
+        self.use_custom_scales = false;
+        self.custom_filter = lens.filter();
+        cx.notify();
+    }
+
+    pub fn toggle_show_custom_scales(&mut self, cx: &mut Context<Self>) {
+        self.show_custom_scales = !self.show_custom_scales;
+        cx.notify();
+    }
+
+    pub fn toggle_filter_by_scales(&mut self, cx: &mut Context<Self>) {
+        self.filter_by_scales = !self.filter_by_scales;
         cx.notify();
     }
 
     pub fn toggle_sort_by_lens(&mut self, cx: &mut Context<Self>) {
         self.sort_by_lens = !self.sort_by_lens;
+        cx.notify();
+    }
+
+    pub fn adjust_metric_scale(
+        &mut self,
+        metric: &'static str,
+        delta_min: f32,
+        delta_max: f32,
+        toggle_invert: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let range: &mut MetricRange = match metric {
+            "focus" => &mut self.custom_filter.focus,
+            "exposure" => &mut self.custom_filter.exposure,
+            "motion" => &mut self.custom_filter.motion,
+            "shake" => &mut self.custom_filter.shake,
+            "highlights" => &mut self.custom_filter.highlights,
+            "shadows" => &mut self.custom_filter.shadows,
+            _ => return,
+        };
+        if delta_min != 0.0 {
+            range.min = (range.min + delta_min).clamp(0.0, range.max);
+        }
+        if delta_max != 0.0 {
+            range.max = (range.max + delta_max).clamp(range.min, 1.0);
+        }
+        if toggle_invert {
+            range.invert = !range.invert;
+        }
+        self.use_custom_scales = true;
+        self.filter_by_scales = true;
+        cx.notify();
+    }
+
+    pub fn toggle_impacts_only(&mut self, cx: &mut Context<Self>) {
+        self.custom_filter.impacts_only = !self.custom_filter.impacts_only;
+        self.use_custom_scales = true;
+        self.filter_by_scales = true;
+        cx.notify();
+    }
+
+    pub fn reset_custom_scales(&mut self, cx: &mut Context<Self>) {
+        self.custom_filter = SelectFilter {
+            focus: MetricRange::new(0.0, 1.0, false),
+            exposure: MetricRange::new(0.0, 1.0, false),
+            motion: MetricRange::new(0.0, 1.0, false),
+            shake: MetricRange::new(0.0, 1.0, false),
+            highlights: MetricRange::new(0.0, 1.0, false),
+            shadows: MetricRange::new(0.0, 1.0, false),
+            max_clip: 1.0,
+            min_duration_s: 0.5,
+            handle_s: 0.5,
+            impacts_only: false,
+        };
+        self.use_custom_scales = true;
+        self.filter_by_scales = false;
         cx.notify();
     }
 

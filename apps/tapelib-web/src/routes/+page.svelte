@@ -9,8 +9,12 @@
 	} from '#lib/api.ts';
 	import {
 		LENS_PRESETS,
+		cloneFilter,
 		evaluateSummary,
+		filterToQueryTokens,
 		lensPreset,
+		openFilter,
+		type SelectFilter,
 		type SelectLensId
 	} from '#lib/analysis.ts';
 	import { fmtDate, fmtDay, fileName } from '#lib/format.ts';
@@ -54,33 +58,77 @@
 	let renaming = $state<string | null>(null);
 	let newName = $state('');
 
-	// Search, hierarchical project filter, intent lens & selective clip multi-select
+	// Search, hierarchical project filter, intent lens, custom metric scales & selective clip multi-select
 	let searchQuery = $state('');
 	let activeProjectTag = $state<string | null>(null);
-	let activeLens = $state<Exclude<SelectLensId, 'custom'>>('cinematic-smooth');
+	let activeLens = $state<SelectLensId>('cinematic-smooth');
+	let customFilter = $state<SelectFilter>(cloneFilter(LENS_PRESETS[0].filter));
+	let showCustomScales = $state(false);
+	let filterByScales = $state(false);
 	let sortByLens = $state(false);
 	let searchHits = $state<ClipSearchHit[] | null>(null);
 	let selectedClipIds = $state<string[]>([]);
 	let batchTag = $state('');
 	let tagNotice = $state('');
 
-	const activeLensFilter = $derived(lensPreset(activeLens).filter);
+	function pickLibraryLens(id: SelectLensId) {
+		activeLens = id;
+		if (id === 'custom') {
+			showCustomScales = true;
+			filterByScales = true;
+		} else {
+			customFilter = cloneFilter(lensPreset(id).filter);
+		}
+	}
+
+	function touchCustomScale() {
+		activeLens = 'custom';
+		filterByScales = true;
+	}
+
+	function resetCustomScales() {
+		activeLens = 'custom';
+		customFilter = openFilter();
+		filterByScales = false;
+	}
+
+	function applyScalesToSearch() {
+		const scaleTokens = filterToQueryTokens(customFilter);
+		// Strip any prior metric tokens from the query box, keeping date/camera/tag/speech clauses.
+		const kept = searchQuery
+			.replace(/\b(focus|exposure|exp|motion|shake|highlights|shadows):[^\s]+/gi, '')
+			.trim();
+		searchQuery = [kept, scaleTokens].filter(Boolean).join(' ');
+		runSearch();
+	}
+
+	const activeLensLabel = $derived(
+		activeLens === 'custom' ? 'Custom' : lensPreset(activeLens).shortLabel
+	);
 
 	function lensScore(cid: string): number {
 		const qa = analysis.clips[cid];
 		if (!qa) return -1;
-		return evaluateSummary(qa, activeLensFilter).matchRatio;
+		return evaluateSummary(qa, customFilter).matchRatio;
 	}
 
 	const orderedSearchHits = $derived.by(() => {
 		if (!searchHits) return null;
-		if (!sortByLens) return searchHits;
-		return [...searchHits].sort((a, b) => lensScore(b.clip.id) - lensScore(a.clip.id));
+		let list = searchHits;
+		if (filterByScales) {
+			list = list.filter((h) => lensScore(h.clip.id) > 0);
+		}
+		if (!sortByLens) return list;
+		return [...list].sort((a, b) => lensScore(b.clip.id) - lensScore(a.clip.id));
 	});
 
 	function orderedShootClips(ids: string[]): string[] {
-		if (!sortByLens) return ids;
-		return [...ids].sort((a, b) => lensScore(b) - lensScore(a));
+		let list = ids;
+		if (filterByScales) {
+			list = list.filter((id) => lensScore(id) > 0);
+		}
+		if (!sortByLens) return list;
+		return [...list].sort((a, b) => lensScore(b) - lensScore(a));
 	}
 
 	async function load() {
@@ -226,7 +274,7 @@
 			type="search"
 			bind:value={searchQuery}
 			aria-label="Search clips"
-			placeholder="Search clips (e.g. all shots made on the 19.12.2026 by the dji osmo pocket, #animal-documentary, untagged)"
+			placeholder='Search (e.g. overexposed shaking footage on 19.12.2026 from dji where "i was there" is said · shake:>=45 · #project)'
 		/>
 		<button type="submit" class="primary">Search</button>
 		{#if searchQuery || activeProjectTag || searchHits !== null}
@@ -261,8 +309,12 @@
 					{#each parsed.devices as d (d)}<span class="chip">camera {d}</span>{/each}
 					{#each parsed.extensions as e (e)}<span class="chip">.{e}</span>{/each}
 					{#if parsed.untagged_only}<span class="chip">untagged</span>{/if}
+					{#if parsed.lens}<span class="chip chip-metric">lens {parsed.lens}</span>{/if}
+					{#if parsed.impacts_only}<span class="chip chip-impact">impacts only</span>{/if}
+					{#each parsed.metrics ?? [] as m, mi (mi)}<span class="chip chip-metric">{m.label}</span>{/each}
+					{#each parsed.speech_phrases ?? [] as sp (sp)}<span class="chip chip-speech">speech "{sp}" (audio later)</span>{/each}
 					{#each parsed.terms as t (t)}<span class="chip">"{t}"</span>{/each}
-					{#each parsed.notes ?? [] as n (n)}<span class="error small-text">{n}</span>{/each}
+					{#each parsed.notes ?? [] as n (n)}<span class="note-chip small-text">{n}</span>{/each}
 				</div>
 			{/if}
 			<div class="results-head">
@@ -304,7 +356,7 @@
 			<ul class="clips">
 				{#each (orderedSearchHits ?? []).slice(0, shownHits) as h (h.clip.id)}
 					{@const qa = analysis.clips[h.clip.id]}
-					{@const lensRes = qa ? evaluateSummary(qa, activeLensFilter) : null}
+					{@const lensRes = qa ? evaluateSummary(qa, customFilter) : null}
 					<li>
 						<input
 							type="checkbox"
@@ -323,7 +375,7 @@
 										class:qa-miss={lensRes.matchRatio < 0.2}
 										title={qa.summary}
 									>
-										{Math.round(lensRes.matchRatio * 100)}% {lensPreset(activeLens).shortLabel}
+										{Math.round(lensRes.matchRatio * 100)}% {activeLensLabel}
 										{#if lensRes.matchedSeconds >= 0.5}· {lensRes.matchedSeconds.toFixed(1)}s{/if}
 									</span>
 									{#if (qa.impact_count ?? 0) > 0}
@@ -388,8 +440,8 @@
 	</p>
 {/if}
 
-{#if Object.keys(analysis.clips).length > 0}
-	<div class="lens-toolbar panel" data-testid="library-lens-bar">
+<div class="lens-panel panel" data-testid="library-lens-bar">
+	<div class="lens-toolbar">
 		<span class="muted small-text">Selects lens:</span>
 		<div class="lens-chips">
 			{#each LENS_PRESETS as p (p.id)}
@@ -398,17 +450,80 @@
 					class="tag-pill"
 					class:active={activeLens === p.id}
 					title={p.hint}
-					onclick={() => (activeLens = p.id)}
+					onclick={() => pickLibraryLens(p.id)}
 				>
 					{p.label}
 				</button>
 			{/each}
+			<button
+				type="button"
+				class="tag-pill"
+				class:active={activeLens === 'custom' || showCustomScales}
+				title="Set custom min/max & invert thresholds for every visual scale"
+				onclick={() => (showCustomScales = !showCustomScales)}
+			>
+				{showCustomScales ? 'Custom Scales ▴' : 'Custom Scales ▾'}
+			</button>
 		</div>
-		<label class="sort-toggle small-text">
-			<input type="checkbox" bind:checked={sortByLens} /> Sort clips by lens match
-		</label>
+		<div class="lens-toggles">
+			<label class="sort-toggle small-text">
+				<input type="checkbox" bind:checked={filterByScales} /> Only matching clips
+			</label>
+			<label class="sort-toggle small-text">
+				<input type="checkbox" bind:checked={sortByLens} /> Sort by match
+			</label>
+		</div>
 	</div>
-{/if}
+
+	{#if showCustomScales}
+		<div class="custom-scales" data-testid="library-custom-scales">
+			<div class="scale-row">
+				<span class="scale-lbl s-focus">Focus</span>
+				<label>min <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.focus.min} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.focus.min * 100)}%</span></label>
+				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.focus.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.focus.max * 100)}%</span></label>
+				<label class="inv"><input type="checkbox" bind:checked={customFilter.focus.invert} onchange={touchCustomScale} /> Invert</label>
+			</div>
+			<div class="scale-row">
+				<span class="scale-lbl s-exp">Exposure</span>
+				<label>min <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.exposure.min} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.exposure.min * 100)}%</span></label>
+				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.exposure.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.exposure.max * 100)}%</span></label>
+				<label class="inv"><input type="checkbox" bind:checked={customFilter.exposure.invert} onchange={touchCustomScale} /> Invert</label>
+			</div>
+			<div class="scale-row">
+				<span class="scale-lbl s-motion">Motion</span>
+				<label>min <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.motion.min} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.motion.min * 100)}%</span></label>
+				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.motion.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.motion.max * 100)}%</span></label>
+				<label class="inv"><input type="checkbox" bind:checked={customFilter.motion.invert} onchange={touchCustomScale} /> Invert</label>
+			</div>
+			<div class="scale-row">
+				<span class="scale-lbl s-shake">Shake</span>
+				<label>min <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.shake.min} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.shake.min * 100)}%</span></label>
+				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.shake.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.shake.max * 100)}%</span></label>
+				<label class="inv"><input type="checkbox" bind:checked={customFilter.shake.invert} onchange={touchCustomScale} /> Invert</label>
+			</div>
+			<div class="scale-row">
+				<span class="scale-lbl s-exp">Overexp.</span>
+				<label>min <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.highlights.min} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.highlights.min * 100)}%</span></label>
+				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.highlights.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.highlights.max * 100)}%</span></label>
+				<label class="inv"><input type="checkbox" bind:checked={customFilter.highlights.invert} onchange={touchCustomScale} /> Invert</label>
+			</div>
+			<div class="scale-row">
+				<span class="scale-lbl muted">Shadows</span>
+				<label>min <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.shadows.min} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.shadows.min * 100)}%</span></label>
+				<label>max <input type="range" min="0" max="1" step="0.05" bind:value={customFilter.shadows.max} oninput={touchCustomScale} /> <span class="tabular">{Math.round(customFilter.shadows.max * 100)}%</span></label>
+				<label class="inv"><input type="checkbox" bind:checked={customFilter.shadows.invert} onchange={touchCustomScale} /> Invert</label>
+			</div>
+			<div class="scale-footer">
+				<label class="inv small-text"><input type="checkbox" bind:checked={customFilter.impactsOnly} onchange={touchCustomScale} /> Impacts / crashes only</label>
+				<span class="muted small-text">Audio/speech (<code>said:"…"</code>): planned later</span>
+				<div class="scale-btns">
+					<button type="button" class="small" onclick={applyScalesToSearch}>Combine with Search</button>
+					<button type="button" class="small" onclick={resetCustomScales}>Reset</button>
+				</div>
+			</div>
+		</div>
+	{/if}
+</div>
 
 {#if loading}
 	<p class="muted">Loading…</p>
@@ -446,7 +561,7 @@
 						{#if c}
 							{@const ctags = tagIndex.by_content[c.id] ?? []}
 							{@const qa = analysis.clips[c.id]}
-							{@const lensRes = qa ? evaluateSummary(qa, activeLensFilter) : null}
+							{@const lensRes = qa ? evaluateSummary(qa, customFilter) : null}
 							<li>
 								<Scrub content={c.id} label={fileName(c.primary)} durationS={c.duration_s} />
 								<div>
@@ -459,7 +574,7 @@
 												class:qa-miss={lensRes.matchRatio < 0.2}
 												title={qa.summary}
 											>
-												{Math.round(lensRes.matchRatio * 100)}% {lensPreset(activeLens).shortLabel}
+												{Math.round(lensRes.matchRatio * 100)}% {activeLensLabel}
 												{#if lensRes.matchedSeconds >= 0.5}· {lensRes.matchedSeconds.toFixed(1)}s{/if}
 											</span>
 											{#if (qa.impact_count ?? 0) > 0}
@@ -560,9 +675,27 @@
 	.clips { margin-top: 0.5rem; }
 	.clips li { display: flex; gap: 0.8rem; align-items: flex-start; }
 	.clip-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; }
-	.lens-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; margin-bottom: 1rem; padding: 0.6rem 0.85rem; }
+	.lens-panel { display: grid; gap: 0.65rem; margin-bottom: 1rem; padding: 0.65rem 0.85rem; }
+	.lens-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }
 	.lens-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
-	.sort-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 0.35rem; color: var(--muted); cursor: pointer; }
+	.lens-toggles { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+	.sort-toggle { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--muted); cursor: pointer; }
+	.custom-scales { display: grid; gap: 0.35rem; padding-top: 0.55rem; border-top: 1px solid var(--line); font-size: 0.78rem; }
+	.scale-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.7rem; }
+	.scale-lbl { width: 4.5rem; font-weight: 600; }
+	.s-focus { color: #67c5e8; }
+	.s-exp { color: #eab55a; }
+	.s-motion { color: #b58ef5; }
+	.s-shake { color: #f07b75; }
+	.scale-row label { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--muted); }
+	.scale-row input[type='range'] { width: 5.5rem; accent-color: var(--accent); }
+	.inv { cursor: pointer; display: inline-flex; align-items: center; gap: 0.3rem; }
+	.scale-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 0.75rem; padding-top: 0.35rem; border-top: 1px solid var(--line); }
+	.scale-btns { margin-left: auto; display: flex; gap: 0.4rem; }
+	.chip-metric { border-color: color-mix(in srgb, #9364e8 50%, transparent); color: #c7a9ff; }
+	.chip-impact { border-color: color-mix(in srgb, #e05252 55%, transparent); color: #ff8e88; }
+	.chip-speech { border-color: color-mix(in srgb, #38a9d4 50%, transparent); color: #8ad8f5; }
+	.note-chip { color: #f2c16b; }
 	.qa-badge { font-size: 0.72rem; font-weight: 600; padding: 0.06rem 0.45rem; border-radius: 999px; }
 	.qa-badge.qa-hit { background: color-mix(in srgb, #3b9a6d 20%, transparent); color: #5fd19a; }
 	.qa-badge.qa-miss { background: rgba(255, 255, 255, 0.07); color: var(--muted); }

@@ -10,7 +10,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, div, img, px, relative,
 };
-use tapelib_core::analysis::SelectLens;
+use tapelib_core::analysis::{MetricRange, SelectLens};
 use tapelib_core::id::ContentId;
 use tapelib_organize::Clip;
 use tapelib_organize::search::{SearchableClip, matches_clip, parse_query};
@@ -171,7 +171,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     }
                 }
             }
-            matches_clip(
+            if !matches_clip(
                 &parsed_q,
                 &SearchableClip {
                     clip,
@@ -180,8 +180,21 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     carrier_label: None,
                     make: None,
                     model: None,
+                    analysis: snap.analysis.of(clip.id),
+                    transcript: None,
                 },
-            )
+            ) {
+                return false;
+            }
+            if app.filter_by_scales {
+                let Some(sum) = snap.analysis.of(clip.id) else {
+                    return false;
+                };
+                if app.custom_filter.evaluate_summary(sum).1 <= 0.0 {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
     visible_clips.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.id.cmp(&b.id)));
@@ -470,7 +483,12 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
     );
 
     let active_lens = app.active_lens;
-    let lens_filter = active_lens.filter();
+    let lens_filter = app.custom_filter;
+    let active_lens_label = if app.use_custom_scales {
+        "Custom"
+    } else {
+        active_lens.short_label()
+    };
     if app.sort_by_lens {
         visible_clips.sort_by(|a, b| {
             let sa = snap
@@ -485,7 +503,51 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         });
     }
 
-    // Compact Selects Lens bar (Cutdown-style live re-scoring across the whole library)
+    // Transparent "Read as:" strip when search query contains structured / natural-language constraints
+    let has_parsed_chips = !parsed_q.is_empty() || !parsed_q.notes.is_empty();
+    if has_parsed_chips {
+        let mut parsed_row = div().flex().items_center().flex_wrap().gap(px(4.0)).child(
+            div()
+                .text_size(px(10.5))
+                .text_color(c(INK_TERTIARY))
+                .child("Read as:"),
+        );
+        for d in &parsed_q.dates {
+            parsed_row = parsed_row.child(muted_pill(format!("date {d}")));
+        }
+        for t in &parsed_q.tags {
+            parsed_row = parsed_row.child(muted_pill(format!("#{t}")));
+        }
+        for dev in &parsed_q.devices {
+            parsed_row = parsed_row.child(muted_pill(format!("camera {dev}")));
+        }
+        if let Some(l) = &parsed_q.lens {
+            parsed_row = parsed_row.child(muted_pill(format!("lens {l}")));
+        }
+        if parsed_q.impacts_only {
+            parsed_row = parsed_row.child(muted_pill("impacts only"));
+        }
+        for m in &parsed_q.metrics {
+            parsed_row = parsed_row.child(muted_pill(m.label.clone()));
+        }
+        for sp in &parsed_q.speech_phrases {
+            parsed_row = parsed_row.child(muted_pill(format!("speech \"{sp}\" (audio later)")));
+        }
+        for term in &parsed_q.terms {
+            parsed_row = parsed_row.child(muted_pill(format!("\"{term}\"")));
+        }
+        for note in &parsed_q.notes {
+            parsed_row = parsed_row.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(0xf2c16b))
+                    .child(note.clone()),
+            );
+        }
+        action_bar = action_bar.child(parsed_row);
+    }
+
+    // Compact Selects Lens + Custom Scales bar (Cutdown-style live filtering & re-scoring)
     let mut lens_chips = div().flex().items_center().flex_wrap().gap(px(4.0)).child(
         div()
             .text_size(px(11.0))
@@ -494,25 +556,224 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             .child("Selects lens:"),
     );
     for (lidx, &lens) in SelectLens::ALL.iter().enumerate() {
+        let is_active = !app.use_custom_scales && active_lens == lens;
         lens_chips = lens_chips.child(
-            chip_button(("lib-lens", lidx), lens.short_label(), active_lens == lens)
+            chip_button(("lib-lens", lidx), lens.short_label(), is_active)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_select_lens(lens, cx))),
         );
     }
-    lens_chips = lens_chips.child(
-        chip_button(
-            "lib-lens-sort",
-            if app.sort_by_lens {
-                "[x] Sort by match"
-            } else {
-                "[ ] Sort by match"
-            },
-            app.sort_by_lens,
+    lens_chips = lens_chips
+        .child(
+            chip_button(
+                "lib-custom-scales-toggle",
+                if app.show_custom_scales {
+                    "Custom Scales ▴"
+                } else {
+                    "Custom Scales ▾"
+                },
+                app.use_custom_scales || app.show_custom_scales,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_show_custom_scales(cx))),
         )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_sort_by_lens(cx))),
-    );
+        .child(
+            chip_button(
+                "lib-lens-filter",
+                if app.filter_by_scales {
+                    "[x] Only matching"
+                } else {
+                    "[ ] Only matching"
+                },
+                app.filter_by_scales,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_filter_by_scales(cx))),
+        )
+        .child(
+            chip_button(
+                "lib-lens-sort",
+                if app.sort_by_lens {
+                    "[x] Sort by match"
+                } else {
+                    "[ ] Sort by match"
+                },
+                app.sort_by_lens,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sort_by_lens(cx))),
+        );
 
     action_bar = action_bar.child(lens_chips);
+
+    if app.show_custom_scales {
+        let scale_row = |idx: usize,
+                         key: &'static str,
+                         label: &'static str,
+                         col: u32,
+                         range: MetricRange,
+                         cx: &mut Context<TapelibApp>| {
+            let lo = (range.min * 100.0).round() as u32;
+            let hi = (range.max * 100.0).round() as u32;
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w(px(62.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(col))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(INK_SECONDARY))
+                        .w(px(64.0))
+                        .child(format!("{lo}%–{hi}%")),
+                )
+                .child(
+                    chip_button(("sc-lo-m", idx), "min−", false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.adjust_metric_scale(key, -0.10, 0.0, false, cx);
+                        },
+                    )),
+                )
+                .child(
+                    chip_button(("sc-lo-p", idx), "min+", false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.adjust_metric_scale(key, 0.10, 0.0, false, cx);
+                        },
+                    )),
+                )
+                .child(
+                    chip_button(("sc-hi-m", idx), "max−", false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.adjust_metric_scale(key, 0.0, -0.10, false, cx);
+                        },
+                    )),
+                )
+                .child(
+                    chip_button(("sc-hi-p", idx), "max+", false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.adjust_metric_scale(key, 0.0, 0.10, false, cx);
+                        },
+                    )),
+                )
+                .child(
+                    chip_button(
+                        ("sc-inv", idx),
+                        if range.invert { "[x] Invert" } else { "Invert" },
+                        range.invert,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.adjust_metric_scale(key, 0.0, 0.0, true, cx);
+                    })),
+                )
+        };
+
+        action_bar =
+            action_bar.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(c(BG_ELEVATED))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(scale_row(
+                        0,
+                        "focus",
+                        "Focus",
+                        0x67c5e8,
+                        lens_filter.focus,
+                        cx,
+                    ))
+                    .child(scale_row(
+                        1,
+                        "exposure",
+                        "Exposure",
+                        0xeab55a,
+                        lens_filter.exposure,
+                        cx,
+                    ))
+                    .child(scale_row(
+                        2,
+                        "motion",
+                        "Motion",
+                        0xb58ef5,
+                        lens_filter.motion,
+                        cx,
+                    ))
+                    .child(scale_row(
+                        3,
+                        "shake",
+                        "Shake",
+                        0xf07b75,
+                        lens_filter.shake,
+                        cx,
+                    ))
+                    .child(scale_row(
+                        4,
+                        "highlights",
+                        "Overexp.",
+                        0xeab55a,
+                        lens_filter.highlights,
+                        cx,
+                    ))
+                    .child(scale_row(
+                        5,
+                        "shadows",
+                        "Shadows",
+                        INK_SECONDARY,
+                        lens_filter.shadows,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        chip_button(
+                                            "sc-impacts-only",
+                                            if lens_filter.impacts_only {
+                                                "[x] Impacts only"
+                                            } else {
+                                                "[ ] Impacts only"
+                                            },
+                                            lens_filter.impacts_only,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_impacts_only(cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(c(INK_TERTIARY))
+                                            .child("Audio/speech (said:\"…\"): planned later"),
+                                    ),
+                            )
+                            .child(ghost_button("sc-reset", "Reset Scales").on_click(
+                                cx.listener(|this, _, _, cx| this.reset_custom_scales(cx)),
+                            )),
+                    ),
+            );
+    }
 
     if selected_count > 0 {
         let sel_ids_co = selected_ids_vec.clone();
@@ -769,7 +1030,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c(fg_hex))
-                                        .child(format!("{pct}% {}", active_lens.short_label())),
+                                        .child(format!("{pct}% {active_lens_label}")),
                                 )
                                 .when(s.impact_count > 0, |d2| {
                                     d2.child(
@@ -1302,8 +1563,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c(0x7be0ad))
                                 .child(format!(
-                                    "{}: {} moment(s)",
-                                    active_lens.short_label(),
+                                    "{active_lens_label}: {} moment(s)",
                                     moments.len()
                                 )),
                         )

@@ -326,6 +326,18 @@
 							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.shake.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.shake.max * 100)}%</span></label>
 							<label class="inv-chk"><input type="checkbox" bind:checked={filter.shake.invert} onchange={markCustom} /> Invert</label>
 						</div>
+						<div class="tune-row">
+							<span class="tune-lbl lane-exp-txt">Overexp.</span>
+							<label>min <input type="range" min="0" max="1" step="0.05" bind:value={filter.highlights.min} oninput={markCustom} /> <span class="tabular">{Math.round(filter.highlights.min * 100)}%</span></label>
+							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.highlights.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.highlights.max * 100)}%</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.highlights.invert} onchange={markCustom} /> Invert</label>
+						</div>
+						<div class="tune-row">
+							<span class="tune-lbl muted">Shadows</span>
+							<label>min <input type="range" min="0" max="1" step="0.05" bind:value={filter.shadows.min} oninput={markCustom} /> <span class="tabular">{Math.round(filter.shadows.min * 100)}%</span></label>
+							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.shadows.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.shadows.max * 100)}%</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.shadows.invert} onchange={markCustom} /> Invert</label>
+						</div>
 						<div class="tune-extras">
 							<label>Min length <input type="range" min="0.2" max="5" step="0.2" bind:value={filter.minDurationS} oninput={markCustom} /> <span class="tabular">{filter.minDurationS.toFixed(1)}s</span></label>
 							<label>Handles <input type="range" min="0" max="3" step="0.5" bind:value={filter.handleS} oninput={markCustom} /> <span class="tabular">±{filter.handleS.toFixed(1)}s</span></label>

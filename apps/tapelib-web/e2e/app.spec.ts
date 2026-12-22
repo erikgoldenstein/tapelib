@@ -108,7 +108,7 @@ test('review page shows all metadata and live player controls', async ({ page })
 test('search clips, select results, deselect one, and assign hierarchical project tags', async ({ page }) => {
 	await page.goto('/');
 	await page.getByLabel('Search clips').fill('untagged');
-	await page.getByRole('button', { name: 'Search' }).click();
+	await page.getByRole('button', { name: 'Search', exact: true }).click();
 	const results = page.getByTestId('search-results');
 	await expect(results).toContainText('matching clip(s)');
 
@@ -198,7 +198,7 @@ test('the protection panel links to what is not safe yet and what each still nee
 test('a search shows how it was read, and an ambiguous date is explained, not guessed', async ({ page }) => {
 	await page.goto('/');
 	await page.getByLabel('Search clips').fill('03/04/2019 untagged');
-	await page.getByRole('button', { name: 'Search' }).click();
+	await page.getByRole('button', { name: 'Search', exact: true }).click();
 	const parsed = page.getByTestId('parsed-query');
 	await expect(parsed).toContainText('untagged');
 	await expect(parsed).toContainText('write the date as YYYY-MM-DD');
@@ -219,7 +219,7 @@ test('a shoot offers a one-click checkout; without folder access it lists downlo
 test('an admin removes a tag from a clip and it stays removed', async ({ page }) => {
 	await page.goto('/');
 	await page.getByLabel('Search clips').fill('untagged');
-	await page.getByRole('button', { name: 'Search' }).click();
+	await page.getByRole('button', { name: 'Search', exact: true }).click();
 	const results = page.getByTestId('search-results');
 	await results.locator('input[type="checkbox"]').first().check();
 	await results.getByLabel('Project tag for selected clips').fill('to-remove');
@@ -271,7 +271,7 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	// Search for the clip and hover its thumbnail for >1s to trigger sprite scrub.
 	await page.goto('/');
 	await page.getByLabel('Search clips').fill('C0099');
-	await page.getByRole('button', { name: 'Search' }).click();
+	await page.getByRole('button', { name: 'Search', exact: true }).click();
 	const scrub = page.getByTestId('clip-scrub').first();
 	await expect(scrub).toBeVisible();
 	const box = await scrub.boundingBox();
@@ -297,9 +297,21 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await qaPanel.getByRole('button', { name: /Tune/ }).click();
 	await expect(page.getByTestId('analysis-tune-grid')).toBeVisible();
 
-	// Back on Library overview, the Selects Lens bar appears for dynamic library-wide filtering.
+	// Back on Library overview, the Selects Lens bar, custom metric scales, and compound search
+	// (including overexposed + shaking + date + camera + future speech phrase) all work cleanly.
 	await page.goto('/');
 	await expect(page.getByTestId('library-lens-bar')).toBeVisible();
+	await page.getByRole('button', { name: /Custom Scales/ }).click();
+	await expect(page.getByTestId('library-custom-scales')).toBeVisible();
+	await page
+		.getByLabel('Search clips')
+		.fill('overexposed shaking footage on 19.12.2026 from dji where the sentence "i was there" is being said');
+	await page.getByRole('button', { name: 'Search', exact: true }).click();
+	const parsedBox = page.getByTestId('parsed-query');
+	await expect(parsedBox).toContainText('date 2026-12-19');
+	await expect(parsedBox).toContainText('overexposed');
+	await expect(parsedBox).toContainText('shaking');
+	await expect(parsedBox).toContainText('speech "i was there"');
 
 	// Settings & Pairing tab shows worker nodes, pending job queues, durable work logs, and server status.
 	await page.goto('/settings');
