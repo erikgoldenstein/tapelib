@@ -21,6 +21,7 @@ pub struct SearchableClip<'a> {
 }
 
 /// Parsed representation of a search query.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedQuery {
     /// Normalized date filters (`YYYY-MM-DD` or `YYYY-MM`).
@@ -35,6 +36,9 @@ pub struct ParsedQuery {
     pub extensions: Vec<String>,
     /// Free-text terms (all must match across camera/path/shoot/card/tags).
     pub terms: Vec<String>,
+    /// Parts of the query that were not used, and why (an ambiguous date).
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 impl ParsedQuery {
@@ -117,10 +121,35 @@ pub fn parse_date_token(raw: &str) -> Option<String> {
             return valid_ymd(a, b, c);
         }
         if slash_parts[2].len() == 4 {
-            return valid_ymd(c, b, a);
+            // DD/MM/YYYY or MM/DD/YYYY: decided only when one part cannot be a month.
+            return match (a <= 12, b <= 12) {
+                (true, true) if a != b => None, // ambiguous: see [`ambiguous_date`]
+                (true, false) => valid_ymd(c, a, b),
+                _ => valid_ymd(c, b, a),
+            };
         }
     }
     None
+}
+
+/// For a date like `03/04/2026` that reads as day/month and as month/day: both readings
+/// (`YYYY-MM-DD`), day/month first.
+#[must_use]
+pub fn ambiguous_date(raw: &str) -> Option<(String, String)> {
+    let token = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let p: Vec<&str> = token.split('/').collect();
+    if p.len() != 3 || p[2].len() != 4 {
+        return None;
+    }
+    let (a, b, y) = (
+        p[0].parse::<u32>().ok()?,
+        p[1].parse::<u32>().ok()?,
+        p[2].parse::<u32>().ok()?,
+    );
+    if a > 12 || b > 12 || a == b {
+        return None;
+    }
+    Some((valid_ymd(y, b, a)?, valid_ymd(y, a, b)?))
 }
 
 /// Parses a natural-language or structured clip search query.
@@ -173,6 +202,12 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
         }
         if let Some(d) = parse_date_token(clean) {
             out.dates.push(d);
+            continue;
+        }
+        if let Some((dm, md)) = ambiguous_date(clean) {
+            out.notes.push(format!(
+                "\"{clean}\" could be {dm} or {md}: write the date as YYYY-MM-DD"
+            ));
             continue;
         }
         if STOPWORDS.contains(&low.as_str()) {
@@ -354,5 +389,32 @@ mod tests {
                 model: Some("Osmo Pocket 3"),
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    #[test]
+    fn slash_dates_are_read_only_when_unambiguous() {
+        assert_eq!(
+            parse_date_token("19/12/2026").as_deref(),
+            Some("2026-12-19")
+        );
+        assert_eq!(
+            parse_date_token("12/19/2026").as_deref(),
+            Some("2026-12-19")
+        );
+        assert_eq!(
+            parse_date_token("04/04/2026").as_deref(),
+            Some("2026-04-04")
+        );
+        assert_eq!(parse_date_token("03/04/2026"), None);
+        let q = parse_query("clips from 03/04/2026 #trip");
+        assert!(q.dates.is_empty() && q.terms.is_empty(), "{q:?}");
+        assert_eq!(q.tags, vec!["trip".to_owned()]);
+        assert_eq!(q.notes.len(), 1);
+        assert!(q.notes[0].contains("2026-04-03") && q.notes[0].contains("2026-03-04"));
     }
 }

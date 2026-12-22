@@ -84,6 +84,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/clips/search/parse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["clips_search_parse"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/clock-periods": {
         parameters: {
             query?: never;
@@ -1188,6 +1204,23 @@ export interface components {
             /** Format: int64 */
             size: number;
         };
+        /** @description Parsed representation of a search query. */
+        ParsedQuery: {
+            /** @description Normalized date filters (`YYYY-MM-DD` or `YYYY-MM`). */
+            dates: string[];
+            /** @description Explicit `camera:` / `device:` filters. */
+            devices: string[];
+            /** @description Explicit `ext:` filters (lowercase without leading dot). */
+            extensions: string[];
+            /** @description Parts of the query that were not used, and why (an ambiguous date). */
+            notes?: string[];
+            /** @description Project/tag filters (evaluated with hierarchical inheritance). */
+            tags: string[];
+            /** @description Free-text terms (all must match across camera/path/shoot/card/tags). */
+            terms: string[];
+            /** @description Only return clips with zero tags. */
+            untagged_only: boolean;
+        };
         Plan: {
             /** @description Every asset the edit uses (lineage). */
             assets: components["schemas"]["ContentId"][];
@@ -1699,6 +1732,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClipSearchHit"][];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    clips_search_parse: {
+        parameters: {
+            query?: {
+                /** @description Natural-language or structured search (e.g. `all shots made on the 19.12.2026 by the dji osmo pocket`, `#animal-documentary`, `untagged`). */
+                q?: string;
+                /** @description Optional hierarchical project tag filter (includes descendant tags). */
+                tag?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description How a search query is read: dates, tags, cameras, terms, and notes on parts not used */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParsedQuery"];
                 };
             };
             /** @description Error */

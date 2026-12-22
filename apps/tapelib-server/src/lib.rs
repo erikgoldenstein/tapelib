@@ -276,6 +276,7 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(fixity_run))
         .routes(routes!(clips))
         .routes(routes!(clips_search))
+        .routes(routes!(clips_search_parse))
         .routes(routes!(list_tags, update_tags))
         .routes(routes!(cards))
         .routes(routes!(infer_cards_route))
@@ -1045,6 +1046,13 @@ async fn update_tags(
     })
     .await
     .map(Json)
+}
+
+#[utoipa::path(get, path = "/v1/clips/search/parse", tag = "library", params(media::ClipSearchQuery), responses((status = 200, description = "How a search query is read: dates, tags, cameras, terms, and notes on parts not used", body = tapelib_organize::search::ParsedQuery), (status = "default", description = "Error", body = ApiError)))]
+async fn clips_search_parse(
+    Query(q): Query<media::ClipSearchQuery>,
+) -> Json<tapelib_organize::search::ParsedQuery> {
+    Json(tapelib_organize::search::parse_query(&q.q))
 }
 
 #[utoipa::path(get, path = "/v1/clips/search", tag = "library", params(media::ClipSearchQuery), responses((status = 200, description = "Clips matching natural-language date/camera/tag search", body = Vec<media::ClipSearchHit>), (status = "default", description = "Error", body = ApiError)))]

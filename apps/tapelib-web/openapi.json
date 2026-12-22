@@ -216,6 +216,56 @@
         }
       }
     },
+    "/v1/clips/search/parse": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "clips_search_parse",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Natural-language or structured search (e.g. `all shots made on the 19.12.2026 by the dji osmo pocket`, `#animal-documentary`, `untagged`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Optional hierarchical project tag filter (includes descendant tags).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "How a search query is read: dates, tags, cameras, terms, and notes on parts not used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParsedQuery"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/clock-periods": {
       "get": {
         "tags": [
@@ -4043,6 +4093,66 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "ParsedQuery": {
+        "type": "object",
+        "description": "Parsed representation of a search query.",
+        "required": [
+          "dates",
+          "tags",
+          "untagged_only",
+          "devices",
+          "extensions",
+          "terms"
+        ],
+        "properties": {
+          "dates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Normalized date filters (`YYYY-MM-DD` or `YYYY-MM`)."
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit `camera:` / `device:` filters."
+          },
+          "extensions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit `ext:` filters (lowercase without leading dot)."
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Parts of the query that were not used, and why (an ambiguous date)."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Project/tag filters (evaluated with hierarchical inheritance)."
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Free-text terms (all must match across camera/path/shoot/card/tags)."
+          },
+          "untagged_only": {
+            "type": "boolean",
+            "description": "Only return clips with zero tags."
           }
         }
       },
