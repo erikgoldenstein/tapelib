@@ -55,6 +55,8 @@ pub struct AppState {
     pub media: Arc<media::MediaRuntime>,
     /// One fixity run at a time (API and scheduler).
     pub fixity_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Health facts, readable without the archive lock.
+    pub snapshot: Arc<SnapshotCell>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -135,9 +137,12 @@ async fn with_archive<T: Send + 'static>(
     f: impl FnOnce(&mut Archive) -> Result<T, ApiFailure> + Send + 'static,
 ) -> Result<T, ApiFailure> {
     let a = st.archive.clone();
+    let snap = st.snapshot.clone();
     tokio::task::spawn_blocking(move || {
         let mut g = a.lock().map_err(poisoned)?;
-        f(&mut g)
+        let r = f(&mut g);
+        snap.refresh(&g);
+        r
     })
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
@@ -406,13 +411,14 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
 
 #[utoipa::path(get, path = "/v1/health", tag = "ops", responses((status = 200, body = Health), (status = "default", description = "Error", body = ApiError)))]
 async fn health(State(st): State<AppState>, Extension(peer): Extension<Peer>) -> ApiResult<Health> {
-    let a = st.archive.lock().map_err(poisoned)?;
+    // Never waits for the archive: a long write must not make the server look dead.
+    let s = st.snapshot.get();
     Ok(Json(Health {
         version: env!("CARGO_PKG_VERSION").into(),
-        location: a.config().location.id.clone(),
-        journal_seq: a.journal_seq(),
-        read_only: a.read_only().map(str::to_owned),
-        open_ingests: a.open_ingests().len(),
+        location: s.location,
+        journal_seq: s.journal_seq,
+        read_only: s.read_only,
+        open_ingests: s.open_ingests,
         you: format!(
             "{}:{}",
             serde_json::to_value(peer.role)
@@ -581,26 +587,31 @@ async fn status(
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<IngestStatus> {
     let id = ingest_id(&id)?;
-    let a = st.archive.lock().map_err(poisoned)?;
-    status_of(&a, id)?.map(Json).ok_or_else(|| {
-        api_err(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no ingest {id}"),
-        )
-    })
+    with_archive(&st, move |a| status_of(a, id))
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no ingest {id}"),
+            )
+        })
 }
 
 #[utoipa::path(get, path = "/v1/ingests", tag = "ingest", responses((status = 200, body = Vec<IngestStatus>), (status = "default", description = "Error", body = ApiError)))]
 async fn list(State(st): State<AppState>) -> ApiResult<Vec<IngestStatus>> {
-    let a = st.archive.lock().map_err(poisoned)?;
-    let mut out = Vec::new();
-    for r in a.catalog().ingests().map_err(Error::from)? {
-        if let Ok(id) = r.id.parse() {
-            out.extend(status_of(&a, id)?);
+    with_archive(&st, |a| {
+        let mut out = Vec::new();
+        for r in a.catalog().ingests().map_err(Error::from)? {
+            if let Ok(id) = r.id.parse() {
+                out.extend(status_of(a, id)?);
+            }
         }
-    }
-    Ok(Json(out))
+        Ok(out)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(get, path = "/v1/ingests/{id}/manifest", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, body = tapelib_core::ingest::Manifest), (status = "default", description = "Error", body = ApiError)))]
@@ -609,8 +620,11 @@ async fn manifest(
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<tapelib_core::ingest::Manifest> {
     let id = ingest_id(&id)?;
-    let a = st.archive.lock().map_err(poisoned)?;
-    Ok(Json(a.catalog().manifest(id).map_err(Error::from)?))
+    with_archive(&st, move |a| {
+        Ok(a.catalog().manifest(id).map_err(Error::from)?)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(post, path = "/v1/ingests/{id}/override", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, description = "`{level_at_override}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
@@ -630,24 +644,25 @@ async fn whereis(
     UrlPath(cid): UrlPath<String>,
 ) -> ApiResult<serde_json::Value> {
     let c = content_id(&cid)?;
-    let a = st.archive.lock().map_err(poisoned)?;
-    let occ: Vec<_> = a
-        .catalog()
-        .occurrences_of(c)
-        .map_err(Error::from)?
-        .into_iter()
-        .map(|(i, p)| serde_json::json!({"ingest": i, "path": String::from_utf8_lossy(&p)}))
-        .collect();
-    let facts = a.catalog().facts(Some(&[c])).map_err(Error::from)?;
-    let copies: Vec<_> = facts
-        .current_copies(c, a.now())
-        .into_iter()
-        .map(|l| l.id.clone())
-        .collect();
-    let level = facts.level(c, a.config().policy, a.now());
-    Ok(Json(
-        serde_json::json!({ "occurrences": occ, "current_copies": copies, "level": level }),
-    ))
+    with_archive(&st, move |a| {
+        let occ: Vec<_> = a
+            .catalog()
+            .occurrences_of(c)
+            .map_err(Error::from)?
+            .into_iter()
+            .map(|(i, p)| serde_json::json!({"ingest": i, "path": String::from_utf8_lossy(&p)}))
+            .collect();
+        let facts = a.catalog().facts(Some(&[c])).map_err(Error::from)?;
+        let copies: Vec<_> = facts
+            .current_copies(c, a.now())
+            .into_iter()
+            .map(|l| l.id.clone())
+            .collect();
+        let level = facts.level(c, a.config().policy, a.now());
+        Ok(serde_json::json!({ "occurrences": occ, "current_copies": copies, "level": level }))
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(post, path = "/v1/have", tag = "contents", request_body = Vec<ContentId>, responses((status = 200, description = "The listed contents held here", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
@@ -655,14 +670,17 @@ async fn have(
     State(st): State<AppState>,
     Json(ids): Json<Vec<ContentId>>,
 ) -> ApiResult<Vec<ContentId>> {
-    let a = st.archive.lock().map_err(poisoned)?;
-    let mut out = Vec::new();
-    for c in ids {
-        if a.have(c)?.is_some() {
-            out.push(c);
+    with_archive(&st, move |a| {
+        let mut out = Vec::new();
+        for c in ids {
+            if a.have(c)?.is_some() {
+                out.push(c);
+            }
         }
-    }
-    Ok(Json(out))
+        Ok(out)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(post, path = "/v1/verifications", tag = "custody", request_body = Verification, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
@@ -703,8 +721,7 @@ async fn verifications(
 
 #[utoipa::path(get, path = "/v1/hashlist", tag = "custody", responses((status = 200, description = "b3sum list of every original", content_type = "text/plain", body = String), (status = "default", description = "Error", body = ApiError)))]
 async fn hashlist(State(st): State<AppState>) -> Result<String, ApiFailure> {
-    let a = st.archive.lock().map_err(poisoned)?;
-    Ok(fixity::hash_list(&a)?)
+    with_archive(&st, |a| Ok(fixity::hash_list(a)?)).await
 }
 
 #[utoipa::path(post, path = "/v1/fixity/run", tag = "custody", request_body = fixity::RunOptions, responses((status = 200, body = fixity::RunReport), (status = "default", description = "Error", body = ApiError)))]
@@ -793,8 +810,7 @@ pub async fn serve(
     let (events, _) = tokio::sync::broadcast::channel(1024);
     let tx = events.clone();
     archive.on_event(move |e| {
-        let v = serde_json::json!({ "seq": e.seq, "ts": e.ts, "actor": e.actor, "kind": e.kind, "payload": e.payload });
-        let _ = tx.send(v.to_string());
+        let _ = tx.send(sse_record(e));
     });
     let state = AppState {
         events,
@@ -805,6 +821,7 @@ pub async fn serve(
         enroll: Arc::new(enroll::EnrollmentStore::default()),
         media: Arc::new(media::MediaRuntime::default()),
         fixity_gate: Arc::default(),
+        snapshot: Arc::default(),
     };
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
@@ -1522,7 +1539,7 @@ async fn shoot_decision(
 /// Server-sent events: every journal event as it is appended (`event: journal`, data: JSON
 /// with seq, ts, actor, kind, payload). A client that falls behind gets `event: lagged` and
 /// should reload what it shows.
-#[utoipa::path(get, path = "/v1/events", tag = "ops", responses((status = 200, description = "Server-sent events: `journal` (JSON: seq, ts, actor, kind, payload) and `lagged`", content_type = "text/event-stream", body = String)))]
+#[utoipa::path(get, path = "/v1/events", tag = "ops", responses((status = 200, description = "Server-sent events: `journal` (JSON: seq, ts, actor, kind, payload; payloads over 16 KiB are summarized and marked `truncated`) and `lagged`", content_type = "text/event-stream", body = String)))]
 async fn events(
     State(st): State<AppState>,
 ) -> axum::response::sse::Sse<
@@ -1654,5 +1671,126 @@ mod range_tests {
         assert_eq!(byte_range("bytes=9-1", 1000), None);
         assert_eq!(byte_range("items=0-1", 1000), None);
         assert_eq!(byte_range("bytes=-0", 1000), None);
+    }
+}
+
+/// What `/v1/health` reports, refreshed after every archive operation so health checks never
+/// wait for the archive lock.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub location: String,
+    pub journal_seq: u64,
+    pub read_only: Option<String>,
+    pub open_ingests: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct SnapshotCell(Mutex<Snapshot>);
+
+impl SnapshotCell {
+    fn refresh(&self, a: &Archive) {
+        let s = Snapshot {
+            location: a.config().location.id.clone(),
+            journal_seq: a.journal_seq(),
+            read_only: a.read_only().map(str::to_owned),
+            open_ingests: a.open_ingests().len(),
+        };
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = s;
+    }
+
+    fn get(&self) -> Snapshot {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Largest payload sent as is over SSE; bigger ones are summarized (`truncated: true`), so a
+/// large event never floods every open browser tab.
+const SSE_PAYLOAD_MAX: usize = 16 * 1024;
+
+/// The SSE `journal` record for one entry: `seq`, `ts`, `actor`, `kind` and a bounded `payload`.
+/// Verifications keep their shape with `ok` emptied and counted in `ok_count`, so watchers still
+/// see every failure.
+pub fn sse_record(e: &tapelib_journal::Entry) -> String {
+    let raw = e.payload.get();
+    let (payload, truncated) = if raw.len() <= SSE_PAYLOAD_MAX {
+        (
+            serde_json::from_str(raw).unwrap_or(serde_json::Value::Null),
+            false,
+        )
+    } else if e.kind == tapelib_core::event::kind::VERIFICATION {
+        match serde_json::from_str::<Verification>(raw) {
+            Ok(v) => (
+                serde_json::json!({
+                    "location": v.location, "method": v.method, "ok": [], "ok_count": v.ok.len(),
+                    "failed": v.failed, "tool": v.tool, "uncached": v.uncached,
+                }),
+                true,
+            ),
+            Err(_) => (serde_json::Value::Null, true),
+        }
+    } else {
+        (serde_json::Value::Null, true)
+    };
+    let mut v = serde_json::json!({
+        "seq": e.seq, "ts": e.ts, "actor": e.actor, "kind": e.kind, "payload": payload,
+    });
+    if truncated {
+        v["truncated"] = serde_json::Value::Bool(true);
+    }
+    v.to_string()
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use super::*;
+
+    fn entry(kind: &str, payload: &serde_json::Value) -> tapelib_journal::Entry {
+        tapelib_journal::Entry {
+            v: 1,
+            seq: 7,
+            ts: jiff::Timestamp::UNIX_EPOCH,
+            actor: "t".into(),
+            kind: kind.into(),
+            payload: serde_json::value::to_raw_value(payload).unwrap(),
+            prev: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn large_payloads_are_summarized_and_failures_kept() {
+        let ok: Vec<ContentId> = (0..2000u32)
+            .map(|i| ContentId::of(&i.to_le_bytes()))
+            .collect();
+        let bad = ContentId::of(b"bad");
+        let v = Verification {
+            location: "nas".into(),
+            method: tapelib_core::event::Method::Full,
+            ok,
+            failed: vec![bad],
+            tool: "t".into(),
+            uncached: true,
+        };
+        let s = sse_record(&entry(
+            tapelib_core::event::kind::VERIFICATION,
+            &serde_json::to_value(&v).unwrap(),
+        ));
+        assert!(s.len() < 2048, "{} bytes", s.len());
+        let r: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(r["truncated"], true);
+        assert_eq!(r["payload"]["ok_count"], 2000);
+        let back: Verification = serde_json::from_value(r["payload"].clone()).unwrap();
+        assert_eq!(back.failed, vec![bad]);
+
+        let small = sse_record(&entry("asset.tags", &serde_json::json!({"contents": []})));
+        let r: serde_json::Value = serde_json::from_str(&small).unwrap();
+        assert!(r.get("truncated").is_none());
+        assert_eq!(r["payload"]["contents"], serde_json::json!([]));
     }
 }

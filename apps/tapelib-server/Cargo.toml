@@ -28,6 +28,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tapelib-api = { path = "../../crates/tapelib-api", features = ["openapi"] }
 tapelib-catalog = { path = "../../crates/tapelib-catalog" }
 tapelib-core = { path = "../../crates/tapelib-core", features = ["openapi"] }
+tapelib-journal = { path = "../../crates/tapelib-journal" }
 tapelib-edit = { path = "../../crates/tapelib-edit", features = ["openapi"] }
 tapelib-mhl = { path = "../../crates/tapelib-mhl" }
 tapelib-ports = { path = "../../crates/tapelib-ports" }

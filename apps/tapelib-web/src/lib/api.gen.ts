@@ -2379,7 +2379,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Server-sent events: `journal` (JSON: seq, ts, actor, kind, payload) and `lagged` */
+            /** @description Server-sent events: `journal` (JSON: seq, ts, actor, kind, payload; payloads over 16 KiB are summarized and marked `truncated`) and `lagged` */
             200: {
                 headers: {
                     [name: string]: unknown;

@@ -67,7 +67,7 @@ impl Watch {
     pub fn affects_levels(r: &Record) -> bool {
         matches!(
             r.kind.as_str(),
-            kind::SEAL | kind::FAILED | kind::VERIFICATION | kind::RECLAIMED
+            kind::SEAL | kind::FAILED | kind::VERIFICATION | kind::SWEEP | kind::RECLAIMED
         )
     }
 

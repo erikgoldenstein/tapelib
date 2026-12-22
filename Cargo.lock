@@ -3358,6 +3358,7 @@ dependencies = [
  "tapelib-edit",
  "tapelib-immutability-zfs",
  "tapelib-ingest",
+ "tapelib-journal",
  "tapelib-media",
  "tapelib-mhl",
  "tapelib-organize",
