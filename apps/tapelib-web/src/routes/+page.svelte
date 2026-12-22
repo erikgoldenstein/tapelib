@@ -2,8 +2,10 @@
 	import {
 		api,
 		type AnalysisOverview,
+		type CardSession,
 		type Clip,
 		type ClipSearchHit,
+		type Ingest,
 		type Shoot,
 		type TagIndex
 	} from '#lib/api.ts';
@@ -27,6 +29,8 @@
 	const PAGE = 50;
 	let shownShoots = $state(PAGE);
 	let shownHits = $state(PAGE);
+	let shownClips = $state(120);
+	let viewMode = $state<'clips' | 'shoots'>('clips');
 	let parsed = $state<ParsedQuery | null>(null);
 
 	function more(node: HTMLElement, grow: () => void) {
@@ -49,6 +53,8 @@
 
 	let shoots = $state<Shoot[]>([]);
 	let clips = $state<Map<string, Clip>>(new Map());
+	let ingests = $state<Map<string, Ingest>>(new Map());
+	let cardLabelByIngest = $state<Map<string, string>>(new Map());
 	let tagIndex = $state<TagIndex>({ tags: [], by_content: {} });
 	let analysis = $state<AnalysisOverview>({ mode: 'both', clips: {} });
 	let error = $state('');
@@ -131,16 +137,126 @@
 		return [...list].sort((a, b) => lensScore(b) - lensScore(a));
 	}
 
+	function clipHref(cid: string): string {
+		if (activeProjectTag) {
+			return `/review/${cid}?project=${encodeURIComponent(activeProjectTag)}`;
+		}
+		return `/review/${cid}`;
+	}
+
+	interface IngestDividerInfo {
+		ingestId: string;
+		dateLabel: string;
+		title: string;
+		subtitle: string;
+		count: number;
+		tooltip: string;
+	}
+
+	type CollectionItem =
+		| { kind: 'divider'; key: string; info: IngestDividerInfo }
+		| { kind: 'clip'; key: string; clip: Clip };
+
+	const clipCollection = $derived.by(() => {
+		let all = Array.from(clips.values());
+		if (filterByScales) {
+			all = all.filter((c) => lensScore(c.id) > 0);
+		}
+		if (sortByLens) {
+			all.sort((a, b) => lensScore(b.id) - lensScore(a.id));
+			return {
+				totalClips: all.length,
+				items: all.slice(0, shownClips).map((clip): CollectionItem => ({ kind: 'clip', key: clip.id, clip }))
+			};
+		}
+
+		// Group clips by ingest, ordered newest ingest first, clips chronologically inside each ingest.
+		const shootByClip = new Map<string, Shoot>();
+		for (const s of shoots) {
+			for (const cid of s.clips) shootByClip.set(cid, s);
+		}
+
+		const byIngest = new Map<string, Clip[]>();
+		for (const c of all) {
+			const arr = byIngest.get(c.ingest) ?? [];
+			arr.push(c);
+			byIngest.set(c.ingest, arr);
+		}
+
+		const groups = Array.from(byIngest.entries()).map(([ingestId, list]) => {
+			list.sort((a, b) => (a.time ?? '').localeCompare(b.time ?? '') || a.primary.localeCompare(b.primary));
+			const ing = ingests.get(ingestId);
+			const cardLabel = cardLabelByIngest.get(ingestId) ?? null;
+			const dirDateMatch = ing?.dir?.match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/);
+			const dirIso = dirDateMatch
+				? `${dirDateMatch[1]}-${dirDateMatch[2]}-${dirDateMatch[3]}T${dirDateMatch[4]}:${dirDateMatch[5]}:${dirDateMatch[6]}Z`
+				: null;
+			const dateStr = list[0]?.time ?? dirIso;
+			const sortTime = dirIso ?? list[list.length - 1]?.time ?? list[0]?.time ?? ingestId;
+			const devices = Array.from(new Set(list.map((c) => c.device).filter((d): d is string => Boolean(d))));
+			const shootName = list.map((c) => {
+				const s = shootByClip.get(c.id);
+				return s?.name ?? s?.suggested_name ?? null;
+			}).find(Boolean);
+			const dateLabel = dateStr
+				? new Date(dateStr).toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' })
+				: 'Unknown date';
+			const titleLabel = cardLabel || shootName || devices[0] || ing?.source_kind || `Ingest ${ingestId.slice(0, 8)}`;
+			const subtitleParts = [
+				devices.length ? devices.slice(0, 2).join(', ') : null,
+				ing?.source_kind && ing.source_kind !== titleLabel ? ing.source_kind : null,
+				`${list.length} clip${list.length === 1 ? '' : 's'}`
+			].filter(Boolean);
+			return {
+				ingestId,
+				sortTime,
+				list,
+				info: {
+					ingestId,
+					dateLabel,
+					title: titleLabel,
+					subtitle: subtitleParts.join(' · '),
+					count: list.length,
+					tooltip: `Ingest ${ingestId} · ${fmtDate(dateStr)} · ${ing?.source_kind ?? 'archive'} · ${list.length} clip(s)`
+				}
+			};
+		});
+		groups.sort((a, b) => b.sortTime.localeCompare(a.sortTime));
+
+		const items: CollectionItem[] = [];
+		let emitted = 0;
+		for (const g of groups) {
+			if (emitted >= shownClips) break;
+			items.push({ kind: 'divider', key: `div:${g.ingestId}`, info: g.info });
+			for (const clip of g.list) {
+				if (emitted >= shownClips) break;
+				items.push({ kind: 'clip', key: clip.id, clip });
+				emitted++;
+			}
+		}
+		return { totalClips: all.length, items };
+	});
+
 	async function load() {
 		try {
-			const [s, c, t, a] = await Promise.all([
+			const [s, c, t, a, ings, cards] = await Promise.all([
 				api.shoots(),
 				api.clips(),
 				api.tags(),
-				api.analysis().catch(() => ({ mode: 'both' as const, clips: {} }))
+				api.analysis().catch(() => ({ mode: 'both' as const, clips: {} })),
+				api.ingests().catch(() => [] as Ingest[]),
+				api.cards().catch(() => [] as CardSession[])
 			]);
 			shoots = s.sort((a, b) => b.start.localeCompare(a.start));
 			clips = new Map(c.map((x) => [x.id, x]));
+			ingests = new Map(ings.map((x) => [x.id, x]));
+			const cMap = new Map<string, string>();
+			for (const card of cards) {
+				for (const step of card.ingests) {
+					cMap.set(step.ingest_id, card.label);
+				}
+			}
+			cardLabelByIngest = cMap;
 			tagIndex = t;
 			analysis = a;
 			error = '';
@@ -255,10 +371,32 @@
 	<div>
 		<h1>Library</h1>
 		<p class="muted subtitle">
-			Search clips by date, camera, or project tag, hover any clip for 1s to scrub, or open a clip for full playback and analysis.
+			Browse all clips with ingest dividers, switch to shoots/ingests view, hover any clip for 1s to scrub, or open for full playback and analysis.
 		</p>
 	</div>
-	<a class="upload-cta" href="/ingests">Upload Footage</a>
+	<div class="head-actions">
+		<div class="view-switch" role="group" aria-label="Library layout">
+			<button
+				type="button"
+				class="view-btn"
+				class:active={viewMode === 'clips'}
+				data-testid="view-clips"
+				onclick={() => (viewMode = 'clips')}
+			>
+				Clips ({clips.size})
+			</button>
+			<button
+				type="button"
+				class="view-btn"
+				class:active={viewMode === 'shoots'}
+				data-testid="view-shoots"
+				onclick={() => (viewMode = 'shoots')}
+			>
+				Shoots / Ingests ({shoots.length})
+			</button>
+		</div>
+		<a class="upload-cta" href="/ingests">Upload Footage</a>
+	</div>
 </header>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -368,7 +506,7 @@
 						<Scrub content={h.clip.id} label={fileName(h.clip.primary)} durationS={h.clip.duration_s} />
 						<div>
 							<div class="clip-title-row">
-								<a href={`/review/${h.clip.id}`}>{fileName(h.clip.primary)}</a>
+								<a href={clipHref(h.clip.id)}>{fileName(h.clip.primary)}</a>
 								{#if qa && lensRes}
 									<span
 										class="qa-badge"
@@ -546,131 +684,337 @@
 
 {#if loading}
 	<p class="muted">Loading…</p>
-{:else if shoots.length === 0}
-	<p class="muted">No shoots yet. Insert a card: the agent ingests it and the shoots appear here.</p>
-{/if}
+{:else if clips.size === 0 && shoots.length === 0}
+	<p class="muted">No clips yet. Insert a card or upload footage to populate the library.</p>
+{:else if viewMode === 'clips'}
+	{#if selectedClipIds.length && searchHits === null}
+		<div class="panel batch-bar" style="margin-bottom: 0.75rem;">
+			<form
+				onsubmit={(e) => {
+					e.preventDefault();
+					addSelectedToProject();
+				}}
+			>
+				<input
+					type="text"
+					bind:value={batchTag}
+					aria-label="Project tag for selected clips"
+					placeholder="e.g. animal-documentary-part-10"
+				/>
+				<button type="submit" class="primary small" disabled={!batchTag.trim()}>
+					Add {selectedClipIds.length} selected to project
+				</button>
+			</form>
+			<Checkout contents={selectedClipIds} />
+			<button type="button" class="small" onclick={() => (selectedClipIds = [])}>
+				Clear ({selectedClipIds.length})
+			</button>
+		</div>
+	{/if}
 
-<ul class="shoots">
-	{#each shoots.slice(0, shownShoots) as s (s.id)}
-		<li class="panel" data-testid="shoot">
-			<div class="head">
-				<input type="checkbox" aria-label={`Select ${title(s)}`} checked={selected.includes(s.id)} onchange={() => toggle(s.id)} />
-				{#if renaming === s.id}
-					<form onsubmit={(e) => { e.preventDefault(); rename(s); }}>
-						<input aria-label="Shoot name" bind:value={newName} />
-						<button class="primary" disabled={!newName.trim()}>Save</button>
-						<button type="button" onclick={() => (renaming = null)}>Cancel</button>
-					</form>
-				{:else}
-					<button class="title" onclick={() => (open = open === s.id ? null : s.id)} aria-expanded={open === s.id}>
-						<strong>{title(s)}</strong>
-					</button>
-					<button class="small" onclick={() => { renaming = s.id; newName = s.name ?? s.suggested_name ?? ''; }}>Rename</button>
-				{/if}
-			</div>
-			<p class="muted meta">
-				{fmtDate(s.start)} – {fmtDate(s.end)} · {s.clips.length} clips · {s.devices.join(', ')}
-				{#if !s.name && s.suggested_name}· suggested name{/if}
-			</p>
-			{#if open === s.id}
-				<Checkout contents={s.clips} />
-				<ul class="clips">
-					{#each orderedShootClips(s.clips) as id, i (id)}
-						{@const c = clips.get(id)}
-						{#if c}
-							{@const ctags = tagIndex.by_content[c.id] ?? []}
-							{@const qa = analysis.clips[c.id]}
-							{@const lensRes = qa ? evaluateSummary(qa, customFilter) : null}
-							<li>
-								<Scrub content={c.id} label={fileName(c.primary)} durationS={c.duration_s} />
-								<div>
-									<div class="clip-title-row">
-										<a href={`/review/${c.id}`}>{fileName(c.primary)}</a>
-										{#if qa && lensRes}
-											<span
-												class="qa-badge"
-												class:qa-hit={lensRes.matchRatio >= 0.2}
-												class:qa-miss={lensRes.matchRatio < 0.2}
-												title={qa.summary}
-											>
-												{Math.round(lensRes.matchRatio * 100)}% {activeLensLabel}
-												{#if lensRes.matchedSeconds >= 0.5}· {lensRes.matchedSeconds.toFixed(1)}s{/if}
-											</span>
-											{#if (qa.impact_count ?? 0) > 0}
-												<span class="qa-badge qa-impact">{qa.impact_count} impact</span>
-											{/if}
-										{/if}
-									</div>
-									<div class="muted">{fmtDate(c.time)} · {c.device ?? 'unknown device'}</div>
-									<div class="muted">
-										time: {c.confidence}{c.duration_s ? ` · ${c.duration_s.toFixed(1)} s` : ''}
-										{#if c.sidecars.length} · {c.sidecars.length} sidecar(s){/if}
-									</div>
-									{#if qa && lensRes}
-										<div class="qa-dual" title={qa.summary} aria-label="Clip metric profile">
-											<div class="qa-strip">
-												{#each lensRes.matchedBuckets as hit, bi (bi)}
-													<span class="qa-seg" class:qa-seg-hit={hit}></span>
-												{/each}
-											</div>
-											{#if qa.shake_strip?.length}
-												<div class="qa-strip qa-strip-motion">
-													{#each qa.shake_strip as sh, bi (bi)}
-														{@const mo = qa.motion_strip?.[bi] ?? 0}
-														<span
-															class="qa-seg"
-															style={`background:${sh >= 42 ? '#e05252' : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.12)'};opacity:${Math.max(0.25, Math.max(sh, mo) / 100)}`}
-														></span>
-													{/each}
-												</div>
-											{/if}
-											{#if qa.artifact_strip?.length}
-												<div class="qa-strip qa-strip-motion">
-													{#each qa.artifact_strip as art, bi (bi)}
-														{@const dig = qa.digital_strip?.[bi] ?? 0}
-														{@const an = qa.analog_strip?.[bi] ?? 0}
-														<span
-															class="qa-seg"
-															style={`background:${art < 15 ? 'rgba(255,255,255,0.08)' : dig > an ? '#e89744' : '#d962b0'};opacity:${art < 15 ? 0.5 : Math.max(0.35, art / 100)}`}
-														></span>
-													{/each}
-												</div>
-											{/if}
-										</div>
-										<div class="muted small-text tabular">
-											F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%{#if qa.mean_artifacts != null} · Art {Math.round(qa.mean_artifacts * 100)}%{/if}
-										</div>
-									{/if}
-									{#if ctags.length}
-										<div class="clip-tags">
-											{#each ctags as t (t)}<span class="mini-tag">#{t}<button type="button" class="untag" aria-label={`Remove #${t}`} title="Remove tag (admin)" onclick={() => removeTag(c.id, t)}>×</button></span>{/each}
-										</div>
-									{/if}
-									<div class="clip-actions">
-										<a class="small-link" href={`/review/${c.id}`}>Play &amp; all metadata →</a>
-										{#if i > 0 && c.time}
-											<button class="small" onclick={() => split(s, c)}>Split here</button>
-										{/if}
-									</div>
+	<div class="clips-flow" data-testid="clips-collection">
+		{#each clipCollection.items as item (item.key)}
+			{#if item.kind === 'divider'}
+				<div class="ingest-divider" data-testid="ingest-divider" title={item.info.tooltip}>
+					<div class="divider-line" aria-hidden="true"></div>
+					<div class="divider-meta">
+						<span class="divider-date tabular">{item.info.dateLabel}</span>
+						<strong class="divider-title">{item.info.title}</strong>
+						<span class="divider-sub muted">{item.info.subtitle}</span>
+					</div>
+				</div>
+			{:else}
+				{@const c = item.clip}
+				{@const ctags = tagIndex.by_content[c.id] ?? []}
+				{@const qa = analysis.clips[c.id]}
+				{@const lensRes = qa ? evaluateSummary(qa, customFilter) : null}
+				<article class="panel clip-card" data-testid="clip-card">
+					<div class="card-top">
+						<label class="card-chk">
+							<input
+								type="checkbox"
+								aria-label={`Select clip ${fileName(c.primary)}`}
+								checked={selectedClipIds.includes(c.id)}
+								onchange={() => toggleClip(c.id)}
+							/>
+						</label>
+						<div class="card-badges">
+							{#if qa && lensRes}
+								<span
+									class="qa-badge"
+									class:qa-hit={lensRes.matchRatio >= 0.2}
+									class:qa-miss={lensRes.matchRatio < 0.2}
+									title={qa.summary}
+								>
+									{Math.round(lensRes.matchRatio * 100)}% {activeLensLabel}
+								</span>
+								{#if (qa.impact_count ?? 0) > 0}
+									<span class="qa-badge qa-impact">{qa.impact_count}⚡</span>
+								{/if}
+							{/if}
+						</div>
+					</div>
+					<a class="card-thumb-link" href={clipHref(c.id)} aria-label={`Open ${fileName(c.primary)}`}>
+						<Scrub content={c.id} label={fileName(c.primary)} durationS={c.duration_s} />
+					</a>
+					{#if qa && lensRes}
+						<div class="qa-dual card-qa" title={qa.summary} aria-label="Clip metric profile">
+							<div class="qa-strip">
+								{#each lensRes.matchedBuckets as hit, bi (bi)}
+									<span class="qa-seg" class:qa-seg-hit={hit}></span>
+								{/each}
+							</div>
+							{#if qa.shake_strip?.length}
+								<div class="qa-strip qa-strip-motion">
+									{#each qa.shake_strip as sh, bi (bi)}
+										{@const mo = qa.motion_strip?.[bi] ?? 0}
+										<span
+											class="qa-seg"
+											style={`background:${sh >= 42 ? '#e05252' : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.12)'};opacity:${Math.max(0.25, Math.max(sh, mo) / 100)}`}
+										></span>
+									{/each}
 								</div>
-							</li>
-						{/if}
-					{/each}
-				</ul>
+							{/if}
+							{#if qa.artifact_strip?.length}
+								<div class="qa-strip qa-strip-motion">
+									{#each qa.artifact_strip as art, bi (bi)}
+										{@const dig = qa.digital_strip?.[bi] ?? 0}
+										{@const an = qa.analog_strip?.[bi] ?? 0}
+										<span
+											class="qa-seg"
+											style={`background:${art < 15 ? 'rgba(255,255,255,0.08)' : dig > an ? '#e89744' : '#d962b0'};opacity:${art < 15 ? 0.5 : Math.max(0.35, art / 100)}`}
+										></span>
+									{/each}
+								</div>
+							{/if}
+						</div>
+						<div class="muted card-metrics tabular">
+							F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Sh {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%{#if qa.mean_artifacts != null} · Art {Math.round(qa.mean_artifacts * 100)}%{/if}
+						</div>
+					{/if}
+					<a class="card-name" href={clipHref(c.id)} title={c.primary}>{fileName(c.primary)}</a>
+					<div class="muted card-sub tabular">
+						<span>{c.device ?? 'Unknown camera'}</span>
+						{#if c.duration_s}<span>{c.duration_s.toFixed(1)}s</span>{/if}
+					</div>
+					<div class="muted card-sub">{fmtDate(c.time)}</div>
+					{#if ctags.length}
+						<div class="clip-tags">
+							{#each ctags as t (t)}<span class="mini-tag">#{t}<button type="button" class="untag" aria-label={`Remove #${t}`} title="Remove tag (admin)" onclick={() => removeTag(c.id, t)}>×</button></span>{/each}
+						</div>
+					{/if}
+				</article>
 			{/if}
-		</li>
-	{/each}
-</ul>
-{#if shoots.length > shownShoots}
-	<button type="button" class="small" use:more={() => (shownShoots += PAGE)} onclick={() => (shownShoots += PAGE)}>
-		Show more shoots ({shoots.length - shownShoots} left)
-	</button>
+		{:else}
+			<p class="muted">No clips match the current lens/scale filter.</p>
+		{/each}
+	</div>
+	{#if clipCollection.totalClips > shownClips}
+		<button type="button" class="small" style="margin-top:0.75rem;" use:more={() => (shownClips += 120)} onclick={() => (shownClips += 120)}>
+			Show more clips ({clipCollection.totalClips - shownClips} left)
+		</button>
+	{/if}
+{:else}
+	<ul class="shoots">
+		{#each shoots.slice(0, shownShoots) as s (s.id)}
+			<li class="panel" data-testid="shoot">
+				<div class="head">
+					<input type="checkbox" aria-label={`Select ${title(s)}`} checked={selected.includes(s.id)} onchange={() => toggle(s.id)} />
+					{#if renaming === s.id}
+						<form onsubmit={(e) => { e.preventDefault(); rename(s); }}>
+							<input aria-label="Shoot name" bind:value={newName} />
+							<button class="primary" disabled={!newName.trim()}>Save</button>
+							<button type="button" onclick={() => (renaming = null)}>Cancel</button>
+						</form>
+					{:else}
+						<button class="title" onclick={() => (open = open === s.id ? null : s.id)} aria-expanded={open === s.id}>
+							<strong>{title(s)}</strong>
+						</button>
+						<button class="small" onclick={() => { renaming = s.id; newName = s.name ?? s.suggested_name ?? ''; }}>Rename</button>
+					{/if}
+				</div>
+				<p class="muted meta">
+					{fmtDate(s.start)} – {fmtDate(s.end)} · {s.clips.length} clips · {s.devices.join(', ')}
+					{#if !s.name && s.suggested_name}· suggested name{/if}
+				</p>
+				{#if open === s.id}
+					<Checkout contents={s.clips} />
+					<ul class="clips">
+						{#each orderedShootClips(s.clips) as id, i (id)}
+							{@const c = clips.get(id)}
+							{#if c}
+								{@const ctags = tagIndex.by_content[c.id] ?? []}
+								{@const qa = analysis.clips[c.id]}
+								{@const lensRes = qa ? evaluateSummary(qa, customFilter) : null}
+								<li>
+									<Scrub content={c.id} label={fileName(c.primary)} durationS={c.duration_s} />
+									<div>
+										<div class="clip-title-row">
+											<a href={clipHref(c.id)}>{fileName(c.primary)}</a>
+											{#if qa && lensRes}
+												<span
+													class="qa-badge"
+													class:qa-hit={lensRes.matchRatio >= 0.2}
+													class:qa-miss={lensRes.matchRatio < 0.2}
+													title={qa.summary}
+												>
+													{Math.round(lensRes.matchRatio * 100)}% {activeLensLabel}
+													{#if lensRes.matchedSeconds >= 0.5}· {lensRes.matchedSeconds.toFixed(1)}s{/if}
+												</span>
+												{#if (qa.impact_count ?? 0) > 0}
+													<span class="qa-badge qa-impact">{qa.impact_count} impact</span>
+												{/if}
+											{/if}
+										</div>
+										<div class="muted">{fmtDate(c.time)} · {c.device ?? 'unknown device'}</div>
+										<div class="muted">
+											time: {c.confidence}{c.duration_s ? ` · ${c.duration_s.toFixed(1)} s` : ''}
+											{#if c.sidecars.length} · {c.sidecars.length} sidecar(s){/if}
+										</div>
+										{#if qa && lensRes}
+											<div class="qa-dual" title={qa.summary} aria-label="Clip metric profile">
+												<div class="qa-strip">
+													{#each lensRes.matchedBuckets as hit, bi (bi)}
+														<span class="qa-seg" class:qa-seg-hit={hit}></span>
+													{/each}
+												</div>
+												{#if qa.shake_strip?.length}
+													<div class="qa-strip qa-strip-motion">
+														{#each qa.shake_strip as sh, bi (bi)}
+															{@const mo = qa.motion_strip?.[bi] ?? 0}
+															<span
+																class="qa-seg"
+																style={`background:${sh >= 42 ? '#e05252' : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.12)'};opacity:${Math.max(0.25, Math.max(sh, mo) / 100)}`}
+															></span>
+														{/each}
+													</div>
+												{/if}
+												{#if qa.artifact_strip?.length}
+													<div class="qa-strip qa-strip-motion">
+														{#each qa.artifact_strip as art, bi (bi)}
+															{@const dig = qa.digital_strip?.[bi] ?? 0}
+															{@const an = qa.analog_strip?.[bi] ?? 0}
+															<span
+																class="qa-seg"
+																style={`background:${art < 15 ? 'rgba(255,255,255,0.08)' : dig > an ? '#e89744' : '#d962b0'};opacity:${art < 15 ? 0.5 : Math.max(0.35, art / 100)}`}
+															></span>
+														{/each}
+													</div>
+												{/if}
+											</div>
+											<div class="muted small-text tabular">
+												F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%{#if qa.mean_artifacts != null} · Art {Math.round(qa.mean_artifacts * 100)}%{/if}
+											</div>
+										{/if}
+										{#if ctags.length}
+											<div class="clip-tags">
+												{#each ctags as t (t)}<span class="mini-tag">#{t}<button type="button" class="untag" aria-label={`Remove #${t}`} title="Remove tag (admin)" onclick={() => removeTag(c.id, t)}>×</button></span>{/each}
+											</div>
+										{/if}
+										<div class="clip-actions">
+											<a class="small-link" href={clipHref(c.id)}>Play &amp; all metadata →</a>
+											{#if i > 0 && c.time}
+												<button class="small" onclick={() => split(s, c)}>Split here</button>
+											{/if}
+										</div>
+									</div>
+								</li>
+							{/if}
+						{/each}
+					</ul>
+				{/if}
+			</li>
+		{/each}
+	</ul>
+	{#if shoots.length > shownShoots}
+		<button type="button" class="small" use:more={() => (shownShoots += PAGE)} onclick={() => (shownShoots += PAGE)}>
+			Show more shoots ({shoots.length - shownShoots} left)
+		</button>
+	{/if}
 {/if}
 
 <style>
 	.page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
 	.page-head h1 { margin: 0; }
 	.subtitle { margin: 0.2rem 0 0; font-size: 0.86rem; }
+	.head-actions { display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; }
+	.view-switch {
+		display: inline-flex;
+		border: 1px solid var(--line);
+		border-radius: 7px;
+		overflow: hidden;
+		background: var(--panel);
+	}
+	.view-btn {
+		border: none;
+		border-radius: 0;
+		background: transparent;
+		padding: 0.34rem 0.7rem;
+		font-size: 0.82rem;
+		font-weight: 600;
+		color: var(--muted);
+		cursor: pointer;
+	}
+	.view-btn + .view-btn { border-left: 1px solid var(--line); }
+	.view-btn.active { background: var(--accent); color: #fff; }
+	.clips-flow {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: stretch;
+		gap: 0.75rem;
+	}
+	.ingest-divider {
+		display: flex;
+		align-items: stretch;
+		gap: 0.45rem;
+		padding: 0.35rem 0.35rem 0.35rem 0.15rem;
+		flex: 0 0 auto;
+		min-height: 12rem;
+	}
+	.divider-line {
+		width: 3px;
+		border-radius: 999px;
+		background: linear-gradient(180deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 28%, transparent) 100%);
+	}
+	.divider-meta {
+		writing-mode: vertical-rl;
+		transform: rotate(180deg);
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.74rem;
+		line-height: 1.25;
+		max-height: 15.5rem;
+		overflow: hidden;
+		white-space: nowrap;
+	}
+	.divider-date { color: var(--accent); font-weight: 700; letter-spacing: 0.02em; }
+	.divider-title { color: var(--ink); font-weight: 600; }
+	.divider-sub { font-size: 0.7rem; }
+	.clip-card {
+		width: 232px;
+		flex: 0 0 232px;
+		padding: 0.55rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+	}
+	.card-top { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; min-height: 1.3rem; }
+	.card-chk { display: inline-flex; align-items: center; cursor: pointer; }
+	.card-badges { display: flex; flex-wrap: wrap; gap: 0.25rem; justify-content: flex-end; }
+	.card-thumb-link { display: flex; justify-content: center; text-decoration: none; }
+	.card-qa { width: 100%; margin: 0.1rem 0 0; }
+	.card-metrics { font-size: 0.7rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.card-name {
+		font-size: 0.84rem;
+		font-weight: 600;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		text-decoration: none;
+	}
+	.card-name:hover { text-decoration: underline; }
+	.card-sub { display: flex; justify-content: space-between; gap: 0.4rem; font-size: 0.75rem; }
 	.upload-cta {
 		text-decoration: none;
 		background: var(--accent-fill);

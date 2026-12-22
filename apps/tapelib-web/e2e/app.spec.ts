@@ -8,8 +8,14 @@ test('protection panel shows the archive state', async ({ page }) => {
 	await expect(p).toContainText('not safe yet');
 });
 
-test('a shoot from an import is listed, renamed, and the rename sticks', async ({ page }) => {
+test('library opens in clips collection view with vertical ingest dividers, and shoots view still renames', async ({ page }) => {
 	await page.goto('/');
+	await expect(page.getByTestId('clips-collection')).toBeVisible();
+	await expect(page.getByTestId('ingest-divider').first()).toBeVisible();
+	await expect(page.getByTestId('clip-card').first()).toBeVisible();
+
+	// Switch to Shoots / Ingests secondary view and verify rename persists.
+	await page.getByTestId('view-shoots').click();
 	const shoot = page.getByTestId('shoot').first();
 	await expect(shoot).toContainText('3 clips');
 	await expect(shoot).toContainText('2019 Garden');
@@ -18,6 +24,7 @@ test('a shoot from an import is listed, renamed, and the rename sticks', async (
 	await page.getByRole('button', { name: 'Save' }).click();
 	await expect(shoot).toContainText('Summer garden');
 	await page.reload();
+	await page.getByTestId('view-shoots').click();
 	await expect(page.getByTestId('shoot').first()).toContainText('Summer garden');
 });
 
@@ -91,9 +98,7 @@ test('browser upload runs verified ingest and deduplicates on re-upload', async 
 
 test('review page shows all metadata and live player controls', async ({ page }) => {
 	await page.goto('/');
-	const shoot = page.getByTestId('shoot').first();
-	await shoot.locator('button.title').click();
-	await shoot.getByRole('link', { name: /Play & all metadata/ }).first().click();
+	await page.getByTestId('clip-card').first().locator('a.card-name').click();
 
 	await expect(page.getByTestId('metadata-summary')).toBeVisible();
 	const inspector = page.getByTestId('metadata-inspector');
@@ -209,6 +214,7 @@ test('a shoot offers a one-click checkout; without folder access it lists downlo
 		delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker;
 	});
 	await page.goto('/');
+	await page.getByTestId('view-shoots').click();
 	await page.getByTestId('shoot').first().locator('button.title').click();
 	const co = page.getByTestId('checkout').first();
 	await co.getByRole('button', { name: /Check out \d+ for editing/ }).click();
@@ -226,6 +232,7 @@ test('an admin removes a tag from a clip and it stays removed', async ({ page })
 	await results.getByRole('button', { name: /Add .* selected to project/ }).click();
 	await expect(page.getByTestId('project-tags')).toContainText('to-remove');
 
+	await page.getByTestId('view-shoots').click();
 	await page.getByTestId('shoot').first().locator('button.title').click();
 	await page.getByRole('button', { name: 'Remove #to-remove' }).click();
 	await page.reload();

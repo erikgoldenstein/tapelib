@@ -868,7 +868,72 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         );
     }
 
+    // Count clips per ingest so each vertical ingest divider displays its clip count & date.
+    let mut ingest_counts: HashMap<tapelib_core::id::IngestId, usize> = HashMap::new();
+    for clip in &visible_clips {
+        *ingest_counts.entry(clip.ingest).or_insert(0) += 1;
+    }
+    let mut prev_ingest: Option<tapelib_core::id::IngestId> = None;
+
     for (idx, clip) in visible_clips.iter().enumerate() {
+        if !app.sort_by_lens && prev_ingest != Some(clip.ingest) {
+            prev_ingest = Some(clip.ingest);
+            let ing = snap.ingests.iter().find(|i| i.id == clip.ingest);
+            let ing_date = clip
+                .time
+                .map(|t| t.strftime("%d %b %Y").to_string())
+                .or_else(|| {
+                    ing.and_then(|i| i.dir.as_deref())
+                        .and_then(|d| d.get(..8))
+                        .filter(|d| d.bytes().all(|b| b.is_ascii_digit()))
+                        .map(|d| format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..8]))
+                })
+                .unwrap_or_else(|| "—".into());
+            let ing_label = clip
+                .device
+                .clone()
+                .or_else(|| ing.and_then(|i| i.source_kind.clone()))
+                .unwrap_or_else(|| "Ingest".into());
+            let ing_count = ingest_counts.get(&clip.ingest).copied().unwrap_or(1);
+            let divider = div()
+                .id(("ingest-div", idx))
+                .w(px(74.0))
+                .min_h(px(210.0))
+                .pl(px(8.0))
+                .pr(px(4.0))
+                .py(px(8.0))
+                .border_l_2()
+                .border_color(c(BORDER_ACCENT))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(c(ACCENT_INK))
+                        .child(ing_date),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(INK_PRIMARY))
+                        .child(ing_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(c(INK_TERTIARY))
+                        .child(format!(
+                            "{ing_count} clip{}",
+                            if ing_count == 1 { "" } else { "s" }
+                        )),
+                );
+            grid = grid.child(divider);
+        }
+
         let cid = clip.id;
         let clip_dur = clip.duration_s;
         let is_inspected = app.selected_clip == Some(cid);
