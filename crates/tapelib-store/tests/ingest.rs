@@ -820,3 +820,71 @@ fn a_catalog_from_another_journal_is_refused() {
         "a foreign catalog must not be caught up silently"
     );
 }
+
+#[test]
+fn ingests_between_fixity_plan_and_finish_are_not_misreported() {
+    // The fixity pass reads files without the archive lock (plan → execute → finish), so the
+    // archive can change in between. Deterministic stand-in for that race: change it between
+    // the steps and check what is journaled.
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = card(&t.path().join("card"));
+    let root = t.path().join("archive");
+    let mut a = open(&root);
+    ingest(&mut a, &src).unwrap();
+    let c = ContentId::of(b"movie two");
+    let first = a.content_path(c).unwrap().unwrap();
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&first, b"movie twO").unwrap();
+
+    let policy = tapelib_store::fixity::Policy::default();
+    let all = tapelib_store::fixity::RunOptions {
+        seal_check: true,
+        full: true,
+        sample: false,
+        everything: true,
+    };
+    let plan = a.plan_fixity(&policy, &all).unwrap();
+    let out = plan.execute();
+
+    // Meanwhile a new card arrives. (A re-ingest of the damaged card would deduplicate: the
+    // damage is not journaled yet, so the holder cannot change before finish.)
+    let dir = t.path().join("other");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("NEW.MP4"), b"arrived during the run").unwrap();
+    ingest(&mut a, &FolderSource::new(&dir, "other").assume_read_only()).unwrap();
+    let new = ContentId::of(b"arrived during the run");
+
+    // The sweep entry is accepted (the catalog re-derives its set), the damage found by the
+    // run is still reported, and the content sealed after the plan is not claimed checked.
+    let r = a.finish_fixity(out).unwrap();
+    assert!(r.failed.iter().any(|(x, _)| *x == c), "{r:?}");
+    assert!(
+        a.have(c).unwrap().is_none(),
+        "the damaged copy no longer counts"
+    );
+    assert!(
+        a.catalog()
+            .verifications_for(new)
+            .unwrap()
+            .iter()
+            .all(|v| v.method.as_deref() != Some("\"seal-check\"")),
+        "content sealed after the plan is not reported as seal-checked"
+    );
+    // Re-ingesting now replaces the damaged copy, and the next run is clean.
+    ingest(&mut a, &src).unwrap();
+    assert_ne!(a.content_path(c).unwrap().unwrap(), first);
+    let after = a.fixity(&policy, &all).unwrap();
+    assert!(after.failed.is_empty(), "{after:?}");
+
+    let live = a.catalog().dump().unwrap();
+    drop(a);
+    for f in ["catalog.db", "catalog.db-wal", "catalog.db-shm"] {
+        let _ = std::fs::remove_file(root.join("catalog").join(f));
+    }
+    assert_eq!(
+        open(&root).catalog().dump().unwrap(),
+        live,
+        "rebuild = live"
+    );
+}
