@@ -1038,6 +1038,7 @@ pub fn poster_jpeg(input: &Path, at_s: Option<f64>, max_width: u32) -> Result<Ve
     let pipeline = gst::Pipeline::new();
     crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
     let dec = gst::ElementFactory::make("decodebin").build()?;
+    crate::prefer_software_video_decoders(&dec);
     let sink = gst_app::AppSink::builder()
         .sync(false)
         .max_buffers(1)

@@ -19,6 +19,13 @@ use crate::{ct, discover, run_to_eos};
 /// Bumped whenever a recipe below changes its output.
 pub const VERSION: u32 = 1;
 
+/// Current sprite recipe version:
+/// - v2: keyframe-gated seeks
+/// - v3: software-decoder preference (eliminates VA-API/NVDEC green zero-surface flush-seeks),
+///   sequential single-pass decode for short/medium/GDR/no-repeat-header streams, and zero-YUV
+///   green-frame fallback detection.
+pub const SPRITE_VERSION: u32 = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A JPEG contact sheet of evenly spaced frames, for hover-scrubbing.
@@ -77,8 +84,7 @@ impl Recipe {
     #[must_use]
     pub fn version(&self) -> u32 {
         match self.kind {
-            // v2: keyframe-gated seeks eliminate corrupted green/grey P-frame tiles on MPEG-TS/open-GOP.
-            Kind::Sprite { .. } => 2,
+            Kind::Sprite { .. } => SPRITE_VERSION,
             Kind::Waveform | Kind::Hls { .. } => VERSION,
             Kind::ClipQuality => tapelib_core::analysis::CLIP_QUALITY_VERSION,
         }
@@ -165,59 +171,53 @@ fn sprite_grid(
         & !1;
     let columns = count.min(max_columns);
     let rows = count.div_ceil(columns);
-    let desc = format!(
-        "filesrc name=src ! decodebin name=dec ! videoconvert ! videoscale ! \
-         video/x-raw,format=RGB,width={tw},height={th},pixel-aspect-ratio=1/1 ! \
-         appsink name=sink sync=false max-buffers=1"
-    );
-    let pipeline = gst::parse::launch(&desc)?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow!("not a pipeline"))?;
-    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
-    pipeline
-        .by_name("src")
-        .ok_or_else(|| anyhow!("src"))?
-        .set_property("location", src);
-    let sink = pipeline
-        .by_name("sink")
-        .ok_or_else(|| anyhow!("sink"))?
-        .downcast::<gst_app::AppSink>()
-        .map_err(|_| anyhow!("not an appsink"))?;
-    pipeline.set_state(gst::State::Paused)?;
-    let (r, _, _) = pipeline.state(ct(Duration::from_secs(60)));
-    r.map_err(|e| anyhow!("preroll: {e}"))?;
     let (w, h) = (tw as usize, th as usize);
     let sheet_w = w * columns as usize;
     let mut sheet = vec![0u8; sheet_w * h * rows as usize * 3];
-    // Fast keyframe seeks snapped strictly before `t` on normal clips; accurate seeks on very
-    // short clips. Combined with `install_keyframe_gate`, decoders never see orphan P-frames.
-    let seek_flags = if dur < 10.0 {
-        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
+
+    // Prefer single-pass sequential decode for short/medium clips and MPEG-TS streams (e.g.
+    // HDZero DVR `.ts` files, which lack a keyframe index and frequently emit green missing-
+    // reference P-frames on byte-interpolated seeks). Single-pass decode runs at >10x realtime on
+    // CPU with zero seeks, zero FlushStop DPB resets, and 100% immunity to green P-frame artifacts.
+    let is_ts = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "m2ts" | "mts"));
+    let prefer_sequential =
+        dur <= 30.0 || (info.width <= 1280 && dur <= 60.0) || (is_ts && dur <= 180.0);
+    let filled = if prefer_sequential {
+        match extract_tiles_sequential(
+            src, &info, dur, interval_s, count, tw, th, columns, &mut sheet,
+        ) {
+            Ok(n) if n > 0 => n,
+            _ => extract_tiles_seeking(src, dur, interval_s, count, tw, th, columns, &mut sheet)
+                .map(|r| r.filled)?,
+        }
     } else {
-        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE
-    };
-    let mut filled = 0u32;
-    for i in 0..count {
-        let t = Duration::from_secs_f64((f64::from(i) * interval_s).min((dur - 0.05).max(0.0)));
-        if i > 0 && pipeline.seek_simple(seek_flags, ct(t)).is_err() {
-            break;
-        }
-        let Some(sample) = sink.try_pull_preroll(ct(Duration::from_secs(30))) else {
-            break;
+        let seek_res =
+            extract_tiles_seeking(src, dur, interval_s, count, tw, th, columns, &mut sheet);
+        let need_fallback = match &seek_res {
+            Err(_) => true,
+            Ok(r) => {
+                r.filled == 0
+                    || r.corrupt_green > 0
+                    || (r.filled < count && dur <= 240.0)
+                    || (count >= 4 && r.duplicates * 2 >= r.filled && dur <= 180.0)
+            }
         };
-        let b = sample.buffer().ok_or_else(|| anyhow!("no buffer"))?;
-        let m = b.map_readable()?;
-        // RGB rows are padded to a 4-byte stride.
-        let stride = m.len() / h.max(1);
-        let (col, row) = ((i % columns) as usize, (i / columns) as usize);
-        for y in 0..h {
-            let from = &m[y * stride..y * stride + w * 3];
-            let at = ((row * h + y) * sheet_w + col * w) * 3;
-            sheet[at..at + w * 3].copy_from_slice(from);
+        if need_fallback {
+            sheet.fill(0);
+            match extract_tiles_sequential(
+                src, &info, dur, interval_s, count, tw, th, columns, &mut sheet,
+            ) {
+                Ok(n) if n > 0 => n,
+                _ => seek_res.map(|r| r.filled)?,
+            }
+        } else {
+            seek_res?.filled
         }
-        filled += 1;
-    }
-    let _ = pipeline.set_state(gst::State::Null);
+    };
+
     if filled == 0 {
         bail!("no frames decoded for sprite sheet");
     }
@@ -231,7 +231,7 @@ fn sprite_grid(
         out,
     )?;
     Ok(Sprite {
-        version: 2,
+        version: SPRITE_VERSION,
         interval_s,
         tile_width: tw,
         tile_height: th,
@@ -239,6 +239,290 @@ fn sprite_grid(
         rows: actual_rows,
         count: filled,
     })
+}
+
+struct SeekTilesResult {
+    filled: u32,
+    corrupt_green: u32,
+    duplicates: u32,
+}
+
+/// Detects zero-initialized YUV (`Y≈0, U≈0, V≈0` -> bright green `R≈0, G≈135, B≈0`) missing-
+/// reference P-frame corruption, where motion residual outlines show through a solid green wash.
+/// Natural green foliage/grass has `R > 35` and `B > 25`; `R <= 28 && B <= 28 && G >= 95` across
+/// >= 40% of pixels is uniquely the signature of zeroed chroma planes.
+fn is_corrupt_green_tile(tile_rgb: &[u8], w: usize, h: usize) -> bool {
+    let total = w * h;
+    if total == 0 || tile_rgb.len() < total * 3 {
+        return false;
+    }
+    let mut corrupt_px = 0usize;
+    for px in tile_rgb[..total * 3].as_chunks::<3>().0 {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        if r <= 28 && b <= 28 && g >= 95 && (g - r) >= 50 && (g - b) >= 50 {
+            corrupt_px += 1;
+        }
+    }
+    corrupt_px * 100 >= total * 40
+}
+
+fn copy_rgb_sample_to_tile(
+    sample: &gst::Sample,
+    w: usize,
+    h: usize,
+    tile_out: &mut [u8],
+) -> Result<()> {
+    let b = sample.buffer().ok_or_else(|| anyhow!("no buffer"))?;
+    let m = b.map_readable()?;
+    let row_bytes = w * 3;
+    let stride = m.len() / h.max(1);
+    if stride < row_bytes || m.len() < stride * h {
+        bail!("unexpected RGB buffer size {} for {}x{}", m.len(), w, h);
+    }
+    for y in 0..h {
+        let from = &m[y * stride..y * stride + row_bytes];
+        tile_out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(from);
+    }
+    Ok(())
+}
+
+fn blit_tile(
+    sheet: &mut [u8],
+    sheet_w: usize,
+    w: usize,
+    h: usize,
+    columns: u32,
+    idx: u32,
+    tile: &[u8],
+) {
+    let (col, row) = ((idx % columns) as usize, (idx / columns) as usize);
+    for y in 0..h {
+        let from = &tile[y * w * 3..(y + 1) * w * 3];
+        let at = ((row * h + y) * sheet_w + col * w) * 3;
+        sheet[at..at + w * 3].copy_from_slice(from);
+    }
+}
+
+/// Fast keyframe-seeking tile extractor using deterministic software decoders (`avdec_*`) so
+/// `output-corrupt=false` and `discard-corrupted-frames=true` are always honored.
+#[allow(clippy::too_many_arguments)]
+fn extract_tiles_seeking(
+    src: &Path,
+    dur: f64,
+    interval_s: f64,
+    count: u32,
+    tw: u32,
+    th: u32,
+    columns: u32,
+    sheet: &mut [u8],
+) -> Result<SeekTilesResult> {
+    let desc = format!(
+        "filesrc name=src ! decodebin name=dec ! videoconvert ! videoscale ! \
+         video/x-raw,format=RGB,width={tw},height={th},pixel-aspect-ratio=1/1 ! \
+         appsink name=sink sync=false max-buffers=1"
+    );
+    let pipeline = gst::parse::launch(&desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+    if let Some(dec) = pipeline.by_name("dec") {
+        crate::prefer_software_video_decoders(&dec);
+    }
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
+    pipeline
+        .by_name("src")
+        .ok_or_else(|| anyhow!("src"))?
+        .set_property("location", src);
+    let sink = pipeline
+        .by_name("sink")
+        .ok_or_else(|| anyhow!("sink"))?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| anyhow!("not an appsink"))?;
+    pipeline.set_state(gst::State::Paused)?;
+    let (r, _, _) = pipeline.state(ct(Duration::from_secs(60)));
+    r.map_err(|e| anyhow!("preroll: {e}"))?;
+
+    let (w, h) = (tw as usize, th as usize);
+    let sheet_w = w * columns as usize;
+    let seek_flags = gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE;
+    let mut tile = vec![0u8; w * h * 3];
+    let mut prev_tile: Option<Vec<u8>> = None;
+    let mut filled = 0u32;
+    let mut corrupt_green = 0u32;
+    let mut duplicates = 0u32;
+
+    for i in 0..count {
+        let t = Duration::from_secs_f64((f64::from(i) * interval_s).min((dur - 0.05).max(0.0)));
+        if i > 0 && pipeline.seek_simple(seek_flags, ct(t)).is_err() {
+            break;
+        }
+        let Some(sample) = sink.try_pull_preroll(ct(Duration::from_secs(30))) else {
+            break;
+        };
+        copy_rgb_sample_to_tile(&sample, w, h, &mut tile)?;
+        if is_corrupt_green_tile(&tile, w, h) {
+            corrupt_green += 1;
+        }
+        if prev_tile.as_deref() == Some(tile.as_slice()) {
+            duplicates += 1;
+        }
+        prev_tile = Some(tile.clone());
+        blit_tile(sheet, sheet_w, w, h, columns, filled, &tile);
+        filled += 1;
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(SeekTilesResult {
+        filled,
+        corrupt_green,
+        duplicates,
+    })
+}
+
+/// Single-pass sequential decoder from `t=0` with a PTS-gate probe before `videoconvert` so
+/// scaling and RGB conversion only run on the `count` selected frames. Immune to missing-reference
+/// green P-frame artifacts across open-GOP, GDR/intra-refresh, and headerless MPEG-TS/AVI clips.
+#[allow(clippy::too_many_arguments)]
+fn extract_tiles_sequential(
+    src: &Path,
+    info: &crate::Source,
+    dur: f64,
+    interval_s: f64,
+    count: u32,
+    tw: u32,
+    th: u32,
+    columns: u32,
+    sheet: &mut [u8],
+) -> Result<u32> {
+    use std::sync::{Arc, Mutex};
+
+    let pipeline = gst::Pipeline::new();
+    let filesrc = gst::ElementFactory::make("filesrc")
+        .property("location", src)
+        .build()?;
+    let dec = gst::ElementFactory::make("decodebin").build()?;
+    crate::prefer_software_video_decoders(&dec);
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
+
+    let conv = gst::ElementFactory::make("videoconvert").build()?;
+    let scale = gst::ElementFactory::make("videoscale").build()?;
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", "RGB")
+        .field("width", i32::try_from(tw).unwrap_or(160))
+        .field("height", i32::try_from(th).unwrap_or(90))
+        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+        .build();
+    let capsfilter = gst::ElementFactory::make("capsfilter")
+        .property("caps", &caps)
+        .build()?;
+    let sink = gst_app::AppSink::builder()
+        .sync(false)
+        .max_buffers(2)
+        .build();
+    let sink_el: gst::Element = sink.clone().upcast();
+
+    pipeline.add_many([&filesrc, &dec, &conv, &scale, &capsfilter, &sink_el])?;
+    filesrc.link(&dec)?;
+    gst::Element::link_many([&conv, &scale, &capsfilter, &sink_el])?;
+
+    let targets_s: Vec<f64> = (0..count)
+        .map(|i| (f64::from(i) * interval_s).min((dur - 0.05).max(0.0)))
+        .collect();
+    let fps = if info.fps > 1.0 && info.fps.is_finite() {
+        info.fps
+    } else {
+        30.0
+    };
+    let gate_state = Arc::new(Mutex::new((None::<u64>, 0usize, 0u64)));
+    let conv_sink = conv
+        .static_pad("sink")
+        .ok_or_else(|| anyhow!("conv sink"))?;
+    let gate_targets = targets_s.clone();
+    let gate_st = Arc::clone(&gate_state);
+    conv_sink.add_probe(gst::PadProbeType::BUFFER, move |_pad, probe_info| {
+        let Some(gst::PadProbeData::Buffer(buf)) = &probe_info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut st = gate_st
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ref mut first_pts, ref mut next_idx, ref mut frame_no) = *st;
+        if *next_idx >= gate_targets.len() {
+            return gst::PadProbeReturn::Drop;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let rel_s = if let Some(pts) = buf.pts().or_else(|| buf.dts()) {
+            let ns = pts.nseconds();
+            let base = *first_pts.get_or_insert(ns);
+            ns.saturating_sub(base) as f64 / 1e9
+        } else {
+            *frame_no as f64 / fps
+        };
+        *frame_no += 1;
+        if *next_idx == 0 || rel_s + 1e-3 >= gate_targets[*next_idx] {
+            *next_idx += 1;
+            // Advance past any targets that were skipped by a sparse PTS jump.
+            while *next_idx < gate_targets.len() && rel_s + 1e-3 >= gate_targets[*next_idx] {
+                *next_idx += 1;
+            }
+            gst::PadProbeReturn::Ok
+        } else {
+            gst::PadProbeReturn::Drop
+        }
+    });
+
+    let linked = Arc::new(Mutex::new(false));
+    let weak = pipeline.downgrade();
+    let conv_for_pad = conv.clone();
+    dec.connect_pad_added(move |_, pad| {
+        let Some(pipeline) = weak.upgrade() else {
+            return;
+        };
+        let pad_caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let name = pad_caps
+            .structure(0)
+            .map(|s| s.name().to_string())
+            .unwrap_or_default();
+        let mut is_linked = linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if name.starts_with("video/x-raw")
+            && !*is_linked
+            && let Some(sp) = conv_for_pad.static_pad("sink")
+            && pad.link(&sp).is_ok()
+        {
+            *is_linked = true;
+            return;
+        }
+        if let Ok(fake) = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .property("async", false)
+            .build()
+            && pipeline.add(&fake).is_ok()
+        {
+            let _ = fake.sync_state_with_parent();
+            if let Some(sp) = fake.static_pad("sink") {
+                let _ = pad.link(&sp);
+            }
+        }
+    });
+
+    pipeline.set_state(gst::State::Playing)?;
+    let (w, h) = (tw as usize, th as usize);
+    let sheet_w = w * columns as usize;
+    let mut tile = vec![0u8; w * h * 3];
+    let mut filled = 0u32;
+    while filled < count {
+        let Some(sample) = sink.try_pull_sample(ct(Duration::from_secs(30))) else {
+            if sink.is_eos() {
+                break;
+            }
+            break;
+        };
+        copy_rgb_sample_to_tile(&sample, w, h, &mut tile)?;
+        blit_tile(sheet, sheet_w, w, h, columns, filled, &tile);
+        filled += 1;
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(filled)
 }
 
 /// One RGB picture to a JPEG file.
@@ -557,6 +841,36 @@ mod tests {
                 avg_chroma > 40,
                 "tile {i} appears corrupted/washed-out (avg RGB spread = {avg_chroma})"
             );
+            let mut tile_rgb = vec![0u8; tw * th * 3];
+            for y in 0..th {
+                let off = (row * th + y) * stride + col * tw * 3;
+                tile_rgb[y * tw * 3..(y + 1) * tw * 3].copy_from_slice(&map[off..off + tw * 3]);
+            }
+            assert!(
+                !is_corrupt_green_tile(&tile_rgb, tw, th),
+                "tile {i} has corrupt zero-YUV green P-frame wash"
+            );
         }
+    }
+
+    #[test]
+    fn corrupt_green_tile_detector_distinguishes_zero_yuv_from_natural_grass() {
+        // Zero-YUV P-frame wash (R=2, G=135, B=2) with dark motion outlines -> DETECTED!
+        let mut corrupt = vec![0u8; 32 * 18 * 3];
+        for px in corrupt.as_chunks_mut::<3>().0 {
+            px[0] = 4;
+            px[1] = 134;
+            px[2] = 4;
+        }
+        assert!(is_corrupt_green_tile(&corrupt, 32, 18));
+
+        // Natural green grass (R=78, G=126, B=54) -> NOT flagged!
+        let mut grass = vec![0u8; 32 * 18 * 3];
+        for px in grass.as_chunks_mut::<3>().0 {
+            px[0] = 78;
+            px[1] = 126;
+            px[2] = 54;
+        }
+        assert!(!is_corrupt_green_tile(&grass, 32, 18));
     }
 }

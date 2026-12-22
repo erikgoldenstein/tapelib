@@ -1314,8 +1314,12 @@ async fn content_sprite(
         let prebuilt =
             tapelib_store::derived::derivative_for_from_catalog(&root, cat, c, "sprite-160")?
                 .and_then(|(sp, d)| {
+                    if d.recipes_version < media::CURRENT_SPRITE_VERSION {
+                        return None;
+                    }
                     serde_json::from_value::<media::SpriteMeta>(d.made)
                         .ok()
+                        .filter(|meta| meta.version >= media::CURRENT_SPRITE_VERSION)
                         .map(|meta| (sp, meta))
                 });
         Ok((path, prebuilt))

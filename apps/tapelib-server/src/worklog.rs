@@ -111,7 +111,12 @@ pub fn compute_pending_queues(
 
     let specs: &[(&str, &str, u32, &str)] = &[
         ("proxy", "h264-gop12-half", 1, "worker"),
-        ("sprite", "sprite-160", 2, "worker"),
+        (
+            "sprite",
+            "sprite-160",
+            crate::media::CURRENT_SPRITE_VERSION,
+            "worker",
+        ),
         ("hls", "hls-720", 1, "worker"),
         ("waveform", "waveform", 1, "worker"),
         ("thumb", "thumb-512", 1, "worker"),

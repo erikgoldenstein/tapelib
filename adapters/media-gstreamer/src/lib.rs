@@ -40,6 +40,40 @@ pub fn ct(d: Duration) -> gst::ClockTime {
     gst::ClockTime::from_nseconds(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Reorders `decodebin` candidate video decoders so deterministic software decoders (`avdec_*`)
+/// are preferred ahead of hardware decoders (`va*`, `nv*`, `v4l2*`, `qsv*`) for this pipeline.
+///
+/// Hardware decoders (`vah264dec`/`vah265dec`/`nvh264dec`/`nvh265dec`) do not support
+/// `output-corrupt=false` and frequently emit zeroed NV12 surfaces (`Y=0, U=0, V=0` -> solid green
+/// frames with motion residual outlines) after flush-seeks on MPEG-TS, open-GOP, or non-IDR
+/// streams. Hardware decoders remain at the end of the candidate list as a fallback.
+pub fn prefer_software_video_decoders(decodebin: &gst::Element) {
+    decodebin.connect("autoplug-sort", false, |values| {
+        let factories = values.get(3)?.get::<gst::glib::ValueArray>().ok()?;
+        let mut sw = Vec::with_capacity(factories.len());
+        let mut hw = Vec::new();
+        for val in factories.as_slice() {
+            let is_hw_video_dec = val.get::<gst::ElementFactory>().is_ok_and(|f| {
+                let klass = f.klass();
+                let name = f.name();
+                klass.contains("Decoder")
+                    && klass.contains("Video")
+                    && (name.starts_with("va")
+                        || name.starts_with("nv")
+                        || name.starts_with("v4l2")
+                        || name.starts_with("qsv"))
+            });
+            if is_hw_video_dec {
+                hw.push(val.clone());
+            } else {
+                sw.push(val.clone());
+            }
+        }
+        let sorted = gst::glib::ValueArray::new(sw.into_iter().chain(hw));
+        Some(sorted.to_value())
+    });
+}
+
 /// Prevents video decoders (`avdec_*`, `vah264dec`/`vah265dec`, `nvh264dec`/`nvh265dec`) from
 /// decoding reference-less P/B frames after mid-GOP seeks (especially in MPEG-TS or open-GOP
 /// streams), which otherwise render as solid green/grey frames with motion residual outlines.
@@ -47,8 +81,8 @@ pub fn ct(d: Duration) -> gst::ClockTime {
 /// Connects to `deep-element-added` on `bin` (a `Pipeline` or `decodebin`) and for every video
 /// decoder:
 /// 1. Disables corrupt frame output (`output-corrupt=false`, `discard-corrupted-frames=true`).
-/// 2. Installs a sink-pad probe that drops `DELTA_UNIT` buffers on start and after every
-///    `FlushStop` until a clean keyframe arrives.
+/// 2. Installs a sink-pad probe that drops `DELTA_UNIT` buffers/buffer-lists on start and after
+///    every `FlushStop` until a clean keyframe arrives.
 pub fn install_keyframe_gate(bin: &gst::Bin) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -72,6 +106,7 @@ pub fn install_keyframe_gate(bin: &gst::Bin) {
         let awaiting_keyframe = Arc::new(AtomicBool::new(true));
         sink_pad.add_probe(
             gst::PadProbeType::BUFFER
+                | gst::PadProbeType::BUFFER_LIST
                 | gst::PadProbeType::EVENT_DOWNSTREAM
                 | gst::PadProbeType::EVENT_FLUSH,
             move |_pad, info| match &info.data {
@@ -87,6 +122,20 @@ pub fn install_keyframe_gate(bin: &gst::Bin) {
                         if flags.contains(gst::BufferFlags::DELTA_UNIT)
                             || flags.contains(gst::BufferFlags::CORRUPTED)
                         {
+                            return gst::PadProbeReturn::Drop;
+                        }
+                        awaiting_keyframe.store(false, Ordering::Relaxed);
+                    }
+                    gst::PadProbeReturn::Ok
+                }
+                Some(gst::PadProbeData::BufferList(list)) => {
+                    if awaiting_keyframe.load(Ordering::Relaxed) {
+                        let has_key = list.iter().any(|b| {
+                            let f = b.flags();
+                            !f.contains(gst::BufferFlags::DELTA_UNIT)
+                                && !f.contains(gst::BufferFlags::CORRUPTED)
+                        });
+                        if !has_key {
                             return gst::PadProbeReturn::Drop;
                         }
                         awaiting_keyframe.store(false, Ordering::Relaxed);

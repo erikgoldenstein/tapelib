@@ -473,7 +473,7 @@ impl Session {
     /// Fetches a hover-scrub JPEG sprite sheet (prebuilt worker `sprite-160` when available,
     /// otherwise a compact on-demand contact sheet sized to `width` × `frames`).
     pub fn fetch_sprite(&self, content: ContentId, width: u32, frames: u32) -> Result<SpriteSheet> {
-        let path = format!("/v1/contents/{content}/sprite?width={width}&frames={frames}");
+        let path = format!("/v1/contents/{content}/sprite?width={width}&frames={frames}&v=3");
         let (jpeg, headers) = self.client.get_bytes_with_headers(&path)?;
         let parse_u32 = |k: &str, default: u32| -> u32 {
             headers

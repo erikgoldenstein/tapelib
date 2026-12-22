@@ -217,7 +217,7 @@ export const posterUrl = (content: string, at?: number, width = 480) => {
 
 /** Hover-scrub JPEG contact sheet URL (prebuilt worker sprite or cached on-demand strip). */
 export const spriteUrl = (content: string, width = 220, frames = 16) =>
-	`/v1/contents/${content}/sprite?width=${width}&frames=${frames}`;
+	`/v1/contents/${content}/sprite?width=${width}&frames=${frames}&v=3`;
 
 export interface Metrics {
 	contents: number;

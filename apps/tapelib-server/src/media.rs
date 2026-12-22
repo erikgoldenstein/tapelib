@@ -42,6 +42,8 @@ use crate::{ApiFailure, api_err};
 /// Cached on-demand preview sprite sheet (JPEG bytes + tile grid metadata).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SpriteMeta {
+    #[serde(default)]
+    pub version: u32,
     pub interval_s: f64,
     pub tile_width: u32,
     pub tile_height: u32,
@@ -650,6 +652,11 @@ pub async fn poster_response(
     }
 }
 
+/// Current sprite recipe version required before serving a prebuilt worker `sprite-160`.
+/// Older v1/v2 sprites on disk are bypassed in favor of clean v3 on-demand generation until
+/// workers regenerate them.
+pub const CURRENT_SPRITE_VERSION: u32 = 3;
+
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SpriteQuery {
@@ -661,6 +668,9 @@ pub struct SpriteQuery {
     /// when serving a prebuilt worker sprite sheet.
     #[serde(default)]
     pub frames: Option<u32>,
+    /// Optional cache-busting sprite schema version (e.g. `v=3`).
+    #[serde(default)]
+    pub v: Option<u32>,
 }
 
 /// Serves a hover-scrub JPEG sprite sheet: returns the worker's prebuilt `sprite-160` derivative
@@ -682,6 +692,7 @@ pub async fn sprite_response(
             Bytes::from(bytes),
             &meta,
             "worker",
+            q.v.is_some(),
         ));
     }
 
@@ -751,7 +762,7 @@ pub async fn sprite_response(
     };
 
     match res {
-        Ok((jpeg, meta)) => Ok(build_sprite_http_response(jpeg, &meta, "on-demand")),
+        Ok((jpeg, meta)) => Ok(build_sprite_http_response(jpeg, &meta, "on-demand", false)),
         Err(e) => Err(api_err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "sprite-failed",
@@ -760,15 +771,22 @@ pub async fn sprite_response(
     }
 }
 
-fn build_sprite_http_response(jpeg: Bytes, meta: &SpriteMeta, source: &'static str) -> Response {
+fn build_sprite_http_response(
+    jpeg: Bytes,
+    meta: &SpriteMeta,
+    source: &'static str,
+    immutable: bool,
+) -> Response {
+    let cache_control = if immutable {
+        "public, max-age=86400, immutable"
+    } else {
+        "public, max-age=3600"
+    };
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE.as_str(), "image/jpeg".to_owned()),
-            (
-                header::CACHE_CONTROL.as_str(),
-                "public, max-age=86400, immutable".to_owned(),
-            ),
+            (header::CACHE_CONTROL.as_str(), cache_control.to_owned()),
             ("x-sprite-cols", meta.columns.to_string()),
             ("x-sprite-rows", meta.rows.to_string()),
             ("x-sprite-count", meta.count.to_string()),

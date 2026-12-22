@@ -85,9 +85,11 @@ impl std::fmt::Debug for HlsManager {
 
 impl Default for HlsManager {
     fn default() -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let tmp = std::env::temp_dir();
         sweep_stale_dirs(&tmp);
-        let base_dir = tmp.join(format!("tapelib-hls-{}", std::process::id()));
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base_dir = tmp.join(format!("tapelib-hls-{}-{seq}", std::process::id()));
         Self {
             base_dir,
             sessions: Mutex::new(HashMap::new()),
@@ -788,6 +790,7 @@ fn sweep_stale_dirs(tmp: &Path) {
         let Some(pid) = name
             .to_str()
             .and_then(|n| n.strip_prefix("tapelib-hls-"))
+            .and_then(|rest| rest.split('-').next())
             .and_then(|p| p.parse::<u32>().ok())
         else {
             continue;
