@@ -231,9 +231,15 @@ pub struct ClipAnalysisSummary {
     /// Quantized `0..=100` per-bucket motion speed strip (≤24 buckets).
     #[serde(default)]
     pub motion_strip: Vec<u8>,
-    /// Quantized `0..=100` per-bucket camera shake strip (≤24 buckets).
+    /// Quantized `0..=100` per-bucket camera shake strip (≤24 buckets, peak-preserving).
     #[serde(default)]
     pub shake_strip: Vec<u8>,
+    /// Quantized `0..=100` per-bucket blown-highlight fraction strip (≤24 buckets, peak-preserving).
+    #[serde(default)]
+    pub highlight_strip: Vec<u8>,
+    /// Quantized `0..=100` per-bucket crushed-shadow fraction strip (≤24 buckets, peak-preserving).
+    #[serde(default)]
+    pub shadow_strip: Vec<u8>,
 }
 
 impl ClipAnalysis {
@@ -244,8 +250,10 @@ impl ClipAnalysis {
         let focus_strip = downsample_metric(&self.segments, 24, |s| s.sharpness, false);
         let exposure_strip = downsample_metric(&self.segments, 24, |s| s.exposure, false);
         let motion_strip = downsample_metric(&self.segments, 24, |s| s.motion, false);
-        // Preserve peak shake per bucket so short crash/impact spikes never average away!
+        // Preserve peak shake & clipping per bucket so short spikes never average away!
         let shake_strip = downsample_metric(&self.segments, 24, |s| s.shake, true);
+        let highlight_strip = downsample_metric(&self.segments, 24, |s| s.highlight_clip, true);
+        let shadow_strip = downsample_metric(&self.segments, 24, |s| s.shadow_clip, true);
         ClipAnalysisSummary {
             analyzer: self.analyzer.clone(),
             version: self.version,
@@ -271,6 +279,8 @@ impl ClipAnalysis {
             exposure_strip,
             motion_strip,
             shake_strip,
+            highlight_strip,
+            shadow_strip,
         }
     }
 }
@@ -332,6 +342,8 @@ impl SelectLens {
                 exposure: MetricRange::new(0.42, 1.0, false),
                 motion: MetricRange::new(0.12, 0.85, false),
                 shake: MetricRange::new(0.0, 0.28, false),
+                highlights: MetricRange::new(0.0, 0.35, false),
+                shadows: MetricRange::new(0.0, 0.40, false),
                 max_clip: 0.35,
                 min_duration_s: 1.0,
                 handle_s: 0.5,
@@ -342,6 +354,8 @@ impl SelectLens {
                 exposure: MetricRange::new(0.45, 1.0, false),
                 motion: MetricRange::new(0.0, 0.16, false),
                 shake: MetricRange::new(0.0, 0.16, false),
+                highlights: MetricRange::new(0.0, 0.35, false),
+                shadows: MetricRange::new(0.0, 0.40, false),
                 max_clip: 0.35,
                 min_duration_s: 1.0,
                 handle_s: 0.5,
@@ -352,6 +366,8 @@ impl SelectLens {
                 exposure: MetricRange::new(0.35, 1.0, false),
                 motion: MetricRange::new(0.35, 1.0, false),
                 shake: MetricRange::new(0.0, 0.55, false),
+                highlights: MetricRange::new(0.0, 0.45, false),
+                shadows: MetricRange::new(0.0, 0.50, false),
                 max_clip: 0.45,
                 min_duration_s: 0.8,
                 handle_s: 0.5,
@@ -363,6 +379,8 @@ impl SelectLens {
                 motion: MetricRange::new(0.0, 1.0, false),
                 // Inverted: select high-shake / crash / impact moments!
                 shake: MetricRange::new(0.42, 1.0, false),
+                highlights: MetricRange::new(0.0, 1.0, false),
+                shadows: MetricRange::new(0.0, 1.0, false),
                 max_clip: 1.0,
                 min_duration_s: 0.3,
                 handle_s: 1.0,
@@ -373,6 +391,8 @@ impl SelectLens {
                 exposure: MetricRange::new(0.45, 1.0, false),
                 motion: MetricRange::new(0.0, 1.0, false),
                 shake: MetricRange::new(0.0, 0.32, false),
+                highlights: MetricRange::new(0.0, 0.35, false),
+                shadows: MetricRange::new(0.0, 0.40, false),
                 max_clip: 0.35,
                 min_duration_s: 1.0,
                 handle_s: 0.5,
@@ -383,6 +403,7 @@ impl SelectLens {
 }
 
 /// Inclusive normalized range `[min, max]` with optional inversion (select outside range).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MetricRange {
     pub min: f32,
@@ -404,12 +425,19 @@ impl MetricRange {
 }
 
 /// Full granular Cutdown-style parameter set for selecting moments from a [`ClipAnalysis`].
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SelectFilter {
     pub focus: MetricRange,
     pub exposure: MetricRange,
     pub motion: MetricRange,
     pub shake: MetricRange,
+    /// Blown-highlight fraction range (`0.0..=1.0`, e.g. `0.20..=1.0` to hunt overexposed shots).
+    #[serde(default = "default_unit_range")]
+    pub highlights: MetricRange,
+    /// Crushed-shadow fraction range (`0.0..=1.0`, e.g. `0.30..=1.0` to hunt dark/underexposed shots).
+    #[serde(default = "default_unit_range")]
+    pub shadows: MetricRange,
     /// Maximum tolerated shadow or highlight clip fraction (`0.0..=1.0`).
     pub max_clip: f32,
     /// Minimum contiguous moment length in seconds.
@@ -418,6 +446,10 @@ pub struct SelectFilter {
     pub handle_s: f64,
     /// When true, only segments flagged with `impact` match.
     pub impacts_only: bool,
+}
+
+const fn default_unit_range() -> MetricRange {
+    MetricRange::new(0.0, 1.0, false)
 }
 
 /// One matched contiguous moment extracted under a [`SelectFilter`].
@@ -447,7 +479,10 @@ impl SelectFilter {
             // Backwards-compatible fallback for v1 records lacking `shake`.
             (1.0 - seg.stability).clamp(0.0, 1.0)
         };
-        let clip_ok = seg.shadow_clip <= self.max_clip && seg.highlight_clip <= self.max_clip;
+        let clip_ok = seg.shadow_clip <= self.max_clip
+            && seg.highlight_clip <= self.max_clip
+            && self.highlights.matches(seg.highlight_clip)
+            && self.shadows.matches(seg.shadow_clip);
         self.focus.matches(seg.sharpness)
             && self.exposure.matches(seg.exposure)
             && self.motion.matches(seg.motion)
@@ -459,6 +494,10 @@ impl SelectFilter {
     /// `(matched_bucket_flags, match_ratio_0_to_1)`.
     #[must_use]
     pub fn evaluate_summary(&self, sum: &ClipAnalysisSummary) -> (Vec<bool>, f32) {
+        if self.impacts_only && sum.impact_count == 0 {
+            let len = sum.focus_strip.len().max(sum.strip.len()).max(1);
+            return (vec![false; len], 0.0);
+        }
         let n = sum
             .focus_strip
             .len()
@@ -470,7 +509,9 @@ impl SelectFilter {
             let shake = (1.0 - sum.mean_stability).clamp(0.0, 1.0);
             let ok = self.focus.matches(sum.mean_sharpness)
                 && self.exposure.matches(sum.mean_exposure)
-                && self.shake.matches(shake);
+                && self.shake.matches(shake)
+                && self.highlights.matches(sum.mean_highlight_clip)
+                && self.shadows.matches(sum.mean_shadow_clip);
             let flags = vec![ok; sum.strip.len().max(1)];
             return (flags, if ok { 1.0 } else { 0.0 });
         }
@@ -481,10 +522,20 @@ impl SelectFilter {
             let exposure = f32::from(sum.exposure_strip[i]) / 100.0;
             let motion = f32::from(sum.motion_strip[i]) / 100.0;
             let shake = f32::from(sum.shake_strip[i]) / 100.0;
+            let hi = sum
+                .highlight_strip
+                .get(i)
+                .map_or(sum.mean_highlight_clip, |&v| f32::from(v) / 100.0);
+            let sh = sum
+                .shadow_strip
+                .get(i)
+                .map_or(sum.mean_shadow_clip, |&v| f32::from(v) / 100.0);
             let ok = self.focus.matches(focus)
                 && self.exposure.matches(exposure)
                 && self.motion.matches(motion)
-                && self.shake.matches(shake);
+                && self.shake.matches(shake)
+                && self.highlights.matches(hi)
+                && self.shadows.matches(sh);
             if ok {
                 hits += 1;
             }

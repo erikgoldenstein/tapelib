@@ -3676,6 +3676,15 @@
             },
             "description": "Quantized `0..=100` per-bucket focus strip (≤24 buckets) for live library lens scoring."
           },
+          "highlight_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket blown-highlight fraction strip (≤24 buckets, peak-preserving)."
+          },
           "impact_count": {
             "type": "integer",
             "format": "int32",
@@ -3738,6 +3747,15 @@
             "format": "int32",
             "minimum": 0
           },
+          "shadow_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket crushed-shadow fraction strip (≤24 buckets, peak-preserving)."
+          },
           "shake_strip": {
             "type": "array",
             "items": {
@@ -3745,7 +3763,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "Quantized `0..=100` per-bucket camera shake strip (≤24 buckets)."
+            "description": "Quantized `0..=100` per-bucket camera shake strip (≤24 buckets, peak-preserving)."
           },
           "strip": {
             "type": "array",
@@ -4766,6 +4784,46 @@
           "seal-check"
         ]
       },
+      "MetricConstraint": {
+        "type": "object",
+        "description": "One granular numeric metric scale constraint (`0..=100` percentage range with optional invert).",
+        "required": [
+          "metric",
+          "label"
+        ],
+        "properties": {
+          "invert": {
+            "type": "boolean",
+            "description": "When true, matches values OUTSIDE `[min, max]`."
+          },
+          "label": {
+            "type": "string",
+            "description": "Transparent human-readable description shown in `\"Read as:\"` chips."
+          },
+          "max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Inclusive upper bound (`0..=100`).",
+            "minimum": 0
+          },
+          "metric": {
+            "type": "string",
+            "description": "Canonical metric key: `focus`, `exposure`, `motion`, `shake`, `highlights`, `shadows`."
+          },
+          "min": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Inclusive lower bound (`0..=100`).",
+            "minimum": 0
+          }
+        }
+      },
       "Mode": {
         "type": "string",
         "enum": [
@@ -4860,7 +4918,7 @@
       },
       "ParsedQuery": {
         "type": "object",
-        "description": "Parsed representation of a search query.",
+        "description": "Parsed representation of a compound clip search query.",
         "required": [
           "dates",
           "tags",
@@ -4891,12 +4949,37 @@
             },
             "description": "Explicit `ext:` filters (lowercase without leading dot)."
           },
+          "impacts_only": {
+            "type": "boolean",
+            "description": "Require at least one detected crash/impact spike in the clip."
+          },
+          "lens": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional named intent lens (`cinematic`, `static`, `action`, `crash`, `clean`)."
+          },
+          "metrics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricConstraint"
+            },
+            "description": "Granular visual metric scale constraints (`focus`, `exposure`, `motion`, `shake`,\n`highlights`, `shadows`), evaluated together on co-occurring timeline buckets."
+          },
           "notes": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Parts of the query that were not used, and why (an ambiguous date)."
+            "description": "Parts of the query that were not used or have caveats (ambiguous dates, pending audio analysis)."
+          },
+          "speech_phrases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Spoken phrases extracted for audio/transcript search (evaluated when audio analysis exists;\nreported transparently in `notes` until audio analysis is enabled)."
           },
           "tags": {
             "type": "array",

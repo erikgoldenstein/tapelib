@@ -1142,6 +1142,8 @@ export interface components {
             flags?: string[];
             /** @description Quantized `0..=100` per-bucket focus strip (≤24 buckets) for live library lens scoring. */
             focus_strip?: number[];
+            /** @description Quantized `0..=100` per-bucket blown-highlight fraction strip (≤24 buckets, peak-preserving). */
+            highlight_strip?: number[];
             /** Format: int32 */
             impact_count?: number;
             /** Format: float */
@@ -1169,7 +1171,9 @@ export interface components {
             rating: components["schemas"]["QualityBand"];
             /** Format: int32 */
             scene_cut_count: number;
-            /** @description Quantized `0..=100` per-bucket camera shake strip (≤24 buckets). */
+            /** @description Quantized `0..=100` per-bucket crushed-shadow fraction strip (≤24 buckets, peak-preserving). */
+            shadow_strip?: number[];
+            /** @description Quantized `0..=100` per-bucket camera shake strip (≤24 buckets, peak-preserving). */
             shake_strip?: number[];
             /** @description Compact per-segment quality bands (downsampled to at most 24 buckets). */
             strip?: components["schemas"]["QualityBand"][];
@@ -1496,6 +1500,25 @@ export interface components {
         };
         /** @enum {string} */
         Method: "read-back" | "sample" | "full" | "copy" | "drill" | "seal-check";
+        /** @description One granular numeric metric scale constraint (`0..=100` percentage range with optional invert). */
+        MetricConstraint: {
+            /** @description When true, matches values OUTSIDE `[min, max]`. */
+            invert?: boolean;
+            /** @description Transparent human-readable description shown in `"Read as:"` chips. */
+            label: string;
+            /**
+             * Format: int32
+             * @description Inclusive upper bound (`0..=100`).
+             */
+            max?: number | null;
+            /** @description Canonical metric key: `focus`, `exposure`, `motion`, `shake`, `highlights`, `shadows`. */
+            metric: string;
+            /**
+             * Format: int32
+             * @description Inclusive lower bound (`0..=100`).
+             */
+            min?: number | null;
+        };
         /** @enum {string} */
         Mode: "links" | "clones";
         OccurrenceDetail: {
@@ -1517,7 +1540,7 @@ export interface components {
             /** Format: int64 */
             size: number;
         };
-        /** @description Parsed representation of a search query. */
+        /** @description Parsed representation of a compound clip search query. */
         ParsedQuery: {
             /** @description Normalized date filters (`YYYY-MM-DD` or `YYYY-MM`). */
             dates: string[];
@@ -1525,8 +1548,22 @@ export interface components {
             devices: string[];
             /** @description Explicit `ext:` filters (lowercase without leading dot). */
             extensions: string[];
-            /** @description Parts of the query that were not used, and why (an ambiguous date). */
+            /** @description Require at least one detected crash/impact spike in the clip. */
+            impacts_only?: boolean;
+            /** @description Optional named intent lens (`cinematic`, `static`, `action`, `crash`, `clean`). */
+            lens?: string | null;
+            /**
+             * @description Granular visual metric scale constraints (`focus`, `exposure`, `motion`, `shake`,
+             *     `highlights`, `shadows`), evaluated together on co-occurring timeline buckets.
+             */
+            metrics?: components["schemas"]["MetricConstraint"][];
+            /** @description Parts of the query that were not used or have caveats (ambiguous dates, pending audio analysis). */
             notes?: string[];
+            /**
+             * @description Spoken phrases extracted for audio/transcript search (evaluated when audio analysis exists;
+             *     reported transparently in `notes` until audio analysis is enabled).
+             */
+            speech_phrases?: string[];
             /** @description Project/tag filters (evaluated with hierarchical inheritance). */
             tags: string[];
             /** @description Free-text terms (all must match across camera/path/shoot/card/tags). */

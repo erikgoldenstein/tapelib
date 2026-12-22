@@ -874,6 +874,18 @@ pub fn search_clips(
     let tags_map = cat.tags_by_content()?;
     let probes = cat.probes()?;
     let derivatives = cat.derivatives()?;
+    let mut analyses: HashMap<ContentId, tapelib_core::analysis::ClipAnalysisSummary> =
+        HashMap::new();
+    for ((cid, recipe), d) in &derivatives {
+        if d.kind == "analysis"
+            && recipe == tapelib_core::analysis::CLIP_QUALITY_RECIPE
+            && let Ok(sum) = serde_json::from_value::<tapelib_core::analysis::ClipAnalysisSummary>(
+                d.made.clone(),
+            )
+        {
+            analyses.insert(*cid, sum);
+        }
+    }
 
     let mut shoot_for: HashMap<ContentId, (ContentId, Option<String>)> = HashMap::new();
     for sh in shoots {
@@ -923,6 +935,8 @@ pub fn search_clips(
                 carrier_label,
                 make,
                 model,
+                analysis: analyses.get(&clip.id),
+                transcript: None,
             },
         ) {
             continue;
