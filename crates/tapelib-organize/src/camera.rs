@@ -64,45 +64,197 @@ pub fn combine_make_model(make: Option<&str>, model: Option<&str>) -> Option<Str
     }
 }
 
-fn infer_vendor_from_tag(tag_key: &str, tag_val: &str) -> Option<CameraInference> {
-    let low = tag_val.to_ascii_lowercase();
-    let known: &[(&str, &str, Option<&str>)] = &[
-        ("gopro", "GoPro", None),
-        ("dji", "DJI", None),
-        ("insta360", "Insta360", None),
-        ("hdzero", "HDZero", Some("DVR")),
-        ("walksnail", "Walksnail", Some("Avatar")),
-        ("blackmagic", "Blackmagic", None),
-        ("sony", "Sony", None),
-        ("xavc", "Sony", Some("XAVC")),
-        ("canon", "Canon", None),
-        ("nikon", "Nikon", None),
-        ("fujifilm", "Fujifilm", None),
-        ("panasonic", "Panasonic", None),
-        ("lumix", "Panasonic", Some("Lumix")),
-        ("iphone", "Apple", Some("iPhone")),
-        ("apple", "Apple", None),
-        ("pixel", "Google", Some("Pixel")),
-        ("sound devices", "Sound Devices", None),
-        ("mixpre", "Sound Devices", Some("MixPre")),
-        ("zoom", "Zoom", None),
-        ("tascam", "Tascam", None),
-        ("red digital", "RED", None),
-        ("arri", "ARRI", None),
-    ];
-    for &(needle, make, model) in known {
-        if low.contains(needle) {
-            let name = combine_make_model(Some(make), model).unwrap_or_else(|| make.to_owned());
-            return Some(CameraInference {
-                name,
-                make: Some(make.to_owned()),
-                model: model.map(str::to_owned),
-                confidence: CameraConfidence::ContainerTag,
-                evidence: format!("tag {tag_key}={tag_val}"),
-            });
+const BUILTIN: &str = include_str!("../devices.toml");
+
+/// The device signatures (`devices.toml`): data, so a new device never needs code.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signatures {
+    #[serde(default)]
+    tag: Vec<TagRule>,
+    #[serde(default)]
+    signature: Vec<PathRule>,
+    #[serde(default)]
+    layout: Vec<LayoutRule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TagRule {
+    needle: String,
+    make: String,
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathRule {
+    name: String,
+    make: String,
+    model: Option<String>,
+    evidence: String,
+    #[serde(rename = "match")]
+    any: Vec<Match>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayoutRule {
+    label: String,
+    #[serde(default)]
+    generic: bool,
+    #[serde(rename = "match")]
+    any: Vec<Match>,
+}
+
+/// One set of conditions on a path; all given ones must hold.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Match {
+    stem_prefix: Option<String>,
+    #[serde(default)]
+    min_digits: usize,
+    stem_starts_with: Option<String>,
+    #[serde(default)]
+    ext: Vec<String>,
+    dir_contains: Option<String>,
+    dir_starts_with: Option<String>,
+    dir_ends_with: Option<String>,
+    dir_ext: Option<String>,
+    dir_prefix: Option<String>,
+    #[serde(default)]
+    dir_min_digits: usize,
+    #[serde(default)]
+    dirs_all: Vec<String>,
+    path_contains: Option<String>,
+}
+
+/// A path split the way the rules look at it (lowercase, `/`-separated).
+struct PathParts<'a> {
+    low: &'a str,
+    dirs: Vec<&'a str>,
+    stem: &'a str,
+    ext: &'a str,
+}
+
+impl<'a> PathParts<'a> {
+    fn new(low: &'a str) -> Self {
+        let dirs = low.rsplit_once('/').map_or(Vec::new(), |(d, _)| {
+            d.split('/').filter(|s| !s.is_empty()).collect()
+        });
+        let file = low.rsplit('/').next().unwrap_or(low);
+        let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+        Self {
+            low,
+            dirs,
+            stem,
+            ext,
         }
     }
-    None
+}
+
+impl Match {
+    fn hits(&self, p: &PathParts<'_>) -> bool {
+        let any_dir = |f: &dyn Fn(&str) -> bool| p.dirs.iter().any(|d| f(d));
+        self.stem_prefix
+            .as_deref()
+            .is_none_or(|pre| has_digits_after(p.stem, pre, self.min_digits))
+            && self
+                .stem_starts_with
+                .as_deref()
+                .is_none_or(|s| p.stem.starts_with(s))
+            && (self.ext.is_empty() || self.ext.iter().any(|e| e == p.ext))
+            && self
+                .dir_contains
+                .as_deref()
+                .is_none_or(|s| any_dir(&|d| d.contains(s)))
+            && self
+                .dir_starts_with
+                .as_deref()
+                .is_none_or(|s| any_dir(&|d| d.starts_with(s)))
+            && self
+                .dir_ends_with
+                .as_deref()
+                .is_none_or(|s| any_dir(&|d| d.ends_with(s)))
+            && self
+                .dir_ext
+                .as_deref()
+                .is_none_or(|x| any_dir(&|d| d.rsplit_once('.').is_some_and(|(_, e)| e == x)))
+            && self
+                .dir_prefix
+                .as_deref()
+                .is_none_or(|pre| any_dir(&|d| has_digits_after(d, pre, self.dir_min_digits)))
+            && self
+                .dirs_all
+                .iter()
+                .all(|want| p.dirs.contains(&want.as_str()))
+            && self
+                .path_contains
+                .as_deref()
+                .is_none_or(|s| p.low.contains(s))
+    }
+}
+
+impl Signatures {
+    /// Parses signatures in the `devices.toml` format.
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// The signatures shipped with tapelib (`crates/tapelib-organize/devices.toml`; a unit
+    /// test proves it parses, so the empty fallback never applies in a release).
+    pub fn builtin() -> &'static Self {
+        static S: std::sync::OnceLock<Signatures> = std::sync::OnceLock::new();
+        S.get_or_init(|| {
+            Self::from_toml(BUILTIN).unwrap_or(Self {
+                tag: Vec::new(),
+                signature: Vec::new(),
+                layout: Vec::new(),
+            })
+        })
+    }
+
+    fn tag(&self, tag_key: &str, tag_val: &str) -> Option<CameraInference> {
+        let low = tag_val.to_ascii_lowercase();
+        self.tag
+            .iter()
+            .find(|r| low.contains(&r.needle))
+            .map(|r| CameraInference {
+                name: combine_make_model(Some(&r.make), r.model.as_deref())
+                    .unwrap_or_else(|| r.make.clone()),
+                make: Some(r.make.clone()),
+                model: r.model.clone(),
+                confidence: CameraConfidence::ContainerTag,
+                evidence: format!("tag {tag_key}={tag_val}"),
+            })
+    }
+
+    fn path(&self, path: &str) -> Option<CameraInference> {
+        let low = path.replace('\\', "/").to_ascii_lowercase();
+        let parts = PathParts::new(&low);
+        self.signature
+            .iter()
+            .find(|r| r.any.iter().any(|m| m.hits(&parts)))
+            .map(|r| CameraInference {
+                name: r.name.clone(),
+                make: Some(r.make.clone()),
+                model: r.model.clone(),
+                confidence: CameraConfidence::CardSignature,
+                evidence: r.evidence.clone(),
+            })
+    }
+
+    fn layout(&self, path: &str) -> Option<&LayoutRule> {
+        let low = path.replace('\\', "/").to_ascii_lowercase();
+        let parts = PathParts::new(&low);
+        self.layout
+            .iter()
+            .find(|r| r.any.iter().any(|m| m.hits(&parts)))
+    }
+}
+
+fn infer_vendor_from_tag(tag_key: &str, tag_val: &str) -> Option<CameraInference> {
+    Signatures::builtin().tag(tag_key, tag_val)
 }
 
 /// Infers the camera or recorder from a catalog [`Probe`] (`make`, `model`, `bwf_originator`,
@@ -207,268 +359,27 @@ fn has_digits_after(s: &str, prefix: &str, min_digits: usize) -> bool {
     n >= min_digits
 }
 
-/// Infers camera/recorder from SD card directory structure and filename conventions.
+/// Infers camera/recorder from SD card directory structure and filename conventions
+/// ([`Signatures`]).
 #[must_use]
 pub fn infer_from_path(path: &str) -> Option<CameraInference> {
-    let norm = path.replace('\\', "/");
-    let low = norm.to_ascii_lowercase();
-    let dirs: Vec<&str> = low.rsplit_once('/').map_or(Vec::new(), |(d, _)| {
-        d.split('/').filter(|s| !s.is_empty()).collect()
-    });
-    let file = low.rsplit('/').next().unwrap_or(&low);
-    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
-
-    let make_sig = |name: &str, make: &str, model: Option<&str>, ev: &str| CameraInference {
-        name: name.to_owned(),
-        make: Some(make.to_owned()),
-        model: model.map(str::to_owned),
-        confidence: CameraConfidence::CardSignature,
-        evidence: ev.to_owned(),
-    };
-
-    // HDZero FPV DVR (`hdz_0179.ts` / `hdz_0179.mp4`)
-    if (has_digits_after(stem, "hdz_", 3) && matches!(ext, "ts" | "mp4" | "mov"))
-        || dirs.iter().any(|d| d.contains("hdzero"))
-    {
-        return Some(make_sig(
-            "HDZero DVR",
-            "HDZero",
-            Some("DVR"),
-            "filename pattern hdz_*.ts",
-        ));
-    }
-
-    // Walksnail Avatar FPV (`AvatarG0001.mp4`, `AvatarS0001.mp4`)
-    if (has_digits_after(stem, "avatarg", 3) || has_digits_after(stem, "avatars", 3))
-        && matches!(ext, "mp4" | "ts")
-    {
-        return Some(make_sig(
-            "Walksnail Avatar",
-            "Walksnail",
-            Some("Avatar"),
-            "filename pattern Avatar*.mp4",
-        ));
-    }
-
-    // DJI Goggles / FPV / Drones / Action
-    if has_digits_after(stem, "djig", 3) {
-        return Some(make_sig(
-            "DJI Goggles",
-            "DJI",
-            Some("Goggles"),
-            "filename pattern DJIG*",
-        ));
-    }
-    if has_digits_after(stem, "dji_", 4)
-        || dirs.iter().any(|d| d.starts_with("dji_"))
-        || (dirs.contains(&"100media") && stem.starts_with("dji"))
-    {
-        return Some(make_sig(
-            "DJI",
-            "DJI",
-            None,
-            "filename/folder pattern DJI_*",
-        ));
-    }
-
-    // GoPro
-    if dirs.iter().any(|d| d.ends_with("gopro"))
-        || ((has_digits_after(stem, "gx", 6)
-            || has_digits_after(stem, "gh", 6)
-            || has_digits_after(stem, "gp", 6)
-            || has_digits_after(stem, "gopr", 4)
-            || has_digits_after(stem, "gl", 6))
-            && matches!(ext, "mp4" | "lrv" | "thm" | "jpg"))
-    {
-        return Some(make_sig(
-            "GoPro",
-            "GoPro",
-            None,
-            "GoPro DCIM/filename pattern",
-        ));
-    }
-
-    // Insta360
-    if ext == "insv"
-        || ext == "insp"
-        || (stem.starts_with("vid_") && dirs.contains(&"camera01") && ext == "lrv")
-    {
-        return Some(make_sig(
-            "Insta360",
-            "Insta360",
-            None,
-            "Insta360 .insv/.insp container",
-        ));
-    }
-
-    // Sony Alpha / FX / XAVC
-    if (dirs.contains(&"m4root") && dirs.contains(&"clip"))
-        || dirs.contains(&"xdroot")
-        || dirs.iter().any(|d| d.ends_with("msdcf"))
-        || ext == "arw"
-    {
-        return Some(make_sig(
-            "Sony",
-            "Sony",
-            None,
-            "Sony M4ROOT/MSDCF/ARW card layout",
-        ));
-    }
-
-    // Canon
-    if dirs.iter().any(|d| d.ends_with("canon"))
-        || dirs.contains(&"eosmisc")
-        || matches!(ext, "cr2" | "cr3")
-        || (has_digits_after(stem, "mvi_", 4) && matches!(ext, "mp4" | "mov"))
-    {
-        return Some(make_sig(
-            "Canon",
-            "Canon",
-            None,
-            "Canon DCIM/CR2/CR3/MVI layout",
-        ));
-    }
-
-    // Nikon
-    if dirs
-        .iter()
-        .any(|d| d.ends_with("nikon") || d.contains("ncz_"))
-        || ext == "nef"
-    {
-        return Some(make_sig("Nikon", "Nikon", None, "Nikon DCIM/NEF layout"));
-    }
-
-    // Fujifilm
-    if dirs.iter().any(|d| d.ends_with("_fuji"))
-        || ext == "raf"
-        || (has_digits_after(stem, "dscf", 4) && matches!(ext, "mov" | "mp4" | "jpg" | "raf"))
-    {
-        return Some(make_sig(
-            "Fujifilm",
-            "Fujifilm",
-            None,
-            "Fujifilm DCIM/DSCF/RAF layout",
-        ));
-    }
-
-    // Panasonic / Lumix
-    if dirs.iter().any(|d| d.ends_with("_pana"))
-        || ext == "rw2"
-        || (has_digits_after(stem, "pana", 4) && matches!(ext, "mov" | "mp4"))
-    {
-        return Some(make_sig(
-            "Panasonic",
-            "Panasonic",
-            None,
-            "Panasonic DCIM/RW2 layout",
-        ));
-    }
-
-    // Blackmagic Design
-    if ext == "braw" {
-        return Some(make_sig(
-            "Blackmagic",
-            "Blackmagic Design",
-            None,
-            "Blackmagic RAW (.braw)",
-        ));
-    }
-
-    // RED
-    if ext == "r3d"
-        || dirs.iter().any(|d| {
-            std::path::Path::new(d)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("rdc"))
-        })
-    {
-        return Some(make_sig("RED", "RED", None, "RED R3D/RDC card layout"));
-    }
-
-    // Apple iPhone/iPad
-    if dirs.iter().any(|d| d.ends_with("apple")) {
-        return Some(make_sig("Apple", "Apple", None, "Apple DCIM layout"));
-    }
-
-    // Google Pixel
-    if has_digits_after(stem, "pxl_", 8) {
-        return Some(make_sig(
-            "Google Pixel",
-            "Google",
-            Some("Pixel"),
-            "filename pattern PXL_*",
-        ));
-    }
-
-    // Zoom audio recorder
-    if has_digits_after(stem, "zoom", 4) || dirs.iter().any(|d| has_digits_after(d, "zoom", 4)) {
-        return Some(make_sig(
-            "Zoom",
-            "Zoom",
-            None,
-            "Zoom recorder folder/filename layout",
-        ));
-    }
-
-    None
+    Signatures::builtin().path(path)
 }
 
 /// Detects a recognizable SD card folder/file structure label across a set of file paths.
 #[must_use]
 pub fn detect_card_structure<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut counts: BTreeMap<(&str, bool), usize> = BTreeMap::new();
     for p in paths {
-        let low = p.replace('\\', "/").to_ascii_lowercase();
-        let file = low.rsplit('/').next().unwrap_or(&low);
-        let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
-        let label = if low.contains("private/m4root/clip") {
-            Some("Sony XAVC (PRIVATE/M4ROOT)")
-        } else if low.contains("xdroot/") {
-            Some("Sony XDCAM (XDROOT)")
-        } else if low.contains("gopro/") {
-            Some("GoPro (DCIM/GOPRO)")
-        } else if low.contains("canon/") || low.contains("eosmisc/") {
-            Some("Canon (DCIM/CANON)")
-        } else if low.contains("nikon/") || low.contains("ncz_/") {
-            Some("Nikon (DCIM/NIKON)")
-        } else if low.contains("_fuji/") {
-            Some("Fujifilm (DCIM/FUJI)")
-        } else if low.contains("_pana/") {
-            Some("Panasonic (DCIM/PANA)")
-        } else if low.contains("apple/") {
-            Some("Apple (DCIM/APPLE)")
-        } else if has_digits_after(stem, "hdz_", 3) && matches!(ext, "ts" | "mp4") {
-            Some("HDZero DVR (hdz_*.ts)")
-        } else if has_digits_after(stem, "avatarg", 3) || has_digits_after(stem, "avatars", 3) {
-            Some("Walksnail Avatar DVR")
-        } else if has_digits_after(stem, "djig", 3) {
-            Some("DJI Goggles DVR")
-        } else if has_digits_after(stem, "dji_", 4) {
-            Some("DJI (DJI_*)")
-        } else if ext == "braw" {
-            Some("Blackmagic RAW")
-        } else if ext == "r3d" || low.contains(".rdc/") {
-            Some("RED (RDC/R3D)")
-        } else if ext == "insv" {
-            Some("Insta360")
-        } else if low.contains("dcim/") {
-            Some("DCIM camera card")
-        } else {
-            None
-        };
-        if let Some(l) = label {
-            *counts.entry(l).or_default() += 1;
+        if let Some(r) = Signatures::builtin().layout(p) {
+            *counts.entry((r.label.as_str(), r.generic)).or_default() += 1;
         }
     }
     counts
         .into_iter()
-        .max_by(|a, b| {
-            // Prefer specific camera structures over generic "DCIM camera card".
-            let a_gen = a.0 == "DCIM camera card";
-            let b_gen = b.0 == "DCIM camera card";
-            b_gen.cmp(&a_gen).then_with(|| a.1.cmp(&b.1))
-        })
-        .map(|(k, _)| k.to_owned())
+        // Prefer specific camera structures over generic ones, then the most files.
+        .max_by(|a, b| b.0.1.cmp(&a.0.1).then_with(|| a.1.cmp(&b.1)))
+        .map(|((k, _), _)| k.to_owned())
 }
 
 /// Best camera inference for a single file, combining probe metadata, deep inspection, path
@@ -533,6 +444,43 @@ mod tests {
         let c = infer_from_probe(&p).expect("camera");
         assert_eq!(c.name, "Canon EOS R5");
         assert_eq!(c.confidence, CameraConfidence::Metadata);
+    }
+
+    #[test]
+    fn builtin_signatures_parse() {
+        let s = Signatures::from_toml(BUILTIN).expect("devices.toml");
+        assert!(!s.tag.is_empty() && !s.signature.is_empty() && !s.layout.is_empty());
+    }
+
+    #[test]
+    fn signatures_cover_the_former_rules() {
+        let name = |p: &str| infer_from_path(p).map(|c| c.name);
+        for (p, want) in [
+            ("DJI_0001.MP4", "DJI"),
+            ("DCIM/100MEDIA/DJI0042.JPG", "DJI"),
+            ("DJIG0007.mp4", "DJI Goggles"),
+            ("AvatarG0001.mp4", "Walksnail Avatar"),
+            ("DCIM/Camera01/VID_20260101.lrv", "Insta360"),
+            ("XDROOT/Clip/C0001.MXF", "Sony"),
+            ("DCIM/100CANON/MVI_0002.MP4", "Canon"),
+            ("A001.RDC/A001_C001.R3D", "RED"),
+            ("A001.RDC/clip.mov", "RED"),
+            ("ZOOM0001/ZOOM0001_LR.WAV", "Zoom"),
+            ("PXL_20261219_120000.mp4", "Google Pixel"),
+        ] {
+            assert_eq!(name(p).as_deref(), Some(want), "{p}");
+        }
+        assert_eq!(name("notes/readme.txt"), None);
+        assert_eq!(
+            detect_card_structure(["DCIM/100GOPRO/GX010042.MP4", "DCIM/x.jpg", "DCIM/y.jpg"])
+                .as_deref(),
+            Some("GoPro (DCIM/GOPRO)"),
+            "specific beats generic"
+        );
+        assert_eq!(
+            detect_card_structure(["DCIM/x.jpg"]).as_deref(),
+            Some("DCIM camera card")
+        );
     }
 
     #[test]

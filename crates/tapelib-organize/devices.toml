@@ -1,0 +1,283 @@
+# Device signatures: how a camera or recorder is recognised when its files carry no make/model
+# metadata. Data, not code (a new device is a new entry here, never a code change); loaded by
+# `tapelib_organize::camera`. Every match is a hint with confidence `card-signature` or
+# `container-tag`, never stronger than embedded metadata.
+#
+# [[tag]]: a container/encoder tag value containing `needle` (case-insensitive).
+# [[signature]] / [[layout]]: a file path matching any of its [[...match]] blocks; inside one
+#   block every given condition must hold. First matching entry wins. Conditions (lowercase):
+#   stem_prefix + min_digits   file stem starts with the prefix, followed by ≥ min_digits digits
+#   stem_starts_with           file stem starts with this
+#   ext                        file extension is one of these
+#   dir_contains / dir_starts_with / dir_ends_with / dir_ext
+#                              some directory in the path contains / starts / ends with this,
+#                              or has this extension
+#   dir_prefix + dir_min_digits  some directory starts with the prefix followed by ≥ n digits
+#   dirs_all                   every one of these directory names is in the path
+#   path_contains              the whole path contains this
+# [[layout]] names a card's structure (`card_structure`); `generic = true` loses to any other.
+
+[[tag]]
+needle = "gopro"
+make = "GoPro"
+[[tag]]
+needle = "dji"
+make = "DJI"
+[[tag]]
+needle = "insta360"
+make = "Insta360"
+[[tag]]
+needle = "hdzero"
+make = "HDZero"
+model = "DVR"
+[[tag]]
+needle = "walksnail"
+make = "Walksnail"
+model = "Avatar"
+[[tag]]
+needle = "blackmagic"
+make = "Blackmagic"
+[[tag]]
+needle = "sony"
+make = "Sony"
+[[tag]]
+needle = "xavc"
+make = "Sony"
+model = "XAVC"
+[[tag]]
+needle = "canon"
+make = "Canon"
+[[tag]]
+needle = "nikon"
+make = "Nikon"
+[[tag]]
+needle = "fujifilm"
+make = "Fujifilm"
+[[tag]]
+needle = "panasonic"
+make = "Panasonic"
+[[tag]]
+needle = "lumix"
+make = "Panasonic"
+model = "Lumix"
+[[tag]]
+needle = "iphone"
+make = "Apple"
+model = "iPhone"
+[[tag]]
+needle = "apple"
+make = "Apple"
+[[tag]]
+needle = "pixel"
+make = "Google"
+model = "Pixel"
+[[tag]]
+needle = "sound devices"
+make = "Sound Devices"
+[[tag]]
+needle = "mixpre"
+make = "Sound Devices"
+model = "MixPre"
+[[tag]]
+needle = "zoom"
+make = "Zoom"
+[[tag]]
+needle = "tascam"
+make = "Tascam"
+[[tag]]
+needle = "red digital"
+make = "RED"
+[[tag]]
+needle = "arri"
+make = "ARRI"
+
+[[signature]]
+name = "HDZero DVR"
+make = "HDZero"
+model = "DVR"
+evidence = "filename pattern hdz_*.ts"
+match = [
+  { stem_prefix = "hdz_", min_digits = 3, ext = ["ts", "mp4", "mov"] },
+  { dir_contains = "hdzero" },
+]
+
+[[signature]]
+name = "Walksnail Avatar"
+make = "Walksnail"
+model = "Avatar"
+evidence = "filename pattern Avatar*.mp4"
+match = [
+  { stem_prefix = "avatarg", min_digits = 3, ext = ["mp4", "ts"] },
+  { stem_prefix = "avatars", min_digits = 3, ext = ["mp4", "ts"] },
+]
+
+[[signature]]
+name = "DJI Goggles"
+make = "DJI"
+model = "Goggles"
+evidence = "filename pattern DJIG*"
+match = [{ stem_prefix = "djig", min_digits = 3 }]
+
+[[signature]]
+name = "DJI"
+make = "DJI"
+evidence = "filename/folder pattern DJI_*"
+match = [
+  { stem_prefix = "dji_", min_digits = 4 },
+  { dir_starts_with = "dji_" },
+  { dirs_all = ["100media"], stem_starts_with = "dji" },
+]
+
+[[signature]]
+name = "GoPro"
+make = "GoPro"
+evidence = "GoPro DCIM/filename pattern"
+match = [
+  { dir_ends_with = "gopro" },
+  { stem_prefix = "gx", min_digits = 6, ext = ["mp4", "lrv", "thm", "jpg"] },
+  { stem_prefix = "gh", min_digits = 6, ext = ["mp4", "lrv", "thm", "jpg"] },
+  { stem_prefix = "gp", min_digits = 6, ext = ["mp4", "lrv", "thm", "jpg"] },
+  { stem_prefix = "gopr", min_digits = 4, ext = ["mp4", "lrv", "thm", "jpg"] },
+  { stem_prefix = "gl", min_digits = 6, ext = ["mp4", "lrv", "thm", "jpg"] },
+]
+
+[[signature]]
+name = "Insta360"
+make = "Insta360"
+evidence = "Insta360 .insv/.insp container"
+match = [
+  { ext = ["insv", "insp"] },
+  { stem_starts_with = "vid_", dirs_all = ["camera01"], ext = ["lrv"] },
+]
+
+[[signature]]
+name = "Sony"
+make = "Sony"
+evidence = "Sony M4ROOT/MSDCF/ARW card layout"
+match = [
+  { dirs_all = ["m4root", "clip"] },
+  { dirs_all = ["xdroot"] },
+  { dir_ends_with = "msdcf" },
+  { ext = ["arw"] },
+]
+
+[[signature]]
+name = "Canon"
+make = "Canon"
+evidence = "Canon DCIM/CR2/CR3/MVI layout"
+match = [
+  { dir_ends_with = "canon" },
+  { dirs_all = ["eosmisc"] },
+  { ext = ["cr2", "cr3"] },
+  { stem_prefix = "mvi_", min_digits = 4, ext = ["mp4", "mov"] },
+]
+
+[[signature]]
+name = "Nikon"
+make = "Nikon"
+evidence = "Nikon DCIM/NEF layout"
+match = [{ dir_ends_with = "nikon" }, { dir_contains = "ncz_" }, { ext = ["nef"] }]
+
+[[signature]]
+name = "Fujifilm"
+make = "Fujifilm"
+evidence = "Fujifilm DCIM/DSCF/RAF layout"
+match = [
+  { dir_ends_with = "_fuji" },
+  { ext = ["raf"] },
+  { stem_prefix = "dscf", min_digits = 4, ext = ["mov", "mp4", "jpg", "raf"] },
+]
+
+[[signature]]
+name = "Panasonic"
+make = "Panasonic"
+evidence = "Panasonic DCIM/RW2 layout"
+match = [
+  { dir_ends_with = "_pana" },
+  { ext = ["rw2"] },
+  { stem_prefix = "pana", min_digits = 4, ext = ["mov", "mp4"] },
+]
+
+[[signature]]
+name = "Blackmagic"
+make = "Blackmagic Design"
+evidence = "Blackmagic RAW (.braw)"
+match = [{ ext = ["braw"] }]
+
+[[signature]]
+name = "RED"
+make = "RED"
+evidence = "RED R3D/RDC card layout"
+match = [{ ext = ["r3d"] }, { dir_ext = "rdc" }]
+
+[[signature]]
+name = "Apple"
+make = "Apple"
+evidence = "Apple DCIM layout"
+match = [{ dir_ends_with = "apple" }]
+
+[[signature]]
+name = "Google Pixel"
+make = "Google"
+model = "Pixel"
+evidence = "filename pattern PXL_*"
+match = [{ stem_prefix = "pxl_", min_digits = 8 }]
+
+[[signature]]
+name = "Zoom"
+make = "Zoom"
+evidence = "Zoom recorder folder/filename layout"
+match = [
+  { stem_prefix = "zoom", min_digits = 4 },
+  { dir_prefix = "zoom", dir_min_digits = 4 },
+]
+
+[[layout]]
+label = "Sony XAVC (PRIVATE/M4ROOT)"
+match = [{ path_contains = "private/m4root/clip" }]
+[[layout]]
+label = "Sony XDCAM (XDROOT)"
+match = [{ path_contains = "xdroot/" }]
+[[layout]]
+label = "GoPro (DCIM/GOPRO)"
+match = [{ path_contains = "gopro/" }]
+[[layout]]
+label = "Canon (DCIM/CANON)"
+match = [{ path_contains = "canon/" }, { path_contains = "eosmisc/" }]
+[[layout]]
+label = "Nikon (DCIM/NIKON)"
+match = [{ path_contains = "nikon/" }, { path_contains = "ncz_/" }]
+[[layout]]
+label = "Fujifilm (DCIM/FUJI)"
+match = [{ path_contains = "_fuji/" }]
+[[layout]]
+label = "Panasonic (DCIM/PANA)"
+match = [{ path_contains = "_pana/" }]
+[[layout]]
+label = "Apple (DCIM/APPLE)"
+match = [{ path_contains = "apple/" }]
+[[layout]]
+label = "HDZero DVR (hdz_*.ts)"
+match = [{ stem_prefix = "hdz_", min_digits = 3, ext = ["ts", "mp4"] }]
+[[layout]]
+label = "Walksnail Avatar DVR"
+match = [{ stem_prefix = "avatarg", min_digits = 3 }, { stem_prefix = "avatars", min_digits = 3 }]
+[[layout]]
+label = "DJI Goggles DVR"
+match = [{ stem_prefix = "djig", min_digits = 3 }]
+[[layout]]
+label = "DJI (DJI_*)"
+match = [{ stem_prefix = "dji_", min_digits = 4 }]
+[[layout]]
+label = "Blackmagic RAW"
+match = [{ ext = ["braw"] }]
+[[layout]]
+label = "RED (RDC/R3D)"
+match = [{ ext = ["r3d"] }, { path_contains = ".rdc/" }]
+[[layout]]
+label = "Insta360"
+match = [{ ext = ["insv"] }]
+[[layout]]
+label = "DCIM camera card"
+generic = true
+match = [{ path_contains = "dcim/" }]

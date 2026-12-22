@@ -3278,6 +3278,7 @@ dependencies = [
  "tapelib-media",
  "tapelib-testkit",
  "tempfile",
+ "toml",
  "utoipa",
 ]
 

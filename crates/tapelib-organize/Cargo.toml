@@ -10,6 +10,7 @@ publish.workspace = true
 utoipa = { version = "6", optional = true, features = ["macros"] }
 jiff = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+toml = "1"
 tapelib-core = { path = "../tapelib-core" }
 tapelib-media = { path = "../tapelib-media" }
 
