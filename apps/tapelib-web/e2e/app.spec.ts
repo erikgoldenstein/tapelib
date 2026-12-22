@@ -231,3 +231,61 @@ test('an admin removes a tag from a clip and it stays removed', async ({ page })
 	await page.reload();
 	await expect(page.getByTestId('project-tags')).not.toContainText('to-remove');
 });
+
+test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis renders under player', async ({ page }) => {
+	const { execFileSync } = await import('node:child_process');
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const path = await import('node:path');
+	const tmpMp4 = path.join(os.tmpdir(), `tapelib-scrub-${Date.now()}.mp4`);
+	execFileSync(
+		'ffmpeg',
+		[
+			'-y',
+			'-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=6',
+			'-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+			tmpMp4
+		],
+		{ stdio: 'ignore' }
+	);
+	const buf = fs.readFileSync(tmpMp4);
+	fs.rmSync(tmpMp4, { force: true });
+
+	await page.goto('/ingests');
+	await page.getByLabel('Upload files').setInputFiles([
+		{ name: 'C0099.MP4', mimeType: 'video/mp4', buffer: buf }
+	]);
+	// Test browser card custody check before ingest: should report NOT safe to format (1 new).
+	await page.getByRole('button', { name: 'Check safe to format' }).click();
+	await expect(page.getByTestId('custody-report')).toContainText('NOT safe to format');
+	await expect(page.getByTestId('custody-report')).toContainText('1 new');
+
+	await page.getByLabel('Label').fill('scrub-test');
+	await page.getByRole('button', { name: 'Start ingest' }).click();
+	await expect(page.getByTestId('upload-status')).toContainText('Ingest sealed', { timeout: 15000 });
+
+	const clips = (await (await page.request.get('/v1/clips')).json()) as { id: string; primary: string }[];
+	const clip = clips.find((c) => c.primary.includes('C0099.MP4'));
+	expect(clip).toBeTruthy();
+
+	// Search for the clip and hover its thumbnail for >1s to trigger sprite scrub.
+	await page.goto('/');
+	await page.getByLabel('Search clips').fill('C0099');
+	await page.getByRole('button', { name: 'Search' }).click();
+	const scrub = page.getByTestId('clip-scrub').first();
+	await expect(scrub).toBeVisible();
+	const box = await scrub.boundingBox();
+	expect(box).toBeTruthy();
+	await page.mouse.move(box!.x + box!.width * 0.2, box!.y + box!.height / 2);
+	await expect(scrub.getByTestId('scrub-badge')).toBeVisible({ timeout: 5000 });
+	await expect(scrub.getByTestId('scrub-sprite')).toBeVisible({ timeout: 15000 });
+	await expect(scrub.getByTestId('scrub-badge')).toContainText('20%');
+	await page.mouse.move(box!.x + box!.width * 0.7, box!.y + box!.height / 2);
+	await expect(scrub.getByTestId('scrub-badge')).toContainText('70%');
+
+	// Open review page, run on-demand host analysis, and verify the quality segment bar appears under the video.
+	await page.goto(`/review/${clip!.id}`);
+	await expect(page.getByTestId('video-player')).toBeVisible();
+	await page.getByRole('button', { name: 'Analyze clip' }).click();
+	await expect(page.getByTestId('analysis-timeline')).toBeVisible({ timeout: 20000 });
+});

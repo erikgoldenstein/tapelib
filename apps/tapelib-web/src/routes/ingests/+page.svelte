@@ -24,7 +24,17 @@
 		type IngestProgress,
 		type SelectedFile
 	} from '#lib/ingest.ts';
+	import { hashFile } from '#lib/hash.ts';
 	import { live } from '#lib/live.svelte.ts';
+
+	interface CustodyReport {
+		total: number;
+		newFiles: number;
+		oneCopy: number;
+		safe: number;
+		safeToFormat: boolean;
+		files: { path: string; level: string; size: number }[];
+	}
 
 	let ingests = $state<Ingest[]>([]);
 	let cards = $state<CardSession[]>([]);
@@ -37,6 +47,9 @@
 	let runner = $state<BrowserIngest | null>(null);
 	let progress = $state<IngestProgress | null>(null);
 	let preInference = $state<UploadCardInference | null>(null);
+	let checkingCustody = $state(false);
+	let custodyProgress = $state('');
+	let custodyReport = $state<CustodyReport | null>(null);
 
 	let fileInput = $state<HTMLInputElement>();
 	let folderInput = $state<HTMLInputElement>();
@@ -128,6 +141,57 @@
 		progress = null;
 		runner = null;
 		preInference = null;
+		custodyReport = null;
+		custodyProgress = '';
+	}
+
+	async function checkFolderCustody() {
+		if (!selected.length || checkingCustody || inSession) return;
+		checkingCustody = true;
+		custodyReport = null;
+		error = '';
+		try {
+			const hashed: { path: string; size: number; cid: string }[] = [];
+			for (let i = 0; i < selected.length; i++) {
+				const s = selected[i];
+				custodyProgress = `Hashing ${i + 1}/${selected.length}: ${s.path}`;
+				const d = await hashFile(s.file, { both: false });
+				hashed.push({ path: s.path, size: s.file.size, cid: d.id });
+			}
+			custodyProgress = 'Checking archive custody…';
+			const archived = new Set(await api.have(hashed.map((h) => h.cid)));
+			const levelByCid = new Map<string, string>();
+			for (const cid of archived) {
+				const w = await api.whereis(cid).catch(() => null);
+				levelByCid.set(cid, w?.level ?? 'Ingested');
+			}
+			let newFiles = 0;
+			let oneCopy = 0;
+			let safe = 0;
+			const files = hashed.map((h) => {
+				if (!archived.has(h.cid)) {
+					newFiles++;
+					return { path: h.path, level: 'None', size: h.size };
+				}
+				const lvl = levelByCid.get(h.cid) ?? 'Ingested';
+				if (lvl === 'SafeToFormat' || lvl === 'Archived') safe++;
+				else oneCopy++;
+				return { path: h.path, level: lvl, size: h.size };
+			});
+			custodyReport = {
+				total: hashed.length,
+				newFiles,
+				oneCopy,
+				safe,
+				safeToFormat: hashed.length > 0 && newFiles === 0 && oneCopy === 0,
+				files
+			};
+		} catch (e) {
+			error = (e as Error).message;
+		} finally {
+			checkingCustody = false;
+			custodyProgress = '';
+		}
 	}
 
 	async function startUpload() {
@@ -278,10 +342,28 @@
 				</label>
 				<span class="muted">{selected.length} file(s) · {fmtBytes(selectedBytes)}</span>
 				<div class="actions">
-					<button type="button" class="primary" onclick={startUpload}>Start ingest</button>
-					<button type="button" onclick={clearSelection}>Clear</button>
+					<button type="button" class="primary" disabled={checkingCustody} onclick={startUpload}>Start ingest</button>
+					<button type="button" disabled={checkingCustody} onclick={checkFolderCustody}>
+						{checkingCustody ? custodyProgress || 'Checking…' : 'Check safe to format'}
+					</button>
+					<button type="button" disabled={checkingCustody} onclick={clearSelection}>Clear</button>
 				</div>
 			</div>
+			{#if custodyReport}
+				<div class="custody-report" class:safe={custodyReport.safeToFormat} data-testid="custody-report">
+					<div class="custody-head">
+						<span class="level {custodyReport.safeToFormat ? 'SafeToFormat' : 'None'}">
+							{custodyReport.safeToFormat ? 'Safe to format' : 'NOT safe to format'}
+						</span>
+						<span>
+							{custodyReport.total} file(s): {custodyReport.safe} safe · {custodyReport.oneCopy} one-copy · {custodyReport.newFiles} new
+						</span>
+					</div>
+					<p class="muted small-note">
+						Automatic SD card drive detection and safe eject require native <code>tapelib-desktop</code>.
+					</p>
+				</div>
+			{/if}
 			<details class="file-list" open={selected.length <= 8}>
 				<summary>Selected files ({selected.length})</summary>
 				<ul>
@@ -595,6 +677,29 @@
 		display: flex;
 		justify-content: space-between;
 		gap: 1rem;
+	}
+	.custody-report {
+		margin-top: 0.65rem;
+		padding: 0.7rem 0.85rem;
+		border-radius: 8px;
+		background: var(--elevated);
+		border: 1px solid var(--l-none);
+		display: grid;
+		gap: 0.35rem;
+	}
+	.custody-report.safe {
+		border-color: var(--l-safe);
+	}
+	.custody-head {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.6rem;
+		font-size: 0.86rem;
+	}
+	.small-note {
+		margin: 0;
+		font-size: 0.78rem;
 	}
 	.sr-only {
 		position: absolute;

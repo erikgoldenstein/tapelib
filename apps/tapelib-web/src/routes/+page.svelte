@@ -175,7 +175,15 @@
 		(selected = selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
 </script>
 
-<h1>Shoots</h1>
+<header class="page-head">
+	<div>
+		<h1>Library</h1>
+		<p class="muted subtitle">
+			Search clips by date, camera, or project tag, hover any clip for 1s to scrub, or open a clip for full playback and analysis.
+		</p>
+	</div>
+	<a class="upload-cta" href="/ingests">Upload Footage</a>
+</header>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 
@@ -276,7 +284,7 @@
 							checked={selectedClipIds.includes(h.clip.id)}
 							onchange={() => toggleClip(h.clip.id)}
 						/>
-						<Scrub content={h.clip.id} label={fileName(h.clip.primary)} />
+						<Scrub content={h.clip.id} label={fileName(h.clip.primary)} durationS={h.clip.duration_s} />
 						<div>
 							<div class="clip-title-row">
 								<a href={`/review/${h.clip.id}`}>{fileName(h.clip.primary)}</a>
@@ -367,7 +375,7 @@
 							{@const ctags = tagIndex.by_content[c.id] ?? []}
 							{@const qa = analysis.clips[c.id]}
 							<li>
-								<Scrub content={c.id} label={fileName(c.primary)} />
+								<Scrub content={c.id} label={fileName(c.primary)} durationS={c.duration_s} />
 								<div>
 									<div class="clip-title-row">
 										<a href={`/review/${c.id}`}>{fileName(c.primary)}</a>
@@ -419,6 +427,19 @@
 {/if}
 
 <style>
+	.page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
+	.page-head h1 { margin: 0; }
+	.subtitle { margin: 0.2rem 0 0; font-size: 0.86rem; }
+	.upload-cta {
+		text-decoration: none;
+		background: var(--accent-fill);
+		color: #fff;
+		font-weight: 600;
+		font-size: 0.85rem;
+		padding: 0.42rem 0.85rem;
+		border-radius: 7px;
+	}
+	.upload-cta:hover { background: var(--accent-fill-hover); text-decoration: none; }
 	.search-panel { display: grid; gap: 0.75rem; margin-bottom: 1.25rem; }
 	.search-row { display: flex; gap: 0.5rem; align-items: center; }
 	.search-row input { flex: 1; min-width: 0; }

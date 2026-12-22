@@ -13,10 +13,10 @@
 	let error = $state('');
 
 	const nav = [
-		['/', 'Shoots'],
-		['/ingests', 'Ingests'],
-		['/edit', 'Edit'],
-		['/devices', 'Devices']
+		['/', 'Library'],
+		['/ingests', 'Upload & Ingest'],
+		['/edit', 'Proxies & Edit'],
+		['/devices', 'Devices & Clocks']
 	];
 
 	async function load() {
@@ -41,8 +41,15 @@
 	});
 
 	const below = $derived(
-		metrics ? (['None', 'Ingested', 'TravelSafe'] as const).reduce((n, l) => n + (metrics!.byLevel[l] ?? 0), 0) : 0
+		metrics
+			? (['None', 'Ingested', 'TravelSafe'] as const).reduce(
+					(n, l) => n + (metrics!.byLevel[l] ?? 0),
+					0
+				)
+			: 0
 	);
+
+	const connected = $derived(metrics !== null && !error);
 </script>
 
 <svelte:head>
@@ -51,55 +58,77 @@
 </svelte:head>
 
 <div class="shell">
-	<header>
-		<strong class="brand">tapelib</strong>
-		<nav aria-label="Main">
-			{#each nav as [href, label] (href)}
-				<a {href} aria-current={page.url.pathname === href ? 'page' : undefined}>{label}</a>
-			{/each}
-		</nav>
-	</header>
+	<aside class="rail">
+		<div class="rail-top">
+			<div class="brand-row">
+				<strong class="brand">tapelib</strong>
+				<button type="button" class="refresh-btn" onclick={load}>Refresh</button>
+			</div>
 
-	<aside class="protection panel" aria-label="Protection" data-testid="protection">
-		<h2>Protection</h2>
-		{#if error}
-			<p class="error">Server unreachable: {error}</p>
-		{:else if !metrics}
-			<p class="muted">Loading…</p>
-		{:else}
-			{#if metrics.readOnly}
-				<p class="error"><strong>The archive is read-only.</strong> See the catalog runbook.</p>
-			{/if}
-			<p>
-				<strong>{metrics.contents}</strong> originals ·
-				{#if below === 0}
-					<span class="ok">all safe to format or better</span>
-				{:else}
-					<a class="error" href="/ingests?unsafe" data-testid="unsafe-link"><strong>{below}</strong> not safe yet: see which</a>
+			<div class="conn-card">
+				<div class="conn-row">
+					<span class="dot" class:online={connected} class:offline={!connected}></span>
+					<span class="conn-label">{connected ? 'Connected' : error ? 'Offline' : 'Connecting…'}</span>
+					<span class="pill-muted">Web</span>
+				</div>
+				{#if live.connected}
+					<div class="conn-sub">Live updates active</div>
 				{/if}
-			</p>
-			<ul class="levels">
-				{#each LEVELS as l (l)}
-					{#if metrics.byLevel[l]}
-						<li><span class="level {l}">{levelText[l]}</span> {metrics.byLevel[l]}</li>
+			</div>
+
+			<nav aria-label="Main">
+				{#each nav as [href, label] (href)}
+					{@const active = href === '/' ? page.url.pathname === '/' || page.url.pathname.startsWith('/review/') : page.url.pathname.startsWith(href)}
+					<a {href} class:active aria-current={active ? 'page' : undefined}>{label}</a>
+				{/each}
+			</nav>
+		</div>
+
+		<section class="protection" aria-label="Protection" data-testid="protection">
+			<h2>Protection</h2>
+			{#if error}
+				<p class="error small">Server unreachable: {error}</p>
+			{:else if !metrics}
+				<p class="muted small">Loading…</p>
+			{:else}
+				{#if metrics.readOnly}
+					<p class="error small"><strong>The archive is read-only.</strong> See the catalog runbook.</p>
+				{/if}
+				<p class="prot-summary">
+					<strong>{metrics.contents}</strong> originals ·
+					{#if below === 0}
+						<span class="ok">all safe to format or better</span>
+					{:else}
+						<a class="error" href="/ingests?unsafe" data-testid="unsafe-link">
+							<strong>{below}</strong> not safe yet: see which
+						</a>
 					{/if}
-				{/each}
-			</ul>
-			<h3>Copies</h3>
-			<ul class="locs">
-				{#each metrics.locations as l (l.id)}
-					<li>
-						<strong>{l.id}</strong>: {l.current} verified, last check {fmtAge(l.oldestS)}
-						{#if l.failed}<span class="error"> · {l.failed} failed</span>{/if}
-					</li>
-				{/each}
-			</ul>
-			{#if metrics.poolFill !== undefined}
-				<p class:error={metrics.poolFill > 0.8}>Pool {Math.round(metrics.poolFill * 100)} % full</p>
+				</p>
+				<ul class="levels">
+					{#each LEVELS as l (l)}
+						{#if metrics.byLevel[l]}
+							<li><span class="level {l}">{levelText[l]}</span> <span>{metrics.byLevel[l]}</span></li>
+						{/if}
+					{/each}
+				</ul>
+				<h3>Copies</h3>
+				<ul class="locs">
+					{#each metrics.locations as l (l.id)}
+						<li>
+							<strong>{l.id}</strong>: {l.current} verified, last check {fmtAge(l.oldestS)}
+							{#if l.failed}<span class="error"> · {l.failed} failed</span>{/if}
+						</li>
+					{/each}
+				</ul>
+				{#if metrics.poolFill !== undefined}
+					<p class="small" class:error={metrics.poolFill > 0.8}>
+						Pool {Math.round(metrics.poolFill * 100)} % full
+					</p>
+				{/if}
+				{#if metrics.openIngests}<p class="small">{metrics.openIngests} ingest(s) in progress</p>{/if}
+				{#if metrics.renderJobs}<p class="small">{metrics.renderJobs} render(s) waiting</p>{/if}
 			{/if}
-			{#if metrics.openIngests}<p>{metrics.openIngests} ingest(s) in progress</p>{/if}
-			{#if metrics.renderJobs}<p>{metrics.renderJobs} render(s) waiting</p>{/if}
-		{/if}
+		</section>
 	</aside>
 
 	<main>
@@ -110,27 +139,182 @@
 <style>
 	.shell {
 		display: grid;
-		grid-template-columns: 1fr 18rem;
-		grid-template-rows: auto 1fr;
-		grid-template-areas: 'head head' 'main side';
-		gap: 1rem;
-		max-width: 80rem;
-		margin: 0 auto;
-		padding: 1rem;
+		grid-template-columns: 252px minmax(0, 1fr);
+		min-height: 100vh;
+		background: var(--bg);
 	}
-	header { grid-area: head; display: flex; align-items: baseline; gap: 2rem; }
-	.brand { font-size: 1.2rem; letter-spacing: 0.02em; }
-	nav { display: flex; gap: 1rem; }
-	nav a { text-decoration: none; color: var(--muted); padding: 0.2rem 0; border-bottom: 2px solid transparent; }
-	nav a[aria-current='page'] { color: var(--ink); border-bottom-color: var(--accent); }
-	main { grid-area: main; min-width: 0; }
-	.protection { grid-area: side; align-self: start; position: sticky; top: 1rem; }
-	.protection h2 { margin-top: 0; }
-	.protection h3 { font-size: 0.9rem; margin: 0.8rem 0 0.3rem; color: var(--muted); }
-	ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
-	.ok { color: var(--l-safe); }
-	@media (max-width: 52rem) {
-		.shell { grid-template-columns: 1fr; grid-template-areas: 'head' 'side' 'main'; }
-		.protection { position: static; }
+	.rail {
+		position: sticky;
+		top: 0;
+		height: 100vh;
+		overflow-y: auto;
+		background: var(--panel);
+		border-right: 1px solid var(--line);
+		padding: 1rem;
+		display: flex;
+		flex-direction: column;
+		justify-content: space-between;
+		gap: 1.25rem;
+	}
+	.rail-top {
+		display: flex;
+		flex-direction: column;
+		gap: 0.9rem;
+	}
+	.brand-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+	}
+	.brand {
+		font-size: 1.15rem;
+		font-weight: 600;
+		letter-spacing: 0.01em;
+		color: var(--ink);
+	}
+	.refresh-btn {
+		font-size: 0.78rem;
+		padding: 0.22rem 0.55rem;
+		background: transparent;
+		border-color: transparent;
+		color: var(--muted);
+	}
+	.refresh-btn:hover {
+		background: var(--hover);
+		color: var(--ink);
+	}
+	.conn-card {
+		padding: 0.6rem 0.65rem;
+		border-radius: 8px;
+		background: var(--elevated);
+		border: 1px solid var(--line);
+		display: flex;
+		flex-direction: column;
+		gap: 0.2rem;
+	}
+	.conn-row {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.8rem;
+	}
+	.dot {
+		width: 8px;
+		height: 8px;
+		border-radius: 999px;
+		flex-shrink: 0;
+	}
+	.dot.online { background: var(--l-safe); }
+	.dot.offline { background: var(--l-none); }
+	.conn-label { font-weight: 600; color: var(--ink); }
+	.pill-muted {
+		margin-left: auto;
+		font-size: 0.7rem;
+		padding: 0.05rem 0.45rem;
+		border-radius: 999px;
+		background: var(--panel);
+		border: 1px solid var(--line);
+		color: var(--muted);
+	}
+	.conn-sub {
+		font-size: 0.72rem;
+		color: var(--tertiary);
+	}
+	nav {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+	}
+	nav a {
+		text-decoration: none;
+		color: var(--muted);
+		padding: 0.5rem 0.75rem;
+		border-radius: 7px;
+		font-size: 0.88rem;
+		font-weight: 500;
+		transition: background 100ms ease, color 100ms ease;
+	}
+	nav a:hover {
+		background: var(--hover);
+		color: var(--ink);
+		text-decoration: none;
+	}
+	nav a.active {
+		background: var(--accent-fill);
+		color: #fff;
+		font-weight: 600;
+	}
+	.protection {
+		padding: 0.75rem;
+		border-radius: 8px;
+		background: var(--elevated);
+		border: 1px solid var(--line);
+		display: flex;
+		flex-direction: column;
+		gap: 0.45rem;
+	}
+	.protection h2 {
+		margin: 0;
+		font-size: 0.72rem;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+		color: var(--tertiary);
+	}
+	.protection h3 {
+		margin: 0.35rem 0 0;
+		font-size: 0.72rem;
+		text-transform: uppercase;
+		letter-spacing: 0.05em;
+		color: var(--tertiary);
+	}
+	.prot-summary {
+		margin: 0;
+		font-size: 0.82rem;
+	}
+	.small {
+		margin: 0;
+		font-size: 0.78rem;
+	}
+	ul {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 0.25rem;
+		font-size: 0.78rem;
+	}
+	.levels li {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+	}
+	.locs li {
+		color: var(--muted);
+		line-height: 1.35;
+	}
+	.ok { color: #5fd19a; }
+	main {
+		min-width: 0;
+		padding: 1.5rem 1.75rem;
+		max-width: 82rem;
+		width: 100%;
+	}
+	@media (max-width: 56rem) {
+		.shell {
+			grid-template-columns: 1fr;
+		}
+		.rail {
+			position: static;
+			height: auto;
+			border-right: none;
+			border-bottom: 1px solid var(--line);
+		}
+		nav {
+			flex-direction: row;
+			flex-wrap: wrap;
+		}
+		main {
+			padding: 1rem;
+		}
 	}
 </style>

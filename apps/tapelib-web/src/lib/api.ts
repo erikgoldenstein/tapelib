@@ -82,6 +82,12 @@ export const api = {
 	parseSearch: (q: string) =>
 		ok(client.GET('/v1/clips/search/parse', { params: { query: { q } } })) as Promise<ParsedQuery>,
 	ingests: () => ok(client.GET('/v1/ingests')),
+	have: (ids: string[]) => ok(client.POST('/v1/have', { body: ids })) as Promise<string[]>,
+	whereis: (cid: string) =>
+		ok(client.GET('/v1/contents/{cid}/whereis', { params: { path: { cid } } })) as Promise<{
+			level?: Level;
+			current_copies?: string[];
+		}>,
 	cards: () => ok(client.GET('/v1/cards')),
 	inferCard: (req: UploadInferRequest) => ok(client.POST('/v1/cards/infer', { body: req })),
 	metadata: (cid: string, inspect = true) =>
@@ -143,6 +149,10 @@ export const posterUrl = (content: string, at?: number, width = 480) => {
 	if (at !== undefined && Number.isFinite(at) && at >= 0) q.set('at', at.toFixed(1));
 	return `/v1/contents/${content}/poster?${q.toString()}`;
 };
+
+/** Hover-scrub JPEG contact sheet URL (prebuilt worker sprite or cached on-demand strip). */
+export const spriteUrl = (content: string, width = 220, frames = 16) =>
+	`/v1/contents/${content}/sprite?width=${width}&frames=${frames}`;
 
 export interface Metrics {
 	contents: number;
