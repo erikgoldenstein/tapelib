@@ -3,6 +3,7 @@
 //! Every archive call runs on a blocking thread. Uploads take a shared lock (they only touch
 //! their own staging object); everything else takes the exclusive one.
 
+pub mod access;
 pub mod config;
 pub mod enroll;
 pub mod fixity;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{Method as HttpMethod, Request, StatusCode};
+use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -313,7 +314,7 @@ pub fn router(state: AppState) -> Router {
                 async move { Json((*doc).clone()) }
             }),
         )
-        .layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
 
@@ -322,11 +323,17 @@ pub fn router(state: AppState) -> Router {
 /// `POST /v1/enroll/redeem` are reachable without a client cert (protected by CA fingerprint
 /// pinning and a single-use 128-bit token).
 async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -> Response {
-    let path = req.uri().path();
+    // The route template axum matched (never a prefix of the raw path): see `access`.
+    let Some(route) = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+    else {
+        return api_err(StatusCode::NOT_FOUND, "not-found", "no such route").into_response();
+    };
+    let path = route.as_str();
     let m = req.method().clone();
-    let is_enroll_public = st.cfg.tls.ca_key.is_some()
-        && ((m == HttpMethod::GET && path == "/v1/enroll/ca")
-            || (m == HttpMethod::POST && path == "/v1/enroll/redeem"));
+    let is_enroll_public = st.cfg.tls.ca_key.is_some() && access::public(&m, path);
 
     let Some(peer) = req.extensions().get::<Peer>().cloned() else {
         if is_enroll_public {
@@ -366,37 +373,7 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
         )
         .into_response();
     }
-    let allowed = is_enroll_public
-        || match peer.role {
-            Role::Admin => true,
-            Role::Reader => {
-                m == HttpMethod::GET || (m == HttpMethod::POST && path == "/v1/cards/infer")
-            }
-            Role::Verifier => {
-                m == HttpMethod::GET
-                    || (m == HttpMethod::POST
-                        && (path == "/v1/verifications" || path == "/v1/have"))
-            }
-            Role::Worker => {
-                m == HttpMethod::GET
-                    || ((m == HttpMethod::PUT || m == HttpMethod::POST)
-                        && path.starts_with("/v1/derived/"))
-                    || (m == HttpMethod::POST && path == "/v1/health-reports")
-                    || ((m == HttpMethod::PUT || m == HttpMethod::POST)
-                        && path.starts_with("/v1/renders/"))
-            }
-            Role::Agent => {
-                m == HttpMethod::GET
-                    || (m == HttpMethod::POST
-                        && (path.starts_with("/v1/ingests")
-                            || path == "/v1/verifications"
-                            || path == "/v1/have"
-                            || path == "/v1/cards/infer"
-                            || path == "/v1/tags"
-                            || path == "/v1/projects"))
-                    || (m == HttpMethod::PUT && path.starts_with("/v1/contents/"))
-            }
-        };
+    let allowed = is_enroll_public || access::allowed(peer.role, &m, path);
     if !allowed {
         tracing::warn!(
             "refused {m} {path} for {}:{}",
@@ -1058,8 +1035,17 @@ async fn list_tags(State(st): State<AppState>) -> ApiResult<media::TagIndex> {
 #[utoipa::path(post, path = "/v1/tags", tag = "library", request_body = tapelib_core::event::TagChange, responses((status = 200, description = "Updated hierarchical project tag tree", body = media::TagIndex), (status = "default", description = "Error", body = ApiError)))]
 async fn update_tags(
     State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
     Json(change): Json<tapelib_core::event::TagChange>,
 ) -> ApiResult<media::TagIndex> {
+    // Tags are a person's decisions: clients other than admin may add, never remove (Inv. 10).
+    if peer.role != Role::Admin && !change.remove.is_empty() {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only an admin may remove tags",
+        ));
+    }
     with_archive(&st, move |a| {
         a.update_tags(&change)?;
         Ok(media::tag_index(a.catalog())?)

@@ -727,6 +727,31 @@ fn hierarchical_project_tags_and_natural_language_search() {
         )
         .unwrap();
 
+    // Agents may add tags but never remove them (Inv. 10).
+    let agent = client(&pki, "laptop", &srv);
+    agent
+        .post_json::<_, tapelib_server::media::TagIndex>(
+            "/v1/tags",
+            &tapelib_core::event::TagChange {
+                contents: vec![cid2],
+                add: vec!["from-the-laptop".into()],
+                remove: vec![],
+            },
+        )
+        .unwrap();
+    let refused = agent
+        .post_json::<_, tapelib_server::media::TagIndex>(
+            "/v1/tags",
+            &tapelib_core::event::TagChange {
+                contents: vec![cid1],
+                add: vec![],
+                remove: vec!["best-of-2026".into()],
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("403"), "{refused}");
+
     // Searching by parent project `animal-documentary` returns BOTH part-10 and part-11 clips!
     let hits_parent: Vec<tapelib_server::media::ClipSearchHit> = reader
         .get("/v1/clips/search?q=&tag=animal-documentary")
