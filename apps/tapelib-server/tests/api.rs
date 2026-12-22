@@ -82,6 +82,10 @@ fn start_with(dir: &Path, pki: &Path, revoked: Vec<String>) -> Server {
             interval_s: 0,
             ..Fixity::default()
         },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
         locations: vec![
             LocationCfg {
                 id: "replica".into(),
@@ -358,6 +362,10 @@ fn csr_enrollment_issues_working_mtls_cert_and_rejects_replay_and_unauth() {
         fixity: Fixity {
             interval_s: 0,
             ..Fixity::default()
+        },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
         },
         locations: vec![],
     };

@@ -94,6 +94,10 @@ fn every_kind_is_made_and_served() {
             interval_s: 0,
             ..Fixity::default()
         },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
         locations: vec![],
     };
     let mut archive = tapelib_server::open_archive(&cfg).unwrap();
@@ -133,13 +137,13 @@ fn every_kind_is_made_and_served() {
     .unwrap();
     let pass = w.pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert_eq!((pass.made, pass.quarantined), (5, 1), "{pass:?}");
+    assert_eq!((pass.made, pass.quarantined), (6, 1), "{pass:?}");
     assert_eq!(
         w.pass().unwrap(),
         tapelib_worker::Pass::default(),
         "nothing left"
     );
-    for kind in ["proxy", "sprite", "waveform", "hls", "thumb"] {
+    for kind in ["proxy", "sprite", "waveform", "hls", "thumb", "analysis"] {
         assert_eq!(
             std::fs::read_dir(root.join("derived").join(kind))
                 .unwrap()

@@ -271,6 +271,9 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(content_hls_segment))
         .routes(routes!(content_poster))
         .routes(routes!(content_sprite))
+        .routes(routes!(content_analysis))
+        .routes(routes!(content_analyze_now))
+        .routes(routes!(analysis_overview))
         .routes(routes!(have))
         .routes(routes!(verifications))
         .routes(routes!(hashlist))
@@ -804,6 +807,9 @@ pub async fn serve(
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
     }
+    if cfg.analysis.mode.allows_host() && cfg.analysis.interval_s > 0 {
+        tokio::spawn(analysis_scheduler(state.clone()));
+    }
     let app = router(state);
     tokio::pin!(shutdown);
     loop {
@@ -1015,6 +1021,169 @@ async fn content_sprite(
     })
     .await?;
     media::sprite_response(&st.media, c, &path, prebuilt, &q).await
+}
+
+const HOST_ANALYSIS_TOOL: &str = concat!("tapelib-server ", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+struct AnalysisOverview {
+    mode: config::AnalysisExecutor,
+    clips: std::collections::BTreeMap<String, tapelib_core::analysis::ClipAnalysisSummary>,
+}
+
+#[utoipa::path(get, path = "/v1/analysis", tag = "library", responses((status = 200, description = "Compact clip-quality analysis summaries for the library overview, plus the configured executor mode", body = AnalysisOverview), (status = "default", description = "Error", body = ApiError)))]
+async fn analysis_overview(State(st): State<AppState>) -> ApiResult<AnalysisOverview> {
+    let mode = st.cfg.analysis.mode;
+    let clips = with_reader(&st, move |cat| {
+        let derivs = cat.derivatives().map_err(Error::from)?;
+        let mut out = std::collections::BTreeMap::new();
+        for ((cid, recipe), d) in derivs {
+            if d.kind == "analysis"
+                && recipe == tapelib_core::analysis::CLIP_QUALITY_RECIPE
+                && let Ok(summary) =
+                    serde_json::from_value::<tapelib_core::analysis::ClipAnalysisSummary>(d.made)
+            {
+                out.insert(cid.to_string(), summary);
+            }
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(AnalysisOverview { mode, clips }))
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/analysis", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, description = "Full clip-quality analysis including per-segment scores, scene cuts, and proposals", body = tapelib_core::analysis::ClipAnalysis), (status = 404, description = "Not analyzed yet", body = ApiError), (status = "default", description = "Error", body = ApiError)))]
+async fn content_analysis(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+) -> ApiResult<tapelib_core::analysis::ClipAnalysis> {
+    let c = content_id(&cid)?;
+    let path = with_archive(&st, move |a| {
+        a.derivative_path(c, tapelib_core::analysis::CLIP_QUALITY_RECIPE)?
+            .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not-found", "clip not analyzed yet"))
+    })
+    .await?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "io", e))?;
+    let parsed: tapelib_core::analysis::ClipAnalysis = serde_json::from_slice(&bytes)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "corrupt-analysis", e))?;
+    Ok(Json(parsed))
+}
+
+#[utoipa::path(post, path = "/v1/contents/{cid}/analyze", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, description = "Full clip-quality analysis (returned immediately if cached, or computed on the host)", body = tapelib_core::analysis::ClipAnalysis), (status = "default", description = "Error", body = ApiError)))]
+async fn content_analyze_now(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+) -> ApiResult<tapelib_core::analysis::ClipAnalysis> {
+    let c = content_id(&cid)?;
+    let (orig_path, existing) = with_archive(&st, move |a| {
+        let orig = a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })?;
+        let existing = a.derivative_path(c, tapelib_core::analysis::CLIP_QUALITY_RECIPE)?;
+        Ok((orig, existing))
+    })
+    .await?;
+
+    if let Some(p) = existing
+        && let Ok(bytes) = tokio::fs::read(&p).await
+        && let Ok(parsed) = serde_json::from_slice::<tapelib_core::analysis::ClipAnalysis>(&bytes)
+    {
+        return Ok(Json(parsed));
+    }
+
+    if !st.cfg.analysis.mode.allows_host() {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "host-analysis-disabled",
+            format!(
+                "host analysis is disabled (analysis.mode = {:?}); wait for a worker or switch analysis.mode to host/both",
+                st.cfg.analysis.mode
+            ),
+        ));
+    }
+
+    let analysis = run_and_store_host_analysis(&st, c, &orig_path).await?;
+    Ok(Json(analysis))
+}
+
+async fn run_and_store_host_analysis(
+    st: &AppState,
+    c: ContentId,
+    orig_path: &std::path::Path,
+) -> Result<tapelib_core::analysis::ClipAnalysis, ApiFailure> {
+    let (full_bytes, summary) = media::run_host_analysis(&st.media, c, orig_path)
+        .await
+        .map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, "analysis-failed", e))?;
+    let parsed: tapelib_core::analysis::ClipAnalysis = serde_json::from_slice(&full_bytes)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid-analysis", e))?;
+    let incoming = st.incoming.clone();
+    let bytes_for_write = full_bytes;
+    tokio::task::spawn_blocking(move || {
+        incoming
+            .receive(
+                c,
+                tapelib_core::analysis::CLIP_QUALITY_RECIPE,
+                bytes_for_write.as_slice(),
+            )
+            .map_err(ApiFailure::from)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+
+    with_archive(st, move |a| {
+        a.add_derivative(
+            c,
+            "analysis",
+            tapelib_core::analysis::CLIP_QUALITY_RECIPE,
+            tapelib_core::analysis::CLIP_QUALITY_VERSION,
+            "json",
+            summary,
+            HOST_ANALYSIS_TOOL,
+        )?;
+        Ok(())
+    })
+    .await?;
+    Ok(parsed)
+}
+
+async fn analysis_scheduler(st: AppState) {
+    let interval = std::time::Duration::from_secs(st.cfg.analysis.interval_s.max(5));
+    let batch = st.cfg.analysis.batch_size.max(1);
+    // Let the server settle before starting background work.
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    loop {
+        let jobs = with_archive(&st, move |a| {
+            let todo = a.derivative_jobs(
+                "analysis",
+                tapelib_core::analysis::CLIP_QUALITY_RECIPE,
+                tapelib_core::analysis::CLIP_QUALITY_VERSION,
+                HOST_ANALYSIS_TOOL,
+            )?;
+            let mut out = Vec::new();
+            for c in todo.into_iter().take(batch) {
+                if let Some(p) = a.content_path(c)? {
+                    out.push((c, p));
+                }
+            }
+            Ok(out)
+        })
+        .await;
+
+        if let Ok(list) = jobs {
+            for (c, path) in list {
+                if let Err(e) = run_and_store_host_analysis(&st, c, &path).await {
+                    tracing::warn!("host analysis failed for {c}: {e:?}");
+                }
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
 }
 
 #[utoipa::path(get, path = "/v1/cards", tag = "library", responses((status = 200, description = "Inferred SD card sessions across sealed ingests", body = Vec<tapelib_organize::cards::CardSession>), (status = "default", description = "Error", body = ApiError)))]
@@ -1263,6 +1432,9 @@ async fn derived_jobs(
     State(st): State<AppState>,
     Query(q): Query<DerivedJobsQ>,
 ) -> ApiResult<Vec<ContentId>> {
+    if q.kind == "analysis" && !st.cfg.analysis.mode.allows_worker() {
+        return Ok(Json(Vec::new()));
+    }
     with_archive(&st, move |a| {
         Ok(a.derivative_jobs(&q.kind, &q.recipe, q.version, &q.tool)?)
     })

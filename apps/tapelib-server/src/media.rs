@@ -614,6 +614,60 @@ fn build_sprite_http_response(jpeg: Bytes, meta: &SpriteMeta, source: &'static s
         .into_response()
 }
 
+/// Runs isolated `tapelib analyze <path> --out <tmp>` under the transcode permit pool,
+/// returning `(full_json_bytes, summary_json_value)`.
+pub async fn run_host_analysis(
+    rt: &MediaRuntime,
+    cid: ContentId,
+    path: &Path,
+) -> Result<(Vec<u8>, serde_json::Value), String> {
+    let _permit = rt
+        .transcode_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "media pool unavailable".to_owned())?;
+    let tmp = std::env::temp_dir().join(format!(
+        "tapelib-analysis-{cid}-{}.json",
+        std::process::id()
+    ));
+    let bin = tapelib_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("analyze")
+        .arg(path)
+        .arg("--out")
+        .arg(&tmp)
+        .env("ORC_CODE", "backup")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let result = match tokio::time::timeout(Duration::from_secs(180), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let summary: Result<serde_json::Value, _> = serde_json::from_slice(&out.stdout);
+            let full = tokio::fs::read(&tmp).await;
+            match (summary, full) {
+                (Ok(s), Ok(b)) if !b.is_empty() => Ok((b, s)),
+                (Err(e), _) => Err(format!("invalid analysis summary: {e}")),
+                (_, Err(e)) => Err(format!("could not read analysis output: {e}")),
+                _ => Err("empty analysis output".into()),
+            }
+        }
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if err.is_empty() {
+                format!("tapelib analyze exited with {}", out.status)
+            } else {
+                err
+            })
+        }
+        Ok(Err(e)) => Err(format!("could not spawn {}: {e}", bin.display())),
+        Err(_) => Err("clip analysis timed out".into()),
+    };
+    let _ = tokio::fs::remove_file(&tmp).await;
+    result
+}
+
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct StreamQuery {

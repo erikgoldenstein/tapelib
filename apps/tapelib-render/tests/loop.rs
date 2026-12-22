@@ -127,6 +127,10 @@ fn checkout_send_render_is_frame_accurate() {
             interval_s: 0,
             ..Fixity::default()
         },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
         locations: vec![],
     };
     let mut archive = tapelib_server::open_archive(&cfg).unwrap();

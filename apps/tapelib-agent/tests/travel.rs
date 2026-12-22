@@ -111,6 +111,10 @@ fn travel_then_sync_then_reclaim() {
             interval_s: 0,
             ..Fixity::default()
         },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
         locations: vec![
             LocationCfg {
                 id: "replica".into(),

@@ -9,6 +9,36 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/v1/analysis": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "analysis_overview",
+        "responses": {
+          "200": {
+            "description": "Compact clip-quality analysis summaries for the library overview, plus the configured executor mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalysisOverview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/cards": {
       "get": {
         "tags": [
@@ -461,6 +491,98 @@
         "responses": {
           "501": {
             "description": "Deleting originals is not supported",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/analysis": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "content_analysis",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full clip-quality analysis including per-segment scores, scene cuts, and proposals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClipAnalysis"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not analyzed yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/analyze": {
+      "post": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "content_analyze_now",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full clip-quality analysis (returned immediately if cached, or computed on the host)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClipAnalysis"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2689,6 +2811,37 @@
           }
         }
       },
+      "AnalysisExecutor": {
+        "type": "string",
+        "description": "Who runs content analysis (`docs/content-analysis.md`): remote workers (e.g. `g0`), the\narchive host itself (`s0`), both cooperating, or disabled.",
+        "enum": [
+          "off",
+          "worker",
+          "host",
+          "both"
+        ]
+      },
+      "AnalysisOverview": {
+        "type": "object",
+        "required": [
+          "mode",
+          "clips"
+        ],
+        "properties": {
+          "clips": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ClipAnalysisSummary"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "mode": {
+            "$ref": "#/components/schemas/AnalysisExecutor"
+          }
+        }
+      },
       "ApiError": {
         "type": "object",
         "description": "Every error body.",
@@ -2723,6 +2876,15 @@
             "type": "string"
           }
         }
+      },
+      "ApplyPolicy": {
+        "type": "string",
+        "description": "Per-kind apply policy (`docs/content-analysis.md`).",
+        "enum": [
+          "suggest",
+          "fill-missing",
+          "auto"
+        ]
       },
       "AudioStreamInfo": {
         "type": "object",
@@ -3180,6 +3342,180 @@
               "null"
             ],
             "format": "date-time"
+          }
+        }
+      },
+      "ClipAnalysis": {
+        "type": "object",
+        "description": "Full clip analysis document stored in `derived/analysis/<cid>/clip-quality-v1.json`.",
+        "required": [
+          "analyzer",
+          "version",
+          "duration_s",
+          "overall_score",
+          "rating",
+          "summary",
+          "mean_sharpness",
+          "mean_exposure",
+          "mean_stability",
+          "segments"
+        ],
+        "properties": {
+          "analyzer": {
+            "type": "string"
+          },
+          "best_window": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TimeWindow",
+                "description": "Highest-scoring contiguous segment, when the clip has usable footage."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "duration_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Clip-level flags (e.g. `sharp`, `steady`, `blurry`, `shaky`, `dark`, `overexposed`)."
+          },
+          "mean_exposure": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_sharpness": {
+            "type": "number",
+            "format": "float",
+            "description": "Mean normalized scores across the clip."
+          },
+          "mean_stability": {
+            "type": "number",
+            "format": "float"
+          },
+          "overall_score": {
+            "type": "number",
+            "format": "float"
+          },
+          "proposals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Proposal"
+            },
+            "description": "Interpreter proposals derived from these observations."
+          },
+          "rating": {
+            "$ref": "#/components/schemas/QualityBand"
+          },
+          "scene_cuts": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Timestamps (seconds) of detected shot/scene cuts."
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SegmentObservation"
+            },
+            "description": "Ordered time windows across the clip (rendered under the video player)."
+          },
+          "summary": {
+            "type": "string",
+            "description": "One-line human-readable takeaway for clip selection."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ClipAnalysisSummary": {
+        "type": "object",
+        "description": "Compact summary embedded in the catalog's `derivatives.made` JSON so the library overview can\ndisplay quality badges and mini heatmaps for hundreds of clips without reading JSON files.",
+        "required": [
+          "analyzer",
+          "version",
+          "duration_s",
+          "overall_score",
+          "rating",
+          "summary",
+          "scene_cut_count",
+          "mean_sharpness",
+          "mean_exposure",
+          "mean_stability"
+        ],
+        "properties": {
+          "analyzer": {
+            "type": "string"
+          },
+          "best_window": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TimeWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "duration_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mean_exposure": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_sharpness": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_stability": {
+            "type": "number",
+            "format": "float"
+          },
+          "overall_score": {
+            "type": "number",
+            "format": "float"
+          },
+          "rating": {
+            "$ref": "#/components/schemas/QualityBand"
+          },
+          "scene_cut_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "strip": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QualityBand"
+            },
+            "description": "Compact per-segment quality bands (downsampled to at most 24 buckets) for library-card\nmini heatmaps."
+          },
+          "summary": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -4331,6 +4667,56 @@
           }
         }
       },
+      "Proposal": {
+        "type": "object",
+        "description": "Stage 2 interpreter proposal derived from observations (`docs/content-analysis.md`).",
+        "required": [
+          "kind",
+          "scope",
+          "value",
+          "confidence",
+          "reason",
+          "analyzer",
+          "version",
+          "policy"
+        ],
+        "properties": {
+          "analyzer": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "number",
+            "format": "float"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/ApplyPolicy"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "value": {},
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "QualityBand": {
+        "type": "string",
+        "description": "Coarse usability band for quick visual scanning in the library overview and playback bar.",
+        "enum": [
+          "good",
+          "fair",
+          "poor"
+        ]
+      },
       "RawTime": {
         "type": "object",
         "required": [
@@ -4664,6 +5050,63 @@
           }
         ],
         "description": "One render step of the first video track, in output frames."
+      },
+      "SegmentObservation": {
+        "type": "object",
+        "description": "One analyzed time window of a video clip (`docs/content-analysis.md` Observation).",
+        "required": [
+          "start_s",
+          "end_s",
+          "quality",
+          "rating",
+          "sharpness",
+          "exposure",
+          "stability"
+        ],
+        "properties": {
+          "end_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "exposure": {
+            "type": "number",
+            "format": "float",
+            "description": "Exposure balance score in `0.0..=1.0` (penalizes clipped blacks/highlights)."
+          },
+          "flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Concise tags explaining why this window scored well or poorly (`sharp`, `steady`,\n`blurry`, `shaky`, `dark`, `overexposed`, `scene-cut`)."
+          },
+          "quality": {
+            "type": "number",
+            "format": "float",
+            "description": "Composite usability score in `0.0..=1.0`."
+          },
+          "rating": {
+            "$ref": "#/components/schemas/QualityBand"
+          },
+          "scene_cut": {
+            "type": "boolean",
+            "description": "True when a shot/scene cut occurs at the start of this window."
+          },
+          "sharpness": {
+            "type": "number",
+            "format": "float",
+            "description": "Focus/sharpness score in `0.0..=1.0` (higher = crisper edges)."
+          },
+          "stability": {
+            "type": "number",
+            "format": "float",
+            "description": "Camera steadiness in `0.0..=1.0` (higher = steadier framing)."
+          },
+          "start_s": {
+            "type": "number",
+            "format": "double"
+          }
+        }
       },
       "Shoot": {
         "type": "object",
@@ -5023,6 +5466,29 @@
           "total_count": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "TimeWindow": {
+        "type": "object",
+        "description": "Best contiguous usable range inside a clip.",
+        "required": [
+          "start_s",
+          "end_s",
+          "score"
+        ],
+        "properties": {
+          "end_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "score": {
+            "type": "number",
+            "format": "float"
+          },
+          "start_s": {
+            "type": "number",
+            "format": "double"
           }
         }
       },

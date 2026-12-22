@@ -21,6 +21,8 @@ pub struct Config {
     pub immutability: String,
     #[serde(default)]
     pub fixity: Fixity,
+    #[serde(default)]
+    pub analysis: Analysis,
     /// Other locations whose verifications count (replica, offline disks).
     #[serde(default)]
     pub locations: Vec<LocationCfg>,
@@ -100,6 +102,61 @@ impl Default for Fixity {
     }
 }
 
+/// Who runs content analysis (`docs/content-analysis.md`): remote workers (e.g. `g0`), the
+/// archive host itself (`s0`), both cooperating, or disabled.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnalysisExecutor {
+    /// Disabled: neither host nor remote workers run content analysis.
+    Off,
+    /// Remote workers claim analysis jobs via `/v1/jobs/derived?kind=analysis`.
+    Worker,
+    /// Only the archive host itself analyzes clips locally in isolated `tapelib analyze` subprocesses.
+    Host,
+    /// Both the archive host and remote workers can analyze clips without duplicating work.
+    #[default]
+    Both,
+}
+
+impl AnalysisExecutor {
+    #[must_use]
+    pub const fn allows_worker(self) -> bool {
+        matches!(self, Self::Worker | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn allows_host(self) -> bool {
+        matches!(self, Self::Host | Self::Both)
+    }
+}
+
+/// Content analysis scheduling and executor selection (`server.toml` `[analysis]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Analysis {
+    #[serde(default)]
+    pub mode: AnalysisExecutor,
+    /// How often the server host checks for unanalyzed video clips when `mode` is `host` or
+    /// `both`, in seconds (`0` disables the background loop; manual trigger still works).
+    #[serde(default = "default_analysis_interval")]
+    pub interval_s: u64,
+    /// Maximum clips analyzed by the host per wake-up.
+    #[serde(default = "default_analysis_batch")]
+    pub batch_size: usize,
+}
+
+impl Default for Analysis {
+    fn default() -> Self {
+        Self {
+            mode: AnalysisExecutor::Both,
+            interval_s: default_analysis_interval(),
+            batch_size: default_analysis_batch(),
+        }
+    }
+}
+
 fn default_numcopies() -> usize {
     2
 }
@@ -126,4 +183,10 @@ fn default_daily() -> u64 {
 }
 fn default_budget() -> u64 {
     50 << 30
+}
+fn default_analysis_interval() -> u64 {
+    60
+}
+fn default_analysis_batch() -> usize {
+    4
 }

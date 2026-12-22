@@ -17,6 +17,7 @@ pub const WRITES: &[(&str, &str, &[Role])] = &[
     ("POST", "/v1/cards/infer", &[Role::Reader, Agent]),
     ("POST", "/v1/clock-periods", &[]),
     ("DELETE", "/v1/contents/{cid}", &[]),
+    ("POST", "/v1/contents/{cid}/analyze", &[]),
     ("PUT", "/v1/contents/{cid}", &[Agent]),
     ("POST", "/v1/derived/{cid}/{recipe}", &[Worker]),
     ("PUT", "/v1/derived/{cid}/{recipe}", &[Worker]),

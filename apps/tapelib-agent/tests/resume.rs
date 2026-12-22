@@ -132,6 +132,10 @@ fn a_card_that_breaks_off_resumes_the_same_ingest() {
             interval_s: 0,
             ..Fixity::default()
         },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
         locations: vec![],
     };
     let archive = tapelib_server::open_archive(&cfg).unwrap();
