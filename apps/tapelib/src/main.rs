@@ -232,6 +232,14 @@ enum Cmd {
         #[arg(long, default_value_t = 16)]
         frames: u32,
     },
+    /// Analyze a video clip for focus sharpness, exposure, stability, and scene cuts; writes
+    /// the full `ClipAnalysis` JSON to `--out` and prints the compact summary JSON on stdout.
+    Analyze {
+        path: PathBuf,
+        /// Output JSON path for the full `ClipAnalysis` document.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Report the detected hardware/software H.264 video encoder backend.
     Hw,
 }
@@ -642,6 +650,11 @@ fn run(cli: Cli) -> R {
             tapelib_media_gstreamer::init()?;
             let meta = tapelib_media_gstreamer::derive::preview_sprite(&path, width, frames, &out)?;
             println!("{}", serde_json::to_string(&meta)?);
+        }
+        Cmd::Analyze { path, out } => {
+            tapelib_media_gstreamer::init()?;
+            let analysis = tapelib_media_gstreamer::analyze::analyze_clip(&path, &out)?;
+            println!("{}", serde_json::to_string(&analysis.to_summary())?);
         }
         Cmd::Hw => {
             tapelib_media_gstreamer::init()?;

@@ -27,6 +27,8 @@ pub enum Kind {
     Waveform,
     /// H.264/AAC in MPEG-TS, one file with a byte-range playlist (HLS v4).
     Hls { max_height: u32 },
+    /// Clip-quality and scene-cut content analysis (`docs/content-analysis.md`).
+    ClipQuality,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +50,10 @@ pub const ALL: &[Recipe] = &[
         name: "hls-720",
         kind: Kind::Hls { max_height: 720 },
     },
+    Recipe {
+        name: tapelib_core::analysis::CLIP_QUALITY_RECIPE,
+        kind: Kind::ClipQuality,
+    },
 ];
 
 impl Recipe {
@@ -63,6 +69,7 @@ impl Recipe {
             Kind::Sprite { .. } => ("sprite", "jpg"),
             Kind::Waveform => ("waveform", "json"),
             Kind::Hls { .. } => ("hls", "ts"),
+            Kind::ClipQuality => ("analysis", "json"),
         }
     }
 
@@ -72,6 +79,9 @@ impl Recipe {
             Kind::Sprite { tile_width } => serde_json::to_value(sprite(src, tile_width, out)?)?,
             Kind::Waveform => serde_json::to_value(waveform(src, out)?)?,
             Kind::Hls { max_height } => serde_json::to_value(hls(src, max_height, out)?)?,
+            Kind::ClipQuality => {
+                serde_json::to_value(crate::analyze::analyze_clip(src, out)?.to_summary())?
+            }
         })
     }
 }

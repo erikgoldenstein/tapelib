@@ -113,7 +113,7 @@ impl Job {
 
     /// Needs the video stream to decode (checked once per original first).
     fn video(&self) -> bool {
-        matches!(self.kind().0, "proxy" | "sprite" | "hls")
+        matches!(self.kind().0, "proxy" | "sprite" | "hls" | "analysis")
     }
 
     fn make(&self, c: ContentId, src: &Path, out: &Path) -> Res<serde_json::Value> {

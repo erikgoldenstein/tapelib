@@ -143,7 +143,7 @@ impl Archive {
                 || (has("width") && !has("duration_s"));
             let video_fallback = ext.as_deref().is_some_and(|e| VIDEO_FALLBACK.contains(&e));
             match kind_ {
-                "proxy" | "sprite" | "hls" => {
+                "proxy" | "sprite" | "hls" | "analysis" => {
                     !still && ((has("width") && has("duration_s")) || video_fallback)
                 }
                 "waveform" => !still && (has("duration_s") || video_fallback),
@@ -151,7 +151,10 @@ impl Archive {
                 _ => false,
             }
         };
-        if !matches!(kind_, "proxy" | "sprite" | "hls" | "waveform" | "thumb") {
+        if !matches!(
+            kind_,
+            "proxy" | "sprite" | "hls" | "waveform" | "thumb" | "analysis"
+        ) {
             return Err(Error::BadPath(format!("unknown derivative kind {kind_:?}")));
         }
         let (clips, _) = self.organize(&tapelib_organize::Settings::default())?;
