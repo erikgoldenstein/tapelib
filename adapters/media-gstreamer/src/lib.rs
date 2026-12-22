@@ -5,6 +5,7 @@
 //! job, never custody (Risks: worker isolation, quarantine).
 
 pub mod analyze;
+mod analyze_dsp;
 pub mod derive;
 pub mod hw;
 pub mod inputs;

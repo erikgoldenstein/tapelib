@@ -1,22 +1,29 @@
-//! Objective, granular video clip analyzer (`docs/content-analysis.md`, `clip-quality` v2).
+//! Artifact-decoupled visual clip analyzer (`docs/content-analysis.md`, `clip-quality` v3).
 //!
-//! Unlike coarse single-score pixel-diff heuristics, this analyzer measures orthogonal physical
-//! signals per time segment so editors can filter for **any** creative intent (smooth FPV flight,
-//! locked tripod shots, fast action, or crashes/shaky moments) without re-analyzing:
+//! Decodes native-resolution frames (`I420` preferred, falling back to `GRAY8`) with temporal
+//! rate selection (`videorate drop-only=true`) BEFORE color conversion so discarded frames pay
+//! zero conversion cost, then runs:
 //!
-//! 1. **Subject Focus (`sharpness`)**: Top-35% interior tile Sobel+Laplacian gradient energy at
-//!    `320px` wide (ignores outer OSD/vignette border and does not penalize blue sky or bokeh).
-//! 2. **4-Quadrant Optical Flow Alignment (`motion`, `shake`, `jerk`, `impact`)**:
-//!    Estimates per-quadrant 2D translational shift `(dx, dy)` between consecutive ~6 fps frames.
-//!    - Smooth panning, tilting, rolling, and forward FPV flying produce coherent quadrant flow
-//!      with low frame-to-frame velocity **jerk** and low motion-compensated **residual** →
-//!      high `motion`, **low `shake`**!
-//!    - Camera shake, jello, handheld stumbles, and drone crashes produce violent velocity
-//!      reversals (**high `jerk`**) and chaotic unaligned **residual** → **high `shake`** and
-//!      explicit **`impact`** markers (never misclassified as zero-motion "scene cuts"!).
-//! 3. **Granular Exposure (`exposure`, `mean_luma`, `shadow_clip`, `highlight_clip`, `contrast`)**:
-//!    Measures 10th–90th percentile dynamic range and exact crushed-black / blown-highlight ratios.
+//! 1. **Orthogonal Image Artifacts (`artifacts`, `analog_artifacts`, `digital_artifacts`)**:
+//!    - Analog family: RF snow/broadband noise, isolated impulse noise, horizontal line tearing,
+//!      native interlacing combing, rolling static bands, full signal loss, and I420 chroma
+//!      noise / relative color dropout.
+//!    - Digital family: split-patch cross-validated native-resolution blockiness (`B ∈ {8, 16}`),
+//!      macroblock collapse, ringing overshoot, and shallow-gradient banding.
+//! 2. **Decoupled Scene Measurements with Per-Axis Confidence**:
+//!    - **Structural Focus (`sharpness`)**: multiscale noise-compensated Sobel gradient ratio
+//!      (`s1=0.85`, `s2=1.65`) excluding corrupted rows, impulses, and persistent screen-space OSD.
+//!    - **Robust Exposure (`exposure`)**: negotiated limited/full range normalization with 4×4
+//!      block-mean `P90 - P10` contrast (4× noise suppression) and impulse-rejected clipping.
+//!    - **Robust Motion & Shake (`motion`, `shake`, `jerk`, `impact`)**: 8×5 patch block flow
+//!      with zero-tie preference, uniqueness, forward-backward consistency, 4-DOF similarity
+//!      RANSAC (pan + tilt + forward FPV zoom + roll), and local smooth trajectory regression.
+//!      RF snow bursts emit `signal-loss` / high `analog_artifacts` with low scene confidence —
+//!      never fabricated crashes!
+//! 3. **Single-Source-of-Truth Projection**: delegates composite quality, flags, best window, and
+//!    summaries directly to `tapelib_analysis::quality::projection::finalize_clip_analysis`.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
@@ -25,50 +32,51 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use tapelib_analysis::observation::{CoverageInfo, CoverageMode, CoverageSpan};
-use tapelib_analysis::quality::projection::clip_analysis_to_observations;
+use tapelib_analysis::quality::projection::{
+    clip_analysis_to_observations, finalize_clip_analysis,
+};
 use tapelib_core::analysis::{
-    ApplyPolicy, CLIP_QUALITY_ANALYZER, CLIP_QUALITY_VERSION, ClipAnalysis, ClipAnalysisSummary,
-    Proposal, QualityBand, SegmentObservation, SelectLens, TimeWindow,
+    ArtifactBreakdown, CLIP_QUALITY_VERSION, ClipAnalysis, ClipAnalysisSummary, QualityBand,
+    SegmentConfidence, SegmentObservation,
 };
 
+use crate::analyze_dsp::{
+    NativeFrame, SimilarityModel, analyze_artifacts, estimate_similarity_flow,
+    measure_robust_exposure, measure_structural_focus, percentile_sorted, ramp,
+};
 use crate::{ct, discover};
 
-/// Analysis decode width: 320px keeps real focus detail intact while staying very fast.
+/// Analysis working width for luma focus, exposure, and impulse cleaning.
 const SAMPLE_WIDTH: u32 = 320;
 /// Maximum sampled frames per clip (6 fps × 60 s = 360 frames).
 const MAX_SAMPLES: usize = 360;
 /// Number of timeline segments emitted in the full analysis document.
 const MAX_SEGMENTS: usize = 64;
+/// Number of trajectory history points kept for local smooth-velocity regression (~0.65s at 6 fps).
+const TRAJ_HISTORY_MAX: usize = 4;
 
-/// 4-quadrant flow vectors `(dx, dy)` in downsampled-grid pixels.
-type QuadFlow = [(f32, f32); 4];
-
-/// Raw per-frame measurements extracted from one `320px` grayscale frame + its flow vs previous.
-#[derive(Debug, Clone, Copy)]
+/// Per-frame measurements extracted from one native frame + temporal trajectory vs previous.
+#[derive(Debug, Clone)]
 pub struct FrameSample {
     pub time_s: f64,
     pub dt_s: f64,
-    /// Subject-aware focus sharpness (`0.0..=1.0`).
     pub sharpness: f32,
-    /// Exposure balance (`0.0..=1.0`).
     pub exposure: f32,
     pub mean_luma: f32,
     pub shadow_clip: f32,
     pub highlight_clip: f32,
     pub contrast: f32,
-    /// Raw unaligned pixel MAD vs previous frame (`0.0..=255.0`).
-    pub raw_mad: f32,
-    /// Histogram L1 distance vs previous frame (`0.0..=2.0`, strong signal for true scene cuts).
+    pub artifacts: f32,
+    pub analog_artifacts: f32,
+    pub digital_artifacts: f32,
+    pub artifact_detail: ArtifactBreakdown,
+    pub confidence: SegmentConfidence,
+    pub valid_fraction: f32,
     pub hist_diff: f32,
-    /// Coherent camera/scene motion speed (`0.0..=1.0`, normalized to frame width per second).
     pub motion_speed: f32,
-    /// Frame-to-frame flow jerk / direction reversal (`0.0..=1.0`).
     pub flow_jerk: f32,
-    /// Motion-compensated chaotic residual after 4-quadrant alignment (`0.0..=1.0`).
-    pub residual: f32,
-    /// Combined per-frame shake/instability estimate (`0.0..=1.0`).
     pub shake: f32,
-    /// True when the sample pair was temporally contiguous (valid for flow/jerk).
+    pub impact_evidence: f32,
     pub contiguous: bool,
 }
 
@@ -82,24 +90,19 @@ pub struct AnalyzeJsonlMeta {
     pub summary: ClipAnalysisSummary,
 }
 
-/// Runs v2 granular clip analysis on `src`, writes generic `observations.jsonl`
-/// (`quality.segment@2`, `quality.impact@1`, `scene.cut@1`) to `out_jsonl`, and returns
+/// Runs v3 artifact-decoupled clip analysis on `src`, writes generic `observations.jsonl`
+/// (`quality.segment@3`, `quality.impact@1`, `scene.cut@1`) to `out_jsonl`, and returns
 /// accurate coverage & summary metadata.
 pub fn analyze_clip_jsonl(src: &Path, out_jsonl: &Path) -> Result<AnalyzeJsonlMeta> {
     let info = discover(src)?;
     let dur = info.duration_s.max(0.1);
-    let tw = SAMPLE_WIDTH.min(info.width.max(32)) & !1;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let th = ((f64::from(tw) * f64::from(info.height) / f64::from(info.width.max(1))).round()
-        as u32)
-        .max(24)
-        & !1;
+    let (aw, ah) = analysis_dims(info.width, info.height);
 
     let is_sparse = dur > 180.0;
     let samples = if is_sparse {
-        sample_paired_bursts(src, tw, th, dur)?
+        sample_paired_bursts(src, aw, ah, dur)?
     } else {
-        sample_sequential(src, tw, th, dur)?
+        sample_sequential(src, aw, ah, dur)?
     };
     let sampled_frames = samples.len() as u64;
     let analysis = build_clip_analysis(dur, &samples);
@@ -155,22 +158,17 @@ pub fn analyze_clip_jsonl(src: &Path, out_jsonl: &Path) -> Result<AnalyzeJsonlMe
     })
 }
 
-/// Runs v2 granular clip analysis on `src`, writes the full [`ClipAnalysis`] JSON to `out_json`,
-/// and returns it.
+/// Runs v3 artifact-decoupled clip analysis on `src`, writes the full [`ClipAnalysis`] JSON to
+/// `out_json`, and returns it.
 pub fn analyze_clip(src: &Path, out_json: &Path) -> Result<ClipAnalysis> {
     let info = discover(src)?;
     let dur = info.duration_s.max(0.1);
-    let tw = SAMPLE_WIDTH.min(info.width.max(32)) & !1;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let th = ((f64::from(tw) * f64::from(info.height) / f64::from(info.width.max(1))).round()
-        as u32)
-        .max(24)
-        & !1;
+    let (aw, ah) = analysis_dims(info.width, info.height);
 
     let samples = if dur <= 180.0 {
-        sample_sequential(src, tw, th, dur)?
+        sample_sequential(src, aw, ah, dur)?
     } else {
-        sample_paired_bursts(src, tw, th, dur)?
+        sample_paired_bursts(src, aw, ah, dur)?
     };
 
     let analysis = build_clip_analysis(dur, &samples);
@@ -179,9 +177,16 @@ pub fn analyze_clip(src: &Path, out_json: &Path) -> Result<ClipAnalysis> {
     Ok(analysis)
 }
 
-fn sample_sequential(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<FrameSample>> {
-    // 6 fps for clips <= 60s (167 ms step tracks fast FPV flight & shake accurately),
-    // 3 fps for 60..120s, 2 fps for 120..180s.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn analysis_dims(src_w: u32, src_h: u32) -> (usize, usize) {
+    let tw = (SAMPLE_WIDTH.min(src_w.max(32)) & !1).max(32);
+    let th = ((f64::from(tw) * f64::from(src_h.max(24)) / f64::from(src_w.max(1))).round() as u32)
+        .max(24)
+        & !1;
+    (tw as usize, th as usize)
+}
+
+fn sample_sequential(src: &Path, aw: usize, ah: usize, dur: f64) -> Result<Vec<FrameSample>> {
     let (fps_n, fps_d) = if dur <= 60.0 {
         (6, 1)
     } else if dur <= 120.0 {
@@ -189,10 +194,12 @@ fn sample_sequential(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<Frame
     } else {
         (2, 1)
     };
+    // Place `videorate drop-only=true` BEFORE `videoconvert` so discarded frames never incur
+    // color-space conversion, and preserve native resolution `I420` for blockiness & combing!
     let desc = format!(
-        "filesrc name=src ! decodebin ! videoconvert ! videoscale ! videorate ! \
-         video/x-raw,format=GRAY8,width={tw},height={th},pixel-aspect-ratio=1/1,framerate={fps_n}/{fps_d} ! \
-         appsink name=sink sync=false max-buffers=4"
+        "filesrc name=src ! decodebin ! videorate drop-only=true ! \
+         video/x-raw,framerate={fps_n}/{fps_d} ! videoconvert ! \
+         video/x-raw,format=I420 ! appsink name=sink sync=false max-buffers=4"
     );
     let pipeline = gst::parse::launch(&desc)?
         .downcast::<gst::Pipeline>()
@@ -208,9 +215,7 @@ fn sample_sequential(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<Frame
         .map_err(|_| anyhow!("not an appsink"))?;
 
     pipeline.set_state(gst::State::Playing)?;
-    let w = tw as usize;
-    let h = th as usize;
-    let mut tracker = FlowTracker::new(w, h);
+    let mut tracker = FlowTracker::new(aw, ah);
     let mut samples = Vec::new();
     let step_s = f64::from(fps_d) / f64::from(fps_n);
 
@@ -221,31 +226,32 @@ fn sample_sequential(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<Frame
         let Some(buf) = sample.buffer() else {
             continue;
         };
+        let Some(caps) = sample.caps() else {
+            continue;
+        };
         let Ok(map) = buf.map_readable() else {
             continue;
         };
-        let gray = tight_gray(&map, w, h);
+        let Some(frame) = decode_sample_frame(&map, caps) else {
+            continue;
+        };
         #[allow(clippy::cast_precision_loss)]
         let time_s = buf
             .pts()
             .map_or(samples.len() as f64 * step_s, |t| t.nseconds() as f64 / 1e9);
-        let measured = tracker.push_frame(&gray, time_s, true);
-        samples.push(measured);
+        samples.push(tracker.push_native_frame(&frame, time_s, true));
     }
     let _ = pipeline.set_state(gst::State::Null);
     Ok(samples)
 }
 
-/// For very long clips (>3 min), seeks to 60 evenly spaced timestamps and decodes a short
-/// 3-frame burst (~6 fps) at each point so 4-quadrant motion & shake are still measured on
-/// genuine ~167 ms adjacent frame intervals!
-fn sample_paired_bursts(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<FrameSample>> {
-    let desc = format!(
-        "filesrc name=src ! decodebin ! videoconvert ! videoscale ! videorate ! \
-         video/x-raw,format=GRAY8,width={tw},height={th},pixel-aspect-ratio=1/1,framerate=6/1 ! \
-         appsink name=sink sync=false max-buffers=4"
-    );
-    let pipeline = gst::parse::launch(&desc)?
+/// For long clips (>3 min), seeks to 45 evenly spaced timestamps and decodes a 5-frame burst
+/// (~6 fps, ~0.83s per burst) so smooth-trajectory shake regression has real multi-frame support!
+fn sample_paired_bursts(src: &Path, aw: usize, ah: usize, dur: f64) -> Result<Vec<FrameSample>> {
+    let desc = "filesrc name=src ! decodebin ! videorate drop-only=true ! \
+                video/x-raw,framerate=6/1 ! videoconvert ! \
+                video/x-raw,format=I420 ! appsink name=sink sync=false max-buffers=4";
+    let pipeline = gst::parse::launch(desc)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
     crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
@@ -263,17 +269,16 @@ fn sample_paired_bursts(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<Fr
     let (r, _, _) = pipeline.state(ct(Duration::from_secs(60)));
     r.map_err(|e| anyhow!("preroll: {e}"))?;
 
-    let w = tw as usize;
-    let h = th as usize;
-    let bursts = 60usize;
+    let bursts = 45usize;
+    let frames_per_burst = 5u32;
     #[allow(clippy::cast_precision_loss)]
     let step_s = dur / bursts as f64;
-    let mut tracker = FlowTracker::new(w, h);
-    let mut samples = Vec::with_capacity(bursts * 3);
+    let mut tracker = FlowTracker::new(aw, ah);
+    let mut samples = Vec::with_capacity(bursts * frames_per_burst as usize);
 
     for b in 0..bursts {
         #[allow(clippy::cast_precision_loss)]
-        let t = (b as f64 * step_s).min((dur - 0.5).max(0.0));
+        let t = (b as f64 * step_s).min((dur - 0.85).max(0.0));
         if b > 0 {
             tracker.reset_continuity();
             if pipeline
@@ -286,170 +291,357 @@ fn sample_paired_bursts(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<Fr
                 break;
             }
         }
-        for k in 0..3 {
+        for k in 0..frames_per_burst {
             let Some(sample) = sink.try_pull_sample(ct(Duration::from_secs(15))) else {
                 break;
             };
             let Some(buf) = sample.buffer() else {
                 continue;
             };
+            let Some(caps) = sample.caps() else {
+                continue;
+            };
             let Ok(map) = buf.map_readable() else {
                 continue;
             };
-            let gray = tight_gray(&map, w, h);
+            let Some(frame) = decode_sample_frame(&map, caps) else {
+                continue;
+            };
             #[allow(clippy::cast_precision_loss)]
             let ts = buf
                 .pts()
                 .map_or(t + f64::from(k) / 6.0, |p| p.nseconds() as f64 / 1e9);
-            samples.push(tracker.push_frame(&gray, ts, k > 0));
+            samples.push(tracker.push_native_frame(&frame, ts, k > 0));
         }
     }
     let _ = pipeline.set_state(gst::State::Null);
     Ok(samples)
 }
 
-fn tight_gray(raw: &[u8], w: usize, h: usize) -> Vec<u8> {
-    if h == 0 || w == 0 {
-        return Vec::new();
+/// Parses negotiated `I420` / `GRAY8` buffer layout and limited-vs-full color range from GStreamer caps.
+#[allow(clippy::many_single_char_names)]
+fn decode_sample_frame<'a>(raw: &'a [u8], caps: &gst::CapsRef) -> Option<NativeFrame<'a>> {
+    let st = caps.structure(0)?;
+    let w = usize::try_from(st.get::<i32>("width").ok()?).ok()?;
+    let h = usize::try_from(st.get::<i32>("height").ok()?).ok()?;
+    if w < 8 || h < 8 {
+        return None;
     }
-    let stride = (raw.len() / h).max(w);
-    let mut out = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let start = y * stride;
-        let end = (start + w).min(raw.len());
-        out.extend_from_slice(&raw[start..end]);
-        if end - start < w {
-            out.resize(out.len() + (w - (end - start)), 0);
+    let fmt = st.get::<&str>("format").unwrap_or("I420");
+    // Negotiated GStreamer colorimetry: `"bt601"`, `"bt709"`, `"smpte240m"`, or `"2:..."` -> limited (16..235);
+    // `"1:..."` or `"bt601-full"` / `"jpeg"` -> full (0..255).
+    let limited_range = st
+        .get::<&str>("colorimetry")
+        .is_ok_and(|c| !c.starts_with("1:") && !c.contains("full") && !c.contains("jpeg"));
+
+    if fmt == "I420" {
+        let uv_w = w.div_ceil(2);
+        let uv_h = h.div_ceil(2);
+        // Standard GStreamer 4-byte-aligned I420 layout (with fallback to tightly packed).
+        let y_stride_aligned = (w + 3) & !3;
+        let uv_stride_aligned = (uv_w + 3) & !3;
+        let y_h_aligned = (h + 1) & !1;
+        let y_size_aligned = y_stride_aligned * y_h_aligned;
+        let uv_size_aligned = uv_stride_aligned * uv_h;
+
+        if raw.len() >= y_size_aligned + 2 * uv_size_aligned {
+            let y = &raw[..y_size_aligned];
+            let u = &raw[y_size_aligned..y_size_aligned + uv_size_aligned];
+            let v = &raw[y_size_aligned + uv_size_aligned..y_size_aligned + 2 * uv_size_aligned];
+            return Some(NativeFrame {
+                y,
+                y_stride: y_stride_aligned,
+                w,
+                h,
+                u: Some(u),
+                v: Some(v),
+                uv_stride: uv_stride_aligned,
+                uv_w,
+                uv_h,
+                limited_range,
+            });
+        }
+        let y_size_packed = w * h;
+        let uv_size_packed = uv_w * uv_h;
+        if raw.len() >= y_size_packed + 2 * uv_size_packed {
+            return Some(NativeFrame {
+                y: &raw[..y_size_packed],
+                y_stride: w,
+                w,
+                h,
+                u: Some(&raw[y_size_packed..y_size_packed + uv_size_packed]),
+                v: Some(&raw[y_size_packed + uv_size_packed..y_size_packed + 2 * uv_size_packed]),
+                uv_stride: uv_w,
+                uv_w,
+                uv_h,
+                limited_range,
+            });
         }
     }
-    out
+
+    // Fallback: grayscale plane
+    let y_stride = (raw.len() / h).max(w);
+    if raw.len() >= (h - 1) * y_stride + w {
+        return Some(NativeFrame {
+            y: raw,
+            y_stride,
+            w,
+            h,
+            u: None,
+            v: None,
+            uv_stride: 0,
+            uv_w: 0,
+            uv_h: 0,
+            limited_range,
+        });
+    }
+    None
 }
 
-/// Stateful per-frame analyzer maintaining downsampled previous frame + 4-quadrant velocity history
-/// so coherent motion (smooth FPV flight / pan / zoom) cleanly separates from camera shake / jerk.
+// ── Stateful Tracker: OSD Mask + Patch Flow + Trajectory Regression ──────────────────────────
+
+#[derive(Debug, Clone, Copy)]
+struct TrajPoint {
+    time_s: f64,
+    /// Normalized velocities (frame-widths/sec) at 5 stable reference points (center + 4 mid-quads).
+    vel: [(f32, f32); 5],
+}
+
+/// Stateful per-frame analyzer maintaining cleaned flow grid, persistent screen-space OSD mask,
+/// rolling chroma baseline, and local smooth velocity trajectory for artifact-decoupled motion,
+/// shake, and impact estimation.
 #[derive(Debug)]
 pub struct FlowTracker {
-    w: usize,
-    h: usize,
-    /// Downsampled grid for fast 4-quadrant block matching (~80×45).
+    aw: usize,
+    ah: usize,
+    /// Flow grid dimensions (~112×64).
     gw: usize,
     gh: usize,
     prev_grid: Option<Vec<u8>>,
+    prev_corrupt_grid: Vec<bool>,
     prev_hist: Option<[f32; 16]>,
-    prev_flow: Option<QuadFlow>,
+    prev_clean_y: Option<Vec<u8>>,
     prev_time_s: Option<f64>,
+    prev_signal_loss: f32,
+    /// Per-pixel persistence score for detecting static FPV OSD overlays during moving flight.
+    osd_accum: Vec<u8>,
+    osd_mask: Vec<bool>,
+    /// Rolling reliable chroma magnitude baseline for color-dropout detection.
+    chroma_baseline: Option<f32>,
+    /// Short sliding window of reliable camera velocity vectors for smooth-trajectory shake.
+    traj: VecDeque<TrajPoint>,
 }
 
 impl FlowTracker {
     #[must_use]
-    pub fn new(w: usize, h: usize) -> Self {
-        // Downsample so flow grid is ~80px wide (exact integer factor >= 1).
-        let factor = (w / 80).max(1);
-        let gw = (w / factor).max(16);
-        let gh = (h / factor).max(12);
+    pub fn new(aw: usize, ah: usize) -> Self {
+        let factor = (aw / 112).max(1);
+        let gw = (aw / factor).max(32);
+        let gh = (ah / factor).max(24);
         Self {
-            w,
-            h,
+            aw,
+            ah,
             gw,
             gh,
             prev_grid: None,
+            prev_corrupt_grid: vec![false; gh],
             prev_hist: None,
-            prev_flow: None,
+            prev_clean_y: None,
             prev_time_s: None,
+            prev_signal_loss: 0.0,
+            osd_accum: vec![0; aw * ah],
+            osd_mask: vec![false; aw * ah],
+            chroma_baseline: None,
+            traj: VecDeque::with_capacity(TRAJ_HISTORY_MAX),
         }
     }
 
     pub fn reset_continuity(&mut self) {
         self.prev_grid = None;
         self.prev_hist = None;
-        self.prev_flow = None;
+        self.prev_clean_y = None;
         self.prev_time_s = None;
+        self.traj.clear();
     }
 
+    /// Convenience entrypoint for unit tests supplying an already-tight grayscale buffer.
     pub fn push_frame(&mut self, gray: &[u8], time_s: f64, allow_continuity: bool) -> FrameSample {
-        let (sharpness, exposure, mean_luma, shadow_clip, highlight_clip, contrast, hist) =
-            measure_static_frame(gray, self.w, self.h);
-        let grid = downsample_box(gray, self.w, self.h, self.gw, self.gh);
+        let nf = NativeFrame::from_gray(gray, self.aw, self.ah);
+        self.push_native_frame(&nf, time_s, allow_continuity)
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
+    pub fn push_native_frame(
+        &mut self,
+        frame: &NativeFrame<'_>,
+        time_s: f64,
+        allow_continuity: bool,
+    ) -> FrameSample {
+        // Stage A: Native-resolution artifact analysis + cleaned analysis-sized luma + masks.
+        let art = analyze_artifacts(
+            frame,
+            self.aw,
+            self.ah,
+            self.chroma_baseline,
+            &self.osd_mask,
+        );
+        let signal_loss = art.detail.signal_loss.unwrap_or(0.0);
+
+        // Update persistent screen-space OSD mask BEFORE focus and flow whenever background pixels
+        // are visibly changing (>= 25% of frame changed by >= 10 luma) while high-contrast OSD
+        // glyphs stay rock-steady! Works even before motion estimation warms up so Betaflight OSD
+        // can NEVER fool flow into thinking a moving flight is static!
+        if allow_continuity
+            && signal_loss < 0.45
+            && let Some(prev_cy) = &self.prev_clean_y
+        {
+            update_osd_mask_if_scene_changed(
+                prev_cy,
+                &art.clean_y,
+                self.aw,
+                self.ah,
+                &mut self.osd_accum,
+                &mut self.osd_mask,
+            );
+        }
+
+        // Update reliable chroma baseline only on frames without signal loss.
+        if let Some(cp75) = art.chroma_p75
+            && signal_loss < 0.35
+            && art.artifacts < 0.45
+        {
+            self.chroma_baseline = Some(match self.chroma_baseline {
+                Some(b) => 0.85 * b + 0.15 * cp75,
+                None => cp75,
+            });
+        }
+
+        // Stage B1 & B2: Artifact-decoupled focus and robust exposure.
+        let (sharpness, conf_sharp) = measure_structural_focus(
+            &art.clean_y,
+            self.aw,
+            self.ah,
+            &art.corrupt_rows,
+            &self.osd_mask,
+            art.noise_sigma,
+            signal_loss,
+        );
+        let (exposure, mean_luma, shadow_clip, highlight_clip, contrast, hist, conf_exp) =
+            measure_robust_exposure(
+                &art.clean_y,
+                self.aw,
+                self.ah,
+                &art.corrupt_rows,
+                signal_loss,
+            );
+
+        // Build downsampled flow grid + mapped row-corruption & OSD masks.
+        let grid = downsample_box(&art.clean_y, self.aw, self.ah, self.gw, self.gh);
+        let corrupt_grid = map_row_mask(&art.corrupt_rows, self.gh);
+        let osd_grid = downsample_bool_mask(&self.osd_mask, self.aw, self.ah, self.gw, self.gh);
 
         let dt_s = self
             .prev_time_s
             .map_or(0.167, |t0| (time_s - t0).clamp(0.02, 2.0));
-        let contiguous = allow_continuity && self.prev_grid.is_some();
+        let monotonic_dt = self
+            .prev_time_s
+            .is_some_and(|t0| time_s > t0 + 0.005 && time_s - t0 <= 1.2);
+        let contiguous = allow_continuity && monotonic_dt && self.prev_grid.is_some();
 
-        let (raw_mad, hist_diff, motion_speed, flow_jerk, residual, shake, next_flow) =
-            if contiguous && let (Some(prev_g), Some(prev_h)) = (&self.prev_grid, &self.prev_hist) {
-                let raw_mad = mean_abs_diff(&grid, prev_g);
+        let (hist_diff, motion_speed, flow_jerk, shake, impact_evidence, conf_motion, conf_shake) =
+            if !contiguous || signal_loss >= 0.65 || self.prev_signal_loss >= 0.65 {
+                // Reset trajectory on signal loss / gap so recovery never triggers a fake crash!
+                if !contiguous || signal_loss >= 0.65 {
+                    self.traj.clear();
+                }
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            } else if let (Some(prev_g), Some(prev_h)) = (&self.prev_grid, &self.prev_hist) {
                 let hist_diff: f32 = hist
                     .iter()
                     .zip(prev_h.iter())
                     .map(|(a, b)| (a - b).abs())
                     .sum();
 
-                let (flow, aligned_mad) = estimate_quad_flow(prev_g, &grid, self.gw, self.gh);
+                let flow = estimate_similarity_flow(
+                    prev_g,
+                    &grid,
+                    self.gw,
+                    self.gh,
+                    &self.prev_corrupt_grid,
+                    &corrupt_grid,
+                    &osd_grid,
+                    art.noise_sigma,
+                );
 
-                // Normalize motion speed to frame-widths per second (at 6 fps, 4px shift on 80px
-                // grid = 0.05 width/frame = 0.30 width/sec -> smooth pan/flight ~0.45).
-                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                let scale_rate = 1.0 / (self.gw as f32 * dt_s as f32).max(1.0);
-                let mean_speed_px = flow.iter().map(|(dx, dy)| dx.hypot(*dy)).sum::<f32>() / 4.0;
-                // Convert to 0..1: 0.70 frame-widths/sec = 1.0 (very fast whip pan / FPV dive).
-                let flow_speed = (mean_speed_px * scale_rate / 0.70).clamp(0.0, 1.0);
-                // Also blend a gentle contribution from raw change so extreme motion beyond search
-                // window still registers as motion rather than zero.
-                let mad_speed = ((raw_mad - 1.5).max(0.0) / 48.0).clamp(0.0, 1.0);
-                let motion_speed = flow_speed.max(mad_speed * 0.85).clamp(0.0, 1.0);
-
-                // Temporal jerk: frame-to-frame change in the 4-quadrant velocity field.
-                // Smooth constant pan, smooth forward FPV zoom, or steady bank has near-zero jerk;
-                // handheld shake, propwash oscillation, and crash impacts have huge jerk!
-                let flow_jerk = if let Some(pf) = self.prev_flow {
-                    let delta = flow
-                        .iter()
-                        .zip(pf.iter())
-                        .map(|((x1, y1), (x0, y0))| (x1 - x0).hypot(y1 - y0))
-                        .sum::<f32>()
-                        / 4.0;
-                    // Normalize by grid width; ~10% of frame width sudden velocity jump = 1.0.
-                    #[allow(clippy::cast_precision_loss)]
-                    let norm = (delta / (self.gw as f32 * 0.11)).clamp(0.0, 1.0);
-                    norm
+                if flow.confidence < 0.25 {
+                    // Insufficient trackable support (e.g. featureless wall or total occlusion).
+                    self.traj.clear();
+                    (hist_diff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 } else {
-                    0.0
-                };
+                    let vel = model_reference_velocities(flow.model, self.gw, self.gh, dt_s as f32);
+                    let rms_v = rms_velocity(&vel);
+                    // 0.70 frame-widths/sec -> 1.0 (fast whip pan / FPV dive).
+                    let motion_speed = (rms_v / 0.70).clamp(0.0, 1.0);
 
-                // Spatial incoherence: how well the 4 quadrants match a smooth rigid+zoom camera
-                // field vs chaotic opposing motion, PLUS the residual pixel error after aligning
-                // each quadrant.
-                let residual = ((aligned_mad - 4.0).max(0.0) / 34.0).clamp(0.0, 1.0);
-                let quad_incoh = quadrant_incoherence(&flow, self.gw);
+                    // Trajectory deviation (`shake`) & instantaneous acceleration (`flow_jerk`)
+                    // from the local smooth velocity trajectory.
+                    let (flow_jerk, traj_dev, conf_shake_traj) =
+                        trajectory_shake(&self.traj, time_s, &vel);
+                    let incoh_score = ramp(flow.incoherence_px, 0.85, 3.8);
+                    let shake =
+                        (0.72 * ramp(traj_dev, 0.035, 0.30) + 0.28 * incoh_score).clamp(0.0, 1.0);
 
-                // Shake combines temporal jerk + chaotic residual + non-smooth quadrant chaos.
-                // Crucially, if aligned_mad is very low (smooth pan / smooth FPV forward flight),
-                // shake stays low even at high `motion_speed`!
-                let shake =
-                    (0.50 * flow_jerk + 0.35 * residual + 0.15 * quad_incoh).clamp(0.0, 1.0);
+                    // Independent impact evidence: requires both a sharp reliable velocity change
+                    // AND high trajectory deviation/incoherence (never triggered by snow!).
+                    let delta_v = self
+                        .traj
+                        .back()
+                        .map_or(0.0, |p| velocity_diff_rms(&vel, &p.vel));
+                    let impact_ev = if self.traj.len() >= 2 && flow.confidence >= 0.40 {
+                        ramp(delta_v, 0.24, 0.78) * shake.max(flow_jerk)
+                    } else {
+                        0.0
+                    };
 
-                (
-                    raw_mad,
-                    hist_diff,
-                    motion_speed,
-                    flow_jerk,
-                    residual,
-                    shake,
-                    Some(flow),
-                )
+                    if self.traj.len() >= TRAJ_HISTORY_MAX {
+                        self.traj.pop_front();
+                    }
+                    self.traj.push_back(TrajPoint { time_s, vel });
+
+                    let conf_motion = (flow.confidence * (1.0 - signal_loss)).clamp(0.0, 1.0);
+                    let conf_shake = (conf_motion * conf_shake_traj).clamp(0.0, 1.0);
+                    (
+                        hist_diff,
+                        motion_speed,
+                        flow_jerk,
+                        shake,
+                        impact_ev,
+                        conf_motion,
+                        conf_shake,
+                    )
+                }
             } else {
-                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None)
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             };
 
         self.prev_grid = Some(grid);
+        self.prev_corrupt_grid = corrupt_grid;
         self.prev_hist = Some(hist);
-        if next_flow.is_some() {
-            self.prev_flow = next_flow;
-        } else if !allow_continuity {
-            self.prev_flow = None;
-        }
+        self.prev_clean_y = Some(art.clean_y);
         self.prev_time_s = Some(time_s);
+        self.prev_signal_loss = signal_loss;
+
+        let confidence = SegmentConfidence {
+            sharpness: conf_sharp,
+            exposure: conf_exp,
+            motion: conf_motion,
+            shake: conf_shake,
+            artifacts: 0.92,
+        };
 
         FrameSample {
             time_s,
@@ -460,181 +652,220 @@ impl FlowTracker {
             shadow_clip,
             highlight_clip,
             contrast,
-            raw_mad,
+            artifacts: art.artifacts,
+            analog_artifacts: art.analog,
+            digital_artifacts: art.digital,
+            artifact_detail: art.detail,
+            confidence,
+            valid_fraction: art.valid_fraction,
             hist_diff,
             motion_speed,
             flow_jerk,
-            residual,
             shake,
+            impact_evidence,
             contiguous,
         }
     }
 }
 
-/// Measures static per-frame properties:
-/// - **Top-tile subject focus** (8×6 grid, excludes outer OSD border, takes top 35% textured tiles
-///   so blue sky / shallow bokeh doesn't penalize a razor-sharp subject)
-/// - **Granular exposure**: mean luma, shadow clip, highlight clip, 10–90% contrast, and 16-bin histogram.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn measure_static_frame(
-    gray: &[u8],
-    w: usize,
-    h: usize,
-) -> (f32, f32, f32, f32, f32, f32, [f32; 16]) {
-    let n = (w * h).max(1);
-    let mut sum = 0.0_f64;
-    let mut dark = 0usize;
-    let mut bright = 0usize;
-    let mut hist_counts = [0u32; 256];
-    let mut hist16 = [0u32; 16];
-
-    for &p in gray.iter().take(n) {
-        sum += f64::from(p);
-        hist_counts[usize::from(p)] += 1;
-        hist16[usize::from(p >> 4)] += 1;
-        if p < 12 {
-            dark += 1;
-        } else if p > 244 {
-            bright += 1;
-        }
+/// Evaluates normalized velocities (frame-widths/sec) at 5 stable reference points (center + 4 quads).
+#[allow(clippy::cast_precision_loss)]
+fn model_reference_velocities(
+    m: SimilarityModel,
+    gw: usize,
+    gh: usize,
+    dt_s: f32,
+) -> [(f32, f32); 5] {
+    let qx = gw as f32 * 0.25;
+    let qy = gh as f32 * 0.25;
+    let pts = [(0.0, 0.0), (-qx, -qy), (qx, -qy), (-qx, qy), (qx, qy)];
+    let inv = 1.0 / (gw as f32 * dt_s).max(1.0);
+    let mut out = [(0.0, 0.0); 5];
+    for (i, &(cx, cy)) in pts.iter().enumerate() {
+        let (u, v) = m.predict(cx, cy);
+        out[i] = (u * inv, v * inv);
     }
-
-    let nf = n as f64;
-    let mean_255 = sum / nf;
-    let mean_luma = (mean_255 / 255.0) as f32;
-    let shadow_clip = (dark as f64 / nf) as f32;
-    let highlight_clip = (bright as f64 / nf) as f32;
-
-    // 10th and 90th percentile luma for robust contrast (handles Log footage gracefully while
-    // flagging lens-cap / solid flat frames).
-    let p10 = percentile(&hist_counts, n, 0.10);
-    let p90 = percentile(&hist_counts, n, 0.90);
-    let spread = (p90 - p10).max(0.0);
-    let contrast = (spread / 145.0).clamp(0.0, 1.0) as f32;
-
-    let mut hist = [0.0_f32; 16];
-    for i in 0..16 {
-        hist[i] = hist16[i] as f32 / n as f32;
-    }
-
-    // Subject-aware focus on interior tiles (excludes outer border to ignore FPV OSD & vignette).
-    let sharpness = measure_tile_focus(gray, w, h);
-
-    // Exposure balance: ideal mean luma 0.22..0.76, low clipping, reasonable contrast.
-    let luma_score = if mean_luma < 0.08 {
-        (mean_luma / 0.08) * 0.25
-    } else if mean_luma < 0.22 {
-        0.25 + ((mean_luma - 0.08) / 0.14) * 0.70
-    } else if mean_luma <= 0.76 {
-        1.0
-    } else if mean_luma < 0.92 {
-        1.0 - ((mean_luma - 0.76) / 0.16) * 0.70
-    } else {
-        ((1.0 - mean_luma) / 0.08).max(0.0) * 0.30
-    };
-    let clip_penalty = (shadow_clip - 0.22).max(0.0) * 1.4 + (highlight_clip - 0.18).max(0.0) * 1.5;
-    let contrast_factor = 0.60 + 0.40 * (contrast / 0.55).clamp(0.0, 1.0);
-    let exposure = (luma_score * contrast_factor - clip_penalty).clamp(0.0, 1.0);
-
-    (
-        sharpness,
-        exposure,
-        mean_luma,
-        shadow_clip,
-        highlight_clip,
-        contrast,
-        hist,
-    )
+    out
 }
 
+fn rms_velocity(v: &[(f32, f32); 5]) -> f32 {
+    let s: f32 = v.iter().map(|(x, y)| x * x + y * y).sum();
+    (s / 5.0).sqrt()
+}
+
+fn velocity_diff_rms(a: &[(f32, f32); 5], b: &[(f32, f32); 5]) -> f32 {
+    let s: f32 = a
+        .iter()
+        .zip(b.iter())
+        .map(|((x1, y1), (x0, y0))| (x1 - x0).powi(2) + (y1 - y0).powi(2))
+        .sum();
+    (s / 5.0).sqrt()
+}
+
+/// Computes instantaneous velocity jump (`flow_jerk`) and deviation from a smooth linear velocity
+/// trajectory fitted to recent reliable history (`traj_dev`), plus confidence (`0..=1`).
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::needless_range_loop
 )]
-fn percentile(hist: &[u32; 256], total: usize, frac: f64) -> f64 {
-    let target = (total as f64 * frac) as usize;
-    let mut acc = 0usize;
-    for (v, &c) in hist.iter().enumerate() {
-        acc += c as usize;
-        if acc >= target {
-            return v as f64;
-        }
+fn trajectory_shake(
+    hist: &VecDeque<TrajPoint>,
+    now_s: f64,
+    cur: &[(f32, f32); 5],
+) -> (f32, f32, f32) {
+    let Some(last) = hist.back() else {
+        return (0.0, 0.0, 0.35);
+    };
+    let delta_v = velocity_diff_rms(cur, &last.vel);
+    let flow_jerk = ramp(delta_v, 0.06, 0.55);
+
+    // If the camera has clearly settled to rest across consecutive frames, don't let pre-stop
+    // linear-regression overshoot fabricate phantom shake!
+    if rms_velocity(cur) < 0.035 && rms_velocity(&last.vel) < 0.035 {
+        return (flow_jerk, delta_v, 0.90);
     }
-    255.0
+
+    if hist.len() < 2 {
+        return (flow_jerk, delta_v * 0.65, 0.65);
+    }
+
+    // Extrapolate smooth linear trend (constant acceleration -> smooth pan ramp or banked turn
+    // has ~0 deviation, while oscillatory shake or abrupt impact reversal has huge deviation!).
+    let mut pred = [(0.0_f32, 0.0_f32); 5];
+    let t_ref = last.time_s;
+    let dt_now = (now_s - t_ref) as f32;
+    let n = hist.len() as f32;
+    let mut st = 0.0_f32;
+    let mut stt = 0.0_f32;
+    for p in hist {
+        let t = (p.time_s - t_ref) as f32;
+        st += t;
+        stt += t * t;
+    }
+    let den = (n * stt - st * st).max(1e-4);
+    for k in 0..5 {
+        let (mut sx, mut sy, mut stx, mut sty) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        for p in hist {
+            let t = (p.time_s - t_ref) as f32;
+            sx += p.vel[k].0;
+            sy += p.vel[k].1;
+            stx += t * p.vel[k].0;
+            sty += t * p.vel[k].1;
+        }
+        let slope_x = (n * stx - st * sx) / den;
+        let slope_y = (n * sty - st * sy) / den;
+        let int_x = (sx - slope_x * st) / n;
+        let int_y = (sy - slope_y * st) / n;
+        pred[k] = (int_x + slope_x * dt_now, int_y + slope_y * dt_now);
+    }
+
+    let dev = velocity_diff_rms(cur, &pred);
+    // Blend linear-trend deviation with step-to-step delta so sustained high-frequency oscillation
+    // registers strongly while smooth constant-acceleration sweeps stay near zero.
+    let traj_dev = 0.65 * dev + 0.35 * delta_v;
+    let conf = (hist.len() as f32 / 3.0).clamp(0.5, 1.0);
+    (flow_jerk, traj_dev, conf)
 }
 
-/// Computes subject-aware focus sharpness over an interior tile grid using Sobel gradient energy
-/// (Tenengrad) + high-frequency Laplacian ratio, taking the top 35% sharpest interior tiles.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn measure_tile_focus(gray: &[u8], w: usize, h: usize) -> f32 {
-    if w < 6 || h < 6 {
-        return 0.0;
+/// Updates the persistent screen-space OSD mask (Betaflight / HDZero / Walksnail / DJI overlays)
+/// whenever at least 22% of frame pixels changed by >= 10 luma levels (proving the background
+/// scene is moving rather than a tripod shot) while high-contrast OSD glyphs remain rock-steady!
+/// Dilates detected OSD glyphs by 1px so black drop-shadows / outlines are also masked cleanly.
+fn update_osd_mask_if_scene_changed(
+    prev: &[u8],
+    curr: &[u8],
+    w: usize,
+    h: usize,
+    accum: &mut [u8],
+    mask: &mut [bool],
+) {
+    if prev.len() < w * h || curr.len() < w * h || accum.len() < w * h || w < 4 || h < 4 {
+        return;
     }
-    // Trim 8% outer margin on larger frames to avoid FPV OSD overlays / camera burn-ins.
-    let mx = if w >= 64 { w / 12 } else { 1 };
-    let my = if h >= 48 { h / 12 } else { 1 };
-    let x_start = mx.max(1);
-    let x_end = (w - mx).min(w - 1);
-    let y_start = my.max(1);
-    let y_end = (h - my).min(h - 1);
-    if x_end <= x_start + 2 || y_end <= y_start + 2 {
-        return 0.0;
+    let mut changed = 0usize;
+    let total = (w * h).max(1);
+    for i in 0..(w * h) {
+        if curr[i].abs_diff(prev[i]) >= 10 {
+            changed += 1;
+        }
+    }
+    if changed * 100 < total * 22 {
+        // Scene itself is static (tripod / resting drone): don't mark static scene features as OSD!
+        return;
     }
 
-    let cols = if x_end - x_start >= 48 { 6 } else { 2 };
-    let rows = if y_end - y_start >= 32 { 4 } else { 2 };
-    let mut tile_scores = Vec::with_capacity(cols * rows);
-
-    for r in 0..rows {
-        let ty0 = y_start + r * (y_end - y_start) / rows;
-        let ty1 = y_start + (r + 1) * (y_end - y_start) / rows;
-        for c in 0..cols {
-            let tx0 = x_start + c * (x_end - x_start) / cols;
-            let tx1 = x_start + (c + 1) * (x_end - x_start) / cols;
-            let mut tenengrad = 0.0_f64;
-            let mut lap_sq = 0.0_f64;
-            let mut count = 0usize;
-            for y in ty0..ty1 {
-                let row = y * w;
-                for x in tx0..tx1 {
-                    let tl = i32::from(gray[row - w + x - 1]);
-                    let tc = i32::from(gray[row - w + x]);
-                    let tr = i32::from(gray[row - w + x + 1]);
-                    let ml = i32::from(gray[row + x - 1]);
-                    let mc = i32::from(gray[row + x]);
-                    let mr = i32::from(gray[row + x + 1]);
-                    let bl = i32::from(gray[row + w + x - 1]);
-                    let bc = i32::from(gray[row + w + x]);
-                    let br = i32::from(gray[row + w + x + 1]);
-                    let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-                    let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-                    tenengrad += f64::from(gx * gx + gy * gy) / 16.0;
-                    let lap = 4 * mc - ml - mr - tc - bc;
-                    lap_sq += f64::from(lap * lap);
-                    count += 1;
+    let mut raw_osd = vec![false; w * h];
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            let idx = row + x;
+            let c = curr[idx];
+            let local_contrast = c
+                .abs_diff(curr[idx - 1])
+                .max(c.abs_diff(curr[idx + 1]))
+                .max(c.abs_diff(curr[idx - w]))
+                .max(c.abs_diff(curr[idx + w]));
+            // Betaflight / FPV OSD glyphs have sharp white-on-black contrast (>= 40) and remain
+            // pixel-stable across moving frames (`abs_diff <= 4`).
+            let static_px = c.abs_diff(prev[idx]) <= 4;
+            if local_contrast >= 40 && static_px {
+                accum[idx] = accum[idx].saturating_add(3).min(24);
+            } else {
+                accum[idx] = accum[idx].saturating_sub(1);
+            }
+            if accum[idx] >= 6 {
+                raw_osd[idx] = true;
+            }
+        }
+    }
+    // 1px dilation so glyph outlines and interiors are masked out of focus & flow patches.
+    mask.fill(false);
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            if raw_osd[row + x] {
+                for dy in -1isize..=1 {
+                    #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+                    let ny = (y as isize + dy) as usize;
+                    for dx in -1isize..=1 {
+                        #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+                        let nx = (x as isize + dx) as usize;
+                        mask[ny * w + nx] = true;
+                    }
                 }
             }
-            if count > 0 {
-                // Blend Sobel edge energy with high-frequency Laplacian detail.
-                let energy = 0.55 * (tenengrad / count as f64) + 0.45 * (lap_sq / count as f64);
-                tile_scores.push(energy);
-            }
         }
     }
-
-    if tile_scores.is_empty() {
-        return 0.0;
-    }
-    tile_scores.sort_by(f64::total_cmp);
-    // Average the top 35% sharpest interior tiles (subject focus, ignoring sky/bokeh).
-    let keep = (tile_scores.len() * 35 / 100).max(1);
-    let top_mean = tile_scores[tile_scores.len() - keep..].iter().sum::<f64>() / keep as f64;
-    // Calibrated saturating curve at 320px: soft/blurry < 120 -> <0.30, crisp > 700 -> >0.75.
-    (top_mean / (top_mean + 280.0)).clamp(0.0, 1.0) as f32
 }
 
-/// Fast box downsample into a `gw × gh` grid for optical-flow alignment.
+fn downsample_bool_mask(src: &[bool], w: usize, h: usize, gw: usize, gh: usize) -> Vec<bool> {
+    if src.len() < w * h || gw == 0 || gh == 0 {
+        return vec![false; gw * gh];
+    }
+    let mut out = vec![false; gw * gh];
+    for gy in 0..gh {
+        let y0 = gy * h / gh;
+        let y1 = ((gy + 1) * h / gh).max(y0 + 1).min(h);
+        for gx in 0..gw {
+            let x0 = gx * w / gw;
+            let x1 = ((gx + 1) * w / gw).max(x0 + 1).min(w);
+            let mut hits = 0usize;
+            for y in y0..y1 {
+                let row = y * w;
+                for x in x0..x1 {
+                    if src[row + x] {
+                        hits += 1;
+                    }
+                }
+            }
+            // Any OSD pixel inside a downsampled cell marks that flow cell as OSD-contaminated.
+            out[gy * gw + gx] = hits > 0;
+        }
+    }
+    out
+}
+
 fn downsample_box(src: &[u8], w: usize, h: usize, gw: usize, gh: usize) -> Vec<u8> {
     let mut out = vec![0u8; gw * gh];
     for gy in 0..gh {
@@ -661,202 +892,59 @@ fn downsample_box(src: &[u8], w: usize, h: usize, gw: usize, gh: usize) -> Vec<u
     out
 }
 
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
-    let n = a.len().min(b.len()).max(1);
-    let sum: u64 = a
-        .iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
-        .sum();
-    (sum as f64 / n as f64) as f32
-}
-
-/// Coarse-to-fine 4-quadrant translational shift estimation on `gw × gh` (~80×45).
-/// Returns `(quad_flows, mean_aligned_mad)`.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss
-)]
-fn estimate_quad_flow(prev: &[u8], curr: &[u8], gw: usize, gh: usize) -> (QuadFlow, f32) {
-    let half_w = gw / 2;
-    let half_h = gh / 2;
-    let max_shift_x = (gw / 6).clamp(3, 12) as isize;
-    let max_shift_y = (gh / 6).clamp(2, 8) as isize;
-
-    let quads = [
-        (0, half_w, 0, half_h),
-        (half_w, gw, 0, half_h),
-        (0, half_w, half_h, gh),
-        (half_w, gw, half_h, gh),
-    ];
-
-    let mut flows: QuadFlow = [(0.0, 0.0); 4];
-    let mut residual_sum = 0.0_f32;
-
-    for (qi, &(qx0, qx1, qy0, qy1)) in quads.iter().enumerate() {
-        let mut shift_x = 0isize;
-        let mut shift_y = 0isize;
-        let mut best_mad = f32::MAX;
-
-        // Coarse pass (step 2)
-        let mut dy = -max_shift_y;
-        while dy <= max_shift_y {
-            let mut dx = -max_shift_x;
-            while dx <= max_shift_x {
-                let mad = quad_shifted_mad(prev, curr, gw, gh, qx0, qx1, qy0, qy1, dx, dy, 2);
-                if mad < best_mad {
-                    best_mad = mad;
-                    shift_x = dx;
-                    shift_y = dy;
-                }
-                dx += 2;
-            }
-            dy += 2;
-        }
-
-        // Fine 1-pixel refinement around coarse minimum
-        let (cx, cy) = (shift_x, shift_y);
-        best_mad = f32::MAX;
-        for ddy in -1..=1 {
-            for ddx in -1..=1 {
-                let dx = (cx + ddx).clamp(-max_shift_x, max_shift_x);
-                let dy = (cy + ddy).clamp(-max_shift_y, max_shift_y);
-                let mad = quad_shifted_mad(prev, curr, gw, gh, qx0, qx1, qy0, qy1, dx, dy, 1);
-                if mad < best_mad {
-                    best_mad = mad;
-                    shift_x = dx;
-                    shift_y = dy;
-                }
-            }
-        }
-
-        flows[qi] = (shift_x as f32, shift_y as f32);
-        residual_sum += best_mad;
+fn map_row_mask(src: &[bool], gh: usize) -> Vec<bool> {
+    let h = src.len();
+    if h == 0 || gh == 0 {
+        return vec![false; gh];
     }
-
-    (flows, residual_sum / 4.0)
+    (0..gh)
+        .map(|gy| {
+            let y0 = gy * h / gh;
+            let y1 = ((gy + 1) * h / gh).max(y0 + 1).min(h);
+            let bad = src[y0..y1].iter().filter(|&&c| c).count();
+            bad * 2 >= (y1 - y0).max(1)
+        })
+        .collect()
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss
-)]
-fn quad_shifted_mad(
-    prev: &[u8],
-    curr: &[u8],
-    gw: usize,
-    gh: usize,
-    qx0: usize,
-    qx1: usize,
-    qy0: usize,
-    qy1: usize,
-    dx: isize,
-    dy: isize,
-    step: usize,
-) -> f32 {
-    let mut sum = 0u64;
-    let mut cnt = 0u64;
-    let mut y = qy0;
-    while y < qy1 {
-        let py = y as isize - dy;
-        if py >= 0 && (py as usize) < gh {
-            let crow = y * gw;
-            let prow = (py as usize) * gw;
-            let mut x = qx0;
-            while x < qx1 {
-                let px = x as isize - dx;
-                if px >= 0 && (px as usize) < gw {
-                    sum += u64::from(curr[crow + x].abs_diff(prev[prow + px as usize]));
-                    cnt += 1;
-                }
-                x += step;
-            }
-        }
-        y += step;
-    }
-    if cnt == 0 {
-        255.0
-    } else {
-        (sum as f64 / cnt as f64) as f32
-    }
-}
+// ── Segment Aggregation (delegates final scoring/projection to tapelib-analysis!) ────────────
 
-/// Checks how much the 4 quadrant flows deviate from a smooth camera model
-/// (translation + uniform zoom/forward-flight + 2D roll rotation).
-///
-/// For any rigid pan + tilt + forward FPV expansion + roll:
-/// - `TL + BR == TR + BL` (exact affine parallelogram identity!).
-///
-/// Deviation from that identity indicates non-rigid chaos / jello / crash tumble.
-#[allow(clippy::cast_precision_loss)]
-fn quadrant_incoherence(f: &QuadFlow, gw: usize) -> f32 {
-    // f = [TL, TR, BL, BR]
-    let err_x = (f[0].0 + f[3].0) - (f[1].0 + f[2].0);
-    let err_y = (f[0].1 + f[3].1) - (f[1].1 + f[2].1);
-    let err = err_x.hypot(err_y);
-    (err / (gw as f32 * 0.14)).clamp(0.0, 1.0)
-}
-
-/// Aggregates sampled frames into a v2 [`ClipAnalysis`] with granular per-segment metrics,
-/// true hard scene-cut detection, crash/impact detection, and stage-2 proposals.
+/// Aggregates sampled frames into a v3 [`ClipAnalysis`] via the unified
+/// [`finalize_clip_analysis`] projection.
 #[must_use]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnalysis {
     if samples.is_empty() {
-        return ClipAnalysis {
-            analyzer: CLIP_QUALITY_ANALYZER.to_owned(),
-            version: CLIP_QUALITY_VERSION,
+        return finalize_clip_analysis(
+            CLIP_QUALITY_VERSION,
             duration_s,
-            overall_score: 0.0,
-            rating: QualityBand::Poor,
-            summary: "No video frames decoded".to_owned(),
-            best_window: None,
-            flags: vec!["unreadable".to_owned()],
-            scene_cuts: Vec::new(),
-            impact_times: Vec::new(),
-            mean_sharpness: 0.0,
-            mean_exposure: 0.0,
-            mean_stability: 0.0,
-            mean_motion: 0.0,
-            max_motion: 0.0,
-            mean_shake: 0.0,
-            max_shake: 0.0,
-            mean_luma: 0.0,
-            mean_shadow_clip: 0.0,
-            mean_highlight_clip: 0.0,
-            mean_artifacts: None,
-            max_artifacts: None,
-            mean_analog_artifacts: None,
-            mean_digital_artifacts: None,
-            segments: Vec::new(),
-            proposals: Vec::new(),
-        };
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
     }
 
     // Identify true hard scene cuts FIRST:
-    // A true hard cut is an isolated single-frame jump in BOTH pixel MAD and histogram distance,
-    // surrounded by relatively calmer frames (NOT sustained crash/tumble chaos!).
+    // Requires reliable frames on both sides (`signal_loss < 0.45`), large histogram jump,
+    // and calm surrounding frames (NOT sustained crash chaos or RF snow dropouts!).
     let mut is_cut = vec![false; samples.len()];
     for i in 1..samples.len() {
         let s = &samples[i];
+        let prev = &samples[i - 1];
         if !s.contiguous {
             continue;
         }
-        let abrupt_jump = s.raw_mad > 42.0 && s.hist_diff > 0.45;
-        let prev_calm = i <= 1 || samples[i - 1].raw_mad < 24.0;
-        let next_calm = i + 1 >= samples.len() || samples[i + 1].raw_mad < 24.0;
-        if abrupt_jump && prev_calm && next_calm {
+        let clean_sides = s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
+            && prev.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45;
+        let abrupt_jump = s.hist_diff > 0.48 && s.confidence.motion < 0.40;
+        let prev_calm = i <= 1 || samples[i - 1].hist_diff < 0.22;
+        let next_calm = i + 1 >= samples.len() || samples[i + 1].hist_diff < 0.22;
+        if clean_sides && abrupt_jump && prev_calm && next_calm {
             is_cut[i] = true;
         }
     }
 
-    // Partition samples into contiguous spans first so sparse seek bursts NEVER get aggregated
-    // across uncovered timeline gaps or assigned fabricated intervals.
+    // Partition samples into contiguous spans so sparse seek bursts NEVER bridge gaps.
     let mut runs: Vec<(usize, usize, u32)> = Vec::new();
     let mut run_start = 0usize;
     let mut span_idx = 0u32;
@@ -875,7 +963,7 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         for (r_lo, r_hi, sp) in runs {
             let slice = &samples[r_lo..r_hi];
             let s0 = slice[0].time_s.clamp(0.0, duration_s);
-            let last = slice[slice.len() - 1];
+            let last = &slice[slice.len() - 1];
             let s1 = (last.time_s + last.dt_s.max(0.15)).clamp(s0 + 0.05, duration_s);
             chunks.push((r_lo, r_hi, sp, s0, s1));
         }
@@ -884,9 +972,7 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         for i in 0..seg_count {
             let lo = i * samples.len() / seg_count;
             let hi = ((i + 1) * samples.len() / seg_count).max(lo + 1);
-            #[allow(clippy::cast_precision_loss)]
             let start_s = (i as f64 / seg_count as f64) * duration_s;
-            #[allow(clippy::cast_precision_loss)]
             let end_s = ((i + 1) as f64 / seg_count as f64) * duration_s;
             chunks.push((lo, hi, 0, start_s, end_s));
         }
@@ -898,23 +984,35 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
 
     for (lo, hi, coverage_span, start_s, end_s) in chunks {
         let slice = &samples[lo..hi];
-        #[allow(clippy::cast_precision_loss)]
         let len_f = slice.len() as f32;
 
-        let sharpness = slice.iter().map(|s| s.sharpness).sum::<f32>() / len_f;
-        let exposure = slice.iter().map(|s| s.exposure).sum::<f32>() / len_f;
-        let mean_luma = slice.iter().map(|s| s.mean_luma).sum::<f32>() / len_f;
-        let shadow_clip = slice.iter().map(|s| s.shadow_clip).sum::<f32>() / len_f;
-        let highlight_clip = slice.iter().map(|s| s.highlight_clip).sum::<f32>() / len_f;
-        let contrast = slice.iter().map(|s| s.contrast).sum::<f32>() / len_f;
+        // Confidence-weighted averages for scene metrics so corrupted frames inside a segment
+        // don't drag down reliable neighboring frames!
+        let (sharpness, conf_sharp) =
+            weighted_avg(slice, |s| s.sharpness, |s| s.confidence.sharpness);
+        let (exposure, conf_exp) = weighted_avg(slice, |s| s.exposure, |s| s.confidence.exposure);
+        let (mean_luma, _) = weighted_avg(slice, |s| s.mean_luma, |s| s.confidence.exposure);
+        let (shadow_clip, _) = weighted_avg(slice, |s| s.shadow_clip, |s| s.confidence.exposure);
+        let (highlight_clip, _) =
+            weighted_avg(slice, |s| s.highlight_clip, |s| s.confidence.exposure);
+        let (contrast, _) = weighted_avg(slice, |s| s.contrast, |s| s.confidence.exposure);
+
+        // Segment-level artifacts: 0.60 mean + 0.40 p90 (retaining short interference bursts!).
+        let artifacts = agg_artifact(slice, |s| s.artifacts);
+        let analog_artifacts = agg_artifact(slice, |s| s.analog_artifacts);
+        let digital_artifacts = agg_artifact(slice, |s| s.digital_artifacts);
+        let artifact_detail = aggregate_breakdown(slice);
+        let valid_fraction = slice.iter().map(|s| s.valid_fraction).sum::<f32>() / len_f;
 
         let mut scene_cut = false;
         let mut impact = false;
-        let mut motion_sum = 0.0_f32;
-        let mut shake_sum = 0.0_f32;
+        let mut motion_num = 0.0_f32;
+        let mut motion_den = 0.0_f32;
+        let mut shake_num = 0.0_f32;
+        let mut shake_den = 0.0_f32;
         let mut shake_peak = 0.0_f32;
         let mut jerk_peak = 0.0_f32;
-        let mut motion_n = 0u32;
+        let mut motion_samples = 0u32;
 
         for (offset, s) in slice.iter().enumerate() {
             let gidx = lo + offset;
@@ -925,17 +1023,24 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
                 }
                 continue;
             }
-            if s.contiguous {
-                motion_sum += s.motion_speed;
-                shake_sum += s.shake;
-                shake_peak = shake_peak.max(s.shake);
-                jerk_peak = jerk_peak.max(s.flow_jerk);
-                motion_n += 1;
+            if s.contiguous && s.confidence.motion >= 0.25 {
+                let wm = s.confidence.motion;
+                motion_num += s.motion_speed * wm;
+                motion_den += wm;
+                motion_samples += 1;
 
-                // Impact / crash spike: violent shake + jerk or extreme unaligned residual.
+                if s.confidence.shake >= 0.25 {
+                    let ws = s.confidence.shake;
+                    shake_num += s.shake * ws;
+                    shake_den += ws;
+                    shake_peak = shake_peak.max(s.shake);
+                    jerk_peak = jerk_peak.max(s.flow_jerk);
+                }
+
+                // Impact requires genuine reliable tracking AND strong trajectory-reversal evidence.
                 if !impact
-                    && ((s.shake >= 0.58 && (s.flow_jerk >= 0.45 || s.residual >= 0.55))
-                        || s.shake >= 0.72)
+                    && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.50
+                    && (s.impact_evidence >= 0.38 || (s.shake >= 0.62 && s.flow_jerk >= 0.48))
                 {
                     impact = true;
                     impact_times.push((s.time_s * 10.0).round() / 10.0);
@@ -943,72 +1048,47 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             }
         }
 
-        #[allow(clippy::cast_precision_loss)]
-        let motion = if motion_n > 0 {
-            (motion_sum / motion_n as f32).clamp(0.0, 1.0)
+        let (motion, conf_motion) = if motion_den > 0.0 {
+            (
+                (motion_num / motion_den).clamp(0.0, 1.0),
+                (motion_den / len_f).clamp(0.0, 1.0),
+            )
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        // Blend mean & peak shake so a sudden crash impact in part of a window is never washed out!
-        #[allow(clippy::cast_precision_loss)]
-        let shake = if motion_n > 0 {
-            let mean_s = shake_sum / motion_n as f32;
-            (0.45 * mean_s + 0.55 * shake_peak).clamp(0.0, 1.0)
+        let (shake, conf_shake) = if shake_den > 0.0 && motion_samples > 0 {
+            let mean_s = shake_num / shake_den;
+            (
+                (0.45 * mean_s + 0.55 * shake_peak).clamp(0.0, 1.0),
+                (shake_den / len_f).clamp(0.0, 1.0),
+            )
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        let stability = (1.0 - shake).clamp(0.0, 1.0);
-
-        // Technical cleanliness score (focus + exposure + low shake; penalizes impacts).
-        let impact_pen = if impact { 0.35 } else { 0.0 };
-        let quality =
-            (0.40 * sharpness + 0.30 * exposure + 0.30 * stability - impact_pen).clamp(0.0, 1.0);
-        let rating = QualityBand::from_score(quality);
-
-        let mut flags = Vec::new();
-        if sharpness >= 0.60 {
-            flags.push("sharp".to_owned());
-        } else if sharpness < 0.32 {
-            flags.push("soft-focus".to_owned());
-        }
-        if mean_luma < 0.16 || shadow_clip > 0.45 {
-            flags.push("dark".to_owned());
-        } else if mean_luma > 0.84 || highlight_clip > 0.35 {
-            flags.push("overexposed".to_owned());
-        }
-        if impact {
-            flags.push("impact".to_owned());
-        } else if shake >= 0.42 {
-            flags.push("shaky".to_owned());
-        } else if motion >= 0.14 && shake <= 0.28 {
-            flags.push("smooth-motion".to_owned());
-        } else if motion < 0.06 && shake < 0.12 {
-            flags.push("static".to_owned());
-        }
-        if motion >= 0.55 {
-            flags.push("fast-motion".to_owned());
-        }
-        if scene_cut {
-            flags.push("scene-cut".to_owned());
-        }
 
         segments.push(SegmentObservation {
             start_s,
             end_s,
-            quality,
-            rating,
+            quality: 0.0,
+            rating: QualityBand::Fair,
             sharpness,
             exposure,
-            stability,
+            stability: (1.0 - shake).clamp(0.0, 1.0),
             motion,
             shake,
             jerk: jerk_peak,
-            artifacts: None,
-            analog_artifacts: None,
-            digital_artifacts: None,
-            artifact_detail: None,
-            confidence: None,
-            valid_fraction: None,
+            artifacts: Some(artifacts),
+            analog_artifacts: Some(analog_artifacts),
+            digital_artifacts: Some(digital_artifacts),
+            artifact_detail: Some(artifact_detail),
+            confidence: Some(SegmentConfidence {
+                sharpness: conf_sharp,
+                exposure: conf_exp,
+                motion: conf_motion,
+                shake: conf_shake,
+                artifacts: 0.92,
+            }),
+            valid_fraction: Some(valid_fraction),
             mean_luma,
             shadow_clip,
             highlight_clip,
@@ -1016,243 +1096,93 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             scene_cut,
             impact,
             coverage_span,
-            flags,
+            flags: Vec::new(),
         });
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let n_seg = segments.len() as f32;
-    let overall_score = (segments.iter().map(|s| s.quality).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let mean_sharpness =
-        (segments.iter().map(|s| s.sharpness).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let mean_exposure = (segments.iter().map(|s| s.exposure).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let mean_stability =
-        (segments.iter().map(|s| s.stability).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let mean_motion = (segments.iter().map(|s| s.motion).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let max_motion = segments.iter().map(|s| s.motion).fold(0.0_f32, f32::max);
-    let mean_shake = (segments.iter().map(|s| s.shake).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let max_shake = segments.iter().map(|s| s.shake).fold(0.0_f32, f32::max);
-    let mean_luma = (segments.iter().map(|s| s.mean_luma).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let mean_shadow_clip =
-        (segments.iter().map(|s| s.shadow_clip).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let mean_highlight_clip =
-        (segments.iter().map(|s| s.highlight_clip).sum::<f32>() / n_seg).clamp(0.0, 1.0);
-    let rating = QualityBand::from_score(overall_score);
-
-    // Prefer a clean contiguous span without impacts (preferring smooth motion when present).
-    let best_window = find_best_window(&segments);
-
-    let mut flags = Vec::new();
-    if mean_sharpness >= 0.58 {
-        flags.push("sharp".to_owned());
-    } else if mean_sharpness < 0.34 {
-        flags.push("soft-focus".to_owned());
-    }
-    if !impact_times.is_empty() {
-        flags.push(format!("{} impact(s)", impact_times.len()));
-    }
-    if max_shake >= 0.45 && impact_times.is_empty() {
-        flags.push("shaky".to_owned());
-    } else if mean_motion >= 0.14 && mean_shake <= 0.26 {
-        flags.push("smooth-motion".to_owned());
-    } else if mean_motion < 0.07 && mean_shake < 0.14 {
-        flags.push("static".to_owned());
-    }
-    if mean_shadow_clip > 0.35 {
-        flags.push("dark".to_owned());
-    }
-    if mean_highlight_clip > 0.30 {
-        flags.push("overexposed".to_owned());
-    }
-    if !scene_cuts.is_empty() {
-        flags.push(format!("{} cut(s)", scene_cuts.len()));
-    }
-
-    let summary = build_summary(
-        mean_sharpness,
-        mean_exposure,
-        mean_motion,
-        max_shake,
-        &impact_times,
-        &flags,
-    );
-
-    let mut proposals = Vec::new();
-    if let Some(best) = best_window
-        && best.score >= 0.55
-    {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let best_pct = (best.score * 100.0).round() as u32;
-        proposals.push(Proposal {
-            kind: "best-take-window".to_owned(),
-            scope: "clip".to_owned(),
-            value: serde_json::json!({
-                "start_s": (best.start_s * 10.0).round() / 10.0,
-                "end_s": (best.end_s * 10.0).round() / 10.0,
-                "score": best.score,
-            }),
-            confidence: best.score,
-            reason: format!("Cleanest contiguous span ({best_pct}%)"),
-            analyzer: CLIP_QUALITY_ANALYZER.to_owned(),
-            version: CLIP_QUALITY_VERSION,
-            policy: ApplyPolicy::Suggest,
-        });
-    }
-    for &t in impact_times.iter().take(5) {
-        proposals.push(Proposal {
-            kind: "impact-marker".to_owned(),
-            scope: "clip".to_owned(),
-            value: serde_json::json!({ "time_s": t }),
-            confidence: max_shake,
-            reason: format!("High-shake / impact spike at {t:.1}s"),
-            analyzer: CLIP_QUALITY_ANALYZER.to_owned(),
-            version: CLIP_QUALITY_VERSION,
-            policy: ApplyPolicy::Suggest,
-        });
-    }
-
-    ClipAnalysis {
-        analyzer: CLIP_QUALITY_ANALYZER.to_owned(),
-        version: CLIP_QUALITY_VERSION,
+    finalize_clip_analysis(
+        CLIP_QUALITY_VERSION,
         duration_s,
-        overall_score,
-        rating,
-        summary,
-        best_window,
-        flags,
+        segments,
         scene_cuts,
         impact_times,
-        mean_sharpness,
-        mean_exposure,
-        mean_stability,
-        mean_motion,
-        max_motion,
-        mean_shake,
-        max_shake,
-        mean_luma,
-        mean_shadow_clip,
-        mean_highlight_clip,
-        mean_artifacts: None,
-        max_artifacts: None,
-        mean_analog_artifacts: None,
-        mean_digital_artifacts: None,
-        segments,
-        proposals,
-    }
+    )
 }
 
-/// Finds the strongest clean contiguous span (using `CinematicSmooth` if the clip has active
-/// smooth motion, falling back to `TechnicalClean`, then highest single non-impact segment).
-fn find_best_window(segments: &[SegmentObservation]) -> Option<TimeWindow> {
-    if segments.is_empty() {
-        return None;
-    }
-    let dummy = ClipAnalysis {
-        analyzer: String::new(),
-        version: CLIP_QUALITY_VERSION,
-        duration_s: segments.last().map_or(0.0, |s| s.end_s),
-        overall_score: 0.0,
-        rating: QualityBand::Fair,
-        summary: String::new(),
-        best_window: None,
-        flags: Vec::new(),
-        scene_cuts: Vec::new(),
-        impact_times: Vec::new(),
-        mean_sharpness: 0.0,
-        mean_exposure: 0.0,
-        mean_stability: 0.0,
-        mean_motion: 0.0,
-        max_motion: 0.0,
-        mean_shake: 0.0,
-        max_shake: 0.0,
-        mean_luma: 0.0,
-        mean_shadow_clip: 0.0,
-        mean_highlight_clip: 0.0,
-        mean_artifacts: None,
-        max_artifacts: None,
-        mean_analog_artifacts: None,
-        mean_digital_artifacts: None,
-        segments: segments.to_vec(),
-        proposals: Vec::new(),
-    };
-
-    for lens in [SelectLens::CinematicSmooth, SelectLens::TechnicalClean] {
-        let mut f = lens.filter();
-        f.min_duration_s = 0.0;
-        let moments = f.extract_moments(&dummy);
-        if let Some(best) = moments.into_iter().max_by(|a, b| {
-            let ra = (a.end_s - a.start_s) * f64::from(a.mean_focus + a.mean_exposure);
-            let rb = (b.end_s - b.start_s) * f64::from(b.mean_focus + b.mean_exposure);
-            ra.total_cmp(&rb)
-        }) {
-            let score = ((best.mean_focus + best.mean_exposure + (1.0 - best.max_shake)) / 3.0)
-                .clamp(0.0, 1.0);
-            return Some(TimeWindow {
-                start_s: best.start_s,
-                end_s: best.end_s,
-                score,
-            });
+#[allow(clippy::cast_precision_loss)]
+fn weighted_avg(
+    slice: &[FrameSample],
+    val: impl Fn(&FrameSample) -> f32,
+    wt: impl Fn(&FrameSample) -> f32,
+) -> (f32, f32) {
+    let mut num = 0.0_f32;
+    let mut den = 0.0_f32;
+    for s in slice {
+        let w = wt(s).max(0.0);
+        if w > 0.05 {
+            num += val(s) * w;
+            den += w;
         }
     }
-
-    segments
-        .iter()
-        .filter(|s| !s.impact)
-        .max_by(|a, b| a.quality.total_cmp(&b.quality))
-        .or_else(|| {
-            segments
-                .iter()
-                .max_by(|a, b| a.quality.total_cmp(&b.quality))
-        })
-        .map(|s| TimeWindow {
-            start_s: s.start_s,
-            end_s: s.end_s,
-            score: s.quality,
-        })
+    if den > 0.0 {
+        (
+            (num / den).clamp(0.0, 1.0),
+            (den / slice.len().max(1) as f32).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.0, 0.0)
+    }
 }
 
-fn build_summary(
-    focus: f32,
-    exposure: f32,
-    motion: f32,
-    max_shake: f32,
-    impacts: &[f64],
-    flags: &[String],
-) -> String {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let motion_tag = if !impacts.is_empty() {
-        format!("{} impact(s)", impacts.len())
-    } else if max_shake >= 0.45 {
-        format!("shaky (peak {}%)", pct(max_shake))
-    } else if motion >= 0.14 {
-        format!("smooth motion {}%", pct(motion))
-    } else {
-        "static".to_owned()
+#[allow(clippy::cast_precision_loss)]
+fn agg_artifact(slice: &[FrameSample], get: impl Fn(&FrameSample) -> f32) -> f32 {
+    if slice.is_empty() {
+        return 0.0;
+    }
+    let mut vals: Vec<f32> = slice.iter().map(get).collect();
+    let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+    vals.sort_by(f32::total_cmp);
+    let p90 = percentile_sorted(&vals, 0.90);
+    (0.60 * mean + 0.40 * p90).clamp(0.0, 1.0)
+}
+
+fn aggregate_breakdown(slice: &[FrameSample]) -> ArtifactBreakdown {
+    let agg_opt = |f: fn(&ArtifactBreakdown) -> Option<f32>| -> Option<f32> {
+        let mut vals: Vec<f32> = slice.iter().filter_map(|s| f(&s.artifact_detail)).collect();
+        if vals.is_empty() {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+        vals.sort_by(f32::total_cmp);
+        let p90 = percentile_sorted(&vals, 0.90);
+        Some((0.60 * mean + 0.40 * p90).clamp(0.0, 1.0))
     };
-    let extra: Vec<&str> = flags
-        .iter()
-        .filter(|f| *f == "dark" || *f == "overexposed" || *f == "soft-focus")
-        .map(String::as_str)
-        .collect();
-    if extra.is_empty() {
-        format!(
-            "Focus {}% · Exp {}% · {motion_tag}",
-            pct(focus),
-            pct(exposure)
-        )
-    } else {
-        format!(
-            "Focus {}% · Exp {}% · {motion_tag} · {}",
-            pct(focus),
-            pct(exposure),
-            extra.join(", ")
-        )
+    ArtifactBreakdown {
+        snow: agg_opt(|b| b.snow),
+        impulse: agg_opt(|b| b.impulse),
+        line_tear: agg_opt(|b| b.line_tear),
+        combing: agg_opt(|b| b.combing),
+        static_band: agg_opt(|b| b.static_band),
+        signal_loss: agg_opt(|b| b.signal_loss),
+        blockiness: agg_opt(|b| b.blockiness),
+        macroblock_collapse: agg_opt(|b| b.macroblock_collapse),
+        ringing: agg_opt(|b| b.ringing),
+        banding: agg_opt(|b| b.banding),
+        chroma_noise: agg_opt(|b| b.chroma_noise),
+        color_dropout: agg_opt(|b| b.color_dropout),
     }
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::similar_names
+)]
 mod tests {
+    use tapelib_core::analysis::SelectLens;
+
     use super::*;
 
     /// Generates a rich multi-frequency textured scene shifted by `(shift_x, shift_y)` pixels.
@@ -1264,147 +1194,389 @@ mod tests {
             for x in 0..w {
                 #[allow(clippy::cast_possible_wrap)]
                 let sx = x as isize - shift_x;
-                // Deterministic textured hills + crisp stripes (non-periodic within search range).
-                let bx = sx.div_euclid(11);
-                let by = sy.div_euclid(9);
+                let bx = sx.div_euclid(13);
+                let by = sy.div_euclid(11);
                 let hash = ((bx.wrapping_mul(37) ^ by.wrapping_mul(91)).wrapping_add(bx * by))
                     .rem_euclid(5);
-                let edge = if sx.rem_euclid(11) == 0 || sy.rem_euclid(9) == 0 {
-                    45
+                let edge = if sx.rem_euclid(13) == 0 || sy.rem_euclid(11) == 0 {
+                    42
                 } else {
                     0
                 };
                 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                let val = (60 + hash * 30 + edge).clamp(25, 230) as u8;
+                let val = (55 + hash * 30 + edge).clamp(25, 230) as u8;
                 v[y * w + x] = val;
             }
         }
         v
     }
 
-    /// Generates chaotic crash noise / smeared tumble frame.
-    fn crash_frame(w: usize, h: usize, seed: u64) -> Vec<u8> {
+    /// Deterministic Gaussian-like noise generator (Box-Muller approximation via sum of uniforms).
+    fn add_noise(src: &[u8], sigma: f32, seed: u64) -> Vec<u8> {
         let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let mut v = Vec::with_capacity(w * h);
-        for _ in 0..(w * h) {
+        let mut next_u = || -> f32 {
             s ^= s << 13;
             s ^= s >> 7;
             s ^= s << 17;
-            v.push((s & 0xff) as u8);
+            ((s & 0xffff) as f32 / 65535.0) - 0.5
+        };
+        src.iter()
+            .map(|&p| {
+                // Sum of 4 uniforms in [-0.5, 0.5] has variance 4/12 = 1/3 -> std = 1/sqrt(3).
+                let g = (next_u() + next_u() + next_u() + next_u()) * 1.732_050_8 * sigma;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    (f32::from(p) + g).round().clamp(0.0, 255.0) as u8
+                }
+            })
+            .collect()
+    }
+
+    /// Simple separable box blur for testing blur monotonicity.
+    fn blur_img(src: &[u8], w: usize, h: usize, passes: usize) -> Vec<u8> {
+        let mut cur = src.to_vec();
+        for _ in 0..passes {
+            let mut next = cur.clone();
+            for y in 1..(h - 1) {
+                for x in 1..(w - 1) {
+                    let sum: u32 = u32::from(cur[(y - 1) * w + x - 1])
+                        + u32::from(cur[(y - 1) * w + x])
+                        + u32::from(cur[(y - 1) * w + x + 1])
+                        + u32::from(cur[y * w + x - 1])
+                        + u32::from(cur[y * w + x])
+                        + u32::from(cur[y * w + x + 1])
+                        + u32::from(cur[(y + 1) * w + x - 1])
+                        + u32::from(cur[(y + 1) * w + x])
+                        + u32::from(cur[(y + 1) * w + x + 1]);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        next[y * w + x] = (sum / 9) as u8;
+                    }
+                }
+            }
+            cur = next;
         }
-        v
+        cur
     }
 
     #[test]
-    fn fpv_flight_vs_crash_vs_dead_in_grass_separates_cleanly() {
-        let (w, h) = (160, 90);
+    fn pure_rf_snow_scores_high_analog_artifacts_and_zero_false_focus_or_crash() {
+        let (w, h) = (320, 180);
+        let flat = vec![128u8; w * h];
         let mut tracker = FlowTracker::new(w, h);
         let mut samples = Vec::new();
-
-        // 0..3.0s (18 frames @ 6 fps): smooth steady camera pan (+4 px/frame) -> smooth cinematic flight
-        for i in 0..18i32 {
-            let frame = shifted_scene(w, h, (i * 4) as isize, i as isize);
-            samples.push(tracker.push_frame(&frame, f64::from(i) / 6.0, true));
+        for i in 0..12u64 {
+            let snow = add_noise(&flat, 32.0, (i + 1) * 9973);
+            samples.push(tracker.push_frame(&snow, i as f64 / 6.0, true));
         }
-        // 3.0..4.5s (9 frames @ 6 fps): violent FPV crash & tumble!
-        for i in 18..27u32 {
-            let frame = crash_frame(w, h, (u64::from(i) + 1) * 7919);
-            samples.push(tracker.push_frame(&frame, f64::from(i) / 6.0, true));
-        }
-        // 4.5..7.5s (18 frames @ 6 fps): drone sitting motionless in sharp grass!
-        let grass = shifted_scene(w, h, 3, -7);
-        for i in 27..45i32 {
-            samples.push(tracker.push_frame(&grass, f64::from(i) / 6.0, true));
-        }
-
-        let res = build_clip_analysis(7.5, &samples);
-
-        // Must detect the crash as impact(s), NOT as a clean steady segment!
+        let res = build_clip_analysis(2.0, &samples);
+        let art = res.mean_artifacts.expect("v3 artifacts");
+        let analog = res.mean_analog_artifacts.expect("v3 analog");
+        assert!(art >= 0.70, "pure RF snow must have high artifacts: {art}");
+        assert!(analog >= 0.70, "pure RF snow must flag analog: {analog}");
+        // Must NEVER score as high focus, must NEVER fabricate a crash impact, and must NEVER
+        // match CinematicSmooth or StaticClean!
         assert!(
-            !res.impact_times.is_empty(),
-            "expected crash impact detection, got {:?}",
+            res.impact_times.is_empty(),
+            "RF snow must not fabricate crashes: {:?}",
+            res.impact_times
+        );
+        assert!(
+            res.segments
+                .iter()
+                .all(|s| s.confidence.unwrap().sharpness < 0.25),
+            "pure RF snow focus confidence must collapse: {:?}",
             res.segments
         );
         assert!(
-            res.impact_times.iter().all(|&t| (2.5..=5.0).contains(&t)),
-            "impacts should be during crash window: {:?}",
-            res.impact_times
-        );
-
-        // Smooth flight segments (around 1..2.5s) must have real motion AND low shake!
-        let flight_segs: Vec<&SegmentObservation> = res
-            .segments
-            .iter()
-            .filter(|s| s.start_s >= 0.5 && s.end_s <= 2.8)
-            .collect();
-        #[allow(clippy::cast_precision_loss)]
-        let flight_len = flight_segs.len() as f32;
-        let mean_flight_motion = flight_segs.iter().map(|s| s.motion).sum::<f32>() / flight_len;
-        let mean_flight_shake = flight_segs.iter().map(|s| s.shake).sum::<f32>() / flight_len;
-        assert!(
-            mean_flight_motion >= 0.15,
-            "smooth flight motion too low: {mean_flight_motion}"
+            SelectLens::StaticClean
+                .filter()
+                .extract_moments(&res)
+                .is_empty(),
+            "pure RF snow must never match StaticClean"
         );
         assert!(
-            mean_flight_shake <= 0.30,
-            "smooth flight misclassified as shaky: {mean_flight_shake}"
-        );
-
-        // Cinematic Smooth lens must select the smooth flight and REJECT both crash & dead grass!
-        let cin = SelectLens::CinematicSmooth.filter().extract_moments(&res);
-        assert!(!cin.is_empty(), "expected cinematic smooth flight match");
-        assert!(
-            cin.iter().all(|m| m.end_s <= 3.3),
-            "cinematic lens leaked into crash or dead grass: {cin:?}"
-        );
-
-        // Crash / Shaky lens must jump straight to the crash window (3.0..4.8s)!
-        let crash = SelectLens::CrashAndShake.filter().extract_moments(&res);
-        assert!(!crash.is_empty(), "expected crash lens match");
-        assert!(
-            crash
-                .iter()
-                .any(|m| m.start_s >= 2.5 && m.end_s <= 5.2 && m.has_impact),
-            "crash lens did not isolate the crash: {crash:?}"
-        );
-
-        // Static / Locked lens must pick ONLY the motionless post-crash tail!
-        let stat = SelectLens::StaticClean.filter().extract_moments(&res);
-        assert!(!stat.is_empty(), "expected static tail match");
-        assert!(
-            stat.iter().all(|m| m.start_s >= 4.2),
-            "static lens matched moving flight: {stat:?}"
-        );
-
-        // Best window must be during the smooth flight, NEVER the crash!
-        let best = res.best_window.expect("expected best window");
-        assert!(
-            best.end_s <= 3.3,
-            "best window should be the smooth flight, not the crash or dead grass: {best:?}"
+            SelectLens::TechnicalClean
+                .filter()
+                .extract_moments(&res)
+                .is_empty(),
+            "pure RF snow must never match TechnicalClean"
         );
     }
 
     #[test]
-    fn sharp_steady_beats_dark_blurry_and_detects_scene_cut() {
-        let (w, h) = (160, 90);
-        let dark_blur = vec![8u8; w * h];
+    fn blur_decreases_focus_monotonically_and_moderate_noise_preserves_focus() {
+        let (w, h) = (320, 180);
         let crisp = shifted_scene(w, h, 0, 0);
+        let soft = blur_img(&crisp, w, h, 3);
+        let very_soft = blur_img(&crisp, w, h, 8);
+        let noisy_crisp = add_noise(&crisp, 12.0, 42);
 
+        let mut t = FlowTracker::new(w, h);
+        let s_crisp = t.push_frame(&crisp, 0.0, false);
+        let s_soft = t.push_frame(&soft, 0.0, false);
+        let s_vsoft = t.push_frame(&very_soft, 0.0, false);
+        let s_noisy = t.push_frame(&noisy_crisp, 0.0, false);
+
+        assert!(
+            s_crisp.sharpness > s_soft.sharpness + 0.10,
+            "crisp ({}) should beat soft ({})",
+            s_crisp.sharpness,
+            s_soft.sharpness
+        );
+        assert!(
+            s_soft.sharpness > s_vsoft.sharpness,
+            "soft ({}) should beat very_soft ({})",
+            s_soft.sharpness,
+            s_vsoft.sharpness
+        );
+        // Moderate analog noise raises artifacts while keeping crisp focus reasonably stable!
+        assert!(
+            s_noisy.analog_artifacts > s_crisp.analog_artifacts + 0.20,
+            "moderate noise should raise analog artifacts ({} vs {})",
+            s_noisy.analog_artifacts,
+            s_crisp.analog_artifacts
+        );
+        assert!(
+            (s_noisy.sharpness - s_crisp.sharpness).abs() < 0.22,
+            "crisp focus drifted too much under σ=12 noise ({} vs {})",
+            s_noisy.sharpness,
+            s_crisp.sharpness
+        );
+    }
+
+    #[test]
+    fn native_8x8_blockiness_is_detected_as_digital_artifacts() {
+        let (w, h) = (320, 180);
+        let clean = shifted_scene(w, h, 0, 0);
+        // Quantize every 8×8 block to its mean to simulate severe low-bitrate DCT blocking.
+        let mut blocky = clean.clone();
+        for by in (0..h).step_by(8) {
+            for bx in (0..w).step_by(8) {
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                for y in by..(by + 8).min(h) {
+                    for x in bx..(bx + 8).min(w) {
+                        sum += u32::from(clean[y * w + x]);
+                        cnt += 1;
+                    }
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let m = (sum / cnt.max(1)) as u8;
+                for y in by..(by + 8).min(h) {
+                    for x in bx..(bx + 8).min(w) {
+                        blocky[y * w + x] = m;
+                    }
+                }
+            }
+        }
+        let mut t = FlowTracker::new(w, h);
+        let s_clean = t.push_frame(&clean, 0.0, false);
+        let s_blocky = t.push_frame(&blocky, 0.0, false);
+        assert!(
+            s_blocky.digital_artifacts > s_clean.digital_artifacts + 0.35,
+            "8x8 blocking should strongly raise digital_artifacts ({} vs {})",
+            s_blocky.digital_artifacts,
+            s_clean.digital_artifacts
+        );
+        assert!(
+            s_blocky.digital_artifacts >= 0.45,
+            "expected strong digital artifact score, got {}",
+            s_blocky.digital_artifacts
+        );
+    }
+
+    #[test]
+    fn horizontal_line_tear_raises_analog_tear_without_corrupting_shake() {
+        let (w, h) = (320, 180);
         let mut tracker = FlowTracker::new(w, h);
         let mut samples = Vec::new();
-        for i in 0..18i32 {
-            let frame = if (6..14).contains(&i) {
-                &crisp
-            } else {
-                &dark_blur
-            };
-            samples.push(tracker.push_frame(frame, f64::from(i) / 6.0, true));
+        for i in 0..12i32 {
+            let mut frame = shifted_scene(w, h, (i * 4) as isize, 0);
+            // Inject horizontal sync tear on rows 60..76 (shifted by +8px) on frames 4..8.
+            if (4..8).contains(&i) {
+                for y in 60..76 {
+                    let row_copy = frame[y * w..(y + 1) * w].to_vec();
+                    for x in 0..w {
+                        frame[y * w + x] = row_copy[(x + w - 8) % w];
+                    }
+                }
+            }
+            samples.push(tracker.push_frame(&frame, f64::from(i) / 6.0, true));
         }
+        let torn_slice = &samples[4..8];
+        let peak_tear = torn_slice
+            .iter()
+            .filter_map(|s| s.artifact_detail.line_tear)
+            .fold(0.0_f32, f32::max);
+        let max_shake = torn_slice.iter().map(|s| s.shake).fold(0.0_f32, f32::max);
+        assert!(
+            peak_tear >= 0.25,
+            "expected line tear detection, got {peak_tear}"
+        );
+        assert!(
+            max_shake <= 0.30,
+            "horizontal line tear must not fabricate camera shake: {max_shake}"
+        );
+    }
 
-        let res = build_clip_analysis(3.0, &samples);
-        assert_eq!(res.segments[0].rating, QualityBand::Poor);
-        assert_eq!(res.segments[9].rating, QualityBand::Good);
-        assert!(res.segments[9].sharpness > 0.65);
-        assert!(!res.scene_cuts.is_empty(), "expected hard scene cut");
+    #[test]
+    fn smooth_flight_interrupted_by_rf_snow_has_no_false_crash_while_real_tumble_triggers_impact() {
+        let (w, h) = (320, 180);
+
+        // Fixture 1: Smooth flight interrupted by a 1-second RF snow burst -> ZERO false impacts!
+        let mut t1 = FlowTracker::new(w, h);
+        let mut s1 = Vec::new();
+        let flat = vec![128u8; w * h];
+        for i in 0..24i32 {
+            let frame = if (10..15).contains(&i) {
+                add_noise(&flat, 36.0, (i as u64 + 1) * 4099)
+            } else {
+                shifted_scene(w, h, (i * 5) as isize, i as isize)
+            };
+            s1.push(t1.push_frame(&frame, f64::from(i) / 6.0, true));
+        }
+        let r1 = build_clip_analysis(4.0, &s1);
+        assert!(
+            r1.impact_times.is_empty(),
+            "RF snow burst mid-flight must NOT trigger false crash impacts: {:?}",
+            r1.impact_times
+        );
+        assert!(
+            r1.max_artifacts.unwrap_or(0.0) >= 0.70,
+            "RF snow burst must register on artifacts axis"
+        );
+
+        // Fixture 2: Smooth flight -> violent alternating camera tumble -> stationary rest -> REAL impact!
+        let mut t2 = FlowTracker::new(w, h);
+        let mut s2 = Vec::new();
+        let mut x_pos = 0isize;
+        let mut y_pos = 0isize;
+        for i in 0..30i32 {
+            if i < 12 {
+                x_pos += 8;
+                y_pos += 2;
+            } else if i < 20 {
+                // Violent direction reversals (physical camera impact / tumble!)
+                let dir = if i % 2 == 0 { 1 } else { -1 };
+                x_pos += dir * 24;
+                y_pos += -dir * 14;
+            }
+            // i >= 20: stationary rest
+            let frame = shifted_scene(w, h, x_pos, y_pos);
+            s2.push(t2.push_frame(&frame, f64::from(i) / 6.0, true));
+        }
+        let r2 = build_clip_analysis(5.0, &s2);
+        assert!(
+            !r2.impact_times.is_empty(),
+            "genuine violent tumble must detect impact: {:?}",
+            r2.segments
+        );
+        assert!(
+            r2.impact_times.iter().all(|&t| (1.6..=3.8).contains(&t)),
+            "impacts should fall in tumble window: {:?}",
+            r2.impact_times
+        );
+        let cin = SelectLens::CinematicSmooth.filter().extract_moments(&r2);
+        assert!(
+            !cin.is_empty() && cin.iter().all(|m| m.end_s <= 2.3),
+            "CinematicSmooth should pick only smooth flight: {cin:?}; segs[0..6]={:#?}",
+            &r2.segments[..6]
+        );
+        let stat = SelectLens::StaticClean.filter().extract_moments(&r2);
+        assert!(
+            !stat.is_empty() && stat.iter().all(|m| m.start_s >= 3.2),
+            "StaticClean should pick only motionless tail: {stat:?}"
+        );
+    }
+
+    #[test]
+    fn identical_flat_frames_have_zero_motion_not_tie_break_artifact() {
+        let (w, h) = (320, 180);
+        let flat = vec![100u8; w * h];
+        let mut t = FlowTracker::new(w, h);
+        let _ = t.push_frame(&flat, 0.0, true);
+        let s = t.push_frame(&flat, 1.0 / 6.0, true);
+        assert!(
+            s.motion_speed <= 1e-4,
+            "identical flat frames must have 0 motion, got {}",
+            s.motion_speed
+        );
+    }
+
+    /// Stamps realistic Betaflight-style white-with-black-outline OSD bars (top/bottom telemetry
+    /// plus a central crosshair + horizon ticks) onto a 320×180 frame.
+    fn stamp_betaflight_osd(frame: &mut [u8], w: usize, h: usize) {
+        let mut draw_glyph_box = |x0: usize, y0: usize, gw: usize, gh: usize| {
+            for y in y0..(y0 + gh).min(h) {
+                for x in x0..(x0 + gw).min(w) {
+                    let border = x == x0 || x + 1 == x0 + gw || y == y0 || y + 1 == y0 + gh;
+                    let stroke = (x - x0) % 3 == 1 || (y - y0) % 3 == 1;
+                    frame[y * w + x] = if border {
+                        10
+                    } else if stroke {
+                        245
+                    } else {
+                        15
+                    };
+                }
+            }
+        };
+        // Top telemetry row, bottom voltage/timer/RSSI row, and center crosshair/horizon!
+        for c in 0..8 {
+            draw_glyph_box(24 + c * 34, 18, 22, 12);
+            draw_glyph_box(24 + c * 34, h - 32, 22, 12);
+        }
+        // Center crosshair + side artificial horizon ticks
+        draw_glyph_box(w / 2 - 14, h / 2 - 5, 28, 10);
+        draw_glyph_box(w / 2 - 58, h / 2 - 16, 12, 32);
+        draw_glyph_box(w / 2 + 46, h / 2 - 16, 12, 32);
+    }
+
+    #[test]
+    fn betaflight_osd_does_not_make_moving_flight_look_static_or_rescue_blurry_focus() {
+        let (w, h) = (320, 180);
+
+        // 1. Crisp moving flight WITH heavy Betaflight OSD overlay -> MUST still measure smooth
+        //    motion (NOT static!) and low shake!
+        let mut t_move = FlowTracker::new(w, h);
+        let mut s_move = Vec::new();
+        for i in 0..18i32 {
+            let mut frame = shifted_scene(w, h, (i * 8) as isize, (i * 2) as isize);
+            stamp_betaflight_osd(&mut frame, w, h);
+            s_move.push(t_move.push_frame(&frame, f64::from(i) / 6.0, true));
+        }
+        let steady = &s_move[6..16];
+        let mean_motion = steady.iter().map(|s| s.motion_speed).sum::<f32>() / steady.len() as f32;
+        let mean_shake = steady.iter().map(|s| s.shake).sum::<f32>() / steady.len() as f32;
+        assert!(
+            mean_motion >= 0.18,
+            "Betaflight OSD hijacked moving flight as static! mean_motion={mean_motion}"
+        );
+        assert!(
+            mean_shake <= 0.28,
+            "Betaflight OSD caused false shake during smooth flight: mean_shake={mean_shake}"
+        );
+
+        // 2. Heavily blurred moving scene WITH razor-sharp static Betaflight OSD -> OSD must NOT
+        //    rescue focus into looking crisp!
+        let mut t_blur = FlowTracker::new(w, h);
+        let mut s_blur = Vec::new();
+        for i in 0..18i32 {
+            let mut frame = blur_img(
+                &shifted_scene(w, h, (i * 8) as isize, (i * 2) as isize),
+                w,
+                h,
+                8,
+            );
+            stamp_betaflight_osd(&mut frame, w, h);
+            s_blur.push(t_blur.push_frame(&frame, f64::from(i) / 6.0, true));
+        }
+        let crisp_focus = s_move[10..16].iter().map(|s| s.sharpness).sum::<f32>() / 6.0;
+        let blur_focus = s_blur[10..16].iter().map(|s| s.sharpness).sum::<f32>() / 6.0;
+        assert!(
+            crisp_focus > blur_focus + 0.15,
+            "static Betaflight OSD rescued blurry scene focus! crisp={crisp_focus}, blur_with_osd={blur_focus}"
+        );
     }
 }
