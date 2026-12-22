@@ -555,6 +555,9 @@ pub struct MetadataQuery {
     /// Run isolated GStreamer container/stream inspection (default `true`; cached per ContentId).
     #[serde(default = "default_true")]
     pub inspect: bool,
+    /// Optional currently browsed project tag (used to resolve project-scoped default LUTs).
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -983,6 +986,12 @@ pub struct ContentMetadata {
     pub derivatives: Vec<DerivativeDetail>,
     pub streamable: bool,
     pub stream_presets: Vec<StreamPreset>,
+    /// Extracted camera color profile & baked-LUT metadata (Sony ZV-1, Lumix S9, DJI Osmo Nano).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_profile: Option<tapelib_media::ColorProfileInfo>,
+    /// Default 3D LUT resolved for this clip's camera, color profile, and project context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_lut: Option<tapelib_store::luts::ResolvedLut>,
     /// Configured clip-analysis executor mode so the clip review page doesn't need to fetch the
     /// full archive's `/v1/analysis` overview just to know whether the host can run analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1448,6 +1457,28 @@ pub fn snapshot_metadata_from_catalog(
     let asset_tag = format!("__vl-{}", &cid_hex[..cid_hex.len().min(16)]);
     let tags = cat.tags_for(cid)?;
 
+    // Resolve camera color profile: prefer XML sidecars + fast header/box read when not yet in probe.
+    let mut xml_sidecar_paths = Vec::new();
+    if let Some(ref cl) = clip {
+        for (spath, scid) in &cl.sidecars {
+            if spath.rsplit_once('.').is_some_and(|(_, e)| {
+                e.eq_ignore_ascii_case("xml") || e.eq_ignore_ascii_case("xmp")
+            }) && let Ok(Some(p)) =
+                tapelib_store::fixity::content_path_from_catalog(root, cat, *scid)
+            {
+                xml_sidecar_paths.push(p);
+            }
+        }
+    }
+    let color_profile = raw_probe
+        .as_ref()
+        .and_then(|p| tapelib_media::color_profile::from_fields(&p.fields))
+        .or_else(|| {
+            let orig = original_path.as_deref()?;
+            let sc_refs: Vec<&Path> = xml_sidecar_paths.iter().map(PathBuf::as_path).collect();
+            tapelib_media::color_profile::extract_from_file(orig, &sc_refs)
+        });
+
     let meta = ContentMetadata {
         id: cid,
         asset_tag,
@@ -1472,6 +1503,8 @@ pub fn snapshot_metadata_from_catalog(
         derivatives,
         streamable: false,
         stream_presets: Vec::new(),
+        color_profile,
+        resolved_lut: None,
         analysis_mode: Some(analysis_mode),
     };
 
@@ -1484,11 +1517,13 @@ pub fn snapshot_metadata_from_catalog(
     })
 }
 
-/// Finalizes `ContentMetadata` with optional GStreamer inspection, camera inference, and stream
-/// preset metadata.
+/// Finalizes `ContentMetadata` with optional GStreamer inspection, camera inference, default LUT
+/// resolution, and stream preset metadata.
 pub fn finalize_metadata(
     mut snap: CatalogMetadataSnapshot,
     inspect_result: Option<Result<MediaInspection, String>>,
+    lut_catalog: Option<&tapelib_store::luts::LutCatalog>,
+    browsing_project: Option<&str>,
 ) -> ContentMetadata {
     if let Some(res) = inspect_result {
         match res {
@@ -1504,6 +1539,16 @@ pub fn finalize_metadata(
         snap.carrier_label.as_deref(),
     )
     .or_else(|| snap.meta.card.as_ref().and_then(|c| c.camera.clone()));
+
+    snap.meta.resolved_lut = lut_catalog.and_then(|cat| {
+        tapelib_store::luts::resolve_lut(
+            cat,
+            snap.meta.camera.as_ref().map(|c| c.name.as_str()),
+            snap.meta.color_profile.as_ref(),
+            &snap.meta.tags,
+            browsing_project,
+        )
+    });
 
     let has_video = snap
         .meta

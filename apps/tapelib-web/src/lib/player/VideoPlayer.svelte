@@ -1,6 +1,14 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import type { AnalysisExecutor, ClipAnalysis, SegmentObservation } from '#lib/api.ts';
+	import {
+		lutUrl,
+		type AnalysisExecutor,
+		type ClipAnalysis,
+		type LutEntry,
+		type ResolvedLut,
+		type SegmentObservation
+	} from '#lib/api.ts';
+	import { fetchCubeLut, LutVideoRenderer } from './lut.ts';
 	import {
 		LENS_PRESETS,
 		buildSelectsOtio,
@@ -24,13 +32,17 @@
 		analysis = null,
 		analysisMode = 'both',
 		analyzing = false,
-		onAnalyzeNow
+		onAnalyzeNow,
+		luts = [],
+		defaultLut = null
 	}: {
 		config: PlayerConfig;
 		analysis?: ClipAnalysis | null;
 		analysisMode?: AnalysisExecutor;
 		analyzing?: boolean;
 		onAnalyzeNow?: (force?: boolean) => void;
+		luts?: LutEntry[];
+		defaultLut?: ResolvedLut | null;
 	} = $props();
 
 	let hoveredSeg = $state<SegmentObservation | null>(null);
@@ -106,7 +118,61 @@
 	let dragging = $state(false);
 	let hoverRatio = $state<number | null>(null);
 	let dragTime = $state(0);
-	let menuOpen = $state<'speed' | 'quality' | null>(null);
+	let menuOpen = $state<'speed' | 'quality' | 'lut' | null>(null);
+
+	// Real-time WebGL2 3D .cube LUT overlay (auto-selected from camera/profile/project default)
+	let lutCanvas = $state<HTMLCanvasElement>();
+	let lutOverrideId = $state<string | null | undefined>(undefined);
+	let lutBypass = $state(false);
+	let lutError = $state('');
+	let lutRenderer: LutVideoRenderer | null = null;
+	let lastLutContentId = '';
+
+	$effect(() => {
+		if (config.contentId !== lastLutContentId) {
+			lastLutContentId = config.contentId;
+			lutOverrideId = undefined;
+			lutBypass = false;
+			lutError = '';
+		}
+	});
+
+	const activeLutId = $derived<string | null>(
+		lutBypass ? null : lutOverrideId !== undefined ? lutOverrideId : (defaultLut?.lut.id ?? null)
+	);
+	const activeLutEntry = $derived<LutEntry | null>(
+		activeLutId
+			? (luts.find((l) => l.id === activeLutId) ??
+				(defaultLut?.lut.id === activeLutId ? defaultLut.lut : null))
+			: null
+	);
+
+	$effect(() => {
+		const vid = ctrl.video;
+		const canvas = lutCanvas;
+		const id = activeLutId;
+		if (!vid || !canvas || !id) {
+			lutRenderer?.destroy();
+			lutRenderer = null;
+			return;
+		}
+		const renderer = new LutVideoRenderer(canvas, vid);
+		lutRenderer = renderer;
+		let cancelled = false;
+		lutError = '';
+		void fetchCubeLut(lutUrl(id))
+			.then((parsed) => {
+				if (!cancelled) renderer.setLut(parsed);
+			})
+			.catch((e) => {
+				if (!cancelled) lutError = (e as Error).message;
+			});
+		return () => {
+			cancelled = true;
+			renderer.destroy();
+			if (lutRenderer === renderer) lutRenderer = null;
+		};
+	});
 
 	const effectiveTime = $derived(dragging ? dragTime : ctrl.currentTime);
 	const playedPct = $derived(
@@ -186,6 +252,14 @@
 				onended={() => ctrl.onEnded()}
 				onerror={() => ctrl.onError()}
 			></video>
+			{#if activeLutId}
+				<canvas
+					class="lut-canvas"
+					bind:this={lutCanvas}
+					data-testid="lut-canvas"
+					aria-hidden="true"
+				></canvas>
+			{/if}
 		{/if}
 
 		{#if ctrl.buffering}
@@ -677,6 +751,86 @@
 				{/if}
 			</div>
 
+			<!-- LUT (3D .cube real-time preview) -->
+			{#if luts.length > 0 || defaultLut}
+				<div class="menu-anchor">
+					<button
+						type="button"
+						class="text-btn"
+						class:accent-btn={Boolean(activeLutEntry)}
+						aria-label="Color LUT"
+						aria-expanded={menuOpen === 'lut'}
+						data-testid="lut-button"
+						title={defaultLut ? `Default LUT (${defaultLut.matched_scope}): ${defaultLut.lut.name}` : 'Select viewing LUT'}
+						onclick={(e) => {
+							e.stopPropagation();
+							menuOpen = menuOpen === 'lut' ? null : 'lut';
+						}}
+					>
+						{activeLutEntry ? `LUT: ${activeLutEntry.name}` : 'LUT: Off'}
+					</button>
+					{#if menuOpen === 'lut'}
+						<div class="popover quality-pop" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+							<div class="pop-title">Viewing LUT (3D .cube)</div>
+							{#if defaultLut}
+								<button
+									type="button"
+									class="pop-item"
+									class:selected={!lutBypass && lutOverrideId === undefined}
+									onclick={() => {
+										lutBypass = false;
+										lutOverrideId = undefined;
+										menuOpen = null;
+									}}
+								>
+									<span class="opt-text">
+										<strong>Auto: {defaultLut.lut.name}</strong>
+										<small>{defaultLut.matched_scope}</small>
+									</span>
+									{#if !lutBypass && lutOverrideId === undefined}<span>✓</span>{/if}
+								</button>
+							{/if}
+							<button
+								type="button"
+								class="pop-item"
+								class:selected={!activeLutId}
+								onclick={() => {
+									lutBypass = true;
+									menuOpen = null;
+								}}
+							>
+								<span class="opt-text">
+									<strong>Off (Original / Log)</strong>
+									<small>Bypass viewing LUT</small>
+								</span>
+								{#if !activeLutId}<span>✓</span>{/if}
+							</button>
+							{#each luts as l (l.id)}
+								<button
+									type="button"
+									class="pop-item"
+									class:selected={!lutBypass && lutOverrideId === l.id}
+									onclick={() => {
+										lutBypass = false;
+										lutOverrideId = l.id;
+										menuOpen = null;
+									}}
+								>
+									<span class="opt-text">
+										<strong>{l.name}</strong>
+										<small>{l.size}³ · {l.file_name}</small>
+									</span>
+									{#if !lutBypass && lutOverrideId === l.id}<span>✓</span>{/if}
+								</button>
+							{/each}
+							{#if lutError}
+								<div class="pop-title" style="color:var(--l-none);">{lutError}</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{/if}
+
 			<!-- Quality / ABR -->
 			<div class="menu-anchor">
 				<button
@@ -790,6 +944,14 @@
 		height: 100%;
 		object-fit: contain;
 		cursor: pointer;
+	}
+	.lut-canvas {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: contain;
+		pointer-events: none;
 	}
 	.center-overlay {
 		position: absolute;

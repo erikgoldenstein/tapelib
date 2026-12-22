@@ -69,6 +69,9 @@ pub fn read(path: &Path) -> Result<Option<Fields>> {
     video_size(&moov, &mut out);
     udta(&moov, &mut out);
     mdta(&moov, &mut out);
+    if let Some(cp) = crate::color_profile::extract_from_moov_bytes(&moov) {
+        crate::color_profile::write_to_fields(&cp, &mut out);
+    }
     if let Some(tc) = timecode(&moov, &mut f)? {
         out.insert("timecode".into(), Val::Text(tc));
     }

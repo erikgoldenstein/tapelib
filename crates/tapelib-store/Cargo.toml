@@ -31,7 +31,7 @@ tapelib-ports = { path = "../tapelib-ports" }
 minisign = { version = "0.10", default-features = false }
 
 [features]
-openapi = ["dep:utoipa", "tapelib-analysis/openapi", "tapelib-core/openapi"]
+openapi = ["dep:utoipa", "tapelib-analysis/openapi", "tapelib-core/openapi", "tapelib-media/openapi"]
 
 [dev-dependencies]
 tapelib-ingest = { path = "../tapelib-ingest" }

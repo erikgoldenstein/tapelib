@@ -46,6 +46,11 @@ export type WorkOverview = S['WorkOverview'];
 export type Role = S['Role'];
 export type CreateTokenReq = S['CreateTokenReq'];
 export type CreateTokenResp = S['CreateTokenResp'];
+export type ColorProfileInfo = S['ColorProfileInfo'];
+export type LutEntry = S['LutEntry'];
+export type LutRule = S['LutRule'];
+export type LutCatalog = S['LutCatalog'];
+export type ResolvedLut = S['ResolvedLut'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -146,12 +151,50 @@ export const api = {
 		}>,
 	cards: () => ok(client.GET('/v1/cards')),
 	inferCard: (req: UploadInferRequest) => ok(client.POST('/v1/cards/infer', { body: req })),
-	metadata: (cid: string, inspect = true) =>
+	metadata: (cid: string, inspect = true, project?: string) =>
 		ok(
 			client.GET('/v1/contents/{cid}/metadata', {
-				params: { path: { cid }, query: { inspect } }
+				params: {
+					path: { cid },
+					query: { inspect, ...(project ? { project } : {}) }
+				}
 			})
 		) as Promise<ContentMetadata>,
+	luts: () => ok(client.GET('/v1/luts')) as Promise<LutCatalog>,
+	uploadLut: (file: File, name?: string) =>
+		ok(
+			client.POST('/v1/luts', {
+				params: {
+					query: {
+						file_name: file.name,
+						...(name?.trim() ? { name: name.trim() } : {})
+					}
+				},
+				body: file as unknown as number[],
+				bodySerializer: (b) => b as unknown as BodyInit,
+				headers: { 'content-type': 'application/octet-stream' }
+			})
+		) as Promise<LutEntry>,
+	deleteLut: (id: string) =>
+		ok(client.DELETE('/v1/luts/{id}', { params: { path: { id } } })),
+	upsertLutRule: (req: {
+		project?: string | null;
+		camera: string;
+		profile: string;
+		lut_id: string;
+	}) =>
+		ok(
+			client.POST('/v1/lut-rules', {
+				body: {
+					project: req.project ?? null,
+					camera: req.camera,
+					profile: req.profile,
+					lut_id: req.lut_id
+				}
+			})
+		) as Promise<LutRule>,
+	deleteLutRule: (id: string) =>
+		ok(client.DELETE('/v1/lut-rules/{id}', { params: { path: { id } } })),
 	clockPeriods: () => ok(client.GET('/v1/clock-periods')),
 	addClockPeriod: (p: ClockPeriod) => ok(client.POST('/v1/clock-periods', { body: p })),
 	projects: () => ok(client.GET('/v1/projects')),
@@ -218,6 +261,9 @@ export const posterUrl = (content: string, at?: number, width = 480) => {
 /** Hover-scrub JPEG contact sheet URL (prebuilt worker sprite or cached on-demand strip). */
 export const spriteUrl = (content: string, width = 220, frames = 16) =>
 	`/v1/contents/${content}/sprite?width=${width}&frames=${frames}&v=3`;
+
+/** Raw .cube 3D LUT download URL. */
+export const lutUrl = (id: string) => `/v1/luts/${id}`;
 
 export interface Metrics {
 	contents: number;

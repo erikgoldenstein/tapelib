@@ -908,6 +908,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "description": "Optional currently browsed project tag (used to resolve project-scoped default LUTs).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2831,6 +2840,254 @@
                     "$ref": "#/components/schemas/ContentId"
                   }
                 }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/lut-rules": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "upsert_lut_rule",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertLutRuleReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created or updated default camera/profile LUT rule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LutRule"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/lut-rules/{id}": {
+      "delete": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "delete_lut_rule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "LUT rule ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/luts": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "list_luts",
+        "responses": {
+          "200": {
+            "description": "Uploaded 3D LUTs and project-scoped default camera/profile LUT rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LutCatalog"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "upload_lut",
+        "parameters": [
+          {
+            "name": "file_name",
+            "in": "query",
+            "description": "Original `.cube` filename (e.g. `Lumix_VLog_Rec709.cube`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "description": "Optional friendly display name overriding the `.cube` TITLE header.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Uploaded and validated .cube 3D LUT entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LutEntry"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/luts/{id}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "get_lut",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "LUT ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw .cube 3D LUT text",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "library"
+        ],
+        "operationId": "delete_lut",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "LUT ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -5372,6 +5629,61 @@
           }
         }
       },
+      "ColorProfileInfo": {
+        "type": "object",
+        "description": "Normalized camera color profile & baked-LUT metadata extracted from a clip or photo.",
+        "required": [
+          "profile",
+          "label",
+          "is_log",
+          "evidence"
+        ],
+        "properties": {
+          "baked_lut": {
+            "type": "boolean",
+            "description": "True when the camera already baked a Real Time LUT into the image (so an ungraded Log LUT\nshould not be double-applied)."
+          },
+          "baked_lut_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name of the baked-in camera LUT if present (e.g. Lumix `LUT1Name`)."
+          },
+          "baked_lut_opacity": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Opacity percentage (0–100) of the baked-in camera LUT if present (e.g. Lumix `LUT1Opacity`).",
+            "minimum": 0
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Transparent vendor tag / source evidence."
+          },
+          "is_log": {
+            "type": "boolean",
+            "description": "True when the clip is ungraded Log/flat footage expecting a viewing/conversion LUT."
+          },
+          "label": {
+            "type": "string",
+            "description": "Human-readable label shown in the UI (e.g. `\"S-Log3 (PP8)\"`, `\"V-Log (ungraded)\"`,\n`\"V-Log + Real Time LUT (CineTeal, 100%)\"`, `\"D-Log M\"`)."
+          },
+          "primaries": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Color gamut / primaries when reported (e.g. `\"S-Gamut3.Cine\"`, `\"V-Gamut\"`, `\"D-Gamut\"`)."
+          },
+          "profile": {
+            "type": "string",
+            "description": "Canonical slug used by LUT rules (e.g. `\"s-log2\"`, `\"s-log3\"`, `\"hlg2\"`, `\"v-log\"`,\n`\"v-log-rtl\"`, `\"d-log-m\"`, `\"normal\"`)."
+          }
+        }
+      },
       "CompleteReq": {
         "type": "object",
         "required": [
@@ -5530,6 +5842,17 @@
               }
             ]
           },
+          "color_profile": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColorProfileInfo",
+                "description": "Extracted camera color profile & baked-LUT metadata (Sony ZV-1, Lumix S9, DJI Osmo Nano)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "current_copies": {
             "type": "array",
             "items": {
@@ -5600,6 +5923,17 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ProbeDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolved_lut": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResolvedLut",
+                "description": "Default 3D LUT resolved for this clip's camera, color profile, and project context."
               },
               {
                 "type": "null"
@@ -6696,6 +7030,95 @@
           "Archived"
         ]
       },
+      "LutCatalog": {
+        "type": "object",
+        "description": "Complete LUT library & default rules snapshot.",
+        "properties": {
+          "luts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LutEntry"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LutRule"
+            }
+          }
+        }
+      },
+      "LutEntry": {
+        "type": "object",
+        "description": "One uploaded `.cube` 3D LUT stored in the archive.",
+        "required": [
+          "id",
+          "name",
+          "file_name",
+          "size",
+          "byte_len",
+          "created_at"
+        ],
+        "properties": {
+          "byte_len": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int32",
+            "description": "3D LUT cube grid dimension `N` (`N×N×N` entries, e.g. 17, 33, 65).",
+            "minimum": 0
+          }
+        }
+      },
+      "LutRule": {
+        "type": "object",
+        "description": "Default LUT mapping rule binding `(camera, color_profile)` optionally within a `project` tag.",
+        "required": [
+          "id",
+          "camera",
+          "profile",
+          "lut_id"
+        ],
+        "properties": {
+          "camera": {
+            "type": "string",
+            "description": "Case-insensitive camera name pattern (e.g. `\"Lumix S9\"`, `\"Sony ZV-1\"`, `\"DJI Osmo Nano\"`,\nor `\"*\"` / `\"\"` for any camera)."
+          },
+          "id": {
+            "type": "string"
+          },
+          "lut_id": {
+            "type": "string",
+            "description": "Target [`LutEntry::id`]."
+          },
+          "profile": {
+            "type": "string",
+            "description": "Normalized color profile slug (e.g. `\"v-log\"`, `\"s-log3\"`, `\"s-log2\"`, `\"hlg2\"`, `\"d-log-m\"`,\nor `\"*\"` for any profile)."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Project tag scope (`None` = global default; `Some(\"doc-part-10\")` = project-scoped)."
+          }
+        }
+      },
       "Manifest": {
         "type": "object",
         "required": [
@@ -7594,6 +8017,27 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ResolvedLut": {
+        "type": "object",
+        "description": "Result of resolving the default LUT for a clip in an optional browsing-project context.",
+        "required": [
+          "lut",
+          "rule_id",
+          "matched_scope"
+        ],
+        "properties": {
+          "lut": {
+            "$ref": "#/components/schemas/LutEntry"
+          },
+          "matched_scope": {
+            "type": "string",
+            "description": "Human-readable explanation of which rule won (e.g. `\"browsing project #trip-day2\"`,\n`\"project #trip-day2\"`, `\"global default\"`)."
+          },
+          "rule_id": {
+            "type": "string"
           }
         }
       },
@@ -8948,6 +9392,35 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UpsertLutRuleReq": {
+        "type": "object",
+        "required": [
+          "camera",
+          "profile",
+          "lut_id"
+        ],
+        "properties": {
+          "camera": {
+            "type": "string",
+            "description": "Camera pattern (e.g. `\"Lumix S9\"`, `\"Sony ZV-1\"`, `\"DJI Osmo Nano\"`, or `\"*\"`)."
+          },
+          "lut_id": {
+            "type": "string",
+            "description": "Uploaded LUT ID to apply by default."
+          },
+          "profile": {
+            "type": "string",
+            "description": "Normalized color profile slug (e.g. `\"v-log\"`, `\"s-log3\"`, `\"s-log2\"`, `\"hlg2\"`, `\"d-log-m\"`, or `\"*\"`)."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional project tag (`null` or empty = global default)."
           }
         }
       },

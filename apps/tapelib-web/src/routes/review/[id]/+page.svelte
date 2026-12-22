@@ -10,6 +10,7 @@
 		type ClipAnalysis,
 		type ClipFields,
 		type ContentMetadata,
+		type LutCatalog,
 		type Proposal
 	} from '#lib/api.ts';
 	import { live } from '#lib/live.svelte.ts';
@@ -30,7 +31,9 @@
 	import type { PlayerConfig } from '#lib/player/types.ts';
 
 	const id = $derived(page.params.id ?? '');
+	const browsingProject = $derived(page.url.searchParams.get('project') ?? undefined);
 	let meta = $state<ContentMetadata | null>(null);
+	let lutCatalog = $state<LutCatalog | null>(null);
 	let analysis = $state<ClipAnalysis | null>(null);
 	let clipFields = $state<ClipFields | null>(null);
 	let clipProposals = $state<Proposal[]>([]);
@@ -105,6 +108,12 @@
 
 		// Kick off secondary panel requests immediately in parallel without blocking initial render!
 		void api
+			.luts()
+			.then((lc) => {
+				if (gen === loadGen && id === targetId) lutCatalog = lc;
+			})
+			.catch(() => {});
+		void api
 			.clipAnalysis(targetId)
 			.then((a) => {
 				if (gen === loadGen && id === targetId) analysis = a;
@@ -125,7 +134,7 @@
 
 		try {
 			// Phase 1 (instant, <20ms): pure ReadPool + LibraryMemo + cached/disk MediaInspection!
-			const fast = await api.metadata(targetId, false);
+			const fast = await api.metadata(targetId, false, browsingProject);
 			if (gen !== loadGen || id !== targetId) return;
 			meta = fast;
 			if (fast.analysis_mode) {
@@ -137,7 +146,7 @@
 			// asynchronously and merge ONLY stream/camera fields so live tag edits are never overwritten.
 			if (forceInspect || (!fast.media && !fast.media_error)) {
 				void api
-					.metadata(targetId, true)
+					.metadata(targetId, true, browsingProject)
 					.then((deep) => {
 						if (gen !== loadGen || id !== targetId || !meta || meta.id !== deep.id) return;
 						meta = {
@@ -145,6 +154,8 @@
 							media: deep.media,
 							media_error: deep.media_error,
 							camera: deep.camera ?? meta.camera,
+							color_profile: deep.color_profile ?? meta.color_profile,
+							resolved_lut: deep.resolved_lut ?? meta.resolved_lut,
 							streamable: deep.streamable,
 							stream_presets: deep.stream_presets
 						};
@@ -283,6 +294,24 @@
 					<span class="muted">({cameraConfidenceText[meta.camera.confidence] ?? meta.camera.confidence})</span>
 				</span>
 			{/if}
+			{#if meta.color_profile}
+				<span
+					class="chip"
+					class:log-chip={meta.color_profile.is_log}
+					class:rtl-chip={meta.color_profile.baked_lut}
+					data-testid="color-profile-chip"
+					title={meta.color_profile.evidence}
+				>
+					<strong>{meta.color_profile.label}</strong>
+					{#if meta.color_profile.primaries}<span class="muted">· {meta.color_profile.primaries}</span>{/if}
+				</span>
+			{/if}
+			{#if meta.resolved_lut}
+				<span class="chip ok-chip" data-testid="resolved-lut-chip" title={`Matched via ${meta.resolved_lut.matched_scope}`}>
+					LUT: <strong>{meta.resolved_lut.lut.name}</strong>
+					<span class="muted">({meta.resolved_lut.matched_scope})</span>
+				</span>
+			{/if}
 			{#if primaryVideo}
 				<span class="chip tabular">{primaryVideo.width}×{primaryVideo.height}{#if primaryVideo.fps > 0} · {primaryVideo.fps.toFixed(primaryVideo.fps % 1 === 0 ? 0 : 2)} fps{/if}</span>
 				<span class="chip">{primaryVideo.codec.replace('video/x-', '').toUpperCase()}</span>
@@ -321,6 +350,8 @@
 			{analysisMode}
 			{analyzing}
 			onAnalyzeNow={runAnalyzeNow}
+			luts={lutCatalog?.luts ?? []}
+			defaultLut={meta?.resolved_lut ?? null}
 		/>
 	{:else if loading}
 		<p class="muted">Inspecting media…</p>
@@ -577,6 +608,26 @@
 						<span class="muted">Unknown</span>
 					{/if}
 				</dd>
+				{#if meta.color_profile}
+					<dt>Color profile</dt>
+					<dd>
+						<strong>{meta.color_profile.label}</strong>
+						{#if meta.color_profile.primaries}<span class="muted"> · {meta.color_profile.primaries}</span>{/if}
+						{#if meta.color_profile.baked_lut}
+							<span class="muted"> · baked camera LUT{#if meta.color_profile.baked_lut_name} ({meta.color_profile.baked_lut_name}{#if meta.color_profile.baked_lut_opacity != null}, {meta.color_profile.baked_lut_opacity}%{/if}){/if}</span>
+						{:else if meta.color_profile.is_log}
+							<span class="muted"> · ungraded Log</span>
+						{/if}
+						<div class="muted small-note">{meta.color_profile.evidence}</div>
+					</dd>
+				{/if}
+				{#if meta.resolved_lut}
+					<dt>Default LUT</dt>
+					<dd>
+						<strong>{meta.resolved_lut.lut.name}</strong>
+						<span class="muted"> ({meta.resolved_lut.matched_scope})</span>
+					</dd>
+				{/if}
 				{#if meta.clip}
 					<dt>Device (organizer)</dt>
 					<dd>{meta.clip.device ?? '—'}</dd>
@@ -850,6 +901,8 @@
 		font-size: 0.82rem;
 	}
 	.link-chip { text-decoration: none; color: var(--accent); }
+	.log-chip { border-color: color-mix(in srgb, #eab55a 55%, transparent); color: #f2c97d; }
+	.rtl-chip { border-color: color-mix(in srgb, #9364e8 55%, transparent); color: #cbb2ff; }
 	.tag-chip { background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 	.tag-x { border: none; background: none; padding: 0 0.1rem; font-size: 0.9rem; color: var(--muted); }
 	.inline-tag-form { display: inline-flex; gap: 0.3rem; align-items: center; }

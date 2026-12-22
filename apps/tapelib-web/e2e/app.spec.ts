@@ -336,4 +336,34 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await expect(page.getByTestId('work-log-entry').first()).toBeVisible();
 	await expect(page.getByTestId('server-settings-panel')).toBeVisible();
 	await expect(page.getByTestId('pairing-panel')).toBeVisible();
+
+	// Upload a 3D .cube LUT and configure a project-scoped Lumix S9 V-Log default rule.
+	await expect(page.getByTestId('luts-panel')).toBeVisible();
+	const cubeBody = [
+		'TITLE "V-Log Test"',
+		'LUT_3D_SIZE 2',
+		'0 0 0',
+		'1 0 0',
+		'0 1 0',
+		'1 1 0',
+		'0 0 1',
+		'1 0 1',
+		'0 1 1',
+		'1 1 1',
+		''
+	].join('\n');
+	await page.getByLabel('Upload .cube LUT file').setInputFiles({
+		name: 'vlog-test.cube',
+		mimeType: 'text/plain',
+		buffer: Buffer.from(cubeBody)
+	});
+	await page.getByRole('button', { name: 'Upload .cube LUT' }).click();
+	await expect(page.getByTestId('lut-item').first()).toContainText('V-Log Test');
+	await page.getByLabel('LUT rule project').fill('2026/trip');
+	await page.getByLabel('LUT rule camera').fill('Panasonic Lumix S9');
+	await page.getByLabel('LUT rule color profile').fill('v-log');
+	await page.getByRole('button', { name: 'Save rule' }).click();
+	await expect(page.getByTestId('luts-panel')).toContainText('2026/trip');
+	await expect(page.getByTestId('luts-panel')).toContainText('Panasonic Lumix S9');
+	await expect(page.getByTestId('luts-panel')).toContainText('v-log');
 });

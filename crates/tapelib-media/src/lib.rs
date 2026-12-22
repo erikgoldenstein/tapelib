@@ -5,10 +5,13 @@
 //! Decode health and frame scans are the worker's job (GStreamer); this crate never decodes.
 
 pub mod bwf;
+pub mod color_profile;
 pub mod field;
 pub mod mp4;
 pub mod nomexif;
 pub mod xmp;
+
+pub use color_profile::ColorProfileInfo;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -140,6 +143,13 @@ pub fn probe(path: &Path) -> Probe {
     p.merge("tapelib-xmp", xmp::read(path));
     if p.readers.is_empty() || p.create_time().is_none() {
         p.merge("nom-exif", nomexif::read(path).map(Some));
+    }
+    if !p.fields.contains_key("color_profile")
+        && let Some(cp) = color_profile::extract_from_file(path, &[])
+    {
+        let mut f = Fields::new();
+        color_profile::write_to_fields(&cp, &mut f);
+        p.merge("tapelib-color-profile", Ok(Some(f)));
     }
     p
 }

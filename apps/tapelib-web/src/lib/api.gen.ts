@@ -921,6 +921,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/lut-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["upsert_lut_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/lut-rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_lut_rule"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/luts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_luts"];
+        put?: never;
+        post: operations["upload_lut"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/luts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_lut"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_lut"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/metrics": {
         parameters: {
             query?: never;
@@ -1718,6 +1782,37 @@ export interface components {
             /** @description IANA zone the device clock was set to. */
             tz: string;
         };
+        /** @description Normalized camera color profile & baked-LUT metadata extracted from a clip or photo. */
+        ColorProfileInfo: {
+            /**
+             * @description True when the camera already baked a Real Time LUT into the image (so an ungraded Log LUT
+             *     should not be double-applied).
+             */
+            baked_lut?: boolean;
+            /** @description Name of the baked-in camera LUT if present (e.g. Lumix `LUT1Name`). */
+            baked_lut_name?: string | null;
+            /**
+             * Format: int32
+             * @description Opacity percentage (0–100) of the baked-in camera LUT if present (e.g. Lumix `LUT1Opacity`).
+             */
+            baked_lut_opacity?: number | null;
+            /** @description Transparent vendor tag / source evidence. */
+            evidence: string;
+            /** @description True when the clip is ungraded Log/flat footage expecting a viewing/conversion LUT. */
+            is_log: boolean;
+            /**
+             * @description Human-readable label shown in the UI (e.g. `"S-Log3 (PP8)"`, `"V-Log (ungraded)"`,
+             *     `"V-Log + Real Time LUT (CineTeal, 100%)"`, `"D-Log M"`).
+             */
+            label: string;
+            /** @description Color gamut / primaries when reported (e.g. `"S-Gamut3.Cine"`, `"V-Gamut"`, `"D-Gamut"`). */
+            primaries?: string | null;
+            /**
+             * @description Canonical slug used by LUT rules (e.g. `"s-log2"`, `"s-log3"`, `"hlg2"`, `"v-log"`,
+             *     `"v-log-rtl"`, `"d-log-m"`, `"normal"`).
+             */
+            profile: string;
+        };
         CompleteReq: {
             coverage?: components["schemas"]["CoverageInfo"];
             /** Format: int64 */
@@ -1757,6 +1852,7 @@ export interface components {
             camera?: components["schemas"]["CameraInference"] | null;
             card?: components["schemas"]["CardSession"] | null;
             clip?: components["schemas"]["Clip"] | null;
+            color_profile?: components["schemas"]["ColorProfileInfo"] | null;
             current_copies: string[];
             derivatives: components["schemas"]["DerivativeDetail"][];
             health?: components["schemas"]["HealthReport"] | null;
@@ -1768,6 +1864,7 @@ export interface components {
             media_error?: string | null;
             occurrences: components["schemas"]["OccurrenceDetail"][];
             probe?: components["schemas"]["ProbeDetail"] | null;
+            resolved_lut?: components["schemas"]["ResolvedLut"] | null;
             shoot_id?: components["schemas"]["ContentId"] | null;
             shoot_name?: string | null;
             /** Format: int64 */
@@ -2118,6 +2215,43 @@ export interface components {
          * @enum {string}
          */
         Level: "None" | "Ingested" | "TravelSafe" | "SafeToFormat" | "Archived";
+        /** @description Complete LUT library & default rules snapshot. */
+        LutCatalog: {
+            luts?: components["schemas"]["LutEntry"][];
+            rules?: components["schemas"]["LutRule"][];
+        };
+        /** @description One uploaded `.cube` 3D LUT stored in the archive. */
+        LutEntry: {
+            /** Format: int64 */
+            byte_len: number;
+            created_at: string;
+            file_name: string;
+            id: string;
+            name: string;
+            /**
+             * Format: int32
+             * @description 3D LUT cube grid dimension `N` (`N×N×N` entries, e.g. 17, 33, 65).
+             */
+            size: number;
+        };
+        /** @description Default LUT mapping rule binding `(camera, color_profile)` optionally within a `project` tag. */
+        LutRule: {
+            /**
+             * @description Case-insensitive camera name pattern (e.g. `"Lumix S9"`, `"Sony ZV-1"`, `"DJI Osmo Nano"`,
+             *     or `"*"` / `""` for any camera).
+             */
+            camera: string;
+            id: string;
+            /** @description Target [`LutEntry::id`]. */
+            lut_id: string;
+            /**
+             * @description Normalized color profile slug (e.g. `"v-log"`, `"s-log3"`, `"s-log2"`, `"hlg2"`, `"d-log-m"`,
+             *     or `"*"` for any profile).
+             */
+            profile: string;
+            /** @description Project tag scope (`None` = global default; `Some("doc-part-10")` = project-scoped). */
+            project?: string | null;
+        };
         Manifest: {
             files: components["schemas"]["ManifestFile"][];
         };
@@ -2416,6 +2550,16 @@ export interface components {
             candidates?: components["schemas"]["FieldCandidate_String"][];
             conflicts?: components["schemas"]["FieldConflict"][];
             effective?: string | null;
+        };
+        /** @description Result of resolving the default LUT for a clip in an optional browsing-project context. */
+        ResolvedLut: {
+            lut: components["schemas"]["LutEntry"];
+            /**
+             * @description Human-readable explanation of which rule won (e.g. `"browsing project #trip-day2"`,
+             *     `"project #trip-day2"`, `"global default"`).
+             */
+            matched_scope: string;
+            rule_id: string;
         };
         /** @enum {string} */
         Role: "agent" | "verifier" | "reader" | "admin" | "worker" | "analyzer";
@@ -2848,6 +2992,16 @@ export interface components {
             label?: string | null;
             sd_cid?: string | null;
             volume_serial?: string | null;
+        };
+        UpsertLutRuleReq: {
+            /** @description Camera pattern (e.g. `"Lumix S9"`, `"Sony ZV-1"`, `"DJI Osmo Nano"`, or `"*"`). */
+            camera: string;
+            /** @description Uploaded LUT ID to apply by default. */
+            lut_id: string;
+            /** @description Normalized color profile slug (e.g. `"v-log"`, `"s-log3"`, `"s-log2"`, `"hlg2"`, `"d-log-m"`, or `"*"`). */
+            profile: string;
+            /** @description Optional project tag (`null` or empty = global default). */
+            project?: string | null;
         };
         /** @description One batch of verification results at one location (spec §5 `Verification`). */
         Verification: {
@@ -3635,6 +3789,8 @@ export interface operations {
             query?: {
                 /** @description Run isolated GStreamer container/stream inspection (default `true`; cached per ContentId). */
                 inspect?: boolean;
+                /** @description Optional currently browsed project tag (used to resolve project-scoped default LUTs). */
+                project?: string;
             };
             header?: never;
             path: {
@@ -5017,6 +5173,200 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ContentId"][];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    upsert_lut_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertLutRuleReq"];
+            };
+        };
+        responses: {
+            /** @description Created or updated default camera/profile LUT rule */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LutRule"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_lut_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description LUT rule ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_luts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Uploaded 3D LUTs and project-scoped default camera/profile LUT rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LutCatalog"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    upload_lut: {
+        parameters: {
+            query?: {
+                /** @description Original `.cube` filename (e.g. `Lumix_VLog_Rec709.cube`). */
+                file_name?: string;
+                /** @description Optional friendly display name overriding the `.cube` TITLE header. */
+                name?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            /** @description Uploaded and validated .cube 3D LUT entry */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LutEntry"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_lut: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description LUT ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Raw .cube 3D LUT text */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_lut: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description LUT ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Error */

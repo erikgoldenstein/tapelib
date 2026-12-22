@@ -2,21 +2,37 @@
 	import { onMount } from 'svelte';
 	import {
 		api,
+		lutUrl,
 		type AnalyzersOverview,
 		type Health,
+		type LutCatalog,
 		type Role,
+		type TagIndex,
 		type WorkOverview,
 		type WorkersStatus
 	} from '#lib/api.ts';
-	import { fmtAge, fmtDate } from '#lib/format.ts';
+	import { fmtAge, fmtBytes, fmtDate } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
 
 	let workersStatus = $state<WorkersStatus | null>(null);
 	let workOverview = $state<WorkOverview | null>(null);
 	let analyzersOverview = $state<AnalyzersOverview | null>(null);
+	let lutCatalog = $state<LutCatalog>({ luts: [], rules: [] });
+	let tagIndex = $state<TagIndex>({ tags: [], by_content: {} });
 	let health = $state<Health | null>(null);
 	let loading = $state(true);
 	let error = $state('');
+
+	// LUT upload & default camera/profile rule form
+	let lutFiles = $state<FileList | null>(null);
+	let lutDisplayName = $state('');
+	let lutBusy = $state(false);
+	let lutNotice = $state('');
+	let lutError = $state('');
+	let ruleProject = $state('');
+	let ruleCamera = $state('Panasonic Lumix S9');
+	let ruleProfile = $state('v-log');
+	let ruleLutId = $state('');
 
 	let logFilter = $state<'all' | 'work' | 'errors' | 'live'>('all');
 	let logSearch = $state('');
@@ -47,21 +63,100 @@
 
 	async function load() {
 		try {
-			const [w, o, h, an] = await Promise.all([
+			const [w, o, h, an, lc, ti] = await Promise.all([
 				api.workers(),
 				api.jobsOverview(150),
 				api.health(),
-				api.analyzers().catch(() => null)
+				api.analyzers().catch(() => null),
+				api.luts().catch(() => ({ luts: [], rules: [] })),
+				api.tags().catch(() => ({ tags: [], by_content: {} }))
 			]);
 			workersStatus = w;
 			workOverview = o;
 			health = h;
 			analyzersOverview = an;
+			lutCatalog = { luts: lc.luts ?? [], rules: lc.rules ?? [] };
+			tagIndex = ti;
+			const luts = lutCatalog.luts ?? [];
+			if (!ruleLutId && luts.length > 0) {
+				ruleLutId = luts[0].id;
+			}
 			error = '';
 		} catch (e) {
 			error = (e as Error).message;
 		} finally {
 			loading = false;
+		}
+	}
+
+	async function uploadCubeLut() {
+		const file = lutFiles?.[0];
+		if (!file || lutBusy) return;
+		lutBusy = true;
+		lutError = '';
+		lutNotice = '';
+		try {
+			const entry = await api.uploadLut(file, lutDisplayName || undefined);
+			lutDisplayName = '';
+			lutFiles = null;
+			lutNotice = `Uploaded ${entry.name} (${entry.size}³).`;
+			lutCatalog = await api.luts();
+			if (!ruleLutId) ruleLutId = entry.id;
+		} catch (e) {
+			lutError = (e as Error).message;
+		} finally {
+			lutBusy = false;
+		}
+	}
+
+	async function removeLut(id: string) {
+		if (lutBusy) return;
+		lutBusy = true;
+		lutError = '';
+		try {
+			await api.deleteLut(id);
+			const lc = await api.luts();
+			lutCatalog = { luts: lc.luts ?? [], rules: lc.rules ?? [] };
+			if (ruleLutId === id) ruleLutId = (lutCatalog.luts ?? [])[0]?.id ?? '';
+		} catch (e) {
+			lutError = (e as Error).message;
+		} finally {
+			lutBusy = false;
+		}
+	}
+
+	async function saveLutRule() {
+		if (!ruleLutId || !ruleProfile.trim() || lutBusy) return;
+		lutBusy = true;
+		lutError = '';
+		lutNotice = '';
+		try {
+			await api.upsertLutRule({
+				project: ruleProject.trim() || null,
+				camera: ruleCamera.trim() || '*',
+				profile: ruleProfile.trim(),
+				lut_id: ruleLutId
+			});
+			lutNotice = 'Saved default LUT rule.';
+			lutCatalog = await api.luts();
+		} catch (e) {
+			lutError = (e as Error).message;
+		} finally {
+			lutBusy = false;
+		}
+	}
+
+	async function removeLutRule(id: string) {
+		if (lutBusy) return;
+		lutBusy = true;
+		lutError = '';
+		try {
+			await api.deleteLutRule(id);
+			lutCatalog = await api.luts();
+		} catch (e) {
+			lutError = (e as Error).message;
+		} finally {
+			lutBusy = false;
 		}
 	}
 
@@ -337,6 +432,141 @@
 				</li>
 			{/each}
 		</ul>
+	{/if}
+</section>
+
+<section class="panel stack" aria-label="Color LUTs and default camera/profile rules" data-testid="luts-panel">
+	<div class="section-head">
+		<h2>Color LUTs &amp; Default Camera/Profile Rules</h2>
+		<span class="pill-muted tabular">
+			{(lutCatalog.luts ?? []).length} LUT(s) · {(lutCatalog.rules ?? []).length} rule(s)
+		</span>
+	</div>
+	<p class="muted small">
+		Upload 3D <code>.cube</code> LUTs and assign defaults per camera and color profile (e.g. Lumix S9 <code>v-log</code>, Sony ZV-1 <code>s-log3</code>/<code>s-log2</code>/<code>hlg2</code>, DJI Osmo Nano <code>d-log-m</code>). Rules can be scoped per project: the currently browsed project wins, otherwise the clip's most specific project wins, then global defaults. Baked-in Lumix Real Time LUT clips are never double-graded by <code>v-log</code> rules.
+	</p>
+
+	<form
+		class="lut-form"
+		onsubmit={(e) => {
+			e.preventDefault();
+			uploadCubeLut();
+		}}
+	>
+		<input type="file" accept=".cube" aria-label="Upload .cube LUT file" bind:files={lutFiles} />
+		<input type="text" bind:value={lutDisplayName} placeholder="Optional display name" aria-label="LUT display name" />
+		<button type="submit" class="primary" disabled={!lutFiles?.length || lutBusy}>
+			{lutBusy ? 'Uploading…' : 'Upload .cube LUT'}
+		</button>
+	</form>
+
+	{#if lutError}<p class="error" role="alert">{lutError}</p>{/if}
+	{#if lutNotice}<p class="muted small">{lutNotice}</p>{/if}
+
+	{#if (lutCatalog.luts ?? []).length > 0}
+		<div class="lut-list" data-testid="lut-list">
+			{#each lutCatalog.luts ?? [] as l (l.id)}
+				<div class="lut-row" data-testid="lut-item">
+					<div>
+						<strong>{l.name}</strong>
+						<span class="muted small tabular"> · {l.size}³ · {fmtBytes(l.byte_len)} · <code>{l.file_name}</code></span>
+					</div>
+					<div class="lut-row-actions">
+						<a class="small-link" href={lutUrl(l.id)} download={l.file_name}>Download</a>
+						<button type="button" class="small" disabled={lutBusy} onclick={() => removeLut(l.id)}>Delete</button>
+					</div>
+				</div>
+			{/each}
+		</div>
+
+		<h3>Default Camera / Profile Mapping Rules</h3>
+		<form
+			class="lut-rule-form"
+			onsubmit={(e) => {
+				e.preventDefault();
+				saveLutRule();
+			}}
+		>
+			<label>
+				<span>Project (optional)</span>
+				<input
+					type="text"
+					list="lut-project-list"
+					bind:value={ruleProject}
+					placeholder="Global default"
+					aria-label="LUT rule project"
+				/>
+				<datalist id="lut-project-list">
+					{#each tagIndex.tags as t (t.tag)}
+						<option value={t.tag}></option>
+					{/each}
+				</datalist>
+			</label>
+			<label>
+				<span>Camera</span>
+				<input
+					type="text"
+					list="lut-camera-list"
+					bind:value={ruleCamera}
+					placeholder="Panasonic Lumix S9"
+					aria-label="LUT rule camera"
+				/>
+				<datalist id="lut-camera-list">
+					<option value="Panasonic Lumix S9"></option>
+					<option value="Sony ZV-1"></option>
+					<option value="DJI Osmo Nano"></option>
+					<option value="*"></option>
+				</datalist>
+			</label>
+			<label>
+				<span>Color profile</span>
+				<input
+					type="text"
+					list="lut-profile-list"
+					bind:value={ruleProfile}
+					placeholder="v-log"
+					aria-label="LUT rule color profile"
+				/>
+				<datalist id="lut-profile-list">
+					<option value="v-log"></option>
+					<option value="s-log3"></option>
+					<option value="s-log2"></option>
+					<option value="hlg2"></option>
+					<option value="d-log-m"></option>
+					<option value="*"></option>
+				</datalist>
+			</label>
+			<label>
+				<span>LUT</span>
+				<select bind:value={ruleLutId} aria-label="LUT rule target">
+					{#each lutCatalog.luts ?? [] as l (l.id)}
+						<option value={l.id}>{l.name}</option>
+					{/each}
+				</select>
+			</label>
+			<button type="submit" class="primary" disabled={!ruleLutId || lutBusy}>Save rule</button>
+		</form>
+
+		{#if (lutCatalog.rules ?? []).length > 0}
+			<div class="lut-list" data-testid="lut-rules-list">
+				{#each lutCatalog.rules ?? [] as r (r.id)}
+					{@const lutName = (lutCatalog.luts ?? []).find((l) => l.id === r.lut_id)?.name ?? r.lut_id}
+					<div class="lut-row" data-testid="lut-rule-row">
+						<div>
+							<span class="cap-pill">{r.project ? `#${r.project}` : 'Global default'}</span>
+							<strong>{r.camera || '*'}</strong>
+							<span class="muted"> · <code>{r.profile}</code> → </span>
+							<strong>{lutName}</strong>
+						</div>
+						<button type="button" class="small" disabled={lutBusy} onclick={() => removeLutRule(r.id)}>Remove</button>
+					</div>
+				{/each}
+			</div>
+		{/if}
+	{:else}
+		<div class="empty-box">
+			<p class="muted">No <code>.cube</code> LUTs uploaded yet. Upload a 3D <code>.cube</code> file above to configure camera/profile defaults.</p>
+		</div>
 	{/if}
 </section>
 
@@ -763,6 +993,48 @@
 		overflow-x: auto;
 		white-space: pre-wrap;
 		word-break: break-all;
+	}
+	.lut-form {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+	}
+	.lut-list {
+		display: grid;
+		gap: 0.4rem;
+	}
+	.lut-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		padding: 0.45rem 0.65rem;
+		border-radius: 7px;
+		background: var(--elevated);
+		border: 1px solid var(--line);
+		font-size: 0.84rem;
+	}
+	.lut-row-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+	}
+	.lut-rule-form {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-end;
+		gap: 0.55rem;
+	}
+	.lut-rule-form label {
+		display: grid;
+		gap: 0.2rem;
+		font-size: 0.78rem;
+		color: var(--muted);
+	}
+	.small-link {
+		font-size: 0.8rem;
 	}
 	@media (max-width: 42rem) {
 		.kv,

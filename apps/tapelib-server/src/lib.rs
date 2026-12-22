@@ -451,6 +451,10 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(clips_search))
         .routes(routes!(clips_search_parse))
         .routes(routes!(list_tags, update_tags))
+        .routes(routes!(list_luts, upload_lut))
+        .routes(routes!(get_lut, delete_lut))
+        .routes(routes!(upsert_lut_rule))
+        .routes(routes!(delete_lut_rule))
         .routes(routes!(cards))
         .routes(routes!(infer_cards_route))
         .routes(routes!(proxy_jobs))
@@ -1176,7 +1180,153 @@ async fn content_metadata(
         // without ever spawning a GStreamer subprocess or waiting on an in-flight inspection!
         st.media.peek_inspect(c).map(Ok)
     };
-    Ok(Json(media::finalize_metadata(snap, inspect_res)))
+    let lut_cat = tapelib_store::luts::load_catalog(&st.cfg.root).ok();
+    Ok(Json(media::finalize_metadata(
+        snap,
+        inspect_res,
+        lut_cat.as_ref(),
+        q.project.as_deref(),
+    )))
+}
+
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct UploadLutQ {
+    /// Original `.cube` filename (e.g. `Lumix_VLog_Rec709.cube`).
+    #[serde(default)]
+    file_name: Option<String>,
+    /// Optional friendly display name overriding the `.cube` TITLE header.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+struct UpsertLutRuleReq {
+    /// Optional project tag (`null` or empty = global default).
+    #[serde(default)]
+    project: Option<String>,
+    /// Camera pattern (e.g. `"Lumix S9"`, `"Sony ZV-1"`, `"DJI Osmo Nano"`, or `"*"`).
+    camera: String,
+    /// Normalized color profile slug (e.g. `"v-log"`, `"s-log3"`, `"s-log2"`, `"hlg2"`, `"d-log-m"`, or `"*"`).
+    profile: String,
+    /// Uploaded LUT ID to apply by default.
+    lut_id: String,
+}
+
+#[utoipa::path(get, path = "/v1/luts", tag = "library", responses((status = 200, description = "Uploaded 3D LUTs and project-scoped default camera/profile LUT rules", body = tapelib_store::luts::LutCatalog), (status = "default", description = "Error", body = ApiError)))]
+async fn list_luts(State(st): State<AppState>) -> ApiResult<tapelib_store::luts::LutCatalog> {
+    let root = st.cfg.root.clone();
+    let cat = tokio::task::spawn_blocking(move || tapelib_store::luts::load_catalog(&root))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "join", e.to_string()))??;
+    Ok(Json(cat))
+}
+
+#[utoipa::path(post, path = "/v1/luts", tag = "library", params(UploadLutQ), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 200, description = "Uploaded and validated .cube 3D LUT entry", body = tapelib_store::luts::LutEntry), (status = "default", description = "Error", body = ApiError)))]
+async fn upload_lut(
+    State(st): State<AppState>,
+    Query(q): Query<UploadLutQ>,
+    body: axum::body::Bytes,
+) -> ApiResult<tapelib_store::luts::LutEntry> {
+    let root = st.cfg.root.clone();
+    let fname = q.file_name.unwrap_or_else(|| "uploaded.cube".into());
+    let display = q.name;
+    let entry = tokio::task::spawn_blocking(move || {
+        tapelib_store::luts::add_lut(&root, &fname, display.as_deref(), &body)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "join", e.to_string()))??;
+    Ok(Json(entry))
+}
+
+#[utoipa::path(get, path = "/v1/luts/{id}", tag = "library", params(("id" = String, Path, description = "LUT ID")), responses((status = 200, description = "Raw .cube 3D LUT text", content_type = "text/plain", body = String), (status = "default", description = "Error", body = ApiError)))]
+async fn get_lut(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Response, ApiFailure> {
+    let Some(path) = tapelib_store::luts::lut_file_path(&st.cfg.root, &id) else {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "bad-id",
+            format!("invalid LUT id {id:?}"),
+        ));
+    };
+    let bytes = tokio::fs::read(&path).await.map_err(|_| {
+        api_err(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("LUT {id} not found"),
+        )
+    })?;
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            ),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=86400, immutable",
+            ),
+        ],
+        Body::from(bytes),
+    )
+        .into_response())
+}
+
+#[utoipa::path(delete, path = "/v1/luts/{id}", tag = "library", params(("id" = String, Path, description = "LUT ID")), responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
+async fn delete_lut(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let root = st.cfg.root.clone();
+    let removed = tokio::task::spawn_blocking(move || tapelib_store::luts::delete_lut(&root, &id))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "join", e.to_string()))??;
+    if !removed {
+        return Err(api_err(StatusCode::NOT_FOUND, "not-found", "LUT not found"));
+    }
+    Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+#[utoipa::path(post, path = "/v1/lut-rules", tag = "library", request_body = UpsertLutRuleReq, responses((status = 200, description = "Created or updated default camera/profile LUT rule", body = tapelib_store::luts::LutRule), (status = "default", description = "Error", body = ApiError)))]
+async fn upsert_lut_rule(
+    State(st): State<AppState>,
+    Json(req): Json<UpsertLutRuleReq>,
+) -> ApiResult<tapelib_store::luts::LutRule> {
+    let root = st.cfg.root.clone();
+    let rule = tokio::task::spawn_blocking(move || {
+        tapelib_store::luts::upsert_rule(
+            &root,
+            req.project.as_deref(),
+            &req.camera,
+            &req.profile,
+            &req.lut_id,
+        )
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "join", e.to_string()))??;
+    Ok(Json(rule))
+}
+
+#[utoipa::path(delete, path = "/v1/lut-rules/{id}", tag = "library", params(("id" = String, Path, description = "LUT rule ID")), responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
+async fn delete_lut_rule(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let root = st.cfg.root.clone();
+    let removed = tokio::task::spawn_blocking(move || tapelib_store::luts::delete_rule(&root, &id))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "join", e.to_string()))??;
+    if !removed {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "LUT rule not found",
+        ));
+    }
+    Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
 #[utoipa::path(get, path = "/v1/contents/{cid}/stream", tag = "contents", params(("cid" = String, Path, description = "Content ID"), media::StreamQuery), responses((status = 200, description = "Live remuxed or transcoded fragmented MP4 stream", content_type = "video/mp4", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
