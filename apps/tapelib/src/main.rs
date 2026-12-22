@@ -192,6 +192,22 @@ enum Cmd {
         #[arg(long, default_value_t = 0.0)]
         start: f64,
     },
+    /// Continuously write atomic MPEG-TS HLS segments to a directory (isolated subprocess for server).
+    HlsStream {
+        path: PathBuf,
+        /// `auto`, `remux`, `1080p`, `720p`, `480p`, or `360p`.
+        #[arg(long, default_value = "auto")]
+        quality: String,
+        /// First segment index to emit (0-based).
+        #[arg(long, default_value_t = 0)]
+        start_segment: u32,
+        /// Target segment duration in seconds.
+        #[arg(long, default_value_t = 4)]
+        segment_secs: u32,
+        /// Directory where `seg_XXXXXX.ts` files are published atomically.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
     /// Extract a JPEG poster/preview frame to stdout (isolated subprocess for server).
     Poster {
         path: PathBuf,
@@ -572,6 +588,23 @@ fn run(cli: Cli) -> R {
             let q = tapelib_media_gstreamer::live::LiveQuality::parse(&quality)?;
             let mut stdout = std::io::stdout().lock();
             tapelib_media_gstreamer::live::stream_to_writer(&path, q, start.max(0.0), &mut stdout)?;
+        }
+        Cmd::HlsStream {
+            path,
+            quality,
+            start_segment,
+            segment_secs,
+            out_dir,
+        } => {
+            tapelib_media_gstreamer::init()?;
+            let q = tapelib_media_gstreamer::live::LiveQuality::parse(&quality)?;
+            tapelib_media_gstreamer::live::stream_hls_segments(
+                &path,
+                q,
+                start_segment,
+                segment_secs,
+                &out_dir,
+            )?;
         }
         Cmd::Poster { path, at, width } => {
             use std::io::Write as _;
