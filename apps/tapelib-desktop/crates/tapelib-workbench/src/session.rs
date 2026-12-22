@@ -97,6 +97,19 @@ impl TagIndex {
     }
 }
 
+/// Hover-scrub JPEG contact sheet fetched from `GET /v1/contents/{cid}/sprite`.
+#[derive(Debug, Clone)]
+pub struct SpriteSheet {
+    pub jpeg: Vec<u8>,
+    pub columns: u32,
+    pub rows: u32,
+    pub count: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub interval_s: f64,
+    pub source: String,
+}
+
 /// Full snapshot fetched for the desktop UI or NLE bridge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
@@ -224,10 +237,85 @@ impl Session {
         Ok(self.client.get(&q)?)
     }
 
+    /// Fetches a clip's thumbnail, preferring the prebuilt `thumb` derivative and falling back
+    /// to an on-demand cached poster JPEG (so video clips show previews immediately).
     pub fn fetch_thumb(&self, content: ContentId) -> Result<Vec<u8>> {
+        if let Ok(bytes) = self
+            .client
+            .get_bytes(&format!("/v1/derived/{content}/thumb"))
+            && !bytes.is_empty()
+        {
+            return Ok(bytes);
+        }
         Ok(self
             .client
-            .get_bytes(&format!("/v1/derived/{content}/thumb"))?)
+            .get_bytes(&format!("/v1/contents/{content}/poster?width=280"))?)
+    }
+
+    /// Fetches a single cached poster frame at an optional timestamp (seconds) and pixel width.
+    pub fn fetch_poster(
+        &self,
+        content: ContentId,
+        at_s: Option<f64>,
+        width: u32,
+    ) -> Result<Vec<u8>> {
+        let path = match at_s {
+            Some(at) if at.is_finite() && at >= 0.0 => {
+                format!("/v1/contents/{content}/poster?at={at:.2}&width={width}")
+            }
+            _ => format!("/v1/contents/{content}/poster?width={width}"),
+        };
+        Ok(self.client.get_bytes(&path)?)
+    }
+
+    /// Fetches a hover-scrub JPEG sprite sheet (prebuilt worker `sprite-160` when available,
+    /// otherwise a compact on-demand contact sheet sized to `width` × `frames`).
+    pub fn fetch_sprite(&self, content: ContentId, width: u32, frames: u32) -> Result<SpriteSheet> {
+        let path = format!("/v1/contents/{content}/sprite?width={width}&frames={frames}");
+        let (jpeg, headers) = self.client.get_bytes_with_headers(&path)?;
+        let parse_u32 = |k: &str, default: u32| -> u32 {
+            headers
+                .get(k)
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        let columns = parse_u32("x-sprite-cols", 4);
+        let rows = parse_u32("x-sprite-rows", 4);
+        let count = parse_u32("x-sprite-count", columns * rows);
+        let tile_width = parse_u32("x-sprite-tile-width", width);
+        let tile_height = parse_u32("x-sprite-tile-height", (width * 9) / 16);
+        let interval_s = headers
+            .get("x-sprite-interval")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(1.0);
+        let source = headers
+            .get("x-sprite-source")
+            .cloned()
+            .unwrap_or_else(|| "on-demand".to_owned());
+        Ok(SpriteSheet {
+            jpeg,
+            columns,
+            rows,
+            count,
+            tile_width,
+            tile_height,
+            interval_s,
+            source,
+        })
+    }
+
+    /// Opens an authenticated live fragmented-MP4 preview stream (`quality`: `480p`, `720p`,
+    /// `auto`, etc.) starting at `start_s` seconds.
+    pub fn open_preview_stream(
+        &self,
+        content: ContentId,
+        quality: &str,
+        start_s: f64,
+    ) -> Result<Box<dyn std::io::Read + Send>> {
+        let start = start_s.max(0.0);
+        let path = format!("/v1/contents/{content}/stream?quality={quality}&start={start:.2}");
+        Ok(self.client.open_stream(&path)?)
     }
 
     pub fn download_original(&self, content: ContentId, out: &Path) -> Result<u64> {

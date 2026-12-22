@@ -1,6 +1,7 @@
 //! `tapelib-desktop`: native GPUI 0.3 desktop workbench for tapelib.
 
 mod app;
+mod scrub;
 mod selectable_text;
 mod text_input;
 mod theme;

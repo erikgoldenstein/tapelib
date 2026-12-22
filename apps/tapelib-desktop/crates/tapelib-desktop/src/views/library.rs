@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
-    px,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, div, img, px, relative,
 };
 use tapelib_core::id::ContentId;
 use tapelib_organize::Clip;
@@ -16,6 +16,7 @@ use tapelib_organize::search::{SearchableClip, matches_clip, parse_query};
 use tapelib_organize::tags::tag_matches;
 
 use crate::app::{LibraryFilter, NavTab, TapelibApp};
+use crate::scrub::{BoundsCapture, BoundsKey};
 use crate::selectable_text::selectable_text;
 use crate::theme::{
     ACCENT_FILL, ACCENT_INK, BG_ELEVATED, BG_HOVER, BG_PANEL, BORDER_ACCENT, BORDER_SUBTLE,
@@ -553,37 +554,105 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
 
     for (idx, clip) in visible_clips.iter().enumerate() {
         let cid = clip.id;
+        let clip_dur = clip.duration_s;
         let is_inspected = app.selected_clip == Some(cid);
         let is_checked = app.selected_clips.contains(&cid);
         let has_local = app.local_proxies.iter().any(|p| p.content == Some(cid));
         let clip_tags = snap.tags.tags_of(cid);
 
-        let thumb_area = if let Some(Some(render_img)) = app.thumbs.get(&cid) {
-            div()
-                .w_full()
-                .h(px(110.0))
-                .rounded(px(6.0))
-                .overflow_hidden()
-                .bg(c(0x10100f))
-                .child(
-                    img(render_img.clone())
-                        .w_full()
-                        .h_full()
-                        .object_fit(ObjectFit::Cover),
-                )
+        let active_hover = app
+            .hover_scrub
+            .as_ref()
+            .filter(|h| h.cid == cid && h.active);
+        let sprite = app.sprites.get(&cid).and_then(Option::as_ref);
+        let sprite_loading = app.sprites_in_flight.contains(&cid);
+        let scrub_frame = active_hover.and_then(|h| sprite.and_then(|s| s.frame_at(h.frac)));
+        let display_img =
+            scrub_frame.or_else(|| app.thumbs.get(&cid).and_then(Option::as_ref).cloned());
+
+        let mut thumb_box = div()
+            .id(("clip-thumb", idx))
+            .relative()
+            .w_full()
+            .h(px(110.0))
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .bg(c(0x10100f))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_clip_hover(cid, *hovered, clip_dur, cx);
+            }))
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                this.update_clip_hover_x(cid, ev.position.x, cx);
+            }))
+            .child(BoundsCapture::new(
+                app.thumb_bounds.clone(),
+                BoundsKey::CardThumb(cid),
+            ));
+
+        if let Some(render_img) = display_img {
+            thumb_box = thumb_box.child(
+                img(render_img)
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover),
+            );
         } else {
-            div()
-                .w_full()
-                .h(px(110.0))
-                .rounded(px(6.0))
-                .bg(c(0x131312))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(c(INK_TERTIARY))
-                .child(clip.device.clone().unwrap_or_else(|| "Clip".into()))
-        };
+            thumb_box = thumb_box.child(
+                div()
+                    .size_full()
+                    .bg(c(0x131312))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(c(INK_TERTIARY))
+                    .child(clip.device.clone().unwrap_or_else(|| "Clip".into())),
+            );
+        }
+
+        if let Some(hover) = active_hover {
+            let pct = (hover.frac * 100.0).round() as u32;
+            let badge_text = if sprite_loading && sprite.is_none() {
+                "Loading preview…".to_owned()
+            } else if let Some(dur) = hover.duration_s {
+                let at = f64::from(hover.frac) * dur;
+                format!("{} · {pct}%", fmt_duration(Some(at)))
+            } else {
+                format!("{pct}%")
+            };
+            thumb_box = thumb_box
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(5.0))
+                        .bottom(px(8.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(c(0x121210))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(WHITE))
+                        .child(badge_text),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .h(px(3.0))
+                        .bg(c(0x282826))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(hover.frac.clamp(0.02, 1.0)))
+                                .bg(c(ACCENT_INK)),
+                        ),
+                );
+        }
 
         let mut tags_row = div().flex().flex_wrap().gap(px(4.0));
         for t in clip_tags.iter().take(3) {
@@ -593,8 +662,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         let card = div()
             .id(("clip", idx))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected_clip = Some(cid);
-                cx.notify();
+                this.select_clip(cid, cx);
             }))
             .w(px(222.0))
             .p(px(10.0))
@@ -634,7 +702,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     )
                     .when(has_local, |d| d.child(muted_pill("Proxy"))),
             )
-            .child(thumb_area)
+            .child(thumb_box)
             .child(
                 div()
                     .text_size(px(13.0))
@@ -736,9 +804,240 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             tags_block = tags_block.child(add_row);
         }
 
+        let insp_dur = clip.duration_s;
+        let active_preview = app.preview_player.as_ref().filter(|p| p.cid == cid);
+        let is_playing = active_preview.is_some_and(|p| p.player.is_some() && !p.paused);
+        let is_loading_preview = active_preview.is_some_and(|p| p.loading);
+        let is_muted = active_preview.is_some_and(|p| p.muted);
+        let insp_sprite = app.sprites.get(&cid).and_then(Option::as_ref);
+        let scrub_frac = app.inspector_scrub_frac;
+        let play_frac = active_preview
+            .and_then(|p| insp_dur.filter(|&d| d > 0.0).map(|d| (p.position_s / d) as f32))
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let timeline_frac = scrub_frac.unwrap_or(play_frac);
+
+        // Priority for inspector viewport: hovered scrub frame (when paused) > live decoded
+        // video frame > static clip poster.
+        let insp_frame = if is_playing {
+            active_preview
+                .and_then(|p| p.frame.clone())
+                .or_else(|| app.thumbs.get(&cid).and_then(Option::as_ref).cloned())
+        } else {
+            scrub_frac
+                .and_then(|f| insp_sprite.and_then(|s| s.frame_at(f)))
+                .or_else(|| active_preview.and_then(|p| p.frame.clone()))
+                .or_else(|| app.thumbs.get(&cid).and_then(Option::as_ref).cloned())
+        };
+
+        let status_badge = if is_loading_preview {
+            Some("Buffering…".to_owned())
+        } else if let Some(p) = active_preview {
+            Some(if is_playing {
+                p.source_label.to_owned()
+            } else {
+                format!("Paused · {}", p.source_label)
+            })
+        } else if let Some(f) = scrub_frac {
+            let pct = (f * 100.0).round() as u32;
+            Some(format!("Scrub · {pct}%"))
+        } else {
+            insp_sprite.map(|s| format!("Hover to scrub ({}f)", s.frames.len()))
+        };
+
+        let mut preview_viewport = div()
+            .id("insp-preview-viewport")
+            .relative()
+            .w_full()
+            .h(px(144.0))
+            .rounded(px(7.0))
+            .overflow_hidden()
+            .bg(c(0x0f0f0e))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_inspector_hover(*hovered, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.update_inspector_hover_x(BoundsKey::InspectorPreview, ev.position.x, cx);
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_preview_play(cid, insp_dur, cx);
+            }))
+            .child(BoundsCapture::new(
+                app.thumb_bounds.clone(),
+                BoundsKey::InspectorPreview,
+            ));
+
+        if let Some(frame_img) = insp_frame {
+            preview_viewport = preview_viewport.child(
+                img(frame_img)
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        } else {
+            preview_viewport = preview_viewport.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(c(INK_TERTIARY))
+                    .child("Click to play preview"),
+            );
+        }
+
+        if let Some(badge) = status_badge {
+            preview_viewport = preview_viewport.child(
+                div()
+                    .absolute()
+                    .left(px(6.0))
+                    .bottom(px(6.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(c(0x141412))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .text_size(px(10.0))
+                    .text_color(c(INK_PRIMARY))
+                    .child(badge),
+            );
+        }
+
+        let current_time_s = if let Some(f) = scrub_frac {
+            insp_dur.map(|d| f64::from(f) * d)
+        } else {
+            active_preview.map(|p| p.position_s)
+        };
+
+        let timeline_bar = div()
+            .id("insp-timeline")
+            .relative()
+            .w_full()
+            .h(px(14.0))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_inspector_hover(*hovered, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.update_inspector_hover_x(BoundsKey::InspectorTimeline, ev.position.x, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.seek_preview_click(cid, ev.position.x, insp_dur, cx);
+                }),
+            )
+            .child(BoundsCapture::new(
+                app.thumb_bounds.clone(),
+                BoundsKey::InspectorTimeline,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(5.0))
+                    .rounded(px(999.0))
+                    .bg(c(BG_ELEVATED))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(timeline_frac.clamp(0.0, 1.0)))
+                            .bg(c(ACCENT_INK)),
+                    ),
+            );
+
+        let preview_error = active_preview.and_then(|p| p.error.clone());
+        let preview_panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(preview_viewport)
+            .child(timeline_bar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                chip_button(
+                                    "insp-play-btn",
+                                    if is_loading_preview {
+                                        "…"
+                                    } else if is_playing {
+                                        "Pause"
+                                    } else {
+                                        "Play"
+                                    },
+                                    is_playing,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_preview_play(cid, insp_dur, cx);
+                                })),
+                            )
+                            .when(active_preview.is_some(), |d| {
+                                d.child(
+                                    chip_button(
+                                        "insp-mute-btn",
+                                        if is_muted { "Muted" } else { "Audio" },
+                                        !is_muted,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_preview_mute(cx);
+                                    })),
+                                )
+                                .child(
+                                    chip_button("insp-stop-btn", "Stop", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.stop_preview(cx);
+                                        }),
+                                    ),
+                                )
+                            })
+                            .child(
+                                chip_button("insp-open-web", "Web", false).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.open_clip_in_web(cid, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!(
+                                "{} / {}",
+                                fmt_duration(current_time_s.or(Some(0.0))),
+                                fmt_duration(insp_dur)
+                            )),
+                    ),
+            )
+            .when_some(preview_error, |d, err| {
+                d.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c(0xe07070))
+                        .child(format!("Preview error: {err}")),
+                )
+            });
+
         let mut p = div()
             .id("insp-scroll")
-            .w(px(285.0))
+            .w(px(300.0))
             .h_full()
             .overflow_y_scroll()
             .bg(c(BG_PANEL))
@@ -750,6 +1049,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             .flex_col()
             .gap(px(12.0))
             .child(section_label("Clip Inspector"))
+            .child(preview_panel)
             .child(
                 div()
                     .text_size(px(15.0))

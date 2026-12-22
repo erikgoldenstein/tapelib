@@ -1,16 +1,18 @@
 //! Root GPUI application state, background job orchestration, thumbnail decoding, and tab routing.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, RenderImage, StatefulInteractiveElement as _, Styled as _, Window,
-    div, px,
+    ParentElement as _, Pixels, Render, RenderImage, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 use smallvec::SmallVec;
 use tapelib_api::Role;
@@ -21,12 +23,16 @@ use tapelib_workbench::bridge::BridgeHandle;
 use tapelib_workbench::cards::{self, CardCheckReport, CardInfo};
 use tapelib_workbench::config::{AuthMode, DesktopConfig, ProxySelectionMode};
 use tapelib_workbench::ingest::{IngestProgress, IngestReport, LocalProxyPlan, ingest_local_paths};
+use tapelib_workbench::player::{self, PreviewPlayer};
 use tapelib_workbench::proxy::{
     self, CheckoutReport, GeneratedProxy, LocalProxyEntry, ProjectSyncReport, ProxyCodec,
     ProxyColor, ProxyGop, ProxyProgress, ProxyScale, ProxySpec,
 };
 use tapelib_workbench::session::{LibrarySnapshot, Session, TagIndex};
 
+use crate::scrub::{
+    BoundsKey, BoundsMap, ScrubSprite, bgra_frame_to_render_image, decode_sprite_sheet, x_frac,
+};
 use crate::text_input::TextInput;
 use crate::theme::{
     BG_CANVAS, BG_ELEVATED, BORDER_DEFAULT, INK_PRIMARY, LEVEL_NONE, LEVEL_SAFE, c,
@@ -65,11 +71,43 @@ pub enum LibraryFilter {
     Shoot(ContentId),
 }
 
+const HOVER_SCRUB_DELAY: Duration = Duration::from_secs(1);
+const MAX_CACHED_SPRITES: usize = 24;
+
+#[derive(Debug, Clone)]
+pub struct HoverScrub {
+    pub cid: ContentId,
+    pub entered_at: Instant,
+    pub active: bool,
+    pub frac: f32,
+    pub duration_s: Option<f64>,
+}
+
+pub struct ActivePreview {
+    pub cid: ContentId,
+    pub generation: u64,
+    pub player: Option<PreviewPlayer>,
+    pub loading: bool,
+    pub paused: bool,
+    pub muted: bool,
+    pub frame: Option<Arc<RenderImage>>,
+    pub frame_seq: u64,
+    pub position_s: f64,
+    pub error: Option<String>,
+    pub source_label: &'static str,
+}
+
 pub enum BgEvent {
     Snapshot(Result<LibrarySnapshot, String>),
     TagsUpdated(Result<(TagIndex, String), String>),
     Cards(Result<Vec<CardInfo>, String>),
     Thumb(ContentId, Option<Arc<RenderImage>>),
+    Sprite(ContentId, Option<ScrubSprite>),
+    PreviewStarted(
+        ContentId,
+        u64,
+        Result<(PreviewPlayer, &'static str), String>,
+    ),
     JobProgress(ActiveJob),
     IngestDone(Result<IngestReport, String>),
     CardCheckDone(Result<CardCheckReport, String>),
@@ -102,6 +140,14 @@ pub struct TapelibApp {
     pub selected_clips: HashSet<ContentId>,
     pub thumbs: HashMap<ContentId, Option<Arc<RenderImage>>>,
     pub thumbs_in_flight: HashSet<ContentId>,
+    pub thumb_bounds: BoundsMap,
+    pub sprites: HashMap<ContentId, Option<ScrubSprite>>,
+    pub sprite_lru: VecDeque<ContentId>,
+    pub sprites_in_flight: HashSet<ContentId>,
+    pub hover_scrub: Option<HoverScrub>,
+    pub inspector_scrub_frac: Option<f32>,
+    pub preview_player: Option<ActivePreview>,
+    preview_gen: u64,
 
     // Upload view state
     pub staged_paths: Vec<PathBuf>,
@@ -237,6 +283,14 @@ impl TapelibApp {
             selected_clips: HashSet::new(),
             thumbs: HashMap::new(),
             thumbs_in_flight: HashSet::new(),
+            thumb_bounds: Rc::new(RefCell::new(HashMap::new())),
+            sprites: HashMap::new(),
+            sprite_lru: VecDeque::new(),
+            sprites_in_flight: HashSet::new(),
+            hover_scrub: None,
+            inspector_scrub_frac: None,
+            preview_player: None,
+            preview_gen: 0,
             staged_paths: Vec::new(),
             staged_proxy_paths: HashSet::new(),
             upload_label,
@@ -294,25 +348,82 @@ impl TapelibApp {
                 while let Ok(ev) = rx.try_recv() {
                     drained.push(ev);
                 }
-                if !drained.is_empty() {
-                    let keep_going = this
-                        .update(cx, |app, cx| {
-                            for ev in drained {
-                                app.handle_bg_event(ev, cx);
-                            }
+                let mut playing = false;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let mut dirty = !drained.is_empty();
+                        for ev in drained {
+                            app.handle_bg_event(ev, cx);
+                        }
+                        if app.tick_hover_scrub() {
+                            dirty = true;
+                        }
+                        if app.tick_preview_player() {
+                            dirty = true;
+                        }
+                        playing = app
+                            .preview_player
+                            .as_ref()
+                            .is_some_and(|p| p.player.is_some() && !p.paused);
+                        if dirty {
                             cx.notify();
-                        })
-                        .is_ok();
-                    if !keep_going {
-                        break;
-                    }
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
+                let delay = if playing {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(80)
+                };
+                cx.background_executor().timer(delay).await;
             }
         })
         .detach();
+    }
+
+    fn tick_hover_scrub(&mut self) -> bool {
+        let Some(h) = &mut self.hover_scrub else {
+            return false;
+        };
+        if !h.active && h.entered_at.elapsed() >= HOVER_SCRUB_DELAY {
+            h.active = true;
+            let cid = h.cid;
+            self.ensure_sprite(cid);
+            return true;
+        }
+        false
+    }
+
+    fn tick_preview_player(&mut self) -> bool {
+        let Some(preview) = &mut self.preview_player else {
+            return false;
+        };
+        let Some(player) = &preview.player else {
+            return false;
+        };
+        let mut dirty = false;
+        if let Some((seq, frame)) = player.take_if_newer(preview.frame_seq) {
+            preview.frame_seq = seq;
+            preview.position_s = frame.position_s;
+            if let Some(img) = bgra_frame_to_render_image(&frame) {
+                preview.frame = Some(img);
+            }
+            dirty = true;
+        }
+        if let Some(err) = player.error() {
+            preview.error = Some(err);
+            preview.player = None;
+            preview.paused = true;
+            dirty = true;
+        } else if player.is_ended() {
+            preview.player = None;
+            preview.paused = true;
+            dirty = true;
+        }
+        dirty
     }
 
     fn handle_bg_event(&mut self, ev: BgEvent, cx: &mut Context<Self>) {
@@ -352,6 +463,41 @@ impl TapelibApp {
             BgEvent::Thumb(cid, img) => {
                 self.thumbs_in_flight.remove(&cid);
                 self.thumbs.insert(cid, img);
+            }
+            BgEvent::Sprite(cid, sprite) => {
+                self.sprites_in_flight.remove(&cid);
+                self.sprites.insert(cid, sprite);
+                self.sprite_lru.retain(|id| *id != cid);
+                self.sprite_lru.push_back(cid);
+                while self.sprite_lru.len() > MAX_CACHED_SPRITES {
+                    if let Some(old) = self.sprite_lru.pop_front()
+                        && self.hover_scrub.as_ref().is_none_or(|h| h.cid != old)
+                        && self.selected_clip != Some(old)
+                    {
+                        self.sprites.remove(&old);
+                    }
+                }
+            }
+            BgEvent::PreviewStarted(cid, generation, res) => {
+                if let Some(p) = &mut self.preview_player
+                    && p.cid == cid
+                    && p.generation == generation
+                {
+                    p.loading = false;
+                    match res {
+                        Ok((player, source_label)) => {
+                            p.player = Some(player);
+                            p.source_label = source_label;
+                            p.paused = false;
+                            p.error = None;
+                        }
+                        Err(e) => {
+                            p.player = None;
+                            p.paused = true;
+                            p.error = Some(e);
+                        }
+                    }
+                }
             }
             BgEvent::JobProgress(job) => {
                 self.active_job = Some(job);
@@ -545,7 +691,7 @@ impl TapelibApp {
         cx.notify();
     }
 
-    fn ensure_thumb(&mut self, cid: ContentId) {
+    pub fn ensure_thumb(&mut self, cid: ContentId) {
         if self.thumbs.contains_key(&cid) || self.thumbs_in_flight.contains(&cid) {
             return;
         }
@@ -559,6 +705,240 @@ impl TapelibApp {
                 .and_then(|bytes| decode_gpui_image(&bytes));
             let _ = tx.send(BgEvent::Thumb(cid, img));
         });
+    }
+
+    pub fn ensure_sprite(&mut self, cid: ContentId) {
+        if self.sprites.contains_key(&cid) || self.sprites_in_flight.contains(&cid) {
+            return;
+        }
+        self.sprites_in_flight.insert(cid);
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let sprite = Session::connect(cfg)
+                .ok()
+                .and_then(|s| s.fetch_sprite(cid, 220, 16).ok())
+                .and_then(|sheet| decode_sprite_sheet(&sheet));
+            let _ = tx.send(BgEvent::Sprite(cid, sprite));
+        });
+    }
+
+    pub fn set_clip_hover(
+        &mut self,
+        cid: ContentId,
+        hovered: bool,
+        duration_s: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            if self.hover_scrub.as_ref().is_some_and(|h| h.cid == cid) {
+                return;
+            }
+            self.hover_scrub = Some(HoverScrub {
+                cid,
+                entered_at: Instant::now(),
+                active: false,
+                frac: 0.0,
+                duration_s,
+            });
+            cx.notify();
+        } else if self.hover_scrub.as_ref().is_some_and(|h| h.cid == cid) {
+            self.hover_scrub = None;
+            cx.notify();
+        }
+    }
+
+    pub fn update_clip_hover_x(&mut self, cid: ContentId, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self
+            .thumb_bounds
+            .borrow()
+            .get(&BoundsKey::CardThumb(cid))
+            .copied()
+        else {
+            return;
+        };
+        let frac = x_frac(bounds, mouse_x);
+        if let Some(h) = &mut self.hover_scrub
+            && h.cid == cid
+        {
+            let changed = (h.frac - frac).abs() > 0.005;
+            h.frac = frac;
+            if h.active && changed {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn select_clip(&mut self, cid: ContentId, cx: &mut Context<Self>) {
+        if self.selected_clip != Some(cid) {
+            self.selected_clip = Some(cid);
+            self.inspector_scrub_frac = None;
+            if self.preview_player.as_ref().is_some_and(|p| p.cid != cid) {
+                self.preview_player = None;
+            }
+            self.ensure_thumb(cid);
+            self.ensure_sprite(cid);
+            cx.notify();
+        }
+    }
+
+    pub fn set_inspector_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if !hovered && self.inspector_scrub_frac.is_some() {
+            self.inspector_scrub_frac = None;
+            cx.notify();
+        }
+    }
+
+    pub fn update_inspector_hover_x(
+        &mut self,
+        key: BoundsKey,
+        mouse_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.thumb_bounds.borrow().get(&key).copied() else {
+            return;
+        };
+        let frac = x_frac(bounds, mouse_x);
+        if self
+            .inspector_scrub_frac
+            .is_none_or(|prev| (prev - frac).abs() > 0.004)
+        {
+            self.inspector_scrub_frac = Some(frac);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_preview_play(
+        &mut self,
+        cid: ContentId,
+        duration_s: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = &mut self.preview_player
+            && p.cid == cid
+        {
+            if p.loading {
+                return;
+            }
+            if let Some(player) = &p.player {
+                let next_paused = !p.paused;
+                player.set_paused(next_paused);
+                p.paused = next_paused;
+                cx.notify();
+                return;
+            }
+            // Ended or errored: restart from current position or 0.
+            let start = if duration_s.is_some_and(|d| p.position_s >= (d - 0.5).max(0.0)) {
+                0.0
+            } else {
+                p.position_s
+            };
+            let muted = p.muted;
+            self.start_preview_at(cid, start, muted, cx);
+            return;
+        }
+        let start = self
+            .inspector_scrub_frac
+            .zip(duration_s)
+            .map_or(0.0, |(f, d)| f64::from(f) * d);
+        self.start_preview_at(cid, start, false, cx);
+    }
+
+    pub fn seek_preview_click(
+        &mut self,
+        cid: ContentId,
+        mouse_x: Pixels,
+        duration_s: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self
+            .thumb_bounds
+            .borrow()
+            .get(&BoundsKey::InspectorTimeline)
+            .copied()
+        else {
+            return;
+        };
+        let frac = x_frac(bounds, mouse_x);
+        self.inspector_scrub_frac = Some(frac);
+        if let Some(dur) = duration_s {
+            let target_s = f64::from(frac) * dur;
+            let muted = self.preview_player.as_ref().is_some_and(|p| p.muted);
+            self.start_preview_at(cid, target_s, muted, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn start_preview_at(
+        &mut self,
+        cid: ContentId,
+        start_s: f64,
+        muted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let generation = self.preview_gen;
+        let prev_frame = self
+            .preview_player
+            .as_ref()
+            .filter(|p| p.cid == cid)
+            .and_then(|p| p.frame.clone());
+        let local_proxy = self
+            .local_proxies
+            .iter()
+            .find(|p| p.content == Some(cid))
+            .map(|p| p.path.clone());
+        self.preview_player = Some(ActivePreview {
+            cid,
+            generation,
+            player: None,
+            loading: true,
+            paused: false,
+            muted,
+            frame: prev_frame,
+            frame_seq: 0,
+            position_s: start_s.max(0.0),
+            error: None,
+            source_label: if local_proxy.is_some() {
+                "Local proxy"
+            } else {
+                "Live 480p"
+            },
+        });
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = player::start_clip_preview(cfg, cid, local_proxy, start_s, 560, muted)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::PreviewStarted(cid, generation, res));
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_preview_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.preview_player {
+            p.muted = !p.muted;
+            if let Some(player) = &p.player {
+                player.set_muted(p.muted);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn stop_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_player.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn open_clip_in_web(&mut self, cid: ContentId, cx: &mut Context<Self>) {
+        let base = self.current_cfg().server_url;
+        let url = format!("{}/review/{cid}", base.trim_end_matches('/'));
+        if let Err(e) = open::that(&url) {
+            self.notice = Some(Notice::Error(format!("Could not open {url}: {e}")));
+            cx.notify();
+        }
     }
 
     // ---- File & folder pickers ----

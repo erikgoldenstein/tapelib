@@ -9,8 +9,9 @@ pub mod bridge;
 pub mod cards;
 pub mod config;
 pub mod ingest;
+pub mod player;
 pub mod proxy;
 pub mod session;
 
 pub use config::{AuthMode, DesktopConfig};
-pub use session::{LibrarySnapshot, Metrics, Session};
+pub use session::{LibrarySnapshot, Metrics, Session, SpriteSheet};
