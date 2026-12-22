@@ -5,8 +5,10 @@
 //! job, never custody (Risks: worker isolation, quarantine).
 
 pub mod derive;
+pub mod hw;
 pub mod inspect;
 pub mod live;
+pub mod player;
 pub mod proxy;
 pub mod render;
 

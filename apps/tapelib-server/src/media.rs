@@ -39,11 +39,23 @@ use tokio_util::io::ReaderStream;
 
 use crate::{ApiFailure, api_err};
 
-/// Runtime state for isolated media subprocesses: caches immutable `MediaInspection` and poster
-/// JPEG results keyed by `ContentId` and caps concurrent live transcode processes.
+/// Cached on-demand preview sprite sheet (JPEG bytes + tile grid metadata).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpriteMeta {
+    pub interval_s: f64,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub columns: u32,
+    pub rows: u32,
+    pub count: u32,
+}
+
+/// Runtime state for isolated media subprocesses: caches immutable `MediaInspection`, poster,
+/// and preview sprite JPEG results keyed by `ContentId` and caps concurrent transcode processes.
 pub struct MediaRuntime {
     inspect_cache: Mutex<BoundedCache<ContentId, Result<MediaInspection, String>>>,
     poster_cache: Mutex<BoundedCache<(ContentId, Option<u32>, u32), Result<Bytes, String>>>,
+    sprite_cache: Mutex<BoundedCache<(ContentId, u32, u32), Result<(Bytes, SpriteMeta), String>>>,
     transcode_permits: Arc<Semaphore>,
     hls: crate::hls::HlsManager,
 }
@@ -53,6 +65,7 @@ impl Default for MediaRuntime {
         Self {
             inspect_cache: Mutex::new(BoundedCache::new(4096)),
             poster_cache: Mutex::new(BoundedCache::new(256)),
+            sprite_cache: Mutex::new(BoundedCache::new(128)),
             transcode_permits: Arc::new(Semaphore::new(4)),
             hls: crate::hls::HlsManager::default(),
         }
@@ -102,6 +115,25 @@ impl MediaRuntime {
     fn store_poster(&self, key: (ContentId, Option<u32>, u32), res: Result<Bytes, String>) {
         let mut g = self
             .poster_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.insert(key, res);
+    }
+
+    fn cached_sprite(
+        &self,
+        key: (ContentId, u32, u32),
+    ) -> Option<Result<(Bytes, SpriteMeta), String>> {
+        self.sprite_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    fn store_sprite(&self, key: (ContentId, u32, u32), res: Result<(Bytes, SpriteMeta), String>) {
+        let mut g = self
+            .sprite_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.insert(key, res);
@@ -448,6 +480,138 @@ pub async fn poster_response(
             e,
         )),
     }
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SpriteQuery {
+    /// Tile width in pixels (default 220, clamped to 80..=320). Ignored when serving a prebuilt
+    /// worker sprite sheet.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Maximum number of frames in the contact sheet (default 16, clamped to 4..=32). Ignored
+    /// when serving a prebuilt worker sprite sheet.
+    #[serde(default)]
+    pub frames: Option<u32>,
+}
+
+/// Serves a hover-scrub JPEG sprite sheet: returns the worker's prebuilt `sprite-160` derivative
+/// with zero server transcode when present, otherwise generates and caches a compact on-demand
+/// contact sheet via an isolated `tapelib sprite` subprocess. Grid geometry is returned in
+/// `X-Sprite-*` response headers.
+pub async fn sprite_response(
+    rt: &MediaRuntime,
+    cid: ContentId,
+    path: &Path,
+    prebuilt: Option<(PathBuf, SpriteMeta)>,
+    q: &SpriteQuery,
+) -> Result<Response, ApiFailure> {
+    if let Some((sprite_path, meta)) = prebuilt
+        && let Ok(bytes) = tokio::fs::read(&sprite_path).await
+        && !bytes.is_empty()
+    {
+        return Ok(build_sprite_http_response(
+            Bytes::from(bytes),
+            &meta,
+            "worker",
+        ));
+    }
+
+    let width = q.width.unwrap_or(220).clamp(80, 320);
+    let frames = q.frames.unwrap_or(16).clamp(4, 32);
+    let key = (cid, width, frames);
+
+    let res = if let Some(cached) = rt.cached_sprite(key) {
+        cached
+    } else {
+        let _permit = rt
+            .transcode_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "busy",
+                    "media pool unavailable",
+                )
+            })?;
+        let tmp = std::env::temp_dir().join(format!(
+            "tapelib-sprite-{cid}-{width}-{frames}-{}.jpg",
+            std::process::id()
+        ));
+        let bin = tapelib_binary();
+        let mut cmd = Command::new(&bin);
+        cmd.arg("sprite")
+            .arg(path)
+            .arg("--out")
+            .arg(&tmp)
+            .arg("--width")
+            .arg(width.to_string())
+            .arg("--frames")
+            .arg(frames.to_string())
+            .env("ORC_CODE", "backup")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let fetched = match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let meta: Result<SpriteMeta, _> = serde_json::from_slice(&out.stdout);
+                let jpeg = tokio::fs::read(&tmp).await;
+                match (meta, jpeg) {
+                    (Ok(m), Ok(b)) if !b.is_empty() => Ok((Bytes::from(b), m)),
+                    (Err(e), _) => Err(format!("invalid sprite metadata: {e}")),
+                    (_, Err(e)) => Err(format!("could not read generated sprite: {e}")),
+                    _ => Err("generated sprite was empty".into()),
+                }
+            }
+            Ok(Ok(out)) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(if err.is_empty() {
+                    format!("tapelib sprite exited with {}", out.status)
+                } else {
+                    err
+                })
+            }
+            Ok(Err(e)) => Err(format!("could not spawn {}: {e}", bin.display())),
+            Err(_) => Err("sprite extraction timed out".into()),
+        };
+        let _ = tokio::fs::remove_file(&tmp).await;
+        rt.store_sprite(key, fetched.clone());
+        fetched
+    };
+
+    match res {
+        Ok((jpeg, meta)) => Ok(build_sprite_http_response(jpeg, &meta, "on-demand")),
+        Err(e) => Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "sprite-failed",
+            e,
+        )),
+    }
+}
+
+fn build_sprite_http_response(jpeg: Bytes, meta: &SpriteMeta, source: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE.as_str(), "image/jpeg".to_owned()),
+            (
+                header::CACHE_CONTROL.as_str(),
+                "public, max-age=86400, immutable".to_owned(),
+            ),
+            ("x-sprite-cols", meta.columns.to_string()),
+            ("x-sprite-rows", meta.rows.to_string()),
+            ("x-sprite-count", meta.count.to_string()),
+            ("x-sprite-tile-width", meta.tile_width.to_string()),
+            ("x-sprite-tile-height", meta.tile_height.to_string()),
+            ("x-sprite-interval", format!("{:.3}", meta.interval_s)),
+            ("x-sprite-source", source.to_owned()),
+        ],
+        Body::from(jpeg),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]

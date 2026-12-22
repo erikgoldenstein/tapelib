@@ -95,18 +95,46 @@ const COLUMNS: u32 = 10;
 /// A sprite sheet: one frame per `interval_s` (the keyframe at or before it: a fast seek, and
 /// plenty for scrubbing), `COLUMNS` wide.
 pub fn sprite(src: &Path, tile_width: u32, out: &Path) -> Result<Sprite> {
+    sprite_grid(src, tile_width, MAX_TILES, COLUMNS, 1.0, 80, out)
+}
+
+/// Lightweight on-demand preview sprite sheet for hover scrubbing: compact grid (`max_tiles`
+/// frames, default 16 -> every ~6.25% of the clip) sized to the card thumbnail (`tile_width`,
+/// e.g. 220px), encoded at quality 72 for a small ~35-60 KiB single-request JPEG.
+pub fn preview_sprite(src: &Path, tile_width: u32, max_tiles: u32, out: &Path) -> Result<Sprite> {
+    let tiles = max_tiles.clamp(4, 32);
+    let cols = if tiles <= 9 {
+        3
+    } else if tiles <= 16 {
+        4
+    } else {
+        5
+    };
+    sprite_grid(src, tile_width, tiles, cols, 0.25, 72, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sprite_grid(
+    src: &Path,
+    tile_width: u32,
+    max_tiles: u32,
+    max_columns: u32,
+    min_interval_s: f64,
+    jpeg_quality: i32,
+    out: &Path,
+) -> Result<Sprite> {
     let info = discover(src)?;
     let dur = info.duration_s.max(0.001);
-    let interval_s = (dur / f64::from(MAX_TILES)).max(1.0);
+    let interval_s = (dur / f64::from(max_tiles)).max(min_interval_s);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let count = ((dur / interval_s).ceil() as u32).clamp(1, MAX_TILES);
+    let count = ((dur / interval_s).ceil() as u32).clamp(1, max_tiles);
     let tw = tile_width.min(info.width.max(2)) & !1;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let th = ((f64::from(tw) * f64::from(info.height) / f64::from(info.width.max(1))).round()
         as u32)
         .max(2)
         & !1;
-    let columns = count.min(COLUMNS);
+    let columns = count.min(max_columns);
     let rows = count.div_ceil(columns);
     let desc = format!(
         "filesrc name=src ! decodebin ! videoconvert ! videoscale ! \
@@ -131,10 +159,18 @@ pub fn sprite(src: &Path, tile_width: u32, out: &Path) -> Result<Sprite> {
     let (w, h) = (tw as usize, th as usize);
     let sheet_w = w * columns as usize;
     let mut sheet = vec![0u8; sheet_w * h * rows as usize * 3];
+    // Fast keyframe seeks on normal clips; accurate seeks on very short clips so tiles differ
+    // even when a short clip has only one or two keyframes.
+    let seek_flags = if dur < 10.0 {
+        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
+    } else {
+        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT
+    };
+    let mut filled = 0u32;
     for i in 0..count {
-        let t = Duration::from_secs_f64(f64::from(i) * interval_s);
+        let t = Duration::from_secs_f64((f64::from(i) * interval_s).min((dur - 0.05).max(0.0)));
         if i > 0 {
-            pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, ct(t))?;
+            let _ = pipeline.seek_simple(seek_flags, ct(t));
         }
         let Some(sample) = sink.try_pull_preroll(ct(Duration::from_secs(30))) else {
             break;
@@ -149,9 +185,11 @@ pub fn sprite(src: &Path, tile_width: u32, out: &Path) -> Result<Sprite> {
             let at = ((row * h + y) * sheet_w + col * w) * 3;
             sheet[at..at + w * 3].copy_from_slice(from);
         }
+        filled += 1;
     }
     let _ = pipeline.set_state(gst::State::Null);
-    encode_jpeg(&sheet, sheet_w, h * rows as usize, out)?;
+    let actual_count = filled.max(1);
+    encode_jpeg(&sheet, sheet_w, h * rows as usize, jpeg_quality, out)?;
     Ok(Sprite {
         version: VERSION,
         interval_s,
@@ -159,15 +197,15 @@ pub fn sprite(src: &Path, tile_width: u32, out: &Path) -> Result<Sprite> {
         tile_height: th,
         columns,
         rows,
-        count,
+        count: actual_count,
     })
 }
 
 /// One RGB picture to a JPEG file.
-fn encode_jpeg(rgb: &[u8], w: usize, h: usize, out: &Path) -> Result<()> {
+fn encode_jpeg(rgb: &[u8], w: usize, h: usize, quality: i32, out: &Path) -> Result<()> {
     let desc = format!(
         "appsrc name=src format=time caps=video/x-raw,format=RGB,width={w},height={h},framerate=0/1 ! \
-         videoconvert ! jpegenc quality=80 ! filesink name=sink"
+         videoconvert ! jpegenc quality={quality} ! filesink name=sink"
     );
     let pipeline = gst::parse::launch(&desc)?
         .downcast::<gst::Pipeline>()
@@ -318,12 +356,12 @@ pub fn hls(src: &Path, max_height: u32, out: &Path) -> Result<Hls> {
     } else {
         ""
     };
+    let (enc, fmt) = crate::hw::h264_encoder_pipeline(bitrate, gop);
     let desc = format!(
         "filesrc name=src ! decodebin name=d \
-         d. ! queue ! videoconvert ! videorate ! videoscale ! \
-         video/x-raw,format=I420,width={w},height={h},pixel-aspect-ratio=1/1,framerate={n}/{dd} ! \
-         openh264enc gop-size={gop} rate-control=bitrate bitrate={bitrate} complexity=low ! \
-         h264parse ! queue ! hls.video \
+         d. ! queue ! videoconvert ! videorate ! videoscale ! videoconvert ! \
+         video/x-raw,format={fmt},width={w},height={h},pixel-aspect-ratio=1/1,framerate={n}/{dd} ! \
+         {enc} ! queue ! hls.video \
          {audio} \
          hlssink2 name=hls target-duration={SEGMENT_S} max-files=0 playlist-length=0 \
            location={seg} playlist-location={pl}",

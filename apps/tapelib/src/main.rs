@@ -218,6 +218,22 @@ enum Cmd {
         #[arg(long, default_value_t = 480)]
         width: u32,
     },
+    /// Generate a compact JPEG preview sprite sheet to `--out` and print its JSON geometry
+    /// on stdout (isolated subprocess for server).
+    Sprite {
+        path: PathBuf,
+        /// Output JPEG path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Tile width in pixels (default 220).
+        #[arg(long, default_value_t = 220)]
+        width: u32,
+        /// Maximum number of frames in the contact sheet (default 16).
+        #[arg(long, default_value_t = 16)]
+        frames: u32,
+    },
+    /// Report the detected hardware/software H.264 video encoder backend.
+    Hw,
 }
 
 #[derive(Subcommand)]
@@ -616,6 +632,27 @@ fn run(cli: Cli) -> R {
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(&jpeg)?;
             stdout.flush()?;
+        }
+        Cmd::Sprite {
+            path,
+            out,
+            width,
+            frames,
+        } => {
+            tapelib_media_gstreamer::init()?;
+            let meta = tapelib_media_gstreamer::derive::preview_sprite(&path, width, frames, &out)?;
+            println!("{}", serde_json::to_string(&meta)?);
+        }
+        Cmd::Hw => {
+            tapelib_media_gstreamer::init()?;
+            let backend = tapelib_media_gstreamer::hw::detect_h264();
+            println!(
+                "h264_encoder={} factory={} raw_format={} hardware={}",
+                backend.label(),
+                backend.factory_name(),
+                backend.raw_format(),
+                backend.is_hardware()
+            );
         }
     }
     Ok(())

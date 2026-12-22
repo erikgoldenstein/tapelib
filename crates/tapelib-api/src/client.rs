@@ -108,6 +108,32 @@ impl Client {
         r.bytes().map(|b| b.to_vec()).map_err(err)
     }
 
+    /// Fetches a binary response body along with lowercase response headers (e.g. sprite sheet
+    /// `x-sprite-*` grid geometry).
+    pub fn get_bytes_with_headers(
+        &self,
+        p: &str,
+    ) -> Result<(Vec<u8>, std::collections::BTreeMap<String, String>)> {
+        let r = Self::check(self.http.get(self.url(p)).send().map_err(err)?)?;
+        let headers = r
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_ascii_lowercase(), val.to_owned()))
+            })
+            .collect();
+        let bytes = r.bytes().map(|b| b.to_vec()).map_err(err)?;
+        Ok((bytes, headers))
+    }
+
+    /// Opens a streaming GET response as a blocking `Read` (e.g. live fragmented-MP4 preview).
+    pub fn open_stream(&self, p: &str) -> Result<Box<dyn std::io::Read + Send>> {
+        let r = Self::check(self.http.get(self.url(p)).send().map_err(err)?)?;
+        Ok(Box::new(r))
+    }
+
     fn url(&self, p: &str) -> String {
         format!("{}{p}", self.base)
     }

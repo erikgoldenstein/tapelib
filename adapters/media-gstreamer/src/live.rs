@@ -336,8 +336,6 @@ fn build_transcode_pipeline(
     let gop = fps_f.round().clamp(12.0, 60.0) as u32;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let bitrate = ((f64::from(w) * f64::from(h) * fps_f * 0.075) as u32).clamp(350_000, 6_000_000);
-    let threads = std::thread::available_parallelism()
-        .map_or(2, |n| u32::try_from(n.get()).unwrap_or(2).clamp(1, 4));
 
     let pipeline = gst::Pipeline::new();
     let dec = gst::ElementFactory::make("decodebin").build()?;
@@ -369,13 +367,13 @@ fn build_transcode_pipeline(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !*vl
+                && let Ok((enc, raw_fmt)) = crate::hw::make_h264_encoder(bitrate, gop, true)
                 && let (
                     Ok(q),
                     Ok(conv),
                     Ok(rate),
                     Ok(scale),
                     Ok(v_caps),
-                    Ok(enc),
                     Ok(h264p),
                     Ok(h264_caps),
                 ) = (
@@ -387,20 +385,13 @@ fn build_transcode_pipeline(
                         .property(
                             "caps",
                             gst::Caps::builder("video/x-raw")
-                                .field("format", "I420")
+                                .field("format", raw_fmt)
                                 .field("width", i32::try_from(w).unwrap_or(1280))
                                 .field("height", i32::try_from(h).unwrap_or(720))
                                 .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
                                 .field("framerate", gst::Fraction::new(fps.0, fps.1))
                                 .build(),
                         )
-                        .build(),
-                    gst::ElementFactory::make("openh264enc")
-                        .property_from_str("complexity", "low")
-                        .property_from_str("rate-control", "bitrate")
-                        .property("bitrate", bitrate)
-                        .property("gop-size", gop)
-                        .property("multi-thread", threads)
                         .build(),
                     gst::ElementFactory::make("h264parse")
                         .property("config-interval", -1i32)
@@ -738,8 +729,6 @@ fn build_hls_transcode_pipeline(
     pad_offset_ns: i64,
 ) -> Result<gst::Pipeline> {
     let (w, h, fps, gop, bitrate) = transcode_profile(src_w, src_h, src_fps, max_height);
-    let threads = std::thread::available_parallelism()
-        .map_or(2, |n| u32::try_from(n.get()).unwrap_or(2).clamp(1, 4));
 
     let pipeline = gst::Pipeline::new();
     let dec = gst::ElementFactory::make("decodebin").build()?;
@@ -767,13 +756,13 @@ fn build_hls_transcode_pipeline(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !*vl
+                && let Ok((enc, raw_fmt)) = crate::hw::make_h264_encoder(bitrate, gop, true)
                 && let (
                     Ok(q),
                     Ok(conv),
                     Ok(rate),
                     Ok(scale),
                     Ok(v_caps),
-                    Ok(enc),
                     Ok(h264p),
                     Ok(h264_caps),
                 ) = (
@@ -785,20 +774,13 @@ fn build_hls_transcode_pipeline(
                         .property(
                             "caps",
                             gst::Caps::builder("video/x-raw")
-                                .field("format", "I420")
+                                .field("format", raw_fmt)
                                 .field("width", i32::try_from(w).unwrap_or(1280))
                                 .field("height", i32::try_from(h).unwrap_or(720))
                                 .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
                                 .field("framerate", gst::Fraction::new(fps.0, fps.1))
                                 .build(),
                         )
-                        .build(),
-                    gst::ElementFactory::make("openh264enc")
-                        .property_from_str("complexity", "low")
-                        .property_from_str("rate-control", "bitrate")
-                        .property("bitrate", bitrate)
-                        .property("gop-size", gop)
-                        .property("multi-thread", threads)
                         .build(),
                     gst::ElementFactory::make("h264parse")
                         .property("config-interval", -1i32)

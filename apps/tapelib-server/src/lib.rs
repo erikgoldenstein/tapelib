@@ -270,6 +270,7 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(content_hls_index))
         .routes(routes!(content_hls_segment))
         .routes(routes!(content_poster))
+        .routes(routes!(content_sprite))
         .routes(routes!(have))
         .routes(routes!(verifications))
         .routes(routes!(hashlist))
@@ -985,6 +986,35 @@ async fn content_poster(
     })
     .await?;
     media::poster_response(&st.media, c, &path, &q).await
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/sprite", tag = "contents", params(("cid" = String, Path, description = "Content ID"), media::SpriteQuery), responses((status = 200, description = "Hover-scrub JPEG contact sheet (prebuilt worker sprite or cached on-demand strip); grid geometry in X-Sprite-* headers", content_type = "image/jpeg", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
+async fn content_sprite(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<media::SpriteQuery>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let (path, prebuilt) = with_archive(&st, move |a| {
+        let path = a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })?;
+        let prebuilt = a.derivative_path(c, "sprite-160")?.and_then(|sp| {
+            a.catalog()
+                .derivatives()
+                .ok()?
+                .remove(&(c, "sprite-160".to_owned()))
+                .and_then(|d| serde_json::from_value::<media::SpriteMeta>(d.made).ok())
+                .map(|meta| (sp, meta))
+        });
+        Ok((path, prebuilt))
+    })
+    .await?;
+    media::sprite_response(&st.media, c, &path, prebuilt, &q).await
 }
 
 #[utoipa::path(get, path = "/v1/cards", tag = "library", responses((status = 200, description = "Inferred SD card sessions across sealed ingests", body = Vec<tapelib_organize::cards::CardSession>), (status = "default", description = "Error", body = ApiError)))]

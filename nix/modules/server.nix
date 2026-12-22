@@ -22,6 +22,7 @@ in
 
   config = lib.mkIf cfg.enable (let
     useZfs = (cfg.settings.immutability or "none") == "zfs";
+    hasGraphics = config.hardware.graphics.enable or false;
   in {
     users.users.tapelib = { isSystemUser = true; group = "tapelib"; };
     users.groups.tapelib = { };
@@ -39,16 +40,21 @@ in
       wants = [ "network-online.target" ];
       environment = { RUST_LOG = "info"; }
         // lib.optionalAttrs useZfs { TAPELIB_LIBZFS_DIR = "${config.boot.zfs.package}/lib"; }
+        // lib.optionalAttrs hasGraphics {
+          LIBVA_DRIVERS_PATH = "/run/opengl-driver/lib/dri";
+          LD_LIBRARY_PATH = "/run/opengl-driver/lib";
+        }
         // cfg.environment;
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/tapelib-server --config /etc/tapelib/server.toml";
         # ZFS snapshots and holds need the dataset delegation or root; the archive tree is
         # the only writable path.
         User = "root";
+        SupplementaryGroups = [ "video" "render" ];
         Restart = "always";
         RestartSec = 2;
         ProtectSystem = "strict";
-        ReadWritePaths = [ (toString cfg.settings.root) "-/dev/zfs" ];
+        ReadWritePaths = [ (toString cfg.settings.root) "-/dev/zfs" "-/dev/dri" ];
         ProtectHome = true;
         PrivateTmp = true;
         NoNewPrivileges = true;

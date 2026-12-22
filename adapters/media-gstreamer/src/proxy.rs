@@ -488,7 +488,7 @@ impl Recipe {
         match self.codec {
             Codec::ProresProxy | Codec::DnxhrHqx => "I422_10LE",
             Codec::DnxhrLb => "Y42B",
-            Codec::H264 { .. } => "I420",
+            Codec::H264 { .. } => crate::hw::detect_h264().raw_format(),
         }
     }
 
@@ -509,10 +509,7 @@ impl Recipe {
                 let fps = if fps > 0.0 { fps } else { 30.0 };
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let bitrate = (f64::from(w) * f64::from(h) * fps * bpp) as u64;
-                format!(
-                    "openh264enc gop-size={gop} rate-control=bitrate bitrate={bitrate} \
-                     complexity=low ! h264parse"
-                )
+                crate::hw::h264_encoder_pipeline(bitrate, gop).0
             }
         }
     }

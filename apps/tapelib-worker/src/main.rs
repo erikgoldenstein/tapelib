@@ -21,7 +21,11 @@ fn main() -> ExitCode {
         .map_err(|e| e.to_string())
         .and_then(|s| toml::from_str::<tapelib_worker::Config>(&s).map_err(|e| e.to_string()))
         .and_then(|c| tapelib_worker::Worker::new(c).map_err(|e| e.to_string()))
-        .and_then(|w| w.run(cli.passes).map_err(|e| e.to_string()));
+        .and_then(|w| {
+            let hw = tapelib_media_gstreamer::hw::detect_h264();
+            eprintln!("tapelib-worker: h264 encoder = {}", hw.label());
+            w.run(cli.passes).map_err(|e| e.to_string())
+        });
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -38,16 +38,28 @@ in
       video = lib.mkOption { type = lib.types.ints.positive; default = 1; description = "Video originals at once."; };
       light = lib.mkOption { type = lib.types.ints.positive; default = 4; description = "Photos and audio at once."; };
     };
+    environment = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Extra environment variables for tapelib-worker (e.g. TAPELIB_HWACCEL).";
+    };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf cfg.enable (let
+    hasGraphics = config.hardware.graphics.enable or false;
+  in {
     users.users.tapelib-worker = { isSystemUser = true; group = "tapelib-worker"; extraGroups = [ "video" "render" ]; };
     users.groups.tapelib-worker = { };
+    environment.systemPackages = [ cfg.package ];
     systemd.services.tapelib-worker = {
       description = "tapelib derivative worker";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      environment = lib.optionalAttrs hasGraphics {
+        LD_LIBRARY_PATH = "/run/opengl-driver/lib";
+        LIBVA_DRIVERS_PATH = "/run/opengl-driver/lib/dri";
+      } // cfg.environment;
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/tapelib-worker --config ${conf}";
         User = "tapelib-worker";
@@ -63,5 +75,5 @@ in
         IOSchedulingClass = "idle";
       };
     };
-  };
+  });
 }

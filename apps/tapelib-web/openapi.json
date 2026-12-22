@@ -744,6 +744,74 @@
         }
       }
     },
+    "/v1/contents/{cid}/sprite": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "operationId": "content_sprite",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "width",
+            "in": "query",
+            "description": "Tile width in pixels (default 220, clamped to 80..=320). Ignored when serving a prebuilt\nworker sprite sheet.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "frames",
+            "in": "query",
+            "description": "Maximum number of frames in the contact sheet (default 16, clamped to 4..=32). Ignored\nwhen serving a prebuilt worker sprite sheet.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hover-scrub JPEG contact sheet (prebuilt worker sprite or cached on-demand strip); grid geometry in X-Sprite-* headers",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/contents/{cid}/staged": {
       "get": {
         "tags": [
