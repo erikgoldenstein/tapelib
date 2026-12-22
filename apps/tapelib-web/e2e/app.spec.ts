@@ -186,3 +186,32 @@ test('live HLS playback and mid-clip seek work on an MPEG-TS video clip', async 
 	}, null, { timeout: 20000 });
 	await expect(page.locator('.player-error')).toHaveCount(0);
 });
+
+test('the protection panel links to what is not safe yet and what each still needs', async ({ page }) => {
+	await page.goto('/');
+	await page.getByTestId('unsafe-link').click();
+	await expect(page).toHaveURL(/\/ingests\?unsafe/);
+	await expect(page.getByTestId('unsafe-filter')).toContainText('not safe to format yet');
+	await expect(page.getByTestId('ingests')).toContainText('second, independent device');
+});
+
+test('a search shows how it was read, and an ambiguous date is explained, not guessed', async ({ page }) => {
+	await page.goto('/');
+	await page.getByLabel('Search clips').fill('03/04/2019 untagged');
+	await page.getByRole('button', { name: 'Search' }).click();
+	const parsed = page.getByTestId('parsed-query');
+	await expect(parsed).toContainText('untagged');
+	await expect(parsed).toContainText('write the date as YYYY-MM-DD');
+});
+
+test('a shoot offers a one-click checkout; without folder access it lists downloads', async ({ page }) => {
+	await page.addInitScript(() => {
+		delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker;
+	});
+	await page.goto('/');
+	await page.getByTestId('shoot').first().locator('button.title').click();
+	const co = page.getByTestId('checkout').first();
+	await co.getByRole('button', { name: /Check out \d+ for editing/ }).click();
+	// The fixture archive has no proxies yet: the missing ones are named, not dropped.
+	await expect(co).toContainText(/proxies ready|no proxy yet/);
+});

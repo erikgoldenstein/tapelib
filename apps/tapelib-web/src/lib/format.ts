@@ -96,3 +96,10 @@ export const cameraConfidenceText: Record<string, string> = {
 	'card-context': 'inferred from card',
 	'carrier-label': 'carrier label'
 };
+
+/** What a level still lacks before the card may be formatted (spec §2.1): the next step. */
+export const levelNext: Record<string, string> = {
+	None: 'Not yet copied and verified: finish or retry the ingest.',
+	Ingested: 'Only one verified copy: let it copy to a second, independent device.',
+	TravelSafe: 'Copies exist but none at home: verify a copy at home before formatting.'
+};

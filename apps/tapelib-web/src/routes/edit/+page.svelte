@@ -17,7 +17,7 @@
 		}
 	}
 	$effect(() => {
-		void live.version;
+		void live.library;
 		load();
 	});
 
@@ -86,7 +86,7 @@
 		{/each}
 	</tbody>
 </table>
-<p class="muted">Checkout of proxies for editing: <code>tapelib checkout --shoot &lt;id&gt; &lt;folder&gt;</code> (works offline afterwards).</p>
+<p class="muted">To edit, open a shoot (or select clips in a search) on <a href="/">Shoots</a> and choose <strong>Check out for editing</strong>: the proxies are written to a folder you pick and work offline from there.</p>
 
 <style>
 	form { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }

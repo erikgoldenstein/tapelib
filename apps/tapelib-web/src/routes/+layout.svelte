@@ -5,7 +5,7 @@
 	import { onMount } from 'svelte';
 	import { api, onJournal, type Metrics, LEVELS } from '#lib/api.ts';
 	import { fmtAge, levelText } from '#lib/format.ts';
-	import { live } from '#lib/live.svelte.ts';
+	import { live, noteEvent } from '#lib/live.svelte.ts';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -28,12 +28,14 @@
 		}
 	}
 
-	onMount(() => {
+	// Protection figures follow custody events (debounced in `live`).
+	$effect(() => {
+		void live.custody;
 		load();
-		const stop = onJournal(() => {
-			live.version++;
-			load();
-		});
+	});
+
+	onMount(() => {
+		const stop = onJournal((e) => noteEvent(e.kind));
 		live.connected = true;
 		return stop;
 	});
@@ -73,7 +75,7 @@
 				{#if below === 0}
 					<span class="ok">all safe to format or better</span>
 				{:else}
-					<span class="error"><strong>{below}</strong> not safe yet</span>
+					<a class="error" href="/ingests?unsafe" data-testid="unsafe-link"><strong>{below}</strong> not safe yet: see which</a>
 				{/if}
 			</p>
 			<ul class="levels">

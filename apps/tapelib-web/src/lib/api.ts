@@ -24,6 +24,7 @@ export type TagSummary = S['TagSummary'];
 export type TagIndex = S['TagIndex'];
 export type TagChange = S['TagChange'];
 export type ClipSearchHit = S['ClipSearchHit'];
+export type ParsedQuery = S['ParsedQuery'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -59,6 +60,8 @@ export const api = {
 				params: { query: { q, ...(tag ? { tag } : {}) } }
 			})
 		) as Promise<ClipSearchHit[]>,
+	parseSearch: (q: string) =>
+		ok(client.GET('/v1/clips/search/parse', { params: { query: { q } } })) as Promise<ParsedQuery>,
 	ingests: () => ok(client.GET('/v1/ingests')),
 	cards: () => ok(client.GET('/v1/cards')),
 	inferCard: (req: UploadInferRequest) => ok(client.POST('/v1/cards/infer', { body: req })),
@@ -179,8 +182,11 @@ export function parseMetrics(text: string): Metrics {
 	return m;
 }
 
-/** Journal events (SSE); returns a function that stops listening. */
-export function onJournal(f: (e: { seq: number; kind: string; payload: unknown }) => void): () => void {
+/** Journal events (SSE); returns a function that stops listening. Payloads over 16 KiB arrive
+ * summarized with `truncated: true` (fetch the resource for the full record). */
+export function onJournal(
+	f: (e: { seq: number; kind: string; payload: unknown; truncated?: boolean }) => void
+): () => void {
 	if (typeof EventSource === 'undefined') return () => {};
 	const es = new EventSource('/v1/events');
 	es.addEventListener('journal', (ev) => f(JSON.parse((ev as MessageEvent).data)));

@@ -7,7 +7,7 @@
 	let form = $state({ device: '', from: '', offset_s: '0', tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
 
 	$effect(() => {
-		void live.version;
+		void live.library;
 		api.clockPeriods().then((p) => (periods = p)).catch((e) => (error = e.message));
 	});
 

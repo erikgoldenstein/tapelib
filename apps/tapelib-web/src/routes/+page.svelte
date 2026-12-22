@@ -9,6 +9,32 @@
 	import { fmtDate, fmtDay, fileName } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import Scrub from '#lib/components/Scrub.svelte';
+	import Checkout from '#lib/components/Checkout.svelte';
+	import type { ParsedQuery } from '#lib/api.ts';
+
+	// Long libraries render in pages; more appear as the end comes into view.
+	const PAGE = 50;
+	let shownShoots = $state(PAGE);
+	let shownHits = $state(PAGE);
+	let parsed = $state<ParsedQuery | null>(null);
+
+	function more(node: HTMLElement, grow: () => void) {
+		const io = new IntersectionObserver((es) => {
+			if (es.some((e) => e.isIntersecting)) grow();
+		});
+		io.observe(node);
+		return { destroy: () => io.disconnect() };
+	}
+
+	async function removeTag(content: string, tag: string) {
+		try {
+			tagIndex = await api.updateTags({ contents: [content], add: [], remove: [tag] });
+			tagNotice = `Removed #${tag}.`;
+			if (searchHits !== null) await runSearch();
+		} catch (e) {
+			error = (e as Error).message;
+		}
+	}
 
 	let shoots = $state<Shoot[]>([]);
 	let clips = $state<Map<string, Clip>>(new Map());
@@ -46,7 +72,7 @@
 	}
 
 	$effect(() => {
-		void live.version;
+		void live.library;
 		load();
 	});
 
@@ -57,7 +83,11 @@
 			return;
 		}
 		try {
-			searchHits = await api.searchClips(q, activeProjectTag ?? undefined);
+			shownHits = PAGE;
+			[searchHits, parsed] = await Promise.all([
+				api.searchClips(q, activeProjectTag ?? undefined),
+				q ? api.parseSearch(q) : Promise.resolve(null)
+			]);
 			error = '';
 		} catch (e) {
 			error = (e as Error).message;
@@ -73,6 +103,7 @@
 		searchQuery = '';
 		activeProjectTag = null;
 		searchHits = null;
+		parsed = null;
 		selectedClipIds = [];
 	}
 
@@ -179,6 +210,18 @@
 
 	{#if searchHits !== null}
 		<div class="results-bar" data-testid="search-results">
+			{#if parsed}
+				<div class="parsed" data-testid="parsed-query" aria-label="How the search was read">
+					<span class="muted small-text">Read as:</span>
+					{#each parsed.dates as d (d)}<span class="chip">date {d}</span>{/each}
+					{#each parsed.tags as t (t)}<span class="chip">#{t}</span>{/each}
+					{#each parsed.devices as d (d)}<span class="chip">camera {d}</span>{/each}
+					{#each parsed.extensions as e (e)}<span class="chip">.{e}</span>{/each}
+					{#if parsed.untagged_only}<span class="chip">untagged</span>{/if}
+					{#each parsed.terms as t (t)}<span class="chip">"{t}"</span>{/each}
+					{#each parsed.notes ?? [] as n (n)}<span class="error small-text">{n}</span>{/each}
+				</div>
+			{/if}
 			<div class="results-head">
 				<strong>{searchHits.length} matching clip(s)</strong>
 				{#if activeProjectTag}<span class="muted">in #{activeProjectTag}</span>{/if}
@@ -210,15 +253,13 @@
 							Add {selectedClipIds.length} selected to project
 						</button>
 					</form>
-					<span class="muted small-text">
-						Checkout command: <code>tapelib checkout --contents {selectedClipIds.join(',')} ./proxies</code>
-					</span>
+					<Checkout contents={selectedClipIds} />
 				</div>
 			{/if}
 			{#if tagNotice}<p class="muted small-text">{tagNotice}</p>{/if}
 
 			<ul class="clips">
-				{#each searchHits as h (h.clip.id)}
+				{#each searchHits.slice(0, shownHits) as h (h.clip.id)}
 					<li>
 						<input
 							type="checkbox"
@@ -246,6 +287,11 @@
 					<li class="muted">No clips match this search.</li>
 				{/each}
 			</ul>
+			{#if searchHits.length > shownHits}
+				<button type="button" class="small" use:more={() => (shownHits += PAGE)} onclick={() => (shownHits += PAGE)}>
+					Show more ({searchHits.length - shownHits} left)
+				</button>
+			{/if}
 		</div>
 	{/if}
 </section>
@@ -265,7 +311,7 @@
 {/if}
 
 <ul class="shoots">
-	{#each shoots as s (s.id)}
+	{#each shoots.slice(0, shownShoots) as s (s.id)}
 		<li class="panel" data-testid="shoot">
 			<div class="head">
 				<input type="checkbox" aria-label={`Select ${title(s)}`} checked={selected.includes(s.id)} onchange={() => toggle(s.id)} />
@@ -287,6 +333,7 @@
 				{#if !s.name && s.suggested_name}· suggested name{/if}
 			</p>
 			{#if open === s.id}
+				<Checkout contents={s.clips} />
 				<ul class="clips">
 					{#each s.clips as id, i (id)}
 						{@const c = clips.get(id)}
@@ -303,7 +350,7 @@
 									</div>
 									{#if ctags.length}
 										<div class="clip-tags">
-											{#each ctags as t (t)}<span class="mini-tag">#{t}</span>{/each}
+											{#each ctags as t (t)}<span class="mini-tag">#{t}<button type="button" class="untag" aria-label={`Remove #${t}`} title="Remove tag (admin)" onclick={() => removeTag(c.id, t)}>×</button></span>{/each}
 										</div>
 									{/if}
 									<div class="clip-actions">
@@ -321,6 +368,11 @@
 		</li>
 	{/each}
 </ul>
+{#if shoots.length > shownShoots}
+	<button type="button" class="small" use:more={() => (shownShoots += PAGE)} onclick={() => (shownShoots += PAGE)}>
+		Show more shoots ({shoots.length - shownShoots} left)
+	</button>
+{/if}
 
 <style>
 	.search-panel { display: grid; gap: 0.75rem; margin-bottom: 1.25rem; }
@@ -336,6 +388,9 @@
 	.small-text { font-size: 0.82rem; margin: 0; }
 	.clip-tags { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.2rem; }
 	.mini-tag { font-size: 0.75rem; padding: 0.05rem 0.4rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+	.untag { border: none; background: none; padding: 0 0 0 0.25rem; color: inherit; font-size: 0.8rem; cursor: pointer; }
+	.parsed { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
+	.chip { font-size: 0.78rem; padding: 0.05rem 0.45rem; border-radius: 999px; border: 1px solid var(--line); }
 
 	.shoots, .clips { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.75rem; }
 	.head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }

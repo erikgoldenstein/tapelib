@@ -10,8 +10,10 @@
 		cardStatusText,
 		fmtBytes,
 		fmtDate,
+		levelNext,
 		levelText
 	} from '#lib/format.ts';
+	import { page } from '$app/state';
 	import {
 		BrowserIngest,
 		collectFromDataTransfer,
@@ -50,9 +52,15 @@
 	}
 
 	$effect(() => {
-		void live.version;
+		void live.custody;
 		loadData();
 	});
+
+	// `?unsafe` (from the protection panel): only ingests whose card may not be formatted yet.
+	const unsafeOnly = $derived(page.url.searchParams.has('unsafe'));
+	const shown = $derived(
+		unsafeOnly ? ingests.filter((i) => !i.level || i.level in levelNext) : ingests
+	);
 
 	const busy = $derived(
 		progress !== null &&
@@ -420,10 +428,16 @@
 {/if}
 
 <h2>All ingests</h2>
+{#if unsafeOnly}
+	<p data-testid="unsafe-filter">
+		Showing the {shown.length} ingest(s) not safe to format yet, with what each still needs.
+		<a href="/ingests">Show all</a>
+	</p>
+{/if}
 <table data-testid="ingests">
 	<thead><tr><th>When</th><th>Source</th><th>State</th><th>Protection</th><th>Notes</th></tr></thead>
 	<tbody>
-		{#each ingests as i (i.id)}
+		{#each shown as i (i.id)}
 			<tr>
 				<td>{when(i) || i.id.slice(0, 10)}</td>
 				<td>{i.source_kind ?? '—'}</td>
@@ -432,6 +446,7 @@
 					{#if i.level}<span class="level {i.level}">{levelText[i.level]}</span>{:else}—{/if}
 				</td>
 				<td>
+					{#if i.state === 'sealed' && (!i.level || i.level in levelNext)}<span>{levelNext[i.level ?? 'None']}</span>{/if}
 					{#if i.reason}<span class="error">{i.reason}</span>{/if}
 					{#if i.reduced_guarantee}<span class="muted">{i.reduced_guarantee}</span>{/if}
 				</td>
