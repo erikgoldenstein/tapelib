@@ -355,7 +355,7 @@ fn run(cli: Cli) -> R {
         Cmd::Verify { config, all } => {
             let cfg = server_cfg(&config)?;
             let mut a = tapelib_server::open_archive(&cfg)?;
-            let r = tapelib_server::fixity::run(
+            let r = tapelib_server::fixity::run_offline(
                 &mut a,
                 &cfg.fixity,
                 &tapelib_store::fixity::RunOptions {

@@ -66,6 +66,9 @@ pub struct Fixity {
     /// How often the scheduler wakes up, in seconds (0 = never; tests trigger it by API).
     #[serde(default = "default_interval")]
     pub interval_s: u64,
+    /// How often the seal check and the sample run, in seconds (D5: daily).
+    #[serde(default = "default_daily")]
+    pub daily_s: u64,
     /// Maximum bytes re-hashed per wake-up (time-limited, incremental).
     #[serde(default = "default_budget")]
     pub budget_bytes: u64,
@@ -81,6 +84,7 @@ impl Default for Fixity {
             full_period_days: default_period(),
             sample_per_mille: default_sample(),
             interval_s: default_interval(),
+            daily_s: default_daily(),
             budget_bytes: default_budget(),
             signing_key: None,
         }
@@ -107,6 +111,9 @@ fn default_sample() -> u32 {
 }
 fn default_interval() -> u64 {
     3600
+}
+fn default_daily() -> u64 {
+    86_400
 }
 fn default_budget() -> u64 {
     50 << 30

@@ -12,7 +12,7 @@
 //! seal check (its size does not grow with the archive); each run also writes `fixity/runs/<time>.json`
 //! and refreshes `fixity/hashlist.b3` (`b3sum -c` from the archive root).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use tapelib_core::event::{Method, Sweep, Verification, kind, sweep_digest};
-use tapelib_core::id::ContentId;
+use tapelib_core::id::{ContentId, IngestId};
 use tapelib_io::durable::{create_dir_all_durable, write_durable};
 use tapelib_io::hash_uncached;
 
@@ -95,6 +95,228 @@ fn stat(p: &Path) -> std::io::Result<Stat> {
         mtime_ns: m.mtime_nsec(),
         ino: m.ino(),
     })
+}
+
+/// One sealed content as a fixity run sees it.
+#[derive(Debug, Clone)]
+struct Item {
+    content: ContentId,
+    /// The ingest whose copy is checked.
+    holder: IngestId,
+    path: PathBuf,
+    /// Path relative to the ingest's `files/` (the baseline key).
+    rel: String,
+    /// Index into [`FixityPlan::ingests`].
+    ingest: usize,
+}
+
+#[derive(Debug, Clone)]
+struct IngestCheck {
+    baseline: PathBuf,
+    /// The held seal snapshot's directory, when the ingest has one.
+    snapshot_dir: Option<PathBuf>,
+}
+
+/// What a fixity run will check, taken from the catalog ([`Archive::plan_fixity`]).
+/// [`FixityPlan::execute`] only reads files, so it runs without the archive lock.
+#[derive(Debug, Clone)]
+pub struct FixityPlan {
+    now: Timestamp,
+    policy: Policy,
+    opts: RunOptions,
+    items: Vec<Item>,
+    ingests: Vec<IngestCheck>,
+    /// Last re-hash per content at this location.
+    hashed: BTreeMap<ContentId, Timestamp>,
+}
+
+/// One batch of re-hash results.
+#[derive(Debug, Clone)]
+struct Batch {
+    method: Method,
+    tool_suffix: &'static str,
+    ok: Vec<ContentId>,
+    failed: Vec<(ContentId, String)>,
+    bytes: u64,
+    uncached: bool,
+}
+
+/// What [`FixityPlan::execute`] found, to record with [`Archive::finish_fixity`].
+#[derive(Debug, Clone)]
+pub struct FixityOutcome {
+    now: Timestamp,
+    policy: Policy,
+    /// Seal check: unchanged (content, holder) and changed (content, path).
+    seal: Option<(Vec<(ContentId, IngestId)>, Vec<(ContentId, String)>)>,
+    batches: Vec<Batch>,
+}
+
+fn rehash_items(method: Method, tool_suffix: &'static str, list: &[&Item]) -> Batch {
+    let mut b = Batch {
+        method,
+        tool_suffix,
+        ok: Vec::new(),
+        failed: Vec::new(),
+        bytes: 0,
+        uncached: true,
+    };
+    for it in list {
+        match hash_uncached(&it.path) {
+            Ok(r) if r.digests.id == it.content => {
+                b.uncached &= r.is_guaranteed();
+                b.ok.push(it.content);
+            }
+            Ok(r) => b.failed.push((
+                it.content,
+                format!("{}: hashes to {}", it.path.display(), r.digests.id),
+            )),
+            Err(e) => b
+                .failed
+                .push((it.content, format!("{}: {e}", it.path.display()))),
+        }
+        b.bytes += it.content.size;
+    }
+    b
+}
+
+impl FixityPlan {
+    /// Number of contents the plan covers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Stats and re-hashes files. Touches no archive state: run it without the lock.
+    #[must_use]
+    pub fn execute(self) -> FixityOutcome {
+        let Self {
+            now,
+            policy,
+            opts: o,
+            items,
+            ingests,
+            hashed,
+        } = self;
+        // Contents re-hashed in this run are not re-hashed or sampled again in it.
+        let mut done: BTreeSet<ContentId> = BTreeSet::new();
+        let mut batches = Vec::new();
+        let mut seal = None;
+
+        if o.seal_check {
+            let baselines: Vec<Option<BTreeMap<String, Stat>>> = ingests
+                .iter()
+                .map(|i| {
+                    fs::read(&i.baseline)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                })
+                .collect();
+            let snapshot_ok: Vec<bool> = ingests
+                .iter()
+                .map(|i| i.snapshot_dir.as_ref().is_none_or(|d| d.is_dir()))
+                .collect();
+            let (mut ok, mut suspect, mut suspects) = (Vec::new(), Vec::new(), Vec::new());
+            for it in &items {
+                let now_stat = stat(&it.path).ok();
+                let same = baselines[it.ingest]
+                    .as_ref()
+                    .and_then(|b| b.get(&it.rel))
+                    .is_some_and(|b| now_stat.as_ref() == Some(b));
+                if same && snapshot_ok[it.ingest] {
+                    ok.push((it.content, it.holder));
+                } else {
+                    suspect.push((it.content, it.path.display().to_string()));
+                    suspects.push(it);
+                }
+            }
+            // A changed stat says nothing about the bytes: re-hash those files now and let
+            // the bytes decide (a failure recorded for the stat alone would also outvote the
+            // re-hash that proves the copy good). The breach itself is reported.
+            if !suspects.is_empty() {
+                batches.push(rehash_items(Method::Full, " seal-check re-hash", &suspects));
+                done.extend(suspects.iter().map(|i| i.content));
+            }
+            seal = Some((ok, suspect));
+        }
+
+        if o.full || o.everything {
+            let mut due: Vec<(Option<Timestamp>, &Item)> = items
+                .iter()
+                .filter(|i| !done.contains(&i.content))
+                .map(|i| (hashed.get(&i.content).copied(), i))
+                .collect();
+            due.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.content.cmp(&b.1.content)));
+            let total: u64 = items.iter().map(|i| i.content.size).sum();
+            // Pace: cover `total` within `full_period`, in runs every `interval`.
+            let paced = if policy.full_period.as_secs() > 0 {
+                let share = u128::from(total)
+                    * u128::try_from(policy.interval.as_secs().max(1)).unwrap_or(1)
+                    / u128::try_from(policy.full_period.as_secs()).unwrap_or(1);
+                u64::try_from(share).unwrap_or(u64::MAX).max(1)
+            } else {
+                total
+            };
+            let (hard, paced) = if o.everything {
+                (u64::MAX, u64::MAX)
+            } else {
+                (policy.budget_bytes, paced.min(policy.budget_bytes))
+            };
+            let mut pick = Vec::new();
+            let mut sum = 0u64;
+            for (t, it) in due {
+                // Overdue contents (oldest first) are not held back by pacing, only by the
+                // hard per-run budget; the rest get the paced share.
+                let overdue = t.is_none_or(|t| now.duration_since(t) >= policy.full_period);
+                if sum >= hard || (!overdue && sum >= paced) {
+                    break;
+                }
+                pick.push(it);
+                sum += it.content.size;
+            }
+            done.extend(pick.iter().map(|i| i.content));
+            batches.push(rehash_items(Method::Full, "", &pick));
+        }
+
+        let rest: Vec<&Item> = items
+            .iter()
+            .filter(|i| !done.contains(&i.content))
+            .collect();
+        if o.sample && !rest.is_empty() {
+            let n = (items.len() * policy.sample_per_mille as usize)
+                .div_ceil(1000)
+                .max(1);
+            let mut seed = [0u8; 8];
+            // Without entropy the sample is still taken, from the clock.
+            if getrandom::fill(&mut seed).is_err() {
+                seed = now.as_nanosecond().to_le_bytes()[..8]
+                    .try_into()
+                    .unwrap_or([7; 8]);
+            }
+            let mut x = u64::from_le_bytes(seed) | 1;
+            let mut pick: Vec<&Item> = Vec::with_capacity(n);
+            for _ in 0..n {
+                // xorshift: uniform enough for picking a sample
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                pick.push(rest[usize::try_from(x % rest.len() as u64).unwrap_or(0)]);
+            }
+            pick.sort_by_key(|i| i.content);
+            pick.dedup_by_key(|i| i.content);
+            batches.push(rehash_items(Method::Sample, "", &pick));
+        }
+        FixityOutcome {
+            now,
+            policy,
+            seal,
+            batches,
+        }
+    }
 }
 
 impl Archive {
@@ -190,62 +412,6 @@ impl Archive {
         Ok(())
     }
 
-    /// Seal check of every sealed ingest: unchanged stat and, on ZFS, the snapshot is there.
-    fn seal_check(&mut self) -> Result<(Vec<ContentId>, Vec<(ContentId, String)>)> {
-        let mut ok = Vec::new();
-        let mut failed = Vec::new();
-        let rows: Vec<_> = self
-            .catalog
-            .ingests()?
-            .into_iter()
-            .filter(|r| r.state == "sealed")
-            .collect();
-        let contents = self.catalog.sealed_contents()?;
-        let mut by_ingest: BTreeMap<String, Vec<(ContentId, Vec<u8>)>> = BTreeMap::new();
-        for (c, h) in contents {
-            by_ingest
-                .entry(h.ingest.to_string())
-                .or_default()
-                .push((c, h.path));
-        }
-        for r in rows {
-            let Some(dir) = r.dir else { continue };
-            let Some(list) = by_ingest.get(&r.id) else {
-                continue;
-            };
-            let baseline: Option<BTreeMap<String, Stat>> = fs::read(self.baseline_path(&dir))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok());
-            let snapshot_ok = match self.snapshot_of(&r.id)? {
-                Some(snap) => self
-                    .originals()
-                    .join(".zfs/snapshot")
-                    .join(snap.rsplit('@').next().unwrap_or(""))
-                    .is_dir(),
-                None => true,
-            };
-            for (c, path) in list {
-                let rel = String::from_utf8_lossy(path).into_owned();
-                let p = self
-                    .originals()
-                    .join(&dir)
-                    .join("files")
-                    .join(std::ffi::OsStr::from_bytes(path));
-                let now = stat(&p).ok();
-                let same = baseline
-                    .as_ref()
-                    .and_then(|b| b.get(&rel))
-                    .is_some_and(|b| now.as_ref() == Some(b));
-                if same && snapshot_ok {
-                    ok.push(*c);
-                } else {
-                    failed.push((*c, p.display().to_string()));
-                }
-            }
-        }
-        Ok((ok, failed))
-    }
-
     fn snapshot_of(&self, ingest: &str) -> Result<Option<String>> {
         Ok(self
             .catalog
@@ -280,167 +446,124 @@ impl Archive {
         Ok((ok, failed, bytes, uncached))
     }
 
-    /// One fixity run.
+    /// One fixity run, start to finish, holding `&mut self` throughout (CLI, tests). A server
+    /// should use [`Archive::plan_fixity`], [`FixityPlan::execute`] without the archive lock,
+    /// and [`Archive::finish_fixity`], so files are hashed while ingests and readers go on.
     pub fn fixity(&mut self, policy: &Policy, o: &RunOptions) -> Result<RunReport> {
-        let now = self.now();
+        let plan = self.plan_fixity(policy, o)?;
+        let outcome = plan.execute();
+        self.finish_fixity(outcome)
+    }
+
+    /// What a fixity run will check, from the catalog (fast; needs the archive).
+    pub fn plan_fixity(&self, policy: &Policy, o: &RunOptions) -> Result<FixityPlan> {
+        let mut ingest_index: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ingests = Vec::new();
+        let mut items = Vec::new();
+        for (c, h) in self.catalog.sealed_contents()? {
+            let idx = if let Some(i) = ingest_index.get(&h.dir) {
+                *i
+            } else {
+                let snapshot_dir = self.snapshot_of(&h.ingest.to_string())?.map(|snap| {
+                    self.originals()
+                        .join(".zfs/snapshot")
+                        .join(snap.rsplit('@').next().unwrap_or(""))
+                });
+                ingests.push(IngestCheck {
+                    baseline: self.baseline_path(&h.dir),
+                    snapshot_dir,
+                });
+                ingest_index.insert(h.dir.clone(), ingests.len() - 1);
+                ingests.len() - 1
+            };
+            items.push(Item {
+                content: c,
+                holder: h.ingest,
+                path: self
+                    .originals()
+                    .join(&h.dir)
+                    .join("files")
+                    .join(std::ffi::OsStr::from_bytes(&h.path)),
+                rel: String::from_utf8_lossy(&h.path).into_owned(),
+                ingest: idx,
+            });
+        }
+        Ok(FixityPlan {
+            now: self.now(),
+            policy: *policy,
+            opts: o.clone(),
+            items,
+            ingests,
+            hashed: self.last_rehash(&self.cfg.location.id)?,
+        })
+    }
+
+    /// Records what [`FixityPlan::execute`] found: one `fixity.sweep`, one `verification` per
+    /// re-hash batch, the run report and a fresh hash list.
+    pub fn finish_fixity(&mut self, out: FixityOutcome) -> Result<RunReport> {
         let loc = self.cfg.location.id.clone();
         let tool = format!("tapelib-store {}", env!("CARGO_PKG_VERSION"));
         let mut report = RunReport {
-            at: now.to_string(),
+            at: out.now.to_string(),
             ..RunReport::default()
         };
-        let all: Vec<(ContentId, u64)> = self
-            .catalog
-            .sealed_contents()?
-            .into_iter()
-            .map(|(c, _)| (c, c.size))
-            .collect();
-
-        // Contents re-hashed in this run are not re-hashed or sampled again in it.
-        let mut done: std::collections::BTreeSet<ContentId> = std::collections::BTreeSet::new();
-        if o.seal_check {
-            let (ok, suspect) = self.seal_check()?;
+        if let Some((ok, suspect)) = out.seal {
             report.seal_checked = ok.len() + suspect.len();
-            // Unchanged files renew currency without being read. One summary entry: listing
-            // every content each run would grow the journal with the archive times the runs.
-            let ok_set: std::collections::BTreeSet<ContentId> = ok.iter().copied().collect();
-            let excluded: Vec<ContentId> = all
-                .iter()
-                .map(|(c, _)| *c)
-                .filter(|c| !ok_set.contains(c))
-                .collect();
-            if !ok_set.is_empty() {
+            // Contents sealed, re-ingested or reclaimed while the files were read are not
+            // renewed: only a content whose holder is still the one that was checked.
+            let checked: BTreeSet<(ContentId, IngestId)> = ok.into_iter().collect();
+            let current = self.catalog.sealed_contents()?;
+            let mut renewed = BTreeSet::new();
+            let mut excluded = Vec::new();
+            for (c, h) in &current {
+                if checked.contains(&(*c, h.ingest)) {
+                    renewed.insert(*c);
+                } else {
+                    excluded.push(*c);
+                }
+            }
+            if !renewed.is_empty() {
                 self.record(
                     kind::SWEEP,
                     &Sweep {
                         location: loc.clone(),
-                        covered: ok_set.len() as u64,
-                        digest: sweep_digest(&ok_set),
+                        covered: renewed.len() as u64,
+                        digest: sweep_digest(&renewed),
                         excluded,
                         tool: format!("{tool} seal-check"),
                     },
                 )?;
             }
-            // A changed stat says nothing about the bytes: re-hash those files now and let
-            // the bytes decide (a failure recorded for the stat alone would also outvote the
-            // re-hash that proves the copy good). The breach itself is reported.
-            if !suspect.is_empty() {
-                let ids: Vec<ContentId> = suspect.iter().map(|s| s.0).collect();
-                let (ok, failed, bytes, uncached) = self.rehash(&ids)?;
-                report.rehashed += ok.len() + failed.len();
-                report.bytes += bytes;
-                report.failed.extend(failed.iter().cloned());
-                self.record_verification(&Verification {
-                    location: loc.clone(),
-                    method: Method::Full,
-                    ok,
-                    failed: failed.iter().map(|f| f.0).collect(),
-                    tool: format!("{tool} seal-check re-hash"),
-                    uncached,
-                })?;
-                done.extend(ids);
-                report.seal_changed = suspect;
-            }
+            report.seal_changed = suspect;
         }
-
-        // Last full re-hash per content (method full/sample/read-back count as a hash).
-        let hashed: BTreeMap<ContentId, Timestamp> = self.last_rehash(&loc)?;
-        if o.full || o.everything {
-            let mut due: Vec<(Option<Timestamp>, ContentId)> = all
-                .iter()
-                .filter(|(c, _)| !done.contains(c))
-                .map(|(c, _)| (hashed.get(c).copied(), *c))
-                .collect();
-            due.sort();
-            let total: u64 = all.iter().map(|a| a.1).sum();
-            // Pace: cover `total` within `full_period`, in runs every `interval`.
-            let paced = if policy.full_period.as_secs() > 0 {
-                let share = u128::from(total)
-                    * u128::try_from(policy.interval.as_secs().max(1)).unwrap_or(1)
-                    / u128::try_from(policy.full_period.as_secs()).unwrap_or(1);
-                u64::try_from(share).unwrap_or(u64::MAX).max(1)
-            } else {
-                total
-            };
-            let budget = if o.everything {
-                u64::MAX
-            } else {
-                paced.min(policy.budget_bytes)
-            };
-            let mut pick = Vec::new();
-            let mut sum = 0u64;
-            for (t, c) in due {
-                let overdue = t.is_none_or(|t| now.duration_since(t) >= policy.full_period);
-                if !o.everything && !overdue && sum >= budget {
-                    break;
-                }
-                if sum >= budget && !o.everything {
-                    break;
-                }
-                pick.push(c);
-                sum += c.size;
-            }
-            done.extend(pick.iter().copied());
-            let (ok, failed, bytes, uncached) = self.rehash(&pick)?;
-            report.rehashed += ok.len() + failed.len();
-            report.bytes += bytes;
-            report.failed.extend(failed.iter().cloned());
+        for b in out.batches {
+            report.rehashed += b.ok.len() + b.failed.len();
+            report.bytes += b.bytes;
+            report.failed.extend(b.failed.iter().cloned());
             self.record_verification(&Verification {
                 location: loc.clone(),
-                method: Method::Full,
-                ok,
-                failed: failed.iter().map(|f| f.0).collect(),
-                tool: tool.clone(),
-                uncached,
-            })?;
-        }
-        let rest: Vec<_> = all.iter().filter(|(c, ..)| !done.contains(c)).collect();
-        if o.sample && !rest.is_empty() {
-            let n = (all.len() * policy.sample_per_mille as usize)
-                .div_ceil(1000)
-                .max(1);
-            let mut pick = Vec::with_capacity(n);
-            let mut seed = [0u8; 8];
-            getrandom::fill(&mut seed).map_err(|e| Error::Io {
-                path: "getrandom".into(),
-                source: std::io::Error::other(e.to_string()),
-            })?;
-            let mut x = u64::from_le_bytes(seed) | 1;
-            for _ in 0..n {
-                // xorshift: uniform enough for picking a sample
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                pick.push(rest[usize::try_from(x % rest.len() as u64).unwrap_or(0)].0);
-            }
-            pick.sort();
-            pick.dedup();
-            let (ok, failed, bytes, uncached) = self.rehash(&pick)?;
-            report.rehashed += ok.len() + failed.len();
-            report.bytes += bytes;
-            report.failed.extend(failed.iter().cloned());
-            self.record_verification(&Verification {
-                location: loc.clone(),
-                method: Method::Sample,
-                ok,
-                failed: failed.iter().map(|f| f.0).collect(),
-                tool,
-                uncached,
+                method: b.method,
+                ok: b.ok,
+                failed: b.failed.iter().map(|f| f.0).collect(),
+                tool: format!("{tool}{}", b.tool_suffix),
+                uncached: b.uncached,
             })?;
         }
         let hashed = self.last_rehash(&loc)?;
-        report.overdue = all
+        report.overdue = self
+            .catalog
+            .sealed_contents()?
             .iter()
             .filter(|(c, _)| {
                 hashed
                     .get(c)
-                    .is_none_or(|t| now.duration_since(*t) >= policy.full_period)
+                    .is_none_or(|t| out.now.duration_since(*t) >= out.policy.full_period)
             })
             .count();
 
         let runs = self.fixity_dir().join("runs");
         create_dir_all_durable(&runs).map_err(io_at(&runs))?;
-        let name = format!("{}.json", now.strftime("%Y%m%dT%H%M%S%.3fZ"));
+        let name = format!("{}.json", out.now.strftime("%Y%m%dT%H%M%S%.3fZ"));
         write_durable(
             &runs,
             &name,
@@ -450,7 +573,6 @@ impl Archive {
         self.export_hash_list()?;
         Ok(report)
     }
-
     fn last_rehash(&self, loc: &str) -> Result<BTreeMap<ContentId, Timestamp>> {
         let mut st = self
             .catalog

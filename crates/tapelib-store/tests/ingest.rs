@@ -703,3 +703,35 @@ fn seal_check_journals_one_constant_size_sweep_and_rebuilds_identically() {
     let rebuilt = open(&root).catalog().dump().unwrap();
     assert_eq!(live, rebuilt, "rebuild-catalog = live (S3.5)");
 }
+
+#[test]
+fn overdue_contents_skip_pacing_but_not_the_hard_budget() {
+    let t = tempfile::tempdir().unwrap();
+    let mut a = open(&t.path().join("archive"));
+    let dir = t.path().join("card");
+    for i in 0..10 {
+        let f = dir.join(format!("F{i}.MP4"));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, vec![b'a' + i; 100]).unwrap();
+    }
+    ingest(&mut a, &FolderSource::new(&dir, "card").assume_read_only()).unwrap();
+    // Pacing alone would re-hash half of the archive per run; everything is overdue.
+    let mut policy = tapelib_store::fixity::Policy {
+        full_period: SignedDuration::from_secs(2),
+        interval: SignedDuration::from_secs(1),
+        budget_bytes: u64::MAX,
+        ..Default::default()
+    };
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let full = tapelib_store::fixity::RunOptions {
+        full: true,
+        ..Default::default()
+    };
+    let r = a.fixity(&policy, &full).unwrap();
+    assert_eq!(r.rehashed, 10, "overdue: not held back by pacing: {r:?}");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    policy.budget_bytes = 300;
+    let r = a.fixity(&policy, &full).unwrap();
+    assert_eq!(r.rehashed, 3, "the hard budget still holds: {r:?}");
+    assert_eq!(r.overdue, 7, "{r:?}");
+}

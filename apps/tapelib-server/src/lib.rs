@@ -53,6 +53,8 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub enroll: Arc<enroll::EnrollmentStore>,
     pub media: Arc<media::MediaRuntime>,
+    /// One fixity run at a time (API and scheduler).
+    pub fixity_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -710,10 +712,7 @@ async fn fixity_run(
     State(st): State<AppState>,
     Json(o): Json<fixity::RunOptions>,
 ) -> ApiResult<fixity::RunReport> {
-    let budget = st.cfg.fixity.clone();
-    Ok(Json(
-        with_archive(&st, move |a| Ok(fixity::run(a, &budget, &o)?)).await?,
-    ))
+    Ok(Json(fixity::run(&st, o).await?))
 }
 
 #[utoipa::path(delete, path = "/v1/contents/{cid}", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 501, description = "Deleting originals is not supported", body = ApiError)))]
@@ -805,6 +804,7 @@ pub async fn serve(
         cfg: cfg.clone(),
         enroll: Arc::new(enroll::EnrollmentStore::default()),
         media: Arc::new(media::MediaRuntime::default()),
+        fixity_gate: Arc::default(),
     };
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
