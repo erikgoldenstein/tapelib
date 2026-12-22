@@ -26,6 +26,19 @@ fn err(e: impl std::fmt::Display) -> Error {
     Error::Target(e.to_string())
 }
 
+fn encode_query_component(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 impl Client {
     /// `base` like `https://nas.tapelib:7443`; PEM files for the CA and this client's identity.
     pub fn new(base: &str, ca: &Path, cert: &Path, key: &Path) -> Result<Self> {
@@ -265,14 +278,49 @@ impl Client {
         self.get(&format!("/v1/ingests/{id}"))
     }
 
+    /// Like [`Client::status`], asking the server to compute the protection level without
+    /// counting `exclude_location` (used before reclaiming a travel store).
+    pub fn status_excluding(&self, id: IngestId, exclude_location: &str) -> Result<IngestStatus> {
+        let encoded = encode_query_component(exclude_location);
+        self.get(&format!("/v1/ingests/{id}?exclude_location={encoded}"))
+    }
+
     pub fn ingests(&self) -> Result<Vec<IngestStatus>> {
         self.get("/v1/ingests")
     }
 
     /// Reports verification results of a location the caller checked (agent, verifier).
+    /// Large ID lists are automatically chunked to stay well within HTTP body limits.
     pub fn report_verification(&self, v: &Verification) -> Result<()> {
-        self.post::<_, serde_json::Value>("/v1/verifications", v)
-            .map(|_| ())
+        const CHUNK: usize = 5_000;
+        if v.ok.len() <= CHUNK && v.failed.len() <= CHUNK {
+            return self
+                .post::<_, serde_json::Value>("/v1/verifications", v)
+                .map(|_| ());
+        }
+        for ok_chunk in v.ok.chunks(CHUNK) {
+            let part = Verification {
+                location: v.location.clone(),
+                method: v.method,
+                ok: ok_chunk.to_vec(),
+                failed: vec![],
+                tool: v.tool.clone(),
+                uncached: v.uncached,
+            };
+            self.post::<_, serde_json::Value>("/v1/verifications", &part)?;
+        }
+        for fail_chunk in v.failed.chunks(CHUNK) {
+            let part = Verification {
+                location: v.location.clone(),
+                method: v.method,
+                ok: vec![],
+                failed: fail_chunk.to_vec(),
+                tool: v.tool.clone(),
+                uncached: v.uncached,
+            };
+            self.post::<_, serde_json::Value>("/v1/verifications", &part)?;
+        }
+        Ok(())
     }
 
     /// Generic POST for admin calls.
@@ -354,7 +402,21 @@ impl Target for Client {
         .map(|_| ())
     }
     fn offer(&mut self, id: IngestId, files: Vec<Offered>) -> Result<Vec<ContentId>> {
-        self.post(&format!("/v1/ingests/{id}/offer"), &files)
+        const CHUNK: usize = 2_500;
+        if files.len() <= CHUNK {
+            return self.post(&format!("/v1/ingests/{id}/offer"), &files);
+        }
+        let mut missing = std::collections::BTreeSet::new();
+        for (idx, chunk) in files.chunks(CHUNK).enumerate() {
+            let path = if idx == 0 {
+                format!("/v1/ingests/{id}/offer")
+            } else {
+                format!("/v1/ingests/{id}/offer?append=true")
+            };
+            let part: Vec<ContentId> = self.post(&path, chunk)?;
+            missing.extend(part);
+        }
+        Ok(missing.into_iter().collect())
     }
     fn staged_len(&mut self, c: ContentId) -> Result<u64> {
         let v: serde_json::Value = self.get(&format!("/v1/contents/{c}/staged"))?;

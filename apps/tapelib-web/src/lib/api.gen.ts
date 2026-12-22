@@ -4510,7 +4510,10 @@ export interface operations {
     };
     status: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Compute the carrier protection level as if this location no longer held copies. */
+                exclude_location?: string;
+            };
             header?: never;
             path: {
                 /** @description Ingest ID */
@@ -4607,7 +4610,10 @@ export interface operations {
     };
     offer: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description When true, appends to an existing offer for batched large-card offers. */
+                append?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Ingest ID */

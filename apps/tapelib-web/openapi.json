@@ -1909,6 +1909,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "exclude_location",
+            "in": "query",
+            "description": "Compute the carrier protection level as if this location no longer held copies.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2036,6 +2045,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "append",
+            "in": "query",
+            "description": "When true, appends to an existing offer for batched large-card offers.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

@@ -274,3 +274,264 @@ fn a_travel_ingest_cut_short_is_resumed_not_left_behind() {
     let staged = std::fs::read_dir(ssd.root.join("staging/objects")).map_or(0, Iterator::count);
     assert_eq!(staged, 0, "no staged bytes left behind");
 }
+
+/// Regression test: without a replica, reclaiming travel stores MUST NEVER drop any ingest below
+/// `SafeToFormat` (down to a single copy on the NAS).
+#[test]
+fn reclaim_refuses_to_leave_only_one_copy_without_replica() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("pki");
+    pki::init(&p, "test").unwrap();
+    pki::issue(
+        &p,
+        None,
+        "localhost",
+        &["localhost".into()],
+        &p.join("server"),
+    )
+    .unwrap();
+    pki::issue(&p, Some(Role::Agent), "laptop", &[], &p.join("laptop")).unwrap();
+    pki::issue(&p, Some(Role::Verifier), "replica", &[], &p.join("replica")).unwrap();
+
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let trip = Agent::new(agent_cfg(t.path(), dead_port));
+    let card1 = card(&t.path().join("card1"), 1);
+    trip.ingest(&card1).unwrap();
+    trip.ingest(&card(&t.path().join("card2"), 2)).unwrap();
+    trip.ingest(&card1).unwrap();
+
+    let cfg = ServerCfg {
+        listen: "127.0.0.1:0".into(),
+        root: t.path().join("nas"),
+        location: LocationCfg {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age_days: 7,
+            store: "local".into(),
+        },
+        numcopies: 2,
+        tls: Tls {
+            ca: p.join("ca.pem"),
+            ca_key: None,
+            cert: p.join("server.pem"),
+            key: p.join("server.key"),
+            revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
+        },
+        immutability: "none".into(),
+        fixity: Fixity {
+            interval_s: 0,
+            ..Fixity::default()
+        },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
+        locations: vec![
+            LocationCfg {
+                id: "laptop/disk".into(),
+                device: "laptop".into(),
+                domain: FailureDomain::Travel,
+                max_age_days: 30,
+                store: "travel".into(),
+            },
+            LocationCfg {
+                id: "laptop/ssd".into(),
+                device: "ssd-1".into(),
+                domain: FailureDomain::Travel,
+                max_age_days: 30,
+                store: "travel".into(),
+            },
+        ],
+    };
+    let archive = tapelib_server::open_archive(&cfg).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let th = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tapelib_server::serve(cfg, archive, tx, async {
+                let _ = stop_rx.await;
+            }))
+            .unwrap();
+    });
+    let port = rx.blocking_recv().unwrap().port();
+    let home = Agent::new(agent_cfg(t.path(), port));
+    home.sync().unwrap();
+
+    let c = Client::new(
+        &format!("https://localhost:{port}"),
+        &p.join("ca.pem"),
+        &p.join("replica.pem"),
+        &p.join("replica.key"),
+    )
+    .unwrap();
+    assert!(
+        c.ingests()
+            .unwrap()
+            .iter()
+            .all(|s| s.level == Some(Level::SafeToFormat)),
+        "NAS + travel stores = SafeToFormat"
+    );
+
+    // Reclaim without any replica: at most the redundant first travel copy (laptop/disk) may go;
+    // the second travel copy (laptop/ssd) MUST be kept so both cards remain SafeToFormat (2 copies).
+    let reclaimed = home.reclaim().unwrap();
+    assert_eq!(
+        reclaimed.len(),
+        3,
+        "only the redundant travel store may be reclaimed: {reclaimed:?}"
+    );
+    let after = c.ingests().unwrap();
+    assert!(
+        after.iter().all(|s| s.level == Some(Level::SafeToFormat)),
+        "cards must stay SafeToFormat after reclaim without replica: {after:?}"
+    );
+    assert!(
+        std::fs::read_dir(t.path().join("travel-ssd/originals/ingests"))
+            .unwrap()
+            .any(|_| true),
+        "travel-ssd must keep its sealed copies as the second copy"
+    );
+    // A second reclaim removes nothing.
+    assert_eq!(home.reclaim().unwrap(), Vec::<String>::new());
+
+    let _ = stop.send(());
+    th.join().unwrap();
+}
+
+fn remove_mp4s(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                remove_mp4s(&path);
+            } else if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("MP4"))
+            {
+                let mut file_perms = std::fs::metadata(&path).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                file_perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, file_perms);
+                if let Some(parent) = path.parent() {
+                    let mut dir_perms = std::fs::metadata(parent).unwrap().permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    dir_perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(parent, dir_perms);
+                }
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+}
+
+/// Regression test: if travel files are deleted/corrupted on disk, `sync()` MUST NOT vouch for
+/// them with fresh verifications; home must drop the missing travel copy.
+#[test]
+fn sync_does_not_vouch_for_deleted_travel_files() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("pki");
+    pki::init(&p, "test").unwrap();
+    pki::issue(
+        &p,
+        None,
+        "localhost",
+        &["localhost".into()],
+        &p.join("server"),
+    )
+    .unwrap();
+    pki::issue(&p, Some(Role::Agent), "laptop", &[], &p.join("laptop")).unwrap();
+    pki::issue(&p, Some(Role::Verifier), "replica", &[], &p.join("replica")).unwrap();
+
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let mut cfg_agent = agent_cfg(t.path(), dead_port);
+    cfg_agent.travel.truncate(1); // single travel store (laptop/disk)
+    cfg_agent.numcopies = 1;
+    let trip = Agent::new(cfg_agent.clone());
+    trip.ingest(&card(&t.path().join("card1"), 1)).unwrap();
+
+    let cfg = ServerCfg {
+        listen: "127.0.0.1:0".into(),
+        root: t.path().join("nas"),
+        location: LocationCfg {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age_days: 7,
+            store: "local".into(),
+        },
+        numcopies: 2,
+        tls: Tls {
+            ca: p.join("ca.pem"),
+            ca_key: None,
+            cert: p.join("server.pem"),
+            key: p.join("server.key"),
+            revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
+        },
+        immutability: "none".into(),
+        fixity: Fixity {
+            interval_s: 0,
+            ..Fixity::default()
+        },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
+        locations: vec![LocationCfg {
+            id: "laptop/disk".into(),
+            device: "laptop".into(),
+            domain: FailureDomain::Travel,
+            max_age_days: 30,
+            store: "travel".into(),
+        }],
+    };
+    let archive = tapelib_server::open_archive(&cfg).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let th = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tapelib_server::serve(cfg, archive, tx, async {
+                let _ = stop_rx.await;
+            }))
+            .unwrap();
+    });
+    let port = rx.blocking_recv().unwrap().port();
+    cfg_agent.server.as_mut().unwrap().url = format!("https://localhost:{port}");
+    let home = Agent::new(cfg_agent);
+    home.sync().unwrap();
+
+    let c = Client::new(
+        &format!("https://localhost:{port}"),
+        &p.join("ca.pem"),
+        &p.join("replica.pem"),
+        &p.join("replica.key"),
+    )
+    .unwrap();
+    assert_eq!(c.ingests().unwrap()[0].level, Some(Level::SafeToFormat));
+
+    // Delete the sealed travel original files on disk!
+    remove_mp4s(&t.path().join("travel-disk/originals"));
+
+    // Sync again: the agent must re-read disk, detect the missing file, report failure,
+    // and home must drop the card from SafeToFormat to Ingested.
+    home.sync().unwrap();
+    let statuses = c.ingests().unwrap();
+    assert_eq!(
+        statuses[0].level,
+        Some(Level::Ingested),
+        "deleted travel file must drop card from SafeToFormat to Ingested: {statuses:?}"
+    );
+
+    let _ = stop.send(());
+    th.join().unwrap();
+}

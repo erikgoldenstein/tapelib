@@ -410,7 +410,6 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(begin, list))
         .routes(routes!(status))
         .routes(routes!(scanned))
-        .routes(routes!(offer))
         .routes(routes!(staged))
         .routes(routes!(verify))
         .routes(routes!(seal))
@@ -443,15 +442,12 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(analysis::list_proposals))
         .routes(routes!(analysis::accept_proposal))
         .routes(routes!(analysis::reject_proposal))
-        .routes(routes!(have))
-        .routes(routes!(verifications))
         .routes(routes!(hashlist))
         .routes(routes!(fixity_run))
         .routes(routes!(clips))
         .routes(routes!(clips_search))
         .routes(routes!(clips_search_parse))
         .routes(routes!(list_tags, update_tags))
-        .routes(routes!(list_luts, upload_lut))
         .routes(routes!(get_lut, delete_lut))
         .routes(routes!(upsert_lut_rule))
         .routes(routes!(delete_lut_rule))
@@ -469,13 +465,25 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(events))
         .routes(routes!(views))
         .routes(routes!(checkout))
-        .routes(routes!(send_project, projects))
         .routes(routes!(project_plan))
         .routes(routes!(render_jobs))
         .routes(routes!(get_render, put_render, add_render))
         .routes(routes!(enroll_ca))
         .routes(routes!(enroll_create_token))
         .routes(routes!(enroll_redeem))
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(offer))
+                .routes(routes!(have))
+                .routes(routes!(verifications))
+                .routes(routes!(send_project, projects))
+                .layer(axum::extract::DefaultBodyLimit::max(64 << 20)),
+        )
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(list_luts, upload_lut))
+                .layer(axum::extract::DefaultBodyLimit::max(20 << 20)),
+        )
         .split_for_parts()
 }
 
@@ -689,15 +697,25 @@ async fn scanned(
     Ok(Json(serde_json::json!({})))
 }
 
-#[utoipa::path(post, path = "/v1/ingests/{id}/offer", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = Vec<Offered>, responses((status = 200, description = "Contents the server still needs", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct OfferQuery {
+    /// When true, appends to an existing offer for batched large-card offers.
+    #[serde(default)]
+    append: Option<bool>,
+}
+
+#[utoipa::path(post, path = "/v1/ingests/{id}/offer", tag = "ingest", params(("id" = String, Path, description = "Ingest ID"), OfferQuery), request_body = Vec<Offered>, responses((status = 200, description = "Contents the server still needs", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
 async fn offer(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
+    Query(q): Query<OfferQuery>,
     Json(files): Json<Vec<Offered>>,
 ) -> ApiResult<Vec<ContentId>> {
     let id = ingest_id(&id)?;
+    let append = q.append.unwrap_or(false);
     Ok(Json(
-        with_archive(&st, move |a| Ok(a.offer(id, files)?)).await?,
+        with_archive(&st, move |a| Ok(a.offer_batch(id, files, append)?)).await?,
     ))
 }
 
@@ -788,7 +806,11 @@ async fn fail(
     Ok(Json(serde_json::json!({})))
 }
 
-fn status_of(a: &Archive, id: IngestId) -> Result<Option<IngestStatus>, ApiFailure> {
+fn status_of(
+    a: &Archive,
+    id: IngestId,
+    exclude_location: Option<&str>,
+) -> Result<Option<IngestStatus>, ApiFailure> {
     let open = a
         .open_ingests()
         .into_iter()
@@ -798,7 +820,10 @@ fn status_of(a: &Archive, id: IngestId) -> Result<Option<IngestStatus>, ApiFailu
         return Ok(None);
     };
     let level = if row.state == "sealed" {
-        Some(a.carrier_level(&a.catalog().manifest(id).map_err(Error::from)?)?)
+        Some(a.carrier_level_excluding(
+            &a.catalog().manifest(id).map_err(Error::from)?,
+            exclude_location,
+        )?)
     } else {
         None
     };
@@ -813,13 +838,23 @@ fn status_of(a: &Archive, id: IngestId) -> Result<Option<IngestStatus>, ApiFailu
     }))
 }
 
-#[utoipa::path(get, path = "/v1/ingests/{id}", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, body = IngestStatus), (status = "default", description = "Error", body = ApiError)))]
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct StatusQuery {
+    /// Compute the carrier protection level as if this location no longer held copies.
+    #[serde(default)]
+    exclude_location: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/ingests/{id}", tag = "ingest", params(("id" = String, Path, description = "Ingest ID"), StatusQuery), responses((status = 200, body = IngestStatus), (status = "default", description = "Error", body = ApiError)))]
 async fn status(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
+    Query(q): Query<StatusQuery>,
 ) -> ApiResult<IngestStatus> {
     let id = ingest_id(&id)?;
-    with_archive(&st, move |a| status_of(a, id))
+    let exclude = q.exclude_location;
+    with_archive(&st, move |a| status_of(a, id, exclude.as_deref()))
         .await?
         .map(Json)
         .ok_or_else(|| {
@@ -837,7 +872,7 @@ async fn list(State(st): State<AppState>) -> ApiResult<Vec<IngestStatus>> {
         let mut out = Vec::new();
         for r in a.catalog().ingests().map_err(Error::from)? {
             if let Ok(id) = r.id.parse() {
-                out.extend(status_of(a, id)?);
+                out.extend(status_of(a, id, None)?);
             }
         }
         Ok(out)

@@ -400,7 +400,7 @@ impl Agent {
         let mut map = self.sync_map();
         let mut done = Vec::new();
         for t in &self.cfg.travel {
-            let Ok(a) = self.travel_archive(t) else {
+            let Ok(mut a) = self.travel_archive(t) else {
                 continue;
             };
             let mut rows: Vec<_> = a
@@ -437,23 +437,37 @@ impl Agent {
                     self.save_sync_map(&map)?;
                     done.push(s.ingest.to_string());
                 }
-                // The travel copy is a verified copy on the agent's device (renewed every sync).
-                let verified: Vec<ContentId> = a
-                    .catalog()
-                    .last_verified(&t.id)?
-                    .into_iter()
-                    .filter(|(c, _, ok)| *ok && contents.contains(c))
-                    .map(|(c, _, _)| c)
-                    .collect();
-                if !verified.is_empty() {
-                    let _ = home.report_verification(&Verification {
-                        location: t.id.clone(),
-                        method: Method::Copy,
-                        ok: verified,
-                        failed: vec![],
-                        tool: format!("tapelib-agent {}", env!("CARGO_PKG_VERSION")),
-                        uncached: true,
+                // Verify travel files on disk uncached before vouching for them to home:
+                // missing or corrupt files must be reported as failed, never silently renewed.
+                let unique: std::collections::BTreeSet<ContentId> =
+                    contents.iter().copied().collect();
+                let mut ok = Vec::new();
+                let mut failed = Vec::new();
+                let mut uncached = true;
+                for c in unique {
+                    let verified_ok = a.content_path(c)?.is_some_and(|p| {
+                        tapelib_io::hash_uncached(&p).is_ok_and(|r| {
+                            uncached &= r.is_guaranteed();
+                            r.digests.id == c
+                        })
                     });
+                    if verified_ok {
+                        ok.push(c);
+                    } else {
+                        failed.push(c);
+                    }
+                }
+                if !ok.is_empty() || !failed.is_empty() {
+                    let v = Verification {
+                        location: t.id.clone(),
+                        method: Method::Full,
+                        ok,
+                        failed,
+                        tool: format!("tapelib-agent {}", env!("CARGO_PKG_VERSION")),
+                        uncached,
+                    };
+                    let _ = a.record_verification(&v);
+                    let _ = home.report_verification(&v);
                 }
             }
         }
@@ -487,7 +501,12 @@ impl Agent {
                 let Ok(hid) = h.parse::<IngestId>() else {
                     continue;
                 };
-                let level = home.status(hid)?.level.unwrap_or(Level::None);
+                // Ask home for the protection level WITHOUT counting this travel store, so
+                // reclaiming can never drop an ingest below SafeToFormat (e.g. down to 1 copy).
+                let level = home
+                    .status_excluding(hid, &t.id)?
+                    .level
+                    .unwrap_or(Level::None);
                 if level < Level::SafeToFormat {
                     continue;
                 }

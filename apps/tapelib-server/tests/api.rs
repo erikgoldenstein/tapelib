@@ -778,3 +778,42 @@ fn hierarchical_project_tags_and_natural_language_search() {
     assert_eq!(hits_p10[0].clip.id, cid1);
     assert_eq!(hits_p10[0].tags.len(), 2);
 }
+
+/// Regression test: 30,000 verification IDs and >2 MiB project uploads must succeed (never 413).
+#[test]
+fn large_verifications_and_project_uploads_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    let srv = start(dir.path(), &pki);
+    let verifier = client(&pki, "replica", &srv);
+    let admin = client(&pki, "me", &srv);
+
+    // 30,000 content IDs exceeds axum's 2 MiB default limit (~2.3 MiB JSON):
+    // both batched Client::report_verification and single-shot POST /v1/verifications succeed.
+    let ids: Vec<ContentId> = (0u32..30_000)
+        .map(|i| ContentId::of(&i.to_le_bytes()))
+        .collect();
+    let v = Verification {
+        location: "replica".into(),
+        method: Method::Full,
+        ok: ids,
+        failed: vec![],
+        tool: "test".into(),
+        uncached: true,
+    };
+    verifier.report_verification(&v).unwrap();
+    verifier
+        .post_json::<_, serde_json::Value>("/v1/verifications", &v)
+        .unwrap();
+
+    // 3 MiB project upload must NOT hit 413 Payload Too Large (may still fail OTIO parsing with 400).
+    let big_project = vec![b' '; 3 * 1024 * 1024];
+    let err = admin
+        .post_bytes::<serde_json::Value>("/v1/projects?name=huge.otio", big_project)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains("413"),
+        "3 MiB project upload must not return 413 Payload Too Large: {err}"
+    );
+}

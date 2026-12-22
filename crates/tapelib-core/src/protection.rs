@@ -97,10 +97,25 @@ impl Facts {
     /// The locations holding a current, verified copy of `content`.
     #[must_use]
     pub fn current_copies(&self, content: ContentId, now: Timestamp) -> Vec<&Location> {
+        self.current_copies_excluding(content, now, None)
+    }
+
+    /// Like [`Facts::current_copies`], optionally excluding one location ID (used before
+    /// reclaiming a travel store to ensure remaining copies still meet the target level).
+    #[must_use]
+    pub fn current_copies_excluding(
+        &self,
+        content: ContentId,
+        now: Timestamp,
+        exclude_location: Option<&str>,
+    ) -> Vec<&Location> {
         self.latest
             .range((content, String::new())..)
             .take_while(|((c, _), _)| *c == content)
             .filter_map(|((_, loc), &(at, ok))| {
+                if exclude_location == Some(loc.as_str()) {
+                    return None;
+                }
                 let l = self.locations.get(loc)?;
                 let current = ok && at <= now && now.duration_since(at) <= l.max_age;
                 current.then_some(l)
@@ -110,9 +125,20 @@ impl Facts {
 
     #[must_use]
     pub fn level(&self, content: ContentId, policy: Policy, now: Timestamp) -> Level {
+        self.level_excluding(content, policy, now, None)
+    }
+
+    #[must_use]
+    pub fn level_excluding(
+        &self,
+        content: ContentId,
+        policy: Policy,
+        now: Timestamp,
+        exclude_location: Option<&str>,
+    ) -> Level {
         // One vote per device; a device's domains are those of its counted locations.
         let mut devices: BTreeMap<&str, BTreeSet<FailureDomain>> = BTreeMap::new();
-        for l in self.current_copies(content, now) {
+        for l in self.current_copies_excluding(content, now, exclude_location) {
             devices.entry(&l.device).or_default().insert(l.domain);
         }
         if devices.is_empty() {
@@ -152,10 +178,22 @@ pub fn carrier_level(
     policy: Policy,
     now: Timestamp,
 ) -> Level {
+    carrier_level_excluding(facts, entries, policy, now, None)
+}
+
+/// Like [`carrier_level`], computing the level as if `exclude_location` no longer held any copies.
+#[must_use]
+pub fn carrier_level_excluding(
+    facts: &Facts,
+    entries: &[ManifestEntry],
+    policy: Policy,
+    now: Timestamp,
+    exclude_location: Option<&str>,
+) -> Level {
     entries
         .iter()
         .map(|e| match e {
-            ManifestEntry::File(c) => facts.level(*c, policy, now),
+            ManifestEntry::File(c) => facts.level_excluding(*c, policy, now, exclude_location),
             ManifestEntry::Unreadable => Level::None,
         })
         .min()

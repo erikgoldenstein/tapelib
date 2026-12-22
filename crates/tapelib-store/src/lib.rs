@@ -46,7 +46,7 @@ use tapelib_core::ingest::{
     self as core_ingest, CarrierFacts, Evidence, Ingest, Manifest, ManifestFile, Stored,
     WalkAccounting,
 };
-use tapelib_core::protection::{Level, Location, Policy, carrier_level};
+use tapelib_core::protection::{Level, Location, Policy};
 use tapelib_io::durable::{create_dir_all_durable, fsync_dir, write_durable};
 use tapelib_io::{hash_reader, hash_uncached};
 use tapelib_journal::Journal;
@@ -507,6 +507,17 @@ impl Archive {
 
     /// The have-list exchange: records the offer and answers which contents must be sent.
     pub fn offer(&mut self, id: IngestId, files: Vec<Offered>) -> Result<Vec<ContentId>> {
+        self.offer_batch(id, files, false)
+    }
+
+    /// Like [`Archive::offer`]; when `append` is true, appends to an existing offer for batched
+    /// large-card uploads rather than replacing it.
+    pub fn offer_batch(
+        &mut self,
+        id: IngestId,
+        files: Vec<Offered>,
+        append: bool,
+    ) -> Result<Vec<ContentId>> {
         if !matches!(self.open.get(&id), Some(Open::Scanned(_))) {
             return Err(Error::WrongState {
                 id,
@@ -526,14 +537,21 @@ impl Archive {
                 missing.insert(d.id);
             }
         }
+        let combined = if append {
+            let mut prev = self.offers.remove(&id).unwrap_or_default();
+            prev.extend(files);
+            prev
+        } else {
+            files
+        };
         let d = self.ingest_state_dir(id);
         write_durable(
             &d,
             "offer.json",
-            &serde_json::to_vec(&files).map_err(tapelib_journal::Error::Payload)?,
+            &serde_json::to_vec(&combined).map_err(tapelib_journal::Error::Payload)?,
         )
         .map_err(io_at(&d))?;
-        self.offers.insert(id, files);
+        self.offers.insert(id, combined);
         Ok(missing.into_iter().collect())
     }
 
@@ -665,13 +683,24 @@ impl Archive {
 
     /// The level a carrier's manifest has reached now.
     pub fn carrier_level(&self, manifest: &Manifest) -> Result<Level> {
+        self.carrier_level_excluding(manifest, None)
+    }
+
+    /// Like [`Archive::carrier_level`], optionally excluding one location ID (used to ensure
+    /// reclaiming a travel location does not drop the carrier below `SafeToFormat`).
+    pub fn carrier_level_excluding(
+        &self,
+        manifest: &Manifest,
+        exclude_location: Option<&str>,
+    ) -> Result<Level> {
         let contents: Vec<ContentId> = manifest.files.iter().filter_map(|f| f.content).collect();
         let facts = self.catalog.facts(Some(&contents))?;
-        Ok(carrier_level(
+        Ok(tapelib_core::protection::carrier_level_excluding(
             &facts,
             &manifest.protection_entries(),
             self.cfg.policy,
             self.clock.now(),
+            exclude_location,
         ))
     }
 
