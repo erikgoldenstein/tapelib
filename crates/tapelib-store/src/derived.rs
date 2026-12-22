@@ -186,11 +186,27 @@ impl Archive {
 
     /// The file of a derivative, if present.
     pub fn derivative_path(&self, c: ContentId, recipe: &str) -> Result<Option<PathBuf>> {
-        Ok(self
-            .catalog()
-            .derivatives()?
-            .remove(&(c, recipe.to_owned()))
-            .map(|d| self.config().root.join(d.path))
-            .filter(|p: &PathBuf| Path::exists(p)))
+        Ok(
+            derivative_for_from_catalog(&self.config().root, self.catalog(), c, recipe)?
+                .map(|(p, _)| p),
+        )
+    }
+}
+
+/// Read-only O(1) lookup for a derivative file path and metadata using a read-pool `Catalog`.
+pub fn derivative_for_from_catalog(
+    root: &Path,
+    catalog: &tapelib_catalog::Catalog,
+    c: ContentId,
+    recipe: &str,
+) -> Result<Option<(PathBuf, event::Derived)>> {
+    let Some(d) = catalog.derivative_for(c, recipe)? else {
+        return Ok(None);
+    };
+    let path = root.join(&d.path);
+    if path.exists() {
+        Ok(Some((path, d)))
+    } else {
+        Ok(None)
     }
 }

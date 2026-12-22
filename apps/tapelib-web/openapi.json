@@ -5295,6 +5295,17 @@
           "stream_presets"
         ],
         "properties": {
+          "analysis_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AnalysisExecutor",
+                "description": "Configured clip-analysis executor mode so the clip review page doesn't need to fetch the\nfull archive's `/v1/analysis` overview just to know whether the host can run analysis."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "asset_tag": {
             "type": "string"
           },

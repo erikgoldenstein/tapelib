@@ -1127,6 +1127,9 @@ impl AnalysisStore {
     /// Reconciles materialized proposals in `derived/analysis.db` with the authoritative
     /// journaled `annotation_decisions` from `catalog/catalog.db`.
     pub fn reconcile_decisions(&mut self, decisions: &[AnnotationDecisionRow]) -> Result<usize> {
+        if decisions.is_empty() {
+            return Ok(0);
+        }
         let mut by_proposal: HashMap<&str, (ProposalStatus, u64)> = HashMap::new();
         let mut by_semantic: HashMap<&str, (ProposalStatus, u64)> = HashMap::new();
         for row in decisions {
@@ -1138,32 +1141,54 @@ impl AnalysisStore {
             by_semantic.insert(row.semantic_key.as_str(), (status, row.seq));
         }
 
+        // Fast read-only pre-check: avoid opening a write transaction on every proposal read when
+        // every materialized proposal is already synchronized with the journaled decisions.
+        let mut pending_updates: Vec<(String, ProposalStatus, u64)> = Vec::new();
+        {
+            let mut st = self
+                .db
+                .prepare("SELECT id, semantic_key, status, decision_seq FROM analysis_proposals")?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, sem, cur_st, cur_seq) = row?;
+                if let Some(&(status, seq)) = by_proposal
+                    .get(id.as_str())
+                    .or_else(|| by_semantic.get(sem.as_str()))
+                {
+                    let want_st = status_to_str(status);
+                    let want_seq = Some(i64::try_from(seq).unwrap_or(i64::MAX));
+                    if cur_st != want_st || cur_seq != want_seq {
+                        pending_updates.push((id, status, seq));
+                    }
+                }
+            }
+        }
+        if pending_updates.is_empty() {
+            return Ok(0);
+        }
+
         let tx = self.db.transaction()?;
         let mut updated = 0usize;
-        let ids: Vec<(String, String)> = {
-            let mut st = tx.prepare("SELECT id, semantic_key FROM analysis_proposals")?;
-            let rows =
-                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
         let now_str = Timestamp::now().to_string();
-        for (id, sem) in ids {
-            if let Some(&(status, seq)) = by_proposal
-                .get(id.as_str())
-                .or_else(|| by_semantic.get(sem.as_str()))
-            {
-                let n = tx.execute(
-                    "UPDATE analysis_proposals SET status = ?1, decision_seq = ?2, updated_at = ?3
-                     WHERE id = ?4 AND (status != ?1 OR decision_seq IS NOT ?2)",
-                    params![
-                        status_to_str(status),
-                        i64::try_from(seq).unwrap_or(i64::MAX),
-                        &now_str,
-                        &id,
-                    ],
-                )?;
-                updated += n;
-            }
+        for (id, status, seq) in pending_updates {
+            let n = tx.execute(
+                "UPDATE analysis_proposals SET status = ?1, decision_seq = ?2, updated_at = ?3
+                 WHERE id = ?4 AND (status != ?1 OR decision_seq IS NOT ?2)",
+                params![
+                    status_to_str(status),
+                    i64::try_from(seq).unwrap_or(i64::MAX),
+                    &now_str,
+                    &id,
+                ],
+            )?;
+            updated += n;
         }
         if updated > 0 {
             let _ = Self::bump_revision_tx(&tx)?;

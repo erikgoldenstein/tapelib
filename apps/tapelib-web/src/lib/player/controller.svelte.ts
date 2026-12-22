@@ -82,11 +82,10 @@ export class PlayerController {
 
 	updateConfig(cfg: PlayerConfig): void {
 		const changedContent = cfg.contentId !== this.config.contentId;
+		const prevDur = this.duration;
 		this.config = cfg;
-		if (cfg.durationS && cfg.durationS > 0) {
-			this.duration = cfg.durationS;
-		}
 		if (changedContent) {
+			this.duration = cfg.durationS && cfg.durationS > 0 ? cfg.durationS : 0;
 			this.hlsBridge.destroy();
 			this.hlsContentId = '';
 			this.hlsDisabledForContent = false;
@@ -97,9 +96,24 @@ export class PlayerController {
 			this.bufferAheadS = 0;
 			this.error = '';
 			this.playing = false;
+			this.wantAutoPlay = false;
 			this.pendingSeekTo = null;
 			this.initSource(cfg);
 			this.syncMedia();
+			return;
+		}
+		if (cfg.durationS && cfg.durationS > 0) {
+			this.duration = cfg.durationS;
+			// If deep inspection resolved duration for an idle clip still on fMP4, promote cleanly to HLS once.
+			if (
+				prevDur <= 0 &&
+				!this.playing &&
+				this.currentTime < 0.25 &&
+				this.transportMode === 'fmp4' &&
+				this.canUseHls()
+			) {
+				this.syncMedia();
+			}
 		}
 	}
 
@@ -372,7 +386,7 @@ export class PlayerController {
 		this.buffered = [];
 		this.bufferAheadS = 0;
 		this.buffering = true;
-		this.wantAutoPlay = wasPlaying || true;
+		this.wantAutoPlay = wasPlaying;
 		this.reloadNonce++;
 		this.showOsd(
 			next.kind === 'auto'

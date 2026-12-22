@@ -1048,7 +1048,7 @@ pub async fn serve(
         archive: Arc::new(Mutex::new(archive)),
         cfg: cfg.clone(),
         enroll: Arc::new(enroll::EnrollmentStore::default()),
-        media: Arc::new(media::MediaRuntime::default()),
+        media: Arc::new(media::MediaRuntime::new(cfg.root.clone())),
         analysis: analysis_rt,
         fixity_gate: Arc::default(),
         snapshot: Arc::default(),
@@ -1058,6 +1058,18 @@ pub async fn serve(
         workers: Arc::default(),
         live_log: Arc::default(),
     };
+    // Prewarm the indexed library memo in the background so the very first clip open is instant.
+    {
+        let warm = state.clone();
+        tokio::spawn(async move {
+            let memo = warm.library.clone();
+            let _ = with_reader(&warm, move |cat| {
+                let _ = memo.organized(cat)?;
+                Ok(())
+            })
+            .await;
+        });
+    }
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
     }
@@ -1116,7 +1128,32 @@ async fn content_metadata(
 ) -> ApiResult<media::ContentMetadata> {
     let c = content_id(&cid)?;
     let rt = st.media.clone();
-    let snap = with_archive(&st, move |a| Ok(media::snapshot_metadata(a, &rt, c)?)).await?;
+    let memo = st.library.clone();
+    let root = st.cfg.root.clone();
+    let policy = Policy {
+        numcopies: st.cfg.numcopies,
+    };
+    let analysis_mode = st.cfg.analysis.mode;
+    let snap = with_reader(&st, move |cat| {
+        let now = jiff::Timestamp::now();
+        let org = memo.organized(cat)?;
+        let clip = org.clip_of(c).cloned();
+        let (shoot_id, shoot_name) = org.shoot_info_of(c);
+        let cards = memo.cards(cat, policy, now, &rt)?;
+        Ok(media::snapshot_metadata_from_catalog(
+            cat,
+            &root,
+            policy,
+            now,
+            clip,
+            shoot_id,
+            shoot_name,
+            &cards,
+            c,
+            analysis_mode,
+        )?)
+    })
+    .await?;
     if snap.meta.size.is_none()
         && snap.meta.holder.is_none()
         && snap.meta.occurrences.is_empty()
@@ -1128,12 +1165,16 @@ async fn content_metadata(
             format!("unknown content {c}"),
         ));
     }
-    let inspect_res = if q.inspect
-        && let Some(path) = snap.original_path.clone()
-    {
-        Some(media::inspect_isolated(&st.media, c, &path).await)
+    let inspect_res = if q.inspect {
+        if let Some(path) = snap.original_path.clone() {
+            Some(media::inspect_isolated(&st.media, c, &path).await)
+        } else {
+            None
+        }
     } else {
-        None
+        // Fast path (`inspect=false`): attach cached / disk-persisted inspection immediately
+        // without ever spawning a GStreamer subprocess or waiting on an in-flight inspection!
+        st.media.peek_inspect(c).map(Ok)
     };
     Ok(Json(media::finalize_metadata(snap, inspect_res)))
 }
@@ -1145,8 +1186,9 @@ async fn content_stream(
     Query(q): Query<media::StreamQuery>,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
-    let path = with_archive(&st, move |a| {
-        a.content_path(c)?.ok_or_else(|| {
+    let root = st.cfg.root.clone();
+    let path = with_reader(&st, move |cat| {
+        tapelib_store::fixity::content_path_from_catalog(&root, cat, c)?.ok_or_else(|| {
             api_err(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -1164,8 +1206,9 @@ async fn content_hls_master(
     UrlPath(cid): UrlPath<String>,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
-    let path = with_archive(&st, move |a| {
-        a.content_path(c)?.ok_or_else(|| {
+    let root = st.cfg.root.clone();
+    let path = with_reader(&st, move |cat| {
+        tapelib_store::fixity::content_path_from_catalog(&root, cat, c)?.ok_or_else(|| {
             api_err(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -1184,8 +1227,9 @@ async fn content_hls_index(
     Query(q): Query<hls::HlsQualityQuery>,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
-    let path = with_archive(&st, move |a| {
-        a.content_path(c)?.ok_or_else(|| {
+    let root = st.cfg.root.clone();
+    let path = with_reader(&st, move |cat| {
+        tapelib_store::fixity::content_path_from_catalog(&root, cat, c)?.ok_or_else(|| {
             api_err(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -1215,8 +1259,9 @@ async fn content_hls_segment(
                 format!("invalid HLS segment {segment:?}"),
             )
         })?;
-    let path = with_archive(&st, move |a| {
-        a.content_path(c)?.ok_or_else(|| {
+    let root = st.cfg.root.clone();
+    let path = with_reader(&st, move |cat| {
+        tapelib_store::fixity::content_path_from_catalog(&root, cat, c)?.ok_or_else(|| {
             api_err(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -1235,8 +1280,9 @@ async fn content_poster(
     Query(q): Query<media::PosterQuery>,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
-    let path = with_archive(&st, move |a| {
-        a.content_path(c)?.ok_or_else(|| {
+    let root = st.cfg.root.clone();
+    let path = with_reader(&st, move |cat| {
+        tapelib_store::fixity::content_path_from_catalog(&root, cat, c)?.ok_or_else(|| {
             api_err(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -1255,22 +1301,23 @@ async fn content_sprite(
     Query(q): Query<media::SpriteQuery>,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
-    let (path, prebuilt) = with_archive(&st, move |a| {
-        let path = a.content_path(c)?.ok_or_else(|| {
-            api_err(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                format!("content {c} is not stored here"),
-            )
-        })?;
-        let prebuilt = a.derivative_path(c, "sprite-160")?.and_then(|sp| {
-            a.catalog()
-                .derivatives()
-                .ok()?
-                .remove(&(c, "sprite-160".to_owned()))
-                .and_then(|d| serde_json::from_value::<media::SpriteMeta>(d.made).ok())
-                .map(|meta| (sp, meta))
-        });
+    let root = st.cfg.root.clone();
+    let (path, prebuilt) = with_reader(&st, move |cat| {
+        let path =
+            tapelib_store::fixity::content_path_from_catalog(&root, cat, c)?.ok_or_else(|| {
+                api_err(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("content {c} is not stored here"),
+                )
+            })?;
+        let prebuilt =
+            tapelib_store::derived::derivative_for_from_catalog(&root, cat, c, "sprite-160")?
+                .and_then(|(sp, d)| {
+                    serde_json::from_value::<media::SpriteMeta>(d.made)
+                        .ok()
+                        .map(|meta| (sp, meta))
+                });
         Ok((path, prebuilt))
     })
     .await?;
@@ -1446,18 +1493,13 @@ async fn analysis_scheduler(st: AppState) {
 async fn cards(State(st): State<AppState>) -> ApiResult<Vec<tapelib_organize::cards::CardSession>> {
     let rt = st.media.clone();
     let memo = st.library.clone();
-    with_archive(&st, move |a| {
-        let seq = a.journal_seq();
-        let mut g = memo.cards.lock().map_err(poisoned)?;
-        if let Some((s, at, c)) = g.as_ref()
-            && *s == seq
-            && at.elapsed() < CARDS_TTL
-        {
-            return Ok((**c).clone());
-        }
-        let c = media::all_cards(a, &rt)?;
-        *g = Some((seq, std::time::Instant::now(), Arc::new(c.clone())));
-        Ok(c)
+    let policy = Policy {
+        numcopies: st.cfg.numcopies,
+    };
+    with_reader(&st, move |cat| {
+        let now = jiff::Timestamp::now();
+        let c = memo.cards(cat, policy, now, &rt)?;
+        Ok((*c).clone())
     })
     .await
     .map(Json)
@@ -1719,11 +1761,9 @@ async fn hls_playlist(
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
     let r = recipe.clone();
-    let d = with_archive(&st, move |a| {
-        a.catalog()
-            .derivatives()
+    let d = with_reader(&st, move |cat| {
+        cat.derivative_for(c, &r)
             .map_err(Error::from)?
-            .remove(&(c, r))
             .filter(|d| d.kind == "hls")
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "no such HLS derivative"))
     })
@@ -1759,8 +1799,10 @@ async fn get_derived(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let c = content_id(&cid)?;
-    let p = with_archive(&st, move |a| {
-        a.derivative_path(c, &recipe)?
+    let root = st.cfg.root.clone();
+    let p = with_reader(&st, move |cat| {
+        tapelib_store::derived::derivative_for_from_catalog(&root, cat, c, &recipe)?
+            .map(|(p, _)| p)
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "no such derivative"))
     })
     .await?;
@@ -2382,6 +2424,7 @@ async fn with_reader<T: Send + 'static>(
 #[derive(Debug, Default)]
 pub struct LibraryMemo {
     organized: Mutex<Option<(u64, Arc<Organized>)>>,
+    organize_build: Mutex<()>,
     cards: Mutex<
         Option<(
             u64,
@@ -2391,27 +2434,132 @@ pub struct LibraryMemo {
     >,
 }
 
-/// The organizer's output.
+/// The organizer's output plus O(1) lookup indexes by `ContentId` and `(IngestId, primary_path)`.
 #[derive(Debug)]
 pub struct Organized {
     pub clips: Vec<tapelib_organize::Clip>,
     pub shoots: Vec<tapelib_organize::Shoot>,
+    pub facts: Vec<tapelib_organize::FileFact>,
+    pub periods: Vec<tapelib_core::event::ClockPeriod>,
+    clip_by_cid: std::collections::HashMap<ContentId, usize>,
+    shoot_by_cid: std::collections::HashMap<ContentId, usize>,
+    fact_by_primary: std::collections::HashMap<(IngestId, String), usize>,
+}
+
+impl Organized {
+    #[must_use]
+    pub fn clip_of(&self, cid: ContentId) -> Option<&tapelib_organize::Clip> {
+        self.clip_by_cid.get(&cid).map(|&i| &self.clips[i])
+    }
+
+    #[must_use]
+    pub fn shoot_info_of(&self, cid: ContentId) -> (Option<ContentId>, Option<String>) {
+        let Some(&idx) = self.shoot_by_cid.get(&cid) else {
+            return (None, None);
+        };
+        let sh = &self.shoots[idx];
+        (
+            Some(sh.id),
+            sh.name.clone().or_else(|| sh.suggested_name.clone()),
+        )
+    }
+
+    #[must_use]
+    pub fn primary_fact_of(
+        &self,
+        clip: &tapelib_organize::Clip,
+    ) -> Option<&tapelib_organize::FileFact> {
+        self.fact_by_primary
+            .get(&(clip.ingest, clip.primary.clone()))
+            .map(|&i| &self.facts[i])
+            .or_else(|| {
+                self.facts
+                    .iter()
+                    .find(|f| f.content == clip.id && f.ingest == clip.ingest)
+            })
+    }
 }
 
 impl LibraryMemo {
-    /// The organized library for the catalog's current journal position.
-    fn organized(&self, cat: &tapelib_catalog::Catalog) -> Result<Arc<Organized>, ApiFailure> {
+    /// The organized library for the catalog's current journal position (single-flight per seq).
+    pub(crate) fn organized(
+        &self,
+        cat: &tapelib_catalog::Catalog,
+    ) -> Result<Arc<Organized>, ApiFailure> {
         let seq = cat.last_seq().map_err(Error::from)?;
         if let Some((s, o)) = self.organized.lock().map_err(poisoned)?.as_ref()
             && *s == seq
         {
             return Ok(o.clone());
         }
-        let (clips, shoots) =
-            tapelib_store::library::organize_catalog(cat, &tapelib_organize::Settings::default())?;
-        let o = Arc::new(Organized { clips, shoots });
-        *self.organized.lock().map_err(poisoned)? = Some((seq, o.clone()));
+        // Single-flight guard prevents cold stampedes across ReadPool connections.
+        let _build = self.organize_build.lock().map_err(poisoned)?;
+        let seq = cat.last_seq().map_err(Error::from)?;
+        if let Some((s, o)) = self.organized.lock().map_err(poisoned)?.as_ref()
+            && *s == seq
+        {
+            return Ok(o.clone());
+        }
+        let (clips, shoots, _, facts, periods) = tapelib_store::library::organize_catalog_detailed(
+            cat,
+            &tapelib_organize::Settings::default(),
+        )?;
+        let mut clip_by_cid = std::collections::HashMap::with_capacity(clips.len());
+        for (i, c) in clips.iter().enumerate() {
+            clip_by_cid.entry(c.id).or_insert(i);
+        }
+        let mut shoot_by_cid = std::collections::HashMap::with_capacity(clips.len());
+        for (si, sh) in shoots.iter().enumerate() {
+            for &cid in &sh.clips {
+                shoot_by_cid.entry(cid).or_insert(si);
+            }
+        }
+        let mut fact_by_primary = std::collections::HashMap::with_capacity(facts.len());
+        for (fi, f) in facts.iter().enumerate() {
+            fact_by_primary
+                .entry((f.ingest, f.path.clone()))
+                .or_insert(fi);
+        }
+        let o = Arc::new(Organized {
+            clips,
+            shoots,
+            facts,
+            periods,
+            clip_by_cid,
+            shoot_by_cid,
+            fact_by_primary,
+        });
+        let mut slot = self.organized.lock().map_err(poisoned)?;
+        if slot.as_ref().is_none_or(|(prev, _)| seq >= *prev) {
+            *slot = Some((seq, o.clone()));
+        }
         Ok(o)
+    }
+
+    /// Cached SD card sessions keyed by journal seq + short TTL, computed on `ReadPool`.
+    pub(crate) fn cards(
+        &self,
+        cat: &tapelib_catalog::Catalog,
+        policy: tapelib_core::protection::Policy,
+        now: jiff::Timestamp,
+        rt: &media::MediaRuntime,
+    ) -> Result<Arc<Vec<tapelib_organize::cards::CardSession>>, ApiFailure> {
+        let seq = cat.last_seq().map_err(Error::from)?;
+        {
+            let g = self.cards.lock().map_err(poisoned)?;
+            if let Some((s, at, c)) = g.as_ref()
+                && *s == seq
+                && at.elapsed() < CARDS_TTL
+            {
+                return Ok(c.clone());
+            }
+        }
+        let c = Arc::new(media::all_cards_from_catalog(cat, policy, now, rt)?);
+        let mut g = self.cards.lock().map_err(poisoned)?;
+        if g.as_ref().is_none_or(|(prev, _, _)| seq >= *prev) {
+            *g = Some((seq, std::time::Instant::now(), c.clone()));
+        }
+        Ok(c)
     }
 }
 

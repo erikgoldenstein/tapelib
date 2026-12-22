@@ -34,11 +34,8 @@ impl<'a> QualityRepository<'a> {
             let (manifest, obs) = self.store.load_run_observations(&run)?;
             return Ok(Some(project_clip_analysis(&manifest, &obs)));
         }
-        // Fallback to legacy `derived/analysis/<cid>/clip-quality-v1.json`.
-        let Ok(mut derivs) = self.catalog.derivatives() else {
-            return Ok(None);
-        };
-        let Some(d) = derivs.remove(&(cid, CLIP_QUALITY_RECIPE.to_owned())) else {
+        // Fallback to legacy `derived/analysis/<cid>/clip-quality-v1.json` (O(1) PK lookup).
+        let Ok(Some(d)) = self.catalog.derivative_for(cid, CLIP_QUALITY_RECIPE) else {
             return Ok(None);
         };
         let path = self.store.archive_root().join(&d.path);
@@ -84,8 +81,7 @@ impl<'a> QualityRepository<'a> {
         {
             return Ok(true);
         }
-        if let Ok(derivs) = self.catalog.derivatives()
-            && let Some(d) = derivs.get(&(cid, CLIP_QUALITY_RECIPE.to_owned()))
+        if let Ok(Some(d)) = self.catalog.derivative_for(cid, CLIP_QUALITY_RECIPE)
             && d.recipes_version >= tapelib_analysis::quality::QUALITY_ANALYZER_VERSION
             && self.store.archive_root().join(&d.path).is_file()
         {

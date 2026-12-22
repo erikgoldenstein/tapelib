@@ -879,13 +879,24 @@ pub async fn content_fields(
     UrlPath(cid): UrlPath<String>,
 ) -> ApiResult<ClipFields> {
     let c = content_id(&cid)?;
-    let fields = with_archive(&st, move |a| {
-        tapelib_store::library::resolve_clip_fields_from_catalog(
-            a.catalog(),
-            c,
+    let memo = st.library.clone();
+    let fields = crate::with_reader(&st, move |cat| {
+        let org = memo.organized(cat)?;
+        let Some(clip) = org.clip_of(c) else {
+            return Err(api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "clip not found",
+            ));
+        };
+        let fact = org.primary_fact_of(clip);
+        Ok(tapelib_store::library::resolve_clip_fields_indexed(
+            cat,
+            clip,
+            fact,
+            &org.periods,
             &tapelib_organize::Settings::default(),
-        )?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not-found", "clip not found"))
+        )?)
     })
     .await?;
     Ok(Json(fields))
@@ -901,8 +912,8 @@ pub async fn list_proposals(
         Some(s) if !s.trim().is_empty() => Some(content_id(s)?),
         _ => None,
     };
-    let decisions = with_archive(&st, |a| {
-        Ok(a.catalog()
+    let decisions = crate::with_reader(&st, |cat| {
+        Ok(cat
             .annotation_decisions()
             .map_err(tapelib_store::Error::from)?)
     })

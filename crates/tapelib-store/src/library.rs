@@ -89,6 +89,22 @@ pub fn organize_catalog_with_diagnostics(
     catalog: &tapelib_catalog::Catalog,
     s: &Settings,
 ) -> Result<(Vec<Clip>, Vec<Shoot>, Vec<event::ShootDecision>)> {
+    let (clips, shoots, skipped, _, _) = organize_catalog_detailed(catalog, s)?;
+    Ok((clips, shoots, skipped))
+}
+
+/// Full organization output including collected [`FileFact`]s and [`event::ClockPeriod`]s so
+/// read-side caches can index clip facts and periods in O(1) without rescanning the catalog.
+pub fn organize_catalog_detailed(
+    catalog: &tapelib_catalog::Catalog,
+    s: &Settings,
+) -> Result<(
+    Vec<Clip>,
+    Vec<Shoot>,
+    Vec<event::ShootDecision>,
+    Vec<FileFact>,
+    Vec<event::ClockPeriod>,
+)> {
     let probes = catalog.probes()?;
     let periods = catalog.clock_periods()?;
     let facts = collect_file_facts(catalog, &probes)?;
@@ -98,7 +114,37 @@ pub fn organize_catalog_with_diagnostics(
         &clips,
         &catalog.shoot_decisions()?,
     );
-    Ok((clips, shoots, skipped))
+    Ok((clips, shoots, skipped, facts, periods))
+}
+
+/// Resolves full [`tapelib_organize::resolve::ClipFields`] for a pre-indexed `clip` and optional
+/// primary `fact` + `periods` without rescanning all ingests in the catalog.
+pub fn resolve_clip_fields_indexed(
+    catalog: &tapelib_catalog::Catalog,
+    clip: &Clip,
+    fact: Option<&FileFact>,
+    periods: &[event::ClockPeriod],
+    s: &Settings,
+) -> Result<tapelib_organize::resolve::ClipFields> {
+    let decisions = catalog.annotation_decisions()?;
+    let accepted: Vec<tapelib_organize::resolve::AcceptedDecision<'_>> = decisions
+        .iter()
+        .filter_map(|row| match &row.body {
+            tapelib_catalog::AnnotationDecisionBody::Accepted(body) => {
+                Some(tapelib_organize::resolve::AcceptedDecision { seq: row.seq, body })
+            }
+            tapelib_catalog::AnnotationDecisionBody::Rejected(_) => None,
+        })
+        .collect();
+    let tags = catalog.tags_for(clip.id)?;
+    Ok(tapelib_organize::resolve::resolve_clip_fields(
+        clip,
+        fact,
+        periods,
+        &accepted,
+        &tags,
+        &s.default_tz,
+    ))
 }
 
 /// Collects every sealed manifest file fact across the catalog (shared by organizer, clock

@@ -419,7 +419,7 @@ pub fn build_media_playlist(quality: &str, duration_s: f64) -> String {
 
 /// Serves `GET /v1/contents/{cid}/hls/master.m3u8`.
 pub async fn master_playlist_response(
-    rt: &MediaRuntime,
+    rt: &Arc<MediaRuntime>,
     cid: ContentId,
     path: &Path,
 ) -> Result<Response, ApiFailure> {
@@ -440,7 +440,7 @@ pub async fn master_playlist_response(
 
 /// Serves `GET /v1/contents/{cid}/hls/index.m3u8?quality=...`.
 pub async fn media_playlist_response(
-    rt: &MediaRuntime,
+    rt: &Arc<MediaRuntime>,
     cid: ContentId,
     path: &Path,
     quality: &str,

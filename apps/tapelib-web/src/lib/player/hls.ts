@@ -53,6 +53,7 @@ export class HlsBridge {
 	private mediaRecoveries = 0;
 	private networkRecoveries = 0;
 	private destroyed = false;
+	private attachGen = 0;
 
 	async attach(
 		video: HTMLVideoElement,
@@ -63,13 +64,14 @@ export class HlsBridge {
 	): Promise<boolean> {
 		this.destroy();
 		this.destroyed = false;
+		const gen = ++this.attachGen;
 		this.desiredQuality = initialQuality;
 		this.mediaRecoveries = 0;
 		this.networkRecoveries = 0;
 
 		const mod = await import('hls.js');
 		const HlsCtor = mod.default;
-		if (this.destroyed || !HlsCtor.isSupported()) {
+		if (this.destroyed || gen !== this.attachGen || !HlsCtor.isSupported()) {
 			return false;
 		}
 
@@ -87,7 +89,7 @@ export class HlsBridge {
 		this.hls = hls;
 
 		hls.on(HlsCtor.Events.MANIFEST_PARSED, (_ev, data) => {
-			if (this.destroyed) return;
+			if (this.destroyed || gen !== this.attachGen) return;
 			this.tierToLevel.clear();
 			data.levels.forEach((lvl, idx) => {
 				const tier = tierFromLevel(lvl as { url?: string | string[]; attrs?: Record<string, string>; height?: number });
@@ -100,7 +102,7 @@ export class HlsBridge {
 		});
 
 		hls.on(HlsCtor.Events.LEVEL_SWITCHED, (_ev, data) => {
-			if (this.destroyed) return;
+			if (this.destroyed || gen !== this.attachGen) return;
 			const lvl = hls.levels[data.level];
 			if (lvl) {
 				cb.onLevelSwitched(
@@ -110,7 +112,7 @@ export class HlsBridge {
 		});
 
 		hls.on(HlsCtor.Events.ERROR, (_ev, data) => {
-			if (this.destroyed || !data.fatal) return;
+			if (this.destroyed || gen !== this.attachGen || !data.fatal) return;
 			if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && this.mediaRecoveries < 2) {
 				this.mediaRecoveries++;
 				hls.recoverMediaError();
@@ -148,6 +150,7 @@ export class HlsBridge {
 
 	destroy(): void {
 		this.destroyed = true;
+		this.attachGen++;
 		this.tierToLevel.clear();
 		if (this.hls) {
 			this.hls.destroy();

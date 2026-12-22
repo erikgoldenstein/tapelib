@@ -727,6 +727,19 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Single-row indexed lookup for one `(content, recipe)` derivative.
+    pub fn derivative_for(&self, c: ContentId, recipe: &str) -> Result<Option<event::Derived>> {
+        let body: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM derivatives WHERE content = ?1 AND recipe = ?2",
+                params![c.to_string(), recipe],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
+    }
+
     /// Decode health recorded for a single content.
     pub fn health_for(&self, c: ContentId) -> Result<Option<event::Health>> {
         let body: Option<String> = self

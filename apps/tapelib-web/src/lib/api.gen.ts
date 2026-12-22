@@ -1697,6 +1697,7 @@ export interface components {
          */
         ContentId: string;
         ContentMetadata: {
+            analysis_mode?: components["schemas"]["AnalysisExecutor"] | null;
             asset_tag: string;
             camera?: components["schemas"]["CameraInference"] | null;
             card?: components["schemas"]["CardSession"] | null;

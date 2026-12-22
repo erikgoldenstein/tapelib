@@ -65,44 +65,87 @@
 		}
 	}
 
-	async function refreshAnalysisAndProposals() {
-		if (!id) return;
+	let loadGen = 0;
+	let activeAbort: AbortController | null = null;
+
+	async function refreshAnalysisAndProposals(expectedGen = loadGen) {
+		const targetId = id;
+		if (!targetId) return;
 		const [a, f, p] = await Promise.all([
-			api.clipAnalysis(id).catch(() => null),
-			api.clipFields(id).catch(() => null),
-			api.proposals(id).catch(() => [] as Proposal[])
+			api.clipAnalysis(targetId).catch(() => null),
+			api.clipFields(targetId).catch(() => null),
+			api.proposals(targetId).catch(() => [] as Proposal[])
 		]);
+		if (expectedGen !== loadGen || id !== targetId) return;
 		if (a) analysis = a;
 		if (f) clipFields = f;
 		clipProposals = p;
 	}
 
-	async function load(inspect = true) {
-		if (!id) return;
+	async function load(forceInspect = false) {
+		const targetId = id;
+		if (!targetId) return;
+		activeAbort?.abort();
+		activeAbort = new AbortController();
+		const gen = ++loadGen;
 		loading = true;
 		loadError = '';
+		meta = null;
 		analysis = null;
 		clipFields = null;
 		clipProposals = [];
+
+		// Kick off secondary panel requests immediately in parallel without blocking initial render!
+		void api
+			.clipAnalysis(targetId)
+			.then((a) => {
+				if (gen === loadGen && id === targetId) analysis = a;
+			})
+			.catch(() => {});
+		void api
+			.clipFields(targetId)
+			.then((f) => {
+				if (gen === loadGen && id === targetId) clipFields = f;
+			})
+			.catch(() => {});
+		void api
+			.proposals(targetId)
+			.then((p) => {
+				if (gen === loadGen && id === targetId) clipProposals = p;
+			})
+			.catch(() => {});
+
 		try {
-			const [m, overview, f, p] = await Promise.all([
-				api.metadata(id, inspect),
-				api.analysis().catch(() => null),
-				api.clipFields(id).catch(() => null),
-				api.proposals(id).catch(() => [] as Proposal[])
-			]);
-			meta = m;
-			clipFields = f;
-			clipProposals = p;
-			if (overview) {
-				analysisMode = overview.mode;
-				if (overview.clips[id]) {
-					analysis = await api.clipAnalysis(id).catch(() => null);
-				}
+			// Phase 1 (instant, <20ms): pure ReadPool + LibraryMemo + cached/disk MediaInspection!
+			const fast = await api.metadata(targetId, false);
+			if (gen !== loadGen || id !== targetId) return;
+			meta = fast;
+			if (fast.analysis_mode) {
+				analysisMode = fast.analysis_mode;
+			}
+			loading = false;
+
+			// Phase 2 (background): if deep GStreamer inspection wasn't cached yet, fetch it
+			// asynchronously and merge ONLY stream/camera fields so live tag edits are never overwritten.
+			if (forceInspect || (!fast.media && !fast.media_error)) {
+				void api
+					.metadata(targetId, true)
+					.then((deep) => {
+						if (gen !== loadGen || id !== targetId || !meta || meta.id !== deep.id) return;
+						meta = {
+							...meta,
+							media: deep.media,
+							media_error: deep.media_error,
+							camera: deep.camera ?? meta.camera,
+							streamable: deep.streamable,
+							stream_presets: deep.stream_presets
+						};
+					})
+					.catch(() => {});
 			}
 		} catch (e) {
+			if (gen !== loadGen || id !== targetId) return;
 			loadError = (e as Error).message;
-		} finally {
 			loading = false;
 		}
 	}
@@ -139,7 +182,7 @@
 
 	$effect(() => {
 		void id;
-		load(true);
+		load();
 	});
 
 	$effect(() => {

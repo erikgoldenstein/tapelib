@@ -342,15 +342,25 @@ impl FixityPlan {
     }
 }
 
+/// Read-only O(1) lookup for where a sealed content's original bytes live on disk, using a
+/// read-pool `Catalog` and the archive root (no exclusive `Archive` lock required).
+pub fn content_path_from_catalog(
+    root: &Path,
+    catalog: &tapelib_catalog::Catalog,
+    c: ContentId,
+) -> Result<Option<PathBuf>> {
+    Ok(catalog.holder(c)?.map(|h| {
+        root.join("originals")
+            .join(&h.dir)
+            .join("files")
+            .join(std::ffi::OsStr::from_bytes(&h.path))
+    }))
+}
+
 impl Archive {
     /// Where a sealed content's bytes are.
     pub fn content_path(&self, c: ContentId) -> Result<Option<PathBuf>> {
-        Ok(self.catalog.holder(c)?.map(|h| {
-            self.originals()
-                .join(&h.dir)
-                .join("files")
-                .join(std::ffi::OsStr::from_bytes(&h.path))
-        }))
+        content_path_from_catalog(&self.config().root, &self.catalog, c)
     }
 
     fn baseline_path(&self, dir: &str) -> PathBuf {

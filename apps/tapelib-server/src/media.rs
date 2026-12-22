@@ -50,10 +50,34 @@ pub struct SpriteMeta {
     pub count: u32,
 }
 
-/// Runtime state for isolated media subprocesses: caches immutable `MediaInspection`, poster,
-/// and preview sprite JPEG results keyed by `ContentId` and caps concurrent transcode processes.
+/// Versioned on-disk cache envelope for `MediaInspection` under `derived/inspect/v1/`.
+const INSPECT_CACHE_SCHEMA: u32 = 1;
+/// Short TTL for transient inspection failures so a 20s timeout never poisons a clip permanently.
+const INSPECT_ERROR_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskInspectRecord {
+    schema: u32,
+    content: ContentId,
+    media: MediaInspection,
+}
+
+#[derive(Debug, Clone)]
+enum InspectCacheEntry {
+    Ok(MediaInspection),
+    Err(String, std::time::Instant),
+}
+
+type InspectWaiter = tokio::sync::watch::Receiver<Option<Result<MediaInspection, String>>>;
+
+/// Runtime state for isolated media subprocesses: caches immutable `MediaInspection` (in-memory +
+/// persistent `derived/inspect/v1/`), poster, and preview sprite JPEG results keyed by `ContentId`,
+/// deduplicates concurrent cold inspections (single-flight), and caps concurrent transcode processes.
 pub struct MediaRuntime {
-    inspect_cache: Mutex<BoundedCache<ContentId, Result<MediaInspection, String>>>,
+    archive_root: Option<PathBuf>,
+    inspect_cache: Mutex<BoundedCache<ContentId, InspectCacheEntry>>,
+    inspect_flights: Mutex<HashMap<ContentId, InspectWaiter>>,
+    inspect_permits: Arc<Semaphore>,
     poster_cache: Mutex<BoundedCache<(ContentId, Option<u32>, u32), Result<Bytes, String>>>,
     sprite_cache: Mutex<BoundedCache<(ContentId, u32, u32), Result<(Bytes, SpriteMeta), String>>>,
     transcode_permits: Arc<Semaphore>,
@@ -62,12 +86,75 @@ pub struct MediaRuntime {
 
 impl Default for MediaRuntime {
     fn default() -> Self {
+        Self::new_inner(None)
+    }
+}
+
+impl MediaRuntime {
+    #[must_use]
+    pub fn new(archive_root: PathBuf) -> Self {
+        Self::new_inner(Some(archive_root))
+    }
+
+    fn new_inner(archive_root: Option<PathBuf>) -> Self {
         Self {
+            archive_root,
             inspect_cache: Mutex::new(BoundedCache::new(4096)),
+            inspect_flights: Mutex::new(HashMap::new()),
+            inspect_permits: Arc::new(Semaphore::new(4)),
             poster_cache: Mutex::new(BoundedCache::new(256)),
             sprite_cache: Mutex::new(BoundedCache::new(128)),
             transcode_permits: Arc::new(Semaphore::new(4)),
             hls: crate::hls::HlsManager::default(),
+        }
+    }
+
+    fn inspect_disk_path(&self, cid: ContentId) -> Option<PathBuf> {
+        let root = self.archive_root.as_ref()?;
+        let hex = cid.to_string();
+        let prefix = &hex[..hex.len().min(2)];
+        Some(
+            root.join("derived")
+                .join("inspect")
+                .join("v1")
+                .join(prefix)
+                .join(format!("{hex}.json")),
+        )
+    }
+
+    fn load_disk_inspect(&self, cid: ContentId) -> Option<MediaInspection> {
+        let path = self.inspect_disk_path(cid)?;
+        let bytes = std::fs::read(&path).ok()?;
+        let rec: DiskInspectRecord = serde_json::from_slice(&bytes).ok()?;
+        if rec.schema != INSPECT_CACHE_SCHEMA || rec.content != cid {
+            return None;
+        }
+        Some(rec.media)
+    }
+
+    fn store_disk_inspect(&self, cid: ContentId, media: &MediaInspection) {
+        let Some(path) = self.inspect_disk_path(cid) else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let rec = DiskInspectRecord {
+            schema: INSPECT_CACHE_SCHEMA,
+            content: cid,
+            media: media.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&rec) else {
+            return;
+        };
+        let tmp = parent.join(format!(".{cid}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -88,20 +175,41 @@ impl MediaRuntime {
         self.transcode_permits.clone()
     }
 
+    /// Non-blocking cache peek (in-memory first, then fast disk cache). Never spawns GStreamer or
+    /// waits for an in-flight inspection.
+    pub fn peek_inspect(&self, cid: ContentId) -> Option<MediaInspection> {
+        if let Some(res) = self.cached_inspect(cid) {
+            return res.ok();
+        }
+        let disk = self.load_disk_inspect(cid)?;
+        self.store_inspect(cid, Ok(disk.clone()));
+        Some(disk)
+    }
+
     fn cached_inspect(&self, cid: ContentId) -> Option<Result<MediaInspection, String>> {
-        self.inspect_cache
+        let g = self
+            .inspect_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&cid)
-            .cloned()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match g.get(&cid)? {
+            InspectCacheEntry::Ok(m) => Some(Ok(m.clone())),
+            InspectCacheEntry::Err(e, at) if at.elapsed() < INSPECT_ERROR_TTL => {
+                Some(Err(e.clone()))
+            }
+            InspectCacheEntry::Err(_, _) => None,
+        }
     }
 
     fn store_inspect(&self, cid: ContentId, res: Result<MediaInspection, String>) {
+        let entry = match res {
+            Ok(m) => InspectCacheEntry::Ok(m),
+            Err(e) => InspectCacheEntry::Err(e, std::time::Instant::now()),
+        };
         let mut g = self
             .inspect_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.insert(cid, res);
+        g.insert(cid, entry);
     }
 
     fn cached_poster(&self, key: (ContentId, Option<u32>, u32)) -> Option<Result<Bytes, String>> {
@@ -168,15 +276,77 @@ pub fn tapelib_binary() -> PathBuf {
     PathBuf::from("tape")
 }
 
-/// Runs `tape inspect <path>` in an isolated subprocess, caching the result by `ContentId`.
+/// Runs `tape inspect <path>` in an isolated subprocess with single-flight deduplication and
+/// persistent versioned disk caching under `derived/inspect/v1/`.
 pub async fn inspect_isolated(
-    rt: &MediaRuntime,
+    rt: &Arc<MediaRuntime>,
     cid: ContentId,
     path: &Path,
 ) -> Result<MediaInspection, String> {
     if let Some(cached) = rt.cached_inspect(cid) {
         return cached;
     }
+    if let Some(disk) = rt.load_disk_inspect(cid) {
+        rt.store_inspect(cid, Ok(disk.clone()));
+        return Ok(disk);
+    }
+
+    // Single-flight deduplication: if another caller (e.g. HLS or a second browser tab) is already
+    // running `tape inspect` for this CID, await its broadcast result instead of spawning twice.
+    let mut rx = {
+        let mut flights = rt
+            .inspect_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = rt.cached_inspect(cid) {
+            return cached;
+        }
+        if let Some(existing) = flights.get(&cid) {
+            existing.clone()
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            flights.insert(cid, rx.clone());
+            let rt_bg = rt.clone();
+            let path_bg = path.to_path_buf();
+            // Spawn detached so a disconnected HTTP waiter never cancels inspection for others.
+            tokio::spawn(async move {
+                let res = run_inspect_subprocess(&rt_bg, &path_bg).await;
+                if let Ok(ref media) = res {
+                    rt_bg.store_disk_inspect(cid, media);
+                }
+                rt_bg.store_inspect(cid, res.clone());
+                {
+                    let mut flights = rt_bg
+                        .inspect_flights
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    flights.remove(&cid);
+                }
+                let _ = tx.send(Some(res));
+            });
+            rx
+        }
+    };
+
+    loop {
+        if let Some(res) = rx.borrow().clone() {
+            return res;
+        }
+        if rx.changed().await.is_err() {
+            return rt
+                .cached_inspect(cid)
+                .unwrap_or_else(|| Err("media inspection channel closed".into()));
+        }
+    }
+}
+
+async fn run_inspect_subprocess(rt: &MediaRuntime, path: &Path) -> Result<MediaInspection, String> {
+    let _permit = rt
+        .inspect_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "inspection pool unavailable".to_owned())?;
     let bin = tapelib_binary();
     let mut cmd = Command::new(&bin);
     cmd.arg("inspect")
@@ -186,7 +356,7 @@ pub async fn inspect_isolated(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let res = match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+    match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => {
             serde_json::from_slice::<MediaInspection>(&out.stdout)
                 .map_err(|e| format!("bad inspect JSON: {e}"))
@@ -201,9 +371,7 @@ pub async fn inspect_isolated(
         }
         Ok(Err(e)) => Err(format!("could not spawn {}: {e}", bin.display())),
         Err(_) => Err("media inspection timed out".into()),
-    };
-    rt.store_inspect(cid, res.clone());
-    res
+    }
 }
 
 /// Stream body that yields an initial pre-read chunk followed by the rest of a child process's
@@ -797,11 +965,41 @@ pub struct ContentMetadata {
     pub derivatives: Vec<DerivativeDetail>,
     pub streamable: bool,
     pub stream_presets: Vec<StreamPreset>,
+    /// Configured clip-analysis executor mode so the clip review page doesn't need to fetch the
+    /// full archive's `/v1/analysis` overview just to know whether the host can run analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_mode: Option<crate::config::AnalysisExecutor>,
 }
 
-/// Builds `IngestCardInput` for every sealed ingest in the archive.
-pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput>, Error> {
-    let cat = a.catalog();
+/// Computes carrier protection level from a read-only `Catalog`, policy, and fresh wall clock.
+fn carrier_level_from_catalog(
+    cat: &tapelib_catalog::Catalog,
+    policy: tapelib_core::protection::Policy,
+    now: jiff::Timestamp,
+    manifest: &tapelib_core::ingest::Manifest,
+) -> Result<Level, Error> {
+    if manifest.files.iter().any(|f| f.content.is_none()) {
+        return Ok(Level::None);
+    }
+    let ids: Vec<ContentId> = manifest.files.iter().filter_map(|f| f.content).collect();
+    if ids.is_empty() {
+        return Ok(Level::SafeToFormat);
+    }
+    let facts = cat.facts(Some(&ids))?;
+    Ok(ids
+        .iter()
+        .map(|&c| facts.level(c, policy, now))
+        .min()
+        .unwrap_or(Level::None))
+}
+
+/// Read-only `IngestCardInput` builder operating on a `ReadPool` `Catalog` (no exclusive `Archive` lock).
+pub fn card_inputs_from_catalog(
+    cat: &tapelib_catalog::Catalog,
+    policy: tapelib_core::protection::Policy,
+    now: jiff::Timestamp,
+    rt: &MediaRuntime,
+) -> Result<Vec<IngestCardInput>, Error> {
     let probes = cat.probes()?;
 
     let mut out = Vec::new();
@@ -817,7 +1015,7 @@ pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput
             source_kind: row.source_kind.clone(),
             ..Default::default()
         });
-        let level = Some(a.carrier_level(&manifest)?);
+        let level = Some(carrier_level_from_catalog(cat, policy, now, &manifest)?);
         let files = manifest
             .files
             .into_iter()
@@ -826,10 +1024,7 @@ pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput
                     .content
                     .and_then(|c| probes.get(&c))
                     .and_then(|(_, v)| serde_json::from_value::<Probe>(v.clone()).ok());
-                let media = f
-                    .content
-                    .and_then(|c| rt.cached_inspect(c))
-                    .and_then(Result::ok);
+                let media = f.content.and_then(|c| rt.peek_inspect(c));
                 CardFileFact {
                     path: String::from_utf8_lossy(&f.path).into_owned(),
                     size: f.size,
@@ -849,6 +1044,11 @@ pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput
         });
     }
     Ok(out)
+}
+
+/// Builds `IngestCardInput` for every sealed ingest in the archive.
+pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput>, Error> {
+    card_inputs_from_catalog(a.catalog(), a.config().policy, a.now(), rt)
 }
 
 /// Builds the hierarchical tag tree and per-content direct tag map.
@@ -880,8 +1080,11 @@ pub fn search_clips(
     let derivatives = cat.derivatives()?;
     let mut analyses: HashMap<ContentId, tapelib_core::analysis::ClipAnalysisSummary> =
         HashMap::new();
+    let mut proxies_by_cid: HashMap<ContentId, Vec<String>> = HashMap::new();
     for ((cid, recipe), d) in &derivatives {
-        if d.kind == "analysis"
+        if d.kind == "proxy" {
+            proxies_by_cid.entry(*cid).or_default().push(recipe.clone());
+        } else if d.kind == "analysis"
             && recipe == tapelib_core::analysis::CLIP_QUALITY_RECIPE
             && let Ok(sum) = serde_json::from_value::<tapelib_core::analysis::ClipAnalysisSummary>(
                 d.made.clone(),
@@ -951,12 +1154,7 @@ pub fn search_clips(
             continue;
         }
 
-        let proxy_recipes: Vec<String> = derivatives
-            .iter()
-            .filter_map(|((c, recipe), d)| {
-                (*c == clip.id && d.kind == "proxy").then_some(recipe.clone())
-            })
-            .collect();
+        let proxy_recipes = proxies_by_cid.get(&clip.id).cloned().unwrap_or_default();
 
         hits.push(ClipSearchHit {
             clip,
@@ -975,11 +1173,21 @@ pub fn search_clips(
     Ok(hits)
 }
 
-/// Computes every inferred SD card session across sealed ingests (newest first).
-pub fn all_cards(a: &Archive, rt: &MediaRuntime) -> Result<Vec<CardSession>, Error> {
-    let mut cards = infer_cards(&card_inputs(a, rt)?);
+/// Computes every inferred SD card session across sealed ingests (newest first) using `ReadPool`.
+pub fn all_cards_from_catalog(
+    cat: &tapelib_catalog::Catalog,
+    policy: tapelib_core::protection::Policy,
+    now: jiff::Timestamp,
+    rt: &MediaRuntime,
+) -> Result<Vec<CardSession>, Error> {
+    let mut cards = infer_cards(&card_inputs_from_catalog(cat, policy, now, rt)?);
     cards.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| b.id.cmp(&a.id)));
     Ok(cards)
+}
+
+/// Computes every inferred SD card session across sealed ingests (newest first).
+pub fn all_cards(a: &Archive, rt: &MediaRuntime) -> Result<Vec<CardSession>, Error> {
+    all_cards_from_catalog(a.catalog(), a.config().policy, a.now(), rt)
 }
 
 /// Runs live SD card and camera inference for an upload candidate.
@@ -1057,28 +1265,32 @@ pub struct CatalogMetadataSnapshot {
     pub primary_path: Option<String>,
 }
 
-pub fn snapshot_metadata(
-    a: &Archive,
-    rt: &MediaRuntime,
+/// Fast, read-only metadata snapshot using `ReadPool` + pre-indexed `Organized` & cached `cards`.
+/// Performs zero full-archive scans and never acquires the exclusive `Archive` mutex.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_metadata_from_catalog(
+    cat: &tapelib_catalog::Catalog,
+    root: &Path,
+    policy: tapelib_core::protection::Policy,
+    now: jiff::Timestamp,
+    clip: Option<Clip>,
+    shoot_id: Option<ContentId>,
+    shoot_name: Option<String>,
+    cards: &[CardSession],
     cid: ContentId,
+    analysis_mode: crate::config::AnalysisExecutor,
 ) -> Result<CatalogMetadataSnapshot, Error> {
-    let cat = a.catalog();
     let content_row = cat.content_row(cid)?;
     let holder_row = cat.holder(cid)?;
     let occurrences_raw = cat.occurrences_detailed(cid)?;
     let verifications_raw = cat.verifications_for(cid)?;
     let facts = cat.facts(Some(&[cid]))?;
-    let now = a.now();
-    let level = facts.level(cid, a.config().policy, now);
+    let level = facts.level(cid, policy, now);
     let current_copies: Vec<String> = facts
         .current_copies(cid, now)
         .into_iter()
         .map(|l| l.id.clone())
         .collect();
-
-    let (clips, shoots) = a.organize(&tapelib_organize::Settings::default())?;
-    let clip = clips.into_iter().find(|c| c.id == cid);
-    let shoot = shoots.iter().find(|s| s.clips.contains(&cid));
 
     let holder = holder_row.as_ref().map(|h| {
         let path_str = String::from_utf8_lossy(&h.path).into_owned();
@@ -1095,7 +1307,7 @@ pub fn snapshot_metadata(
         }
     });
 
-    let original_path = a.content_path(cid)?;
+    let original_path = tapelib_store::fixity::content_path_from_catalog(root, cat, cid)?;
 
     // Gather ingest summaries for every ingest referenced by occurrences or holder.
     let mut ingest_ids: Vec<String> = occurrences_raw.iter().map(|o| o.ingest.clone()).collect();
@@ -1166,11 +1378,11 @@ pub fn snapshot_metadata(
         .collect();
     let health = cat.health_for(cid)?;
 
-    let cards = infer_cards(&card_inputs(a, rt)?);
     let card = holder_row.as_ref().and_then(|h| {
         cards
-            .into_iter()
+            .iter()
             .find(|c| c.ingests.iter().any(|s| s.ingest_id == h.ingest))
+            .cloned()
     });
 
     let primary_path = clip
@@ -1225,8 +1437,8 @@ pub fn snapshot_metadata(
         xxh64,
         holder,
         clip,
-        shoot_id: shoot.map(|s| s.id),
-        shoot_name: shoot.and_then(|s| s.name.clone().or_else(|| s.suggested_name.clone())),
+        shoot_id,
+        shoot_name,
         tags,
         camera: None,
         card,
@@ -1242,6 +1454,7 @@ pub fn snapshot_metadata(
         derivatives,
         streamable: false,
         stream_presets: Vec::new(),
+        analysis_mode: Some(analysis_mode),
     };
 
     Ok(CatalogMetadataSnapshot {
