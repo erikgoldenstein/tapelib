@@ -16,7 +16,7 @@ use gpui::{
 };
 use smallvec::SmallVec;
 use tapelib_api::Role;
-use tapelib_core::analysis::ClipAnalysis;
+use tapelib_core::analysis::{ClipAnalysis, SelectLens};
 use tapelib_core::event::TagChange;
 use tapelib_core::id::ContentId;
 use tapelib_organize::tags::parse_tag_list;
@@ -138,6 +138,8 @@ pub struct TapelibApp {
 
     // Library view state
     pub library_filter: LibraryFilter,
+    pub active_lens: SelectLens,
+    pub sort_by_lens: bool,
     pub library_search: Entity<TextInput>,
     pub project_tag_input: Entity<TextInput>,
     pub selected_shoot: Option<ContentId>,
@@ -285,6 +287,8 @@ impl TapelibApp {
             connection_error: None,
             loading_snapshot: false,
             library_filter: LibraryFilter::All,
+            active_lens: SelectLens::CinematicSmooth,
+            sort_by_lens: false,
             library_search,
             project_tag_input,
             selected_shoot: None,
@@ -885,7 +889,17 @@ impl TapelibApp {
         });
     }
 
-    pub fn run_clip_analysis(&mut self, cid: ContentId, cx: &mut Context<Self>) {
+    pub fn set_select_lens(&mut self, lens: SelectLens, cx: &mut Context<Self>) {
+        self.active_lens = lens;
+        cx.notify();
+    }
+
+    pub fn toggle_sort_by_lens(&mut self, cx: &mut Context<Self>) {
+        self.sort_by_lens = !self.sort_by_lens;
+        cx.notify();
+    }
+
+    pub fn run_clip_analysis(&mut self, cid: ContentId, force: bool, cx: &mut Context<Self>) {
         if self.analysis_in_flight.contains(&cid) {
             return;
         }
@@ -894,7 +908,7 @@ impl TapelibApp {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let res = Session::connect(cfg)
-                .and_then(|s| s.analyze_clip(cid))
+                .and_then(|s| s.analyze_clip(cid, force))
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::ClipAnalysis(cid, res));
         });

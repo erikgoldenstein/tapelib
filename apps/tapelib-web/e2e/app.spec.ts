@@ -283,11 +283,23 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 	await page.mouse.move(box!.x + box!.width * 0.7, box!.y + box!.height / 2);
 	await expect(scrub.getByTestId('scrub-badge')).toContainText('70%');
 
-	// Open review page, run on-demand host analysis, and verify the quality segment bar appears under the video.
+	// Open review page, run on-demand host analysis, and verify the granular multi-lane panel & intent lenses appear.
 	await page.goto(`/review/${clip!.id}`);
 	await expect(page.getByTestId('video-player')).toBeVisible();
 	await page.getByRole('button', { name: 'Analyze clip' }).click();
-	await expect(page.getByTestId('analysis-timeline')).toBeVisible({ timeout: 20000 });
+	const qaPanel = page.getByTestId('analysis-timeline');
+	await expect(qaPanel).toBeVisible({ timeout: 20000 });
+	await expect(qaPanel).toContainText('Focus');
+	await expect(qaPanel).toContainText('Motion');
+	await expect(qaPanel).toContainText('Shake');
+	await qaPanel.getByRole('button', { name: 'Crash/Shaky' }).click();
+	await qaPanel.getByRole('button', { name: 'Clean' }).click();
+	await qaPanel.getByRole('button', { name: /Tune/ }).click();
+	await expect(page.getByTestId('analysis-tune-grid')).toBeVisible();
+
+	// Back on Library overview, the Selects Lens bar appears for dynamic library-wide filtering.
+	await page.goto('/');
+	await expect(page.getByTestId('library-lens-bar')).toBeVisible();
 
 	// Settings & Pairing tab shows worker nodes, pending job queues, durable work logs, and server status.
 	await page.goto('/settings');

@@ -296,11 +296,13 @@ impl Session {
             .get(&format!("/v1/contents/{content}/analysis"))?)
     }
 
-    pub fn analyze_clip(&self, content: ContentId) -> Result<ClipAnalysis> {
-        Ok(self.client.post_json(
-            &format!("/v1/contents/{content}/analyze"),
-            &serde_json::json!({}),
-        )?)
+    pub fn analyze_clip(&self, content: ContentId, force: bool) -> Result<ClipAnalysis> {
+        let url = if force {
+            format!("/v1/contents/{content}/analyze?force=true")
+        } else {
+            format!("/v1/contents/{content}/analyze")
+        };
+        Ok(self.client.post_json(&url, &serde_json::json!({}))?)
     }
 
     pub fn update_tags(&self, change: &TagChange) -> Result<TagIndex> {

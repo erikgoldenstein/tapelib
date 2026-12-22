@@ -7,6 +7,12 @@
 		type Shoot,
 		type TagIndex
 	} from '#lib/api.ts';
+	import {
+		LENS_PRESETS,
+		evaluateSummary,
+		lensPreset,
+		type SelectLensId
+	} from '#lib/analysis.ts';
 	import { fmtDate, fmtDay, fileName } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import Scrub from '#lib/components/Scrub.svelte';
@@ -48,13 +54,34 @@
 	let renaming = $state<string | null>(null);
 	let newName = $state('');
 
-	// Search, hierarchical project filter & selective clip multi-select
+	// Search, hierarchical project filter, intent lens & selective clip multi-select
 	let searchQuery = $state('');
 	let activeProjectTag = $state<string | null>(null);
+	let activeLens = $state<Exclude<SelectLensId, 'custom'>>('cinematic-smooth');
+	let sortByLens = $state(false);
 	let searchHits = $state<ClipSearchHit[] | null>(null);
 	let selectedClipIds = $state<string[]>([]);
 	let batchTag = $state('');
 	let tagNotice = $state('');
+
+	const activeLensFilter = $derived(lensPreset(activeLens).filter);
+
+	function lensScore(cid: string): number {
+		const qa = analysis.clips[cid];
+		if (!qa) return -1;
+		return evaluateSummary(qa, activeLensFilter).matchRatio;
+	}
+
+	const orderedSearchHits = $derived.by(() => {
+		if (!searchHits) return null;
+		if (!sortByLens) return searchHits;
+		return [...searchHits].sort((a, b) => lensScore(b.clip.id) - lensScore(a.clip.id));
+	});
+
+	function orderedShootClips(ids: string[]): string[] {
+		if (!sortByLens) return ids;
+		return [...ids].sort((a, b) => lensScore(b) - lensScore(a));
+	}
 
 	async function load() {
 		try {
@@ -275,8 +302,9 @@
 			{#if tagNotice}<p class="muted small-text">{tagNotice}</p>{/if}
 
 			<ul class="clips">
-				{#each searchHits.slice(0, shownHits) as h (h.clip.id)}
+				{#each (orderedSearchHits ?? []).slice(0, shownHits) as h (h.clip.id)}
 					{@const qa = analysis.clips[h.clip.id]}
+					{@const lensRes = qa ? evaluateSummary(qa, activeLensFilter) : null}
 					<li>
 						<input
 							type="checkbox"
@@ -288,25 +316,47 @@
 						<div>
 							<div class="clip-title-row">
 								<a href={`/review/${h.clip.id}`}>{fileName(h.clip.primary)}</a>
-								{#if qa}
-									<span class={`qa-badge qa-${qa.rating}`} title={qa.summary}>
-										{Math.round(qa.overall_score * 100)}% {qa.rating}
+								{#if qa && lensRes}
+									<span
+										class="qa-badge"
+										class:qa-hit={lensRes.matchRatio >= 0.2}
+										class:qa-miss={lensRes.matchRatio < 0.2}
+										title={qa.summary}
+									>
+										{Math.round(lensRes.matchRatio * 100)}% {lensPreset(activeLens).shortLabel}
+										{#if lensRes.matchedSeconds >= 0.5}· {lensRes.matchedSeconds.toFixed(1)}s{/if}
 									</span>
+									{#if (qa.impact_count ?? 0) > 0}
+										<span class="qa-badge qa-impact">{qa.impact_count} impact</span>
+									{/if}
 								{/if}
 							</div>
 							<div class="muted">
 								{fmtDate(h.clip.time)} · {h.clip.device ?? 'unknown device'}
 								{#if h.clip.duration_s} · {h.clip.duration_s.toFixed(1)} s{/if}
 							</div>
-							{#if qa}
-								{#if qa.strip?.length}
-									<div class="qa-strip" title={qa.summary} aria-label="Clip quality timeline">
-										{#each qa.strip as b, bi (bi)}
-											<span class={`qa-seg qa-${b}`}></span>
+							{#if qa && lensRes}
+								<div class="qa-dual" title={qa.summary} aria-label="Clip metric profile">
+									<div class="qa-strip">
+										{#each lensRes.matchedBuckets as hit, bi (bi)}
+											<span class="qa-seg" class:qa-seg-hit={hit}></span>
 										{/each}
 									</div>
-								{/if}
-								<div class="muted small-text">{qa.summary}</div>
+									{#if qa.shake_strip?.length}
+										<div class="qa-strip qa-strip-motion">
+											{#each qa.shake_strip as sh, bi (bi)}
+												{@const mo = qa.motion_strip?.[bi] ?? 0}
+												<span
+													class="qa-seg"
+													style={`background:${sh >= 42 ? '#e05252' : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.12)'};opacity:${Math.max(0.25, Math.max(sh, mo) / 100)}`}
+												></span>
+											{/each}
+										</div>
+									{/if}
+								</div>
+								<div class="muted small-text tabular">
+									F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%
+								</div>
 							{/if}
 							{#if h.tags.length}
 								<div class="clip-tags">
@@ -336,6 +386,28 @@
 		<button class="primary" onclick={merge}>Merge into one shoot</button>
 		<button onclick={() => (selected = [])}>Clear</button>
 	</p>
+{/if}
+
+{#if Object.keys(analysis.clips).length > 0}
+	<div class="lens-toolbar panel" data-testid="library-lens-bar">
+		<span class="muted small-text">Selects lens:</span>
+		<div class="lens-chips">
+			{#each LENS_PRESETS as p (p.id)}
+				<button
+					type="button"
+					class="tag-pill"
+					class:active={activeLens === p.id}
+					title={p.hint}
+					onclick={() => (activeLens = p.id)}
+				>
+					{p.label}
+				</button>
+			{/each}
+		</div>
+		<label class="sort-toggle small-text">
+			<input type="checkbox" bind:checked={sortByLens} /> Sort clips by lens match
+		</label>
+	</div>
 {/if}
 
 {#if loading}
@@ -369,20 +441,30 @@
 			{#if open === s.id}
 				<Checkout contents={s.clips} />
 				<ul class="clips">
-					{#each s.clips as id, i (id)}
+					{#each orderedShootClips(s.clips) as id, i (id)}
 						{@const c = clips.get(id)}
 						{#if c}
 							{@const ctags = tagIndex.by_content[c.id] ?? []}
 							{@const qa = analysis.clips[c.id]}
+							{@const lensRes = qa ? evaluateSummary(qa, activeLensFilter) : null}
 							<li>
 								<Scrub content={c.id} label={fileName(c.primary)} durationS={c.duration_s} />
 								<div>
 									<div class="clip-title-row">
 										<a href={`/review/${c.id}`}>{fileName(c.primary)}</a>
-										{#if qa}
-											<span class={`qa-badge qa-${qa.rating}`} title={qa.summary}>
-												{Math.round(qa.overall_score * 100)}% {qa.rating}
+										{#if qa && lensRes}
+											<span
+												class="qa-badge"
+												class:qa-hit={lensRes.matchRatio >= 0.2}
+												class:qa-miss={lensRes.matchRatio < 0.2}
+												title={qa.summary}
+											>
+												{Math.round(lensRes.matchRatio * 100)}% {lensPreset(activeLens).shortLabel}
+												{#if lensRes.matchedSeconds >= 0.5}· {lensRes.matchedSeconds.toFixed(1)}s{/if}
 											</span>
+											{#if (qa.impact_count ?? 0) > 0}
+												<span class="qa-badge qa-impact">{qa.impact_count} impact</span>
+											{/if}
 										{/if}
 									</div>
 									<div class="muted">{fmtDate(c.time)} · {c.device ?? 'unknown device'}</div>
@@ -390,15 +472,28 @@
 										time: {c.confidence}{c.duration_s ? ` · ${c.duration_s.toFixed(1)} s` : ''}
 										{#if c.sidecars.length} · {c.sidecars.length} sidecar(s){/if}
 									</div>
-									{#if qa}
-										{#if qa.strip?.length}
-											<div class="qa-strip" title={qa.summary} aria-label="Clip quality timeline">
-												{#each qa.strip as b, bi (bi)}
-													<span class={`qa-seg qa-${b}`}></span>
+									{#if qa && lensRes}
+										<div class="qa-dual" title={qa.summary} aria-label="Clip metric profile">
+											<div class="qa-strip">
+												{#each lensRes.matchedBuckets as hit, bi (bi)}
+													<span class="qa-seg" class:qa-seg-hit={hit}></span>
 												{/each}
 											</div>
-										{/if}
-										<div class="muted small-text">{qa.summary}</div>
+											{#if qa.shake_strip?.length}
+												<div class="qa-strip qa-strip-motion">
+													{#each qa.shake_strip as sh, bi (bi)}
+														{@const mo = qa.motion_strip?.[bi] ?? 0}
+														<span
+															class="qa-seg"
+															style={`background:${sh >= 42 ? '#e05252' : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.12)'};opacity:${Math.max(0.25, Math.max(sh, mo) / 100)}`}
+														></span>
+													{/each}
+												</div>
+											{/if}
+										</div>
+										<div class="muted small-text tabular">
+											F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%
+										</div>
 									{/if}
 									{#if ctags.length}
 										<div class="clip-tags">
@@ -465,15 +560,19 @@
 	.clips { margin-top: 0.5rem; }
 	.clips li { display: flex; gap: 0.8rem; align-items: flex-start; }
 	.clip-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; }
-	.qa-badge { font-size: 0.72rem; font-weight: 600; padding: 0.06rem 0.45rem; border-radius: 999px; text-transform: capitalize; }
-	.qa-badge.qa-good { background: color-mix(in srgb, #3b9a6d 20%, transparent); color: #5fd19a; }
-	.qa-badge.qa-fair { background: color-mix(in srgb, #c98a2e 22%, transparent); color: #f2c16b; }
-	.qa-badge.qa-poor { background: color-mix(in srgb, #c44b4b 22%, transparent); color: #f28b8b; }
-	.qa-strip { display: flex; gap: 1px; height: 5px; width: min(16rem, 100%); border-radius: 3px; overflow: hidden; margin: 0.25rem 0 0.15rem; background: var(--line); }
-	.qa-seg { flex: 1; height: 100%; }
-	.qa-seg.qa-good { background: #3b9a6d; }
-	.qa-seg.qa-fair { background: #c98a2e; }
-	.qa-seg.qa-poor { background: #c44b4b; }
+	.lens-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; margin-bottom: 1rem; padding: 0.6rem 0.85rem; }
+	.lens-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+	.sort-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 0.35rem; color: var(--muted); cursor: pointer; }
+	.qa-badge { font-size: 0.72rem; font-weight: 600; padding: 0.06rem 0.45rem; border-radius: 999px; }
+	.qa-badge.qa-hit { background: color-mix(in srgb, #3b9a6d 20%, transparent); color: #5fd19a; }
+	.qa-badge.qa-miss { background: rgba(255, 255, 255, 0.07); color: var(--muted); }
+	.qa-badge.qa-impact { background: color-mix(in srgb, #e05252 22%, transparent); color: #ff8e88; }
+	.qa-dual { display: grid; gap: 2px; width: min(17rem, 100%); margin: 0.25rem 0 0.15rem; }
+	.qa-strip { display: flex; gap: 1px; height: 5px; width: 100%; border-radius: 3px; overflow: hidden; background: rgba(255, 255, 255, 0.07); }
+	.qa-strip-motion { height: 4px; }
+	.qa-seg { flex: 1; height: 100%; background: rgba(255, 255, 255, 0.08); }
+	.qa-seg.qa-seg-hit { background: #3b9a6d; }
+	.tabular { font-variant-numeric: tabular-nums; }
 	.clip-actions { display: flex; gap: 0.6rem; align-items: center; margin-top: 0.25rem; }
 	.small-link { font-size: 0.82rem; }
 	.bar { display: flex; gap: 0.6rem; align-items: center; }

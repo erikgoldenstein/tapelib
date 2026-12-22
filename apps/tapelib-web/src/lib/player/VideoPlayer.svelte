@@ -1,6 +1,18 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type { AnalysisExecutor, ClipAnalysis, SegmentObservation } from '#lib/api.ts';
+	import {
+		LENS_PRESETS,
+		buildSelectsOtio,
+		cloneFilter,
+		extractMoments,
+		lensPreset,
+		matchesSegment,
+		segMotion,
+		segShake,
+		type SelectFilter,
+		type SelectLensId
+	} from '#lib/analysis.ts';
 	import { fmtDuration } from '#lib/format.ts';
 	import { PlayerController } from './controller.svelte.ts';
 	import { SPEED_PRESETS, type PlayerConfig } from './types.ts';
@@ -16,10 +28,54 @@
 		analysis?: ClipAnalysis | null;
 		analysisMode?: AnalysisExecutor;
 		analyzing?: boolean;
-		onAnalyzeNow?: () => void;
+		onAnalyzeNow?: (force?: boolean) => void;
 	} = $props();
 
 	let hoveredSeg = $state<SegmentObservation | null>(null);
+	let activeLens = $state<SelectLensId>('cinematic-smooth');
+	let filter = $state<SelectFilter>(cloneFilter(LENS_PRESETS[0].filter));
+	let showFilterTuning = $state(false);
+
+	function selectLens(id: SelectLensId) {
+		activeLens = id;
+		if (id === 'custom') {
+			showFilterTuning = true;
+		} else {
+			filter = cloneFilter(lensPreset(id).filter);
+		}
+	}
+
+	function markCustom() {
+		activeLens = 'custom';
+	}
+
+	const matchedSegFlags = $derived(
+		analysis ? analysis.segments.map((s) => matchesSegment(s, filter)) : []
+	);
+	const matchedMoments = $derived(analysis ? extractMoments(analysis, filter) : []);
+	const activeLensLabel = $derived(
+		activeLens === 'custom' ? 'Custom' : lensPreset(activeLens).label
+	);
+
+	function exportSelectsOtio() {
+		if (!analysis || matchedMoments.length === 0) return;
+		const json = buildSelectsOtio(
+			config.fileName,
+			config.contentId,
+			config.fps,
+			analysis.duration_s,
+			matchedMoments,
+			activeLensLabel
+		);
+		const blob = new Blob([json], { type: 'application/json' });
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement('a');
+		const stem = config.fileName.replace(/\.[^.]+$/, '');
+		a.href = url;
+		a.download = `${stem}-${activeLens}-selects.otio`;
+		a.click();
+		setTimeout(() => URL.revokeObjectURL(url), 1000);
+	}
 	// Initialize controller once; subsequent prop changes flow through `updateConfig`.
 	// svelte-ignore state_referenced_locally
 	const ctrl = new PlayerController(config);
@@ -186,49 +242,262 @@
 		</div>
 
 		{#if analysis && analysis.segments.length > 0}
-			<div class="qa-timeline" data-testid="analysis-timeline" aria-label="Clip quality segments">
-				<div class="qa-bar">
-					{#each analysis.segments as seg, i (i)}
+			<div class="qa-panel" data-testid="analysis-timeline" aria-label="Granular clip metrics and selects">
+				<!-- Intent lens bar (Cutdown-inspired dynamic re-scoring with zero re-analysis) -->
+				<div class="lens-bar">
+					<div class="lens-pills" role="group" aria-label="Creative intent lens">
+						{#each LENS_PRESETS as preset (preset.id)}
+							<button
+								type="button"
+								class="lens-btn"
+								class:active={activeLens === preset.id}
+								title={preset.hint}
+								onclick={() => selectLens(preset.id)}
+							>
+								{preset.shortLabel}
+							</button>
+						{/each}
 						<button
 							type="button"
-							class={`qa-cell qa-${seg.rating}`}
-							class:qa-cut={seg.scene_cut}
-							title={`${fmtDuration(seg.start_s)}–${fmtDuration(seg.end_s)} · ${seg.rating} (${Math.round(seg.quality * 100)}%)${seg.flags?.length ? ' · ' + seg.flags.join(', ') : ''}`}
-							onpointerenter={() => (hoveredSeg = seg)}
-							onpointerleave={() => (hoveredSeg = null)}
-							onclick={() => ctrl.seekTo(seg.start_s)}
-						></button>
-					{/each}
+							class="lens-btn"
+							class:active={activeLens === 'custom' || showFilterTuning}
+							title="Adjust individual Focus, Exposure, Motion, Shake thresholds & invert toggles"
+							onclick={() => (showFilterTuning = !showFilterTuning)}
+						>
+							{showFilterTuning ? 'Tune ▴' : 'Tune ▾'}
+						</button>
+					</div>
+
+					<div class="lens-actions">
+						<span class="match-count tabular">
+							{matchedMoments.length} moment{matchedMoments.length === 1 ? '' : 's'}
+							{#if matchedMoments.length > 0}
+								· {matchedMoments.reduce((a, m) => a + (m.endS - m.startS), 0).toFixed(1)}s
+							{/if}
+						</span>
+						{#if matchedMoments.length > 0}
+							<button
+								type="button"
+								class="text-btn"
+								title="Download matched moments as an OpenTimelineIO (.otio) rough cut with handles & markers"
+								onclick={exportSelectsOtio}
+							>
+								Export .otio
+							</button>
+						{/if}
+						{#if onAnalyzeNow && (analysisMode === 'host' || analysisMode === 'both')}
+							<button
+								type="button"
+								class="text-btn"
+								disabled={analyzing}
+								title={analysis.version < 2 ? 'Upgrade legacy v1 analysis to v2 granular motion/shake metrics' : 'Re-run granular clip analysis'}
+								onclick={() => onAnalyzeNow?.(true)}
+							>
+								{analyzing ? 'Analyzing…' : analysis.version < 2 ? 'Upgrade to v2' : 'Re-analyze'}
+							</button>
+						{/if}
+					</div>
 				</div>
-				<div class="qa-meta">
-					<span class={`qa-pill qa-${analysis.rating}`}>
-						{Math.round(analysis.overall_score * 100)}% {analysis.rating}
-					</span>
+
+				<!-- Collapsible granular sliders + Invert toggles -->
+				{#if showFilterTuning}
+					<div class="tune-grid" data-testid="analysis-tune-grid">
+						<div class="tune-row">
+							<span class="tune-lbl lane-focus-txt">Focus</span>
+							<label>min <input type="range" min="0" max="1" step="0.05" bind:value={filter.focus.min} oninput={markCustom} /> <span class="tabular">{Math.round(filter.focus.min * 100)}%</span></label>
+							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.focus.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.focus.max * 100)}%</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.focus.invert} onchange={markCustom} /> Invert</label>
+						</div>
+						<div class="tune-row">
+							<span class="tune-lbl lane-exp-txt">Exposure</span>
+							<label>min <input type="range" min="0" max="1" step="0.05" bind:value={filter.exposure.min} oninput={markCustom} /> <span class="tabular">{Math.round(filter.exposure.min * 100)}%</span></label>
+							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.exposure.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.exposure.max * 100)}%</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.exposure.invert} onchange={markCustom} /> Invert</label>
+						</div>
+						<div class="tune-row">
+							<span class="tune-lbl lane-motion-txt">Motion</span>
+							<label>min <input type="range" min="0" max="1" step="0.05" bind:value={filter.motion.min} oninput={markCustom} /> <span class="tabular">{Math.round(filter.motion.min * 100)}%</span></label>
+							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.motion.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.motion.max * 100)}%</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.motion.invert} onchange={markCustom} /> Invert</label>
+						</div>
+						<div class="tune-row">
+							<span class="tune-lbl lane-shake-txt">Shake</span>
+							<label>min <input type="range" min="0" max="1" step="0.05" bind:value={filter.shake.min} oninput={markCustom} /> <span class="tabular">{Math.round(filter.shake.min * 100)}%</span></label>
+							<label>max <input type="range" min="0" max="1" step="0.05" bind:value={filter.shake.max} oninput={markCustom} /> <span class="tabular">{Math.round(filter.shake.max * 100)}%</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.shake.invert} onchange={markCustom} /> Invert</label>
+						</div>
+						<div class="tune-extras">
+							<label>Min length <input type="range" min="0.2" max="5" step="0.2" bind:value={filter.minDurationS} oninput={markCustom} /> <span class="tabular">{filter.minDurationS.toFixed(1)}s</span></label>
+							<label>Handles <input type="range" min="0" max="3" step="0.5" bind:value={filter.handleS} oninput={markCustom} /> <span class="tabular">±{filter.handleS.toFixed(1)}s</span></label>
+							<label class="inv-chk"><input type="checkbox" bind:checked={filter.impactsOnly} onchange={markCustom} /> Impacts only</label>
+						</div>
+					</div>
+				{/if}
+
+				<!-- 5 synchronized granular metric lanes with playhead -->
+				<div class="lanes-wrap">
+					<div class="lanes-playhead" style={`left:calc(4.4rem + (100% - 4.4rem) * ${playedPct / 100})`}></div>
+
+					<!-- 1. Matched Selects Track -->
+					<div class="lane-row">
+						<span class="lane-label">Selects</span>
+						<div class="lane-track lane-selects">
+							{#each analysis.segments as seg, i (i)}
+								{@const hit = matchedSegFlags[i]}
+								<button
+									type="button"
+									class="lane-cell"
+									class:hit
+									class:impact-mark={Boolean(seg.impact)}
+									class:cut-mark={seg.scene_cut}
+									onpointerenter={() => (hoveredSeg = seg)}
+									onpointerleave={() => (hoveredSeg = null)}
+									onclick={() => ctrl.seekTo(seg.start_s)}
+									aria-label={`Seek to ${fmtDuration(seg.start_s)}`}
+								></button>
+							{/each}
+						</div>
+					</div>
+
+					<!-- 2. Focus lane -->
+					<div class="lane-row">
+						<span class="lane-label lane-focus-txt">Focus</span>
+						<div class="lane-track">
+							{#each analysis.segments as seg, i (i)}
+								<button
+									type="button"
+									class="bar-cell"
+									onpointerenter={() => (hoveredSeg = seg)}
+									onpointerleave={() => (hoveredSeg = null)}
+									onclick={() => ctrl.seekTo(seg.start_s)}
+									aria-label={`Focus ${Math.round(seg.sharpness * 100)}% at ${fmtDuration(seg.start_s)}`}
+								>
+									<span class="bar-fill lane-focus-bg" style={`height:${Math.max(8, Math.round(seg.sharpness * 100))}%`}></span>
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					<!-- 3. Exposure lane (red cap on clipping) -->
+					<div class="lane-row">
+						<span class="lane-label lane-exp-txt">Exposure</span>
+						<div class="lane-track">
+							{#each analysis.segments as seg, i (i)}
+								{@const clipped = (seg.highlight_clip ?? 0) > 0.22 || (seg.shadow_clip ?? 0) > 0.35}
+								<button
+									type="button"
+									class="bar-cell"
+									onpointerenter={() => (hoveredSeg = seg)}
+									onpointerleave={() => (hoveredSeg = null)}
+									onclick={() => ctrl.seekTo(seg.start_s)}
+									aria-label={`Exposure ${Math.round(seg.exposure * 100)}% at ${fmtDuration(seg.start_s)}`}
+								>
+									<span
+										class="bar-fill"
+										class:lane-exp-bg={!clipped}
+										class:lane-clip-bg={clipped}
+										style={`height:${Math.max(8, Math.round(seg.exposure * 100))}%`}
+									></span>
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					<!-- 4. Motion speed lane -->
+					<div class="lane-row">
+						<span class="lane-label lane-motion-txt">Motion</span>
+						<div class="lane-track">
+							{#each analysis.segments as seg, i (i)}
+								{@const m = segMotion(seg)}
+								<button
+									type="button"
+									class="bar-cell"
+									onpointerenter={() => (hoveredSeg = seg)}
+									onpointerleave={() => (hoveredSeg = null)}
+									onclick={() => ctrl.seekTo(seg.start_s)}
+									aria-label={`Motion ${Math.round(m * 100)}% at ${fmtDuration(seg.start_s)}`}
+								>
+									<span class="bar-fill lane-motion-bg" style={`height:${Math.max(6, Math.round(m * 100))}%`}></span>
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					<!-- 5. Shake / Impact seismograph lane -->
+					<div class="lane-row">
+						<span class="lane-label lane-shake-txt">Shake</span>
+						<div class="lane-track">
+							{#each analysis.segments as seg, i (i)}
+								{@const s = segShake(seg)}
+								<button
+									type="button"
+									class="bar-cell"
+									onpointerenter={() => (hoveredSeg = seg)}
+									onpointerleave={() => (hoveredSeg = null)}
+									onclick={() => ctrl.seekTo(seg.start_s)}
+									aria-label={`Shake ${Math.round(s * 100)}% at ${fmtDuration(seg.start_s)}`}
+								>
+									<span
+										class="bar-fill lane-shake-bg"
+										class:impact-spike={Boolean(seg.impact)}
+										style={`height:${Math.max(5, Math.round(s * 100))}%`}
+									></span>
+								</button>
+							{/each}
+						</div>
+					</div>
+				</div>
+
+				<!-- Transparent hover readout + matched moment jump chips -->
+				<div class="qa-readout">
 					{#if hoveredSeg}
-						<span class="qa-detail tabular">
-							{fmtDuration(hoveredSeg.start_s)}–{fmtDuration(hoveredSeg.end_s)} · {hoveredSeg.rating} ({Math.round(hoveredSeg.quality * 100)}%)
-							{#if hoveredSeg.flags?.length} · {hoveredSeg.flags.join(', ')}{/if}
+						<span class="tabular">
+							<strong>{fmtDuration(hoveredSeg.start_s)}–{fmtDuration(hoveredSeg.end_s)}</strong>
+							· <span class="lane-focus-txt">Focus {Math.round(hoveredSeg.sharpness * 100)}%</span>
+							· <span class="lane-exp-txt">Exp {Math.round(hoveredSeg.exposure * 100)}%</span>
+							{#if (hoveredSeg.highlight_clip ?? 0) > 0.05 || (hoveredSeg.shadow_clip ?? 0) > 0.1}
+								<span class="muted">(clip {Math.round(Math.max(hoveredSeg.highlight_clip ?? 0, hoveredSeg.shadow_clip ?? 0) * 100)}%)</span>
+							{/if}
+							· <span class="lane-motion-txt">Motion {Math.round(segMotion(hoveredSeg) * 100)}%</span>
+							· <span class="lane-shake-txt">Shake {Math.round(segShake(hoveredSeg) * 100)}%</span>
+							{#if hoveredSeg.impact}<span class="impact-pill">IMPACT</span>{/if}
+							{#if hoveredSeg.flags?.length}<span class="muted">· {hoveredSeg.flags.join(', ')}</span>{/if}
 						</span>
 					{:else}
-						<span class="qa-detail">
-							Focus {Math.round(analysis.mean_sharpness * 100)}% · Exposure {Math.round(analysis.mean_exposure * 100)}% · Steady {Math.round(analysis.mean_stability * 100)}%
+						<span class="muted tabular">
+							Mean: Focus {Math.round(analysis.mean_sharpness * 100)}% · Exp {Math.round(analysis.mean_exposure * 100)}% · Motion {Math.round((analysis.mean_motion ?? 0) * 100)}% · Peak Shake {Math.round((analysis.max_shake ?? (1 - analysis.mean_stability)) * 100)}%
+							{#if (analysis.impact_times?.length ?? 0) > 0}
+								· <span class="impact-pill">{analysis.impact_times!.length} impact(s)</span>
+							{/if}
 						</span>
 					{/if}
-					{#if analysis.best_window}
-						<button
-							type="button"
-							class="text-btn qa-jump"
-							onclick={() => ctrl.seekTo(analysis!.best_window!.start_s)}
-						>
-							Jump to best ({fmtDuration(analysis.best_window.start_s)}–{fmtDuration(analysis.best_window.end_s)})
-						</button>
-					{/if}
 				</div>
+
+				{#if matchedMoments.length > 0}
+					<div class="moment-chips" data-testid="matched-moments">
+						{#each matchedMoments.slice(0, 12) as m, mi (mi)}
+							<button
+								type="button"
+								class="moment-chip tabular"
+								class:impact={m.hasImpact}
+								onclick={() => ctrl.seekTo(m.startS)}
+							>
+								▶ {fmtDuration(m.startS)}–{fmtDuration(m.endS)}
+								<span class="muted">({(m.endS - m.startS).toFixed(1)}s)</span>
+								{#if m.hasImpact}<span>⚡</span>{/if}
+							</button>
+						{/each}
+					</div>
+				{:else}
+					<div class="muted small-note">
+						No segments match <strong>{activeLensLabel}</strong> — try another lens (e.g. Crash/Shaky or Clean) or click <strong>Tune</strong>.
+					</div>
+				{/if}
 			</div>
 		{:else if onAnalyzeNow && (analysisMode === 'host' || analysisMode === 'both')}
 			<div class="qa-empty">
-				<span class="muted">No clip quality analysis yet.</span>
-				<button type="button" class="text-btn" disabled={analyzing} onclick={onAnalyzeNow}>
+				<span class="muted">No granular clip metrics yet.</span>
+				<button type="button" class="text-btn" disabled={analyzing} onclick={() => onAnalyzeNow?.(false)}>
 					{analyzing ? 'Analyzing…' : 'Analyze clip'}
 				</button>
 			</div>
@@ -692,45 +961,217 @@
 	.tabular {
 		font-variant-numeric: tabular-nums;
 	}
-	.qa-timeline {
+	.qa-panel {
+		display: grid;
+		gap: 0.45rem;
+		margin-top: 0.4rem;
+		padding: 0.55rem 0.65rem;
+		border-radius: 8px;
+		background: color-mix(in srgb, var(--panel) 80%, #0d0d0c);
+		border: 1px solid var(--line);
+	}
+	.lens-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+	.lens-pills {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.28rem;
+	}
+	.lens-btn {
+		font-size: 0.74rem;
+		font-weight: 600;
+		padding: 0.16rem 0.52rem;
+		border-radius: 999px;
+		border: 1px solid var(--line);
+		background: transparent;
+		color: var(--muted);
+		cursor: pointer;
+	}
+	.lens-btn:hover {
+		color: var(--ink);
+		border-color: color-mix(in srgb, var(--ink) 35%, transparent);
+	}
+	.lens-btn.active {
+		background: var(--accent);
+		border-color: var(--accent);
+		color: #fff;
+	}
+	.lens-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.76rem;
+	}
+	.match-count {
+		color: #5fd19a;
+		font-weight: 600;
+	}
+	.tune-grid {
 		display: grid;
 		gap: 0.3rem;
-		margin-top: 0.3rem;
+		padding: 0.45rem 0.55rem;
+		border-radius: 6px;
+		background: rgba(0, 0, 0, 0.22);
+		border: 1px solid var(--line);
+		font-size: 0.74rem;
 	}
-	.qa-bar {
+	.tune-row,
+	.tune-extras {
 		display: flex;
-		gap: 1px;
-		height: 10px;
-		border-radius: 4px;
-		overflow: hidden;
-		background: var(--line);
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.65rem;
 	}
-	.qa-cell {
+	.tune-lbl {
+		width: 4.1rem;
+		font-weight: 600;
+	}
+	.tune-row label,
+	.tune-extras label {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+		color: var(--muted);
+	}
+	.tune-row input[type='range'],
+	.tune-extras input[type='range'] {
+		width: 4.8rem;
+		accent-color: var(--accent);
+	}
+	.inv-chk {
+		cursor: pointer;
+	}
+	.lanes-wrap {
+		position: relative;
+		display: grid;
+		gap: 3px;
+	}
+	.lanes-playhead {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		width: 1.5px;
+		background: rgba(255, 255, 255, 0.85);
+		pointer-events: none;
+		z-index: 3;
+	}
+	.lane-row {
+		display: grid;
+		grid-template-columns: 4.4rem 1fr;
+		align-items: center;
+		gap: 0.35rem;
+	}
+	.lane-label {
+		font-size: 0.68rem;
+		font-weight: 600;
+		color: var(--muted);
+		text-transform: uppercase;
+		letter-spacing: 0.03em;
+	}
+	.lane-track {
+		display: flex;
+		align-items: flex-end;
+		gap: 1px;
+		height: 18px;
+		border-radius: 3px;
+		overflow: hidden;
+		background: rgba(255, 255, 255, 0.04);
+	}
+	.lane-track.lane-selects {
+		height: 11px;
+		align-items: stretch;
+	}
+	.lane-cell {
 		flex: 1;
 		border: none;
 		padding: 0;
 		margin: 0;
-		height: 100%;
+		background: rgba(255, 255, 255, 0.06);
 		cursor: pointer;
-		opacity: 0.88;
 	}
-	.qa-cell:hover {
-		opacity: 1;
-		filter: brightness(1.18);
-	}
-	.qa-cell.qa-good {
+	.lane-cell.hit {
 		background: #3b9a6d;
 	}
-	.qa-cell.qa-fair {
-		background: #c98a2e;
+	.lane-cell.impact-mark {
+		box-shadow: inset 0 -3px 0 #ef5350;
 	}
-	.qa-cell.qa-poor {
-		background: #c44b4b;
-	}
-	.qa-cell.qa-cut {
+	.lane-cell.cut-mark {
 		box-shadow: inset 2px 0 0 rgba(255, 255, 255, 0.85);
 	}
-	.qa-meta,
+	.bar-cell {
+		flex: 1;
+		height: 100%;
+		border: none;
+		padding: 0;
+		margin: 0;
+		background: transparent;
+		display: flex;
+		align-items: flex-end;
+		cursor: pointer;
+	}
+	.bar-cell:hover {
+		background: rgba(255, 255, 255, 0.09);
+	}
+	.bar-fill {
+		display: block;
+		width: 100%;
+		border-radius: 1px 1px 0 0;
+		opacity: 0.88;
+	}
+	.lane-focus-txt { color: #67c5e8; }
+	.lane-focus-bg { background: #38a9d4; }
+	.lane-exp-txt { color: #eab55a; }
+	.lane-exp-bg { background: #d49a35; }
+	.lane-clip-bg { background: #e05252; }
+	.lane-motion-txt { color: #b58ef5; }
+	.lane-motion-bg { background: #9364e8; }
+	.lane-shake-txt { color: #f07b75; }
+	.lane-shake-bg { background: #d95750; }
+	.impact-spike { background: #ff3b30; opacity: 1; }
+	.qa-readout {
+		font-size: 0.76rem;
+		line-height: 1.35;
+	}
+	.impact-pill {
+		display: inline-block;
+		font-size: 0.68rem;
+		font-weight: 700;
+		padding: 0.02rem 0.35rem;
+		border-radius: 4px;
+		background: color-mix(in srgb, #e05252 24%, transparent);
+		color: #ff827b;
+		margin-left: 0.25rem;
+	}
+	.moment-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+	}
+	.moment-chip {
+		font-size: 0.74rem;
+		padding: 0.14rem 0.48rem;
+		border-radius: 5px;
+		border: 1px solid color-mix(in srgb, #3b9a6d 45%, transparent);
+		background: color-mix(in srgb, #3b9a6d 12%, transparent);
+		color: #8ee0b5;
+		cursor: pointer;
+	}
+	.moment-chip:hover {
+		background: color-mix(in srgb, #3b9a6d 24%, transparent);
+	}
+	.moment-chip.impact {
+		border-color: color-mix(in srgb, #e05252 55%, transparent);
+		background: color-mix(in srgb, #e05252 15%, transparent);
+		color: #ff9c96;
+	}
+	.small-note {
+		font-size: 0.75rem;
+	}
 	.qa-empty {
 		display: flex;
 		align-items: center;
@@ -738,29 +1179,5 @@
 		gap: 0.5rem;
 		font-size: 0.78rem;
 		margin-top: 0.15rem;
-	}
-	.qa-pill {
-		font-weight: 600;
-		padding: 0.05rem 0.45rem;
-		border-radius: 999px;
-		text-transform: capitalize;
-	}
-	.qa-pill.qa-good {
-		background: color-mix(in srgb, #3b9a6d 20%, transparent);
-		color: #5fd19a;
-	}
-	.qa-pill.qa-fair {
-		background: color-mix(in srgb, #c98a2e 22%, transparent);
-		color: #f2c16b;
-	}
-	.qa-pill.qa-poor {
-		background: color-mix(in srgb, #c44b4b 22%, transparent);
-		color: #f28b8b;
-	}
-	.qa-detail {
-		color: var(--muted);
-	}
-	.qa-jump {
-		margin-left: auto;
 	}
 </style>

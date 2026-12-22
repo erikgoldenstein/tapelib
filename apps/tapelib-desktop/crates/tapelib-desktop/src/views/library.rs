@@ -10,7 +10,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, div, img, px, relative,
 };
-use tapelib_core::analysis::QualityBand;
+use tapelib_core::analysis::SelectLens;
 use tapelib_core::id::ContentId;
 use tapelib_organize::Clip;
 use tapelib_organize::search::{SearchableClip, matches_clip, parse_query};
@@ -469,6 +469,51 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             }),
     );
 
+    let active_lens = app.active_lens;
+    let lens_filter = active_lens.filter();
+    if app.sort_by_lens {
+        visible_clips.sort_by(|a, b| {
+            let sa = snap
+                .analysis
+                .of(a.id)
+                .map_or(-1.0_f32, |s| lens_filter.evaluate_summary(s).1);
+            let sb = snap
+                .analysis
+                .of(b.id)
+                .map_or(-1.0_f32, |s| lens_filter.evaluate_summary(s).1);
+            sb.total_cmp(&sa)
+        });
+    }
+
+    // Compact Selects Lens bar (Cutdown-style live re-scoring across the whole library)
+    let mut lens_chips = div().flex().items_center().flex_wrap().gap(px(4.0)).child(
+        div()
+            .text_size(px(11.0))
+            .text_color(c(INK_TERTIARY))
+            .pr(px(4.0))
+            .child("Selects lens:"),
+    );
+    for (lidx, &lens) in SelectLens::ALL.iter().enumerate() {
+        lens_chips = lens_chips.child(
+            chip_button(("lib-lens", lidx), lens.short_label(), active_lens == lens)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_select_lens(lens, cx))),
+        );
+    }
+    lens_chips = lens_chips.child(
+        chip_button(
+            "lib-lens-sort",
+            if app.sort_by_lens {
+                "[x] Sort by match"
+            } else {
+                "[ ] Sort by match"
+            },
+            app.sort_by_lens,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_sort_by_lens(cx))),
+    );
+
+    action_bar = action_bar.child(lens_chips);
+
     if selected_count > 0 {
         let sel_ids_co = selected_ids_vec.clone();
         let sel_pairs_gen = selected_pairs.clone();
@@ -708,8 +753,13 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             .items_center()
                             .gap(px(4.0))
                             .when_some(clip_summary, |d, s| {
-                                let pct = (s.overall_score * 100.0).round() as u32;
-                                let (bg_hex, fg_hex) = quality_colors(s.rating);
+                                let (_, ratio) = lens_filter.evaluate_summary(s);
+                                let pct = (ratio * 100.0).round() as u32;
+                                let (bg_hex, fg_hex) = if ratio >= 0.2 {
+                                    (0x1b3629, 0x7be0ad)
+                                } else {
+                                    (0x262624, INK_TERTIARY)
+                                };
                                 d.child(
                                     div()
                                         .px(px(6.0))
@@ -719,34 +769,83 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c(fg_hex))
-                                        .child(format!("{pct}% {}", s.rating.label())),
+                                        .child(format!("{pct}% {}", active_lens.short_label())),
                                 )
+                                .when(s.impact_count > 0, |d2| {
+                                    d2.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(c(0x3a1c1c))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(0xff8e88))
+                                            .child(format!("{}⚡", s.impact_count)),
+                                    )
+                                })
                             })
                             .when(has_local, |d| d.child(muted_pill("Proxy"))),
                     ),
             )
             .child(thumb_box)
-            .when_some(clip_summary.filter(|s| !s.strip.is_empty()), |d, s| {
-                let mut strip = div()
+            .when_some(clip_summary, |d, s| {
+                let (matched, _) = lens_filter.evaluate_summary(s);
+                let mut match_strip = div()
                     .w_full()
                     .h(px(4.0))
                     .rounded(px(2.0))
                     .overflow_hidden()
                     .flex()
                     .gap(px(1.0));
-                for &band in &s.strip {
-                    strip = strip.child(div().flex_1().h_full().bg(c(quality_bar_hex(band))));
+                for hit in matched {
+                    match_strip = match_strip.child(div().flex_1().h_full().bg(c(if hit {
+                        0x3b9a6d
+                    } else {
+                        0x262624
+                    })));
                 }
-                d.child(strip)
-            })
-            .when_some(clip_summary, |d, s| {
+                let mut motion_strip = div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded(px(2.0))
+                    .overflow_hidden()
+                    .flex()
+                    .gap(px(1.0));
+                if !s.shake_strip.is_empty() {
+                    for (bi, &sh) in s.shake_strip.iter().enumerate() {
+                        let mo = s.motion_strip.get(bi).copied().unwrap_or(0);
+                        let col = if sh >= 42 {
+                            0xe05252
+                        } else if mo >= 14 {
+                            0x9364e8
+                        } else {
+                            0x232321
+                        };
+                        motion_strip = motion_strip.child(div().flex_1().h_full().bg(c(col)));
+                    }
+                }
+                let f_pct = (s.mean_sharpness * 100.0).round() as u32;
+                let e_pct = (s.mean_exposure * 100.0).round() as u32;
+                let m_pct = (s.mean_motion * 100.0).round() as u32;
+                let sh_pct = (s.max_shake.max(1.0 - s.mean_stability) * 100.0).round() as u32;
                 d.child(
                     div()
-                        .text_size(px(10.5))
-                        .text_color(c(INK_SECONDARY))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(s.summary.clone()),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(match_strip)
+                        .when(!s.shake_strip.is_empty(), |d2| d2.child(motion_strip))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(c(INK_SECONDARY))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(format!(
+                                    "F {f_pct}% · E {e_pct}% · M {m_pct}% · Shake {sh_pct}%"
+                                )),
+                        ),
                 )
             })
             .child(
@@ -1008,41 +1107,186 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             snap.analysis.mode == "host" || snap.analysis.mode == "both";
 
         let quality_section = if let Some(analysis) = full_analysis {
-            let mut seg_bar = div()
+            let moments = lens_filter.extract_moments(analysis);
+            let mut sel_lane = div()
                 .w_full()
-                .h(px(10.0))
-                .rounded(px(4.0))
+                .h(px(8.0))
+                .rounded(px(3.0))
                 .overflow_hidden()
                 .flex()
                 .gap(px(1.0))
-                .bg(c(BG_ELEVATED));
+                .bg(c(0x1b1b19));
+            let mut focus_lane = div()
+                .w_full()
+                .h(px(14.0))
+                .flex()
+                .items_end()
+                .gap(px(1.0))
+                .bg(c(0x1b1b19));
+            let mut exp_lane = div()
+                .w_full()
+                .h(px(14.0))
+                .flex()
+                .items_end()
+                .gap(px(1.0))
+                .bg(c(0x1b1b19));
+            let mut motion_lane = div()
+                .w_full()
+                .h(px(14.0))
+                .flex()
+                .items_end()
+                .gap(px(1.0))
+                .bg(c(0x1b1b19));
+            let mut shake_lane = div()
+                .w_full()
+                .h(px(14.0))
+                .flex()
+                .items_end()
+                .gap(px(1.0))
+                .bg(c(0x1b1b19));
+
             for (sidx, seg) in analysis.segments.iter().enumerate() {
                 let start_s = seg.start_s;
-                let bar_hex = quality_bar_hex(seg.rating);
-                let mut cell = div()
+                let hit = lens_filter.matches_segment(seg);
+                let mut scell = div()
                     .id(("insp-qseg", sidx))
                     .flex_1()
                     .h_full()
-                    .bg(c(bar_hex))
+                    .bg(c(if hit { 0x3b9a6d } else { 0x262624 }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.jump_preview_to_time(cid, start_s, insp_dur, cx);
                     }));
-                if seg.scene_cut {
-                    cell = cell.border_l_1().border_color(c(WHITE));
+                if seg.impact {
+                    scell = scell.border_b_2().border_color(c(0xff3b30));
                 }
-                seg_bar = seg_bar.child(cell);
+                if seg.scene_cut {
+                    scell = scell.border_l_1().border_color(c(WHITE));
+                }
+                sel_lane = sel_lane.child(scell);
+
+                let f_h = (seg.sharpness.clamp(0.08, 1.0) * 14.0).round();
+                focus_lane = focus_lane.child(
+                    div()
+                        .id(("insp-fseg", sidx))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                        }))
+                        .child(div().w_full().h(px(f_h)).bg(c(0x38a9d4))),
+                );
+
+                let e_h = (seg.exposure.clamp(0.08, 1.0) * 14.0).round();
+                let clipped = seg.highlight_clip > 0.22 || seg.shadow_clip > 0.35;
+                exp_lane = exp_lane.child(
+                    div()
+                        .id(("insp-eseg", sidx))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(e_h))
+                                .bg(c(if clipped { 0xe05252 } else { 0xd49a35 })),
+                        ),
+                );
+
+                let m_h = (seg.motion.clamp(0.06, 1.0) * 14.0).round();
+                motion_lane = motion_lane.child(
+                    div()
+                        .id(("insp-mseg", sidx))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                        }))
+                        .child(div().w_full().h(px(m_h)).bg(c(0x9364e8))),
+                );
+
+                let sh_val = if seg.shake > 0.0 || seg.motion > 0.0 {
+                    seg.shake
+                } else {
+                    1.0 - seg.stability
+                };
+                let sh_h = (sh_val.clamp(0.06, 1.0) * 14.0).round();
+                shake_lane = shake_lane.child(
+                    div()
+                        .id(("insp-shseg", sidx))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(sh_h))
+                                .bg(c(if seg.impact { 0xff3b30 } else { 0xd95750 })),
+                        ),
+                );
             }
-            let (bg_hex, fg_hex) = quality_colors(analysis.rating);
-            let pct = (analysis.overall_score * 100.0).round() as u32;
+
+            let lane_row = |lbl: &'static str, col: u32, lane: gpui::Div| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(52.0))
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(col))
+                            .child(lbl),
+                    )
+                    .child(div().flex_1().child(lane))
+            };
+
+            let mut moment_row = div().flex().flex_wrap().gap(px(4.0));
+            for (midx, m) in moments.iter().take(6).enumerate() {
+                let t = m.start_s;
+                let label = format!(
+                    "▶ {}–{}{}",
+                    fmt_duration(Some(m.start_s)),
+                    fmt_duration(Some(m.end_s)),
+                    if m.has_impact { " ⚡" } else { "" }
+                );
+                moment_row = moment_row.child(
+                    chip_button(("insp-moment", midx), label, false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.jump_preview_to_time(cid, t, insp_dur, cx);
+                        },
+                    )),
+                );
+            }
+
             let sharp_pct = (analysis.mean_sharpness * 100.0).round() as u32;
             let exp_pct = (analysis.mean_exposure * 100.0).round() as u32;
-            let stab_pct = (analysis.mean_stability * 100.0).round() as u32;
-            let best_win = analysis.best_window;
+            let mot_pct = (analysis.mean_motion * 100.0).round() as u32;
+            let sh_pct =
+                (analysis.max_shake.max(1.0 - analysis.mean_stability) * 100.0).round() as u32;
+
             div()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(4.0))
                 .p(px(8.0))
                 .rounded(px(6.0))
                 .bg(c(BG_ELEVATED))
@@ -1054,48 +1298,52 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .gap(px(6.0))
                         .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(999.0))
-                                .bg(c(bg_hex))
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(fg_hex))
-                                .child(format!("{pct}% {}", analysis.rating.label())),
+                                .text_color(c(0x7be0ad))
+                                .child(format!(
+                                    "{}: {} moment(s)",
+                                    active_lens.short_label(),
+                                    moments.len()
+                                )),
                         )
-                        .when_some(best_win, |d, win| {
+                        .when(host_can_analyze && !analyzing_now, |d| {
                             d.child(
                                 chip_button(
-                                    "insp-jump-best",
-                                    format!(
-                                        "Best {}–{}",
-                                        fmt_duration(Some(win.start_s)),
-                                        fmt_duration(Some(win.end_s))
-                                    ),
+                                    "insp-reanalyze",
+                                    if analysis.version < 2 {
+                                        "Upgrade v2"
+                                    } else {
+                                        "Re-analyze"
+                                    },
                                     false,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_preview_to_time(cid, win.start_s, insp_dur, cx);
+                                    this.run_clip_analysis(cid, true, cx);
                                 })),
                             )
                         }),
                 )
-                .child(seg_bar)
+                .child(lane_row("SELECTS", 0x7be0ad, sel_lane))
+                .child(lane_row("FOCUS", 0x67c5e8, focus_lane))
+                .child(lane_row("EXPOS", 0xeab55a, exp_lane))
+                .child(lane_row("MOTION", 0xb58ef5, motion_lane))
+                .child(lane_row("SHAKE", 0xf07b75, shake_lane))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .text_color(c(INK_SECONDARY))
                         .child(format!(
-                            "Focus {sharp_pct}% · Exposure {exp_pct}% · Steady {stab_pct}%"
+                            "Focus {sharp_pct}% · Exp {exp_pct}% · Motion {mot_pct}% · Peak Shake {sh_pct}%"
                         )),
                 )
+                .when(!moments.is_empty(), |d| d.child(moment_row))
                 .into_any_element()
         } else if let Some(sum) = summary_analysis {
-            let pct = (sum.overall_score * 100.0).round() as u32;
             div()
                 .text_size(px(11.0))
                 .text_color(c(INK_SECONDARY))
-                .child(format!("Loading analysis segments ({pct}%)…"))
+                .child(format!("Loading granular metrics ({})…", sum.summary))
                 .into_any_element()
         } else {
             div()
@@ -1108,7 +1356,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .text_size(px(11.0))
                         .text_color(c(INK_TERTIARY))
                         .child(if analyzing_now {
-                            "Analyzing clip quality…".to_owned()
+                            "Analyzing clip metrics…".to_owned()
                         } else if snap.analysis.mode == "worker" {
                             "Waiting for worker analysis…".to_owned()
                         } else if snap.analysis.mode == "off" {
@@ -1121,7 +1369,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     d.child(
                         chip_button("insp-analyze-now", "Analyze", false).on_click(cx.listener(
                             move |this, _, _, cx| {
-                                this.run_clip_analysis(cid, cx);
+                                this.run_clip_analysis(cid, false, cx);
                             },
                         )),
                     )
@@ -1339,20 +1587,4 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .children(inspector),
         )
         .into_any_element()
-}
-
-const fn quality_bar_hex(band: QualityBand) -> u32 {
-    match band {
-        QualityBand::Good => 0x3b9a6d,
-        QualityBand::Fair => 0xc98a2e,
-        QualityBand::Poor => 0xc44b4b,
-    }
-}
-
-const fn quality_colors(band: QualityBand) -> (u32, u32) {
-    match band {
-        QualityBand::Good => (0x1b3629, 0x7be0ad),
-        QualityBand::Fair => (0x382a16, 0xf2c16b),
-        QualityBand::Poor => (0x3a1c1c, 0xf28b8b),
-    }
 }

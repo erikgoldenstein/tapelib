@@ -1086,10 +1086,26 @@ export interface components {
             best_window?: components["schemas"]["TimeWindow"] | null;
             /** Format: double */
             duration_s: number;
-            /** @description Clip-level flags (e.g. `sharp`, `steady`, `blurry`, `shaky`, `dark`, `overexposed`). */
+            /** @description Clip-level objective trait flags. */
             flags?: string[];
+            /** @description Timestamps (seconds) of detected crash/impact spikes. */
+            impact_times?: number[];
+            /** Format: float */
+            max_motion?: number;
+            /** Format: float */
+            max_shake?: number;
             /** Format: float */
             mean_exposure: number;
+            /** Format: float */
+            mean_highlight_clip?: number;
+            /** Format: float */
+            mean_luma?: number;
+            /** Format: float */
+            mean_motion?: number;
+            /** Format: float */
+            mean_shadow_clip?: number;
+            /** Format: float */
+            mean_shake?: number;
             /**
              * Format: float
              * @description Mean normalized scores across the clip.
@@ -1102,40 +1118,60 @@ export interface components {
             /** @description Interpreter proposals derived from these observations. */
             proposals?: components["schemas"]["Proposal"][];
             rating: components["schemas"]["QualityBand"];
-            /** @description Timestamps (seconds) of detected shot/scene cuts. */
+            /** @description Timestamps (seconds) of detected hard shot/scene cuts. */
             scene_cuts?: number[];
-            /** @description Ordered time windows across the clip (rendered under the video player). */
+            /** @description Ordered time windows across the clip (rendered as multi-lane graphs under the player). */
             segments: components["schemas"]["SegmentObservation"][];
-            /** @description One-line human-readable takeaway for clip selection. */
+            /** @description Concise objective profile summary (e.g. `"Focus 81% · Smooth motion · 1 impact"`). */
             summary: string;
             /** Format: int32 */
             version: number;
         };
         /**
          * @description Compact summary embedded in the catalog's `derivatives.made` JSON so the library overview can
-         *     display quality badges and mini heatmaps for hundreds of clips without reading JSON files.
+         *     dynamically re-score, filter, and render multi-metric sparklines for hundreds of clips live
+         *     under any creative intent lens without extra requests.
          */
         ClipAnalysisSummary: {
             analyzer: string;
             best_window?: components["schemas"]["TimeWindow"] | null;
             /** Format: double */
             duration_s: number;
+            /** @description Quantized `0..=100` per-bucket exposure strip (≤24 buckets). */
+            exposure_strip?: number[];
             flags?: string[];
+            /** @description Quantized `0..=100` per-bucket focus strip (≤24 buckets) for live library lens scoring. */
+            focus_strip?: number[];
+            /** Format: int32 */
+            impact_count?: number;
+            /** Format: float */
+            max_motion?: number;
+            /** Format: float */
+            max_shake?: number;
             /** Format: float */
             mean_exposure: number;
+            /** Format: float */
+            mean_highlight_clip?: number;
+            /** Format: float */
+            mean_motion?: number;
+            /** Format: float */
+            mean_shadow_clip?: number;
+            /** Format: float */
+            mean_shake?: number;
             /** Format: float */
             mean_sharpness: number;
             /** Format: float */
             mean_stability: number;
+            /** @description Quantized `0..=100` per-bucket motion speed strip (≤24 buckets). */
+            motion_strip?: number[];
             /** Format: float */
             overall_score: number;
             rating: components["schemas"]["QualityBand"];
             /** Format: int32 */
             scene_cut_count: number;
-            /**
-             * @description Compact per-segment quality bands (downsampled to at most 24 buckets) for library-card
-             *     mini heatmaps.
-             */
+            /** @description Quantized `0..=100` per-bucket camera shake strip (≤24 buckets). */
+            shake_strip?: number[];
+            /** @description Compact per-segment quality bands (downsampled to at most 24 buckets). */
             strip?: components["schemas"]["QualityBand"][];
             summary: string;
             /** Format: int32 */
@@ -1553,7 +1589,7 @@ export interface components {
             version: number;
         };
         /**
-         * @description Coarse usability band for quick visual scanning in the library overview and playback bar.
+         * @description Coarse technical usability band (retained for backwards compatibility; prefer intent lenses).
          * @enum {string}
          */
         QualityBand: "good" | "fair" | "poor";
@@ -1661,36 +1697,79 @@ export interface components {
             start_s: number;
             transform?: components["schemas"]["ClipTransform"] | null;
         };
-        /** @description One analyzed time window of a video clip (`docs/content-analysis.md` Observation). */
+        /**
+         * @description One analyzed time window of a video clip (`docs/content-analysis.md` Observation).
+         *
+         *     Every metric is an objective, deterministic measurement in `0.0..=1.0` so editors can
+         *     dynamically filter, invert, and extract moments for any creative intent without re-analyzing.
+         */
         SegmentObservation: {
+            /**
+             * Format: float
+             * @description Normalized 10th–90th percentile luma contrast spread in `0.0..=1.0`.
+             */
+            contrast?: number;
             /** Format: double */
             end_s: number;
             /**
              * Format: float
-             * @description Exposure balance score in `0.0..=1.0` (penalizes clipped blacks/highlights).
+             * @description Exposure balance in `0.0..=1.0` (penalizes clipped shadows/highlights and extreme luma).
              */
             exposure: number;
             /**
-             * @description Concise tags explaining why this window scored well or poorly (`sharp`, `steady`,
-             *     `blurry`, `shaky`, `dark`, `overexposed`, `scene-cut`).
+             * @description Concise transparent tags describing observed traits (`sharp`, `soft-focus`, `smooth-motion`,
+             *     `fast-motion`, `static`, `shaky`, `impact`, `dark`, `overexposed`, `clipped-highlights`,
+             *     `scene-cut`).
              */
             flags?: string[];
             /**
              * Format: float
-             * @description Composite usability score in `0.0..=1.0`.
+             * @description Fraction of pixels blown out in highlights (`0.0..=1.0`).
+             */
+            highlight_clip?: number;
+            /** @description True when a sudden violent impact / crash / tumble spike occurs inside this window. */
+            impact?: boolean;
+            /**
+             * Format: float
+             * @description Peak frame-to-frame motion acceleration / direction-reversal spike in `0.0..=1.0`.
+             */
+            jerk?: number;
+            /**
+             * Format: float
+             * @description Mean normalized brightness in `0.0..=1.0`.
+             */
+            mean_luma?: number;
+            /**
+             * Format: float
+             * @description Camera/scene movement speed in `0.0..=1.0` (`0.0` = static, `0.4` = smooth glide/pan, `1.0` = fast action).
+             */
+            motion?: number;
+            /**
+             * Format: float
+             * @description Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake).
              */
             quality: number;
             rating: components["schemas"]["QualityBand"];
-            /** @description True when a shot/scene cut occurs at the start of this window. */
+            /** @description True when a clean hard shot/scene cut occurs inside this window. */
             scene_cut?: boolean;
             /**
              * Format: float
-             * @description Focus/sharpness score in `0.0..=1.0` (higher = crisper edges).
+             * @description Fraction of pixels crushed in deep shadows (`0.0..=1.0`).
+             */
+            shadow_clip?: number;
+            /**
+             * Format: float
+             * @description Camera instability / jitter / tumble / crash intensity in `0.0..=1.0`.
+             */
+            shake?: number;
+            /**
+             * Format: float
+             * @description Subject focus sharpness in `0.0..=1.0` (top-tile edge gradient energy; immune to sky/bokeh).
              */
             sharpness: number;
             /**
              * Format: float
-             * @description Camera steadiness in `0.0..=1.0` (higher = steadier framing).
+             * @description Coherent smoothness in `0.0..=1.0` (`1.0 - shake`; high during smooth FPV glides & pans).
              */
             stability: number;
             /** Format: double */
@@ -1786,7 +1865,7 @@ export interface components {
             tag: string;
             total_count: number;
         };
-        /** @description Best contiguous usable range inside a clip. */
+        /** @description A matched contiguous time span inside a clip. */
         TimeWindow: {
             /** Format: double */
             end_s: number;
@@ -2421,7 +2500,10 @@ export interface operations {
     };
     content_analyze_now: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description When true, recomputes analysis on the host even if a current-version result is cached. */
+                force?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Content ID */
@@ -2431,7 +2513,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Full clip-quality analysis (returned immediately if cached, or computed on the host) */
+            /** @description Full clip-quality analysis (returned immediately if current version is cached, or computed on the host) */
             200: {
                 headers: {
                     [name: string]: unknown;

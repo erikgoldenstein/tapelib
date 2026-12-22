@@ -81,10 +81,10 @@ export const api = {
 				params: { path: { cid } }
 			})
 		) as Promise<ClipAnalysis>,
-	analyzeClip: (cid: string) =>
+	analyzeClip: (cid: string, force = false) =>
 		ok(
 			client.POST('/v1/contents/{cid}/analyze', {
-				params: { path: { cid } }
+				params: { path: { cid }, ...(force ? { query: { force: true } } : {}) }
 			})
 		) as Promise<ClipAnalysis>,
 	updateTags: (change: TagChange) => ok(client.POST('/v1/tags', { body: change })),

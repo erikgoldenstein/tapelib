@@ -83,11 +83,11 @@
 		}
 	}
 
-	async function runAnalyzeNow() {
+	async function runAnalyzeNow(force = false) {
 		if (!id || analyzing) return;
 		analyzing = true;
 		try {
-			analysis = await api.analyzeClip(id);
+			analysis = await api.analyzeClip(id, force);
 		} catch (e) {
 			loadError = (e as Error).message;
 		} finally {
