@@ -45,6 +45,7 @@ pub struct MediaRuntime {
     inspect_cache: Mutex<HashMap<ContentId, Result<MediaInspection, String>>>,
     poster_cache: Mutex<HashMap<(ContentId, Option<u32>, u32), Result<Bytes, String>>>,
     transcode_permits: Arc<Semaphore>,
+    hls: crate::hls::HlsManager,
 }
 
 impl Default for MediaRuntime {
@@ -53,6 +54,7 @@ impl Default for MediaRuntime {
             inspect_cache: Mutex::new(HashMap::new()),
             poster_cache: Mutex::new(HashMap::new()),
             transcode_permits: Arc::new(Semaphore::new(4)),
+            hls: crate::hls::HlsManager::default(),
         }
     }
 }
@@ -64,6 +66,10 @@ impl std::fmt::Debug for MediaRuntime {
 }
 
 impl MediaRuntime {
+    pub fn hls(&self) -> &crate::hls::HlsManager {
+        &self.hls
+    }
+
     fn cached_inspect(&self, cid: ContentId) -> Option<Result<MediaInspection, String>> {
         self.inspect_cache
             .lock()

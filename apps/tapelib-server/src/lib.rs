@@ -6,6 +6,7 @@
 pub mod config;
 pub mod enroll;
 pub mod fixity;
+pub mod hls;
 pub mod media;
 
 use std::net::SocketAddr;
@@ -248,6 +249,9 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(whereis))
         .routes(routes!(content_metadata))
         .routes(routes!(content_stream))
+        .routes(routes!(content_hls_master))
+        .routes(routes!(content_hls_index))
+        .routes(routes!(content_hls_segment))
         .routes(routes!(content_poster))
         .routes(routes!(have))
         .routes(routes!(verifications))
@@ -897,6 +901,76 @@ async fn content_stream(
     })
     .await?;
     media::live_stream_response(&st.media, &path, &q.quality, q.start).await
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/hls/master.m3u8", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, description = "On-demand VOD HLS multi-variant master playlist", content_type = "application/vnd.apple.mpegurl", body = String), (status = "default", description = "Error", body = ApiError)))]
+async fn content_hls_master(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let path = with_archive(&st, move |a| {
+        a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })
+    })
+    .await?;
+    hls::master_playlist_response(&st.media, c, &path).await
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/hls/index.m3u8", tag = "contents", params(("cid" = String, Path, description = "Content ID"), hls::HlsQualityQuery), responses((status = 200, description = "On-demand VOD HLS variant media playlist", content_type = "application/vnd.apple.mpegurl", body = String), (status = "default", description = "Error", body = ApiError)))]
+async fn content_hls_index(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<hls::HlsQualityQuery>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let path = with_archive(&st, move |a| {
+        a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })
+    })
+    .await?;
+    hls::media_playlist_response(&st.media, c, &path, &q.quality).await
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/hls/seg/{segment}", tag = "contents", params(("cid" = String, Path, description = "Content ID"), ("segment" = String, Path, description = "Segment filename (e.g. 0.ts)"), hls::HlsQualityQuery), responses((status = 200, description = "On-demand MPEG-TS HLS media segment", content_type = "video/mp2t", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
+async fn content_hls_segment(
+    State(st): State<AppState>,
+    UrlPath((cid, segment)): UrlPath<(String, String)>,
+    Query(q): Query<hls::HlsQualityQuery>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let idx: u32 = segment
+        .strip_suffix(".ts")
+        .unwrap_or(&segment)
+        .parse()
+        .map_err(|_| {
+            api_err(
+                StatusCode::BAD_REQUEST,
+                "bad-request",
+                format!("invalid HLS segment {segment:?}"),
+            )
+        })?;
+    let path = with_archive(&st, move |a| {
+        a.content_path(c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })
+    })
+    .await?;
+    hls::segment_response(st.media.clone(), c, &path, &q.quality, idx).await
 }
 
 #[utoipa::path(get, path = "/v1/contents/{cid}/poster", tag = "contents", params(("cid" = String, Path, description = "Content ID"), media::PosterQuery), responses((status = 200, description = "Cached JPEG preview/poster frame", content_type = "image/jpeg", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
