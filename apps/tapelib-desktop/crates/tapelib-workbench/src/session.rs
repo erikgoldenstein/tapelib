@@ -58,6 +58,20 @@ pub struct CheckoutItem {
     pub recipe: String,
     pub file_name: String,
     pub made: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_start_tc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_height: Option<u32>,
 }
 
 /// `GET /v1/checkout` response (matches `tapelib_store::projects::Checkout`).
@@ -331,17 +345,29 @@ impl Session {
     }
 
     pub fn checkout(&self, contents: &[ContentId], recipes: &[String]) -> Result<Checkout> {
+        self.checkout_with_target(contents, None, recipes)
+    }
+
+    pub fn checkout_with_target(
+        &self,
+        contents: &[ContentId],
+        target: Option<tapelib_media_gstreamer::proxy::ProxyTarget>,
+        recipes: &[String],
+    ) -> Result<Checkout> {
         let c_str = contents
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let r_str = recipes.join(",");
-        let q = if recipes.is_empty() {
-            format!("/v1/checkout?contents={c_str}")
-        } else {
-            format!("/v1/checkout?contents={c_str}&recipes={r_str}")
-        };
+        let mut q = format!("/v1/checkout?contents={c_str}");
+        if let Some(t) = target {
+            q.push_str("&target=");
+            q.push_str(t.slug());
+        }
+        if !recipes.is_empty() {
+            q.push_str("&recipes=");
+            q.push_str(&recipes.join(","));
+        }
         Ok(self.client.get(&q)?)
     }
 

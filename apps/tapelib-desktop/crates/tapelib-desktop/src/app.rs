@@ -27,7 +27,8 @@ use tapelib_workbench::ingest::{IngestProgress, IngestReport, LocalProxyPlan, in
 use tapelib_workbench::player::{self, PreviewPlayer};
 use tapelib_workbench::proxy::{
     self, CheckoutReport, GeneratedProxy, LocalProxyEntry, ProjectSyncReport, ProxyCodec,
-    ProxyColor, ProxyGop, ProxyProgress, ProxyScale, ProxySpec,
+    ProxyColor, ProxyGop, ProxyProgress, ProxyScale, ProxySpec, ProxySwitchReport, ProxyTarget,
+    SystemBenchmark,
 };
 use tapelib_workbench::session::{LibrarySnapshot, Session, TagIndex};
 
@@ -117,6 +118,8 @@ pub enum BgEvent {
     ProxiesGenerated(Result<Vec<GeneratedProxy>, String>),
     ProjectSynced(Result<ProjectSyncReport, String>),
     CheckoutDone(Result<CheckoutReport, String>),
+    ProxySwitched(Result<ProxySwitchReport, String>),
+    BenchmarkDone(Box<Result<SystemBenchmark, String>>),
     ProjectSent(Result<String, String>),
     RenderDownloaded(Result<String, String>),
     EnrollRedeemed(Result<(String, DesktopConfig), String>),
@@ -169,12 +172,14 @@ pub struct TapelibApp {
 
     // Proxies & Edit view state
     pub local_proxies: Vec<LocalProxyEntry>,
+    pub proxy_target: ProxyTarget,
     pub proxy_recipe: String,
     pub proxy_selection_mode: ProxySelectionMode,
     pub proxy_adjust_note: Option<String>,
     pub upload_local_proxies: bool,
     pub last_checkout: Option<CheckoutReport>,
     pub last_generated: Vec<GeneratedProxy>,
+    pub last_benchmark: Option<SystemBenchmark>,
 
     // Settings & Pairing view state
     pub server_url_input: Entity<TextInput>,
@@ -308,12 +313,14 @@ impl TapelibApp {
             card_report: None,
             card_also_proxy: true,
             local_proxies,
+            proxy_target: snap_cfg.proxy_target,
             proxy_recipe: snap_cfg.proxy_recipe.clone(),
             proxy_selection_mode: snap_cfg.proxy_selection_mode,
             proxy_adjust_note: None,
             upload_local_proxies: snap_cfg.upload_local_proxies,
             last_checkout: None,
             last_generated: Vec::new(),
+            last_benchmark: snap_cfg.last_benchmark.clone(),
             server_url_input,
             direct_server_input,
             enroll_uri_input,
@@ -642,6 +649,53 @@ impl TapelibApp {
             BgEvent::CheckoutDone(Err(e)) => {
                 self.active_job = None;
                 self.notice = Some(Notice::Error(format!("Checkout failed: {e}")));
+            }
+            BgEvent::ProxySwitched(Ok(rep)) => {
+                use std::fmt::Write as _;
+                self.active_job = None;
+                self.local_proxies = proxy::list_local_proxies(&rep.out_dir);
+                let mut msg = format!(
+                    "Switched proxies to {} ({} updated, {} unchanged)",
+                    rep.target.label(),
+                    rep.switched,
+                    rep.unchanged
+                );
+                if rep.projects_updated > 0 {
+                    let _ = write!(
+                        msg,
+                        " · {} project(s) updated ({} transform(s) rescaled)",
+                        rep.projects_updated, rep.transforms_rescaled
+                    );
+                }
+                if !rep.missing.is_empty() {
+                    let _ = write!(msg, " · {} missing on server", rep.missing.len());
+                }
+                self.notice = Some(Notice::Info(msg));
+            }
+            BgEvent::ProxySwitched(Err(e)) => {
+                self.active_job = None;
+                self.notice = Some(Notice::Error(format!("Proxy switch failed: {e}")));
+            }
+            BgEvent::BenchmarkDone(res) => {
+                self.active_job = None;
+                match *res {
+                    Ok(report) => {
+                        let summary = format!(
+                            "Benchmark finished in {:.1}s — recommended {} ({})",
+                            report.elapsed_ms as f64 / 1000.0,
+                            report.recommended_target.label(),
+                            report.recommended_spec.summary()
+                        );
+                        let mut cfg = self.current_cfg();
+                        cfg.last_benchmark = Some(report.clone());
+                        self.last_benchmark = Some(report);
+                        self.save_cfg(cfg, cx);
+                        self.notice = Some(Notice::Info(summary));
+                    }
+                    Err(e) => {
+                        self.notice = Some(Notice::Error(format!("System benchmark failed: {e}")));
+                    }
+                }
             }
             BgEvent::ProjectSent(Ok(msg)) => {
                 self.active_job = None;
@@ -1252,6 +1306,20 @@ impl TapelibApp {
         self.save_cfg(cfg, cx);
     }
 
+    pub fn set_proxy_target(&mut self, target: ProxyTarget, cx: &mut Context<Self>) {
+        self.proxy_target = target;
+        let mut cfg = self.current_cfg();
+        cfg.proxy_target = target;
+        if let ProxyTarget::Fixed(scale) = target {
+            let mut spec = self.proxy_spec();
+            spec.scale = scale;
+            let recipe = spec.recipe_name().to_owned();
+            self.proxy_recipe.clone_from(&recipe);
+            cfg.proxy_recipe = recipe;
+        }
+        self.save_cfg(cfg, cx);
+    }
+
     pub fn set_recipe(&mut self, recipe: String, cx: &mut Context<Self>) {
         self.proxy_adjust_note = None;
         self.apply_recipe(recipe, cx);
@@ -1267,7 +1335,99 @@ impl TapelibApp {
     pub fn set_proxy_scale(&mut self, scale: ProxyScale, cx: &mut Context<Self>) {
         let mut spec = self.proxy_spec();
         self.proxy_adjust_note = spec.set_scale(scale).map(str::to_owned);
-        self.apply_recipe(spec.recipe_name().to_owned(), cx);
+        self.proxy_target = ProxyTarget::Fixed(scale);
+        let mut cfg = self.current_cfg();
+        cfg.proxy_target = self.proxy_target;
+        let recipe = spec.recipe_name().to_owned();
+        self.proxy_recipe.clone_from(&recipe);
+        cfg.proxy_recipe = recipe;
+        self.save_cfg(cfg, cx);
+    }
+
+    pub fn run_system_benchmark(&mut self, cx: &mut Context<Self>) {
+        if self.active_job.is_some() {
+            return;
+        }
+        let tx = self.bg_tx.clone();
+        self.active_job = Some(ActiveJob {
+            title: "Benchmarking System".into(),
+            stage: "Measuring H.264 / ProRes decode & scrub latency".into(),
+            detail: "Takes ~2–4 seconds…".into(),
+            done: 0,
+            total: 1,
+        });
+        std::thread::spawn(move || {
+            let res = proxy::run_system_benchmark().map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::BenchmarkDone(Box::new(res)));
+        });
+        cx.notify();
+    }
+
+    pub fn apply_benchmark_recommendation(&mut self, cx: &mut Context<Self>) {
+        let Some(bench) = self.last_benchmark.clone() else {
+            return;
+        };
+        let recipe = bench.recommended_spec.recipe_name().to_owned();
+        self.proxy_target = bench.recommended_target;
+        self.proxy_recipe.clone_from(&recipe);
+        self.proxy_adjust_note = None;
+        let mut cfg = self.current_cfg();
+        cfg.proxy_target = bench.recommended_target;
+        cfg.proxy_recipe = recipe;
+        self.save_cfg(cfg, cx);
+        self.notice = Some(Notice::Info(format!(
+            "Applied recommended proxy settings: {} · {}",
+            bench.recommended_target.label(),
+            bench.recommended_spec.summary()
+        )));
+        cx.notify();
+    }
+
+    pub fn switch_local_proxy_quality(&mut self, generate_missing: bool, cx: &mut Context<Self>) {
+        if self.active_job.is_some() {
+            return;
+        }
+        let cfg = self.current_cfg();
+        let out_dir = cfg.proxy_dir.clone();
+        let target = self.proxy_target;
+        let base_spec = self.proxy_spec();
+        let upload = self.upload_local_proxies;
+        let tx = self.bg_tx.clone();
+        let count = self.local_proxies.len().max(1);
+        self.active_job = Some(ActiveJob {
+            title: format!("Switching Proxy Quality ({})", target.label()),
+            stage: "Checking server & rescaling project files".into(),
+            detail: out_dir.display().to_string(),
+            done: 0,
+            total: count,
+        });
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    proxy::switch_proxy_quality(
+                        &s,
+                        &out_dir,
+                        target,
+                        base_spec,
+                        &[],
+                        generate_missing,
+                        upload,
+                        |pp| {
+                            let _ = tx.send(BgEvent::JobProgress(ActiveJob {
+                                title: format!("Switching Proxy Quality ({})", target.label()),
+                                stage: pp.stage,
+                                detail: pp.current,
+                                done: pp.done,
+                                total: pp.total.max(1),
+                            }));
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(BgEvent::ProxySwitched(res));
+        });
+        cx.notify();
     }
 
     pub fn set_proxy_codec(&mut self, codec: ProxyCodec, cx: &mut Context<Self>) {
@@ -1318,22 +1478,24 @@ impl TapelibApp {
         }
         let cfg = self.current_cfg();
         let out_dir = cfg.proxy_dir.clone();
+        let target = self.proxy_target;
         let recipe = self.proxy_recipe.clone();
         let upload = self.upload_local_proxies;
         let tx = self.bg_tx.clone();
         self.active_job = Some(ActiveJob {
             title: "Generating Local Proxies".into(),
             stage: "Preparing".into(),
-            detail: format!("{} file(s) → {}", files.len(), recipe),
+            detail: format!("{} file(s) → {} ({})", files.len(), target.label(), recipe),
             done: 0,
             total: files.len(),
         });
         std::thread::spawn(move || {
             let session = Session::connect(cfg).ok();
-            let res = proxy::generate_for_local_files(
+            let res = proxy::generate_for_local_files_with_target(
                 session.as_ref(),
                 &files,
                 &out_dir,
+                Some(target),
                 &recipe,
                 upload,
                 |pp: ProxyProgress| {
@@ -1440,6 +1602,7 @@ impl TapelibApp {
             Some(sub) => cfg.proxy_dir.join(sub.replace(['/', ':'], "-")),
             None => cfg.proxy_dir.clone(),
         };
+        let target = self.proxy_target;
         let recipe = self.proxy_recipe.clone();
         let upload = self.upload_local_proxies;
         let tx = self.bg_tx.clone();
@@ -1447,7 +1610,7 @@ impl TapelibApp {
         self.active_job = Some(ActiveJob {
             title: format!("Generating {count} Local Proxy File(s)"),
             stage: "Preparing".into(),
-            detail: format!("Recipe: {recipe}"),
+            detail: format!("{} · {}", target.label(), recipe),
             done: 0,
             total: count,
         });
@@ -1455,10 +1618,11 @@ impl TapelibApp {
             let res = Session::connect(cfg)
                 .map_err(|e| e.to_string())
                 .and_then(|s| {
-                    proxy::generate_for_archived_clips(
+                    proxy::generate_for_archived_clips_with_target(
                         &s,
                         &clips,
                         &out_dir,
+                        Some(target),
                         &recipe,
                         upload,
                         |pp| {
@@ -1512,6 +1676,7 @@ impl TapelibApp {
         }
         let cfg = self.current_cfg();
         let out_dir = cfg.proxy_dir.join(project_tag.replace(['/', ':'], "-"));
+        let target = self.proxy_target;
         let recipe = self.proxy_recipe.clone();
         let upload = self.upload_local_proxies;
         let tx = self.bg_tx.clone();
@@ -1520,7 +1685,7 @@ impl TapelibApp {
         self.active_job = Some(ActiveJob {
             title: format!("Loading Project '{proj_title}'"),
             stage: "Checking server proxies".into(),
-            detail: format!("{total} clip(s) · {recipe}"),
+            detail: format!("{total} clip(s) · {}", target.label()),
             done: 0,
             total,
         });
@@ -1528,11 +1693,12 @@ impl TapelibApp {
             let res = Session::connect(cfg)
                 .map_err(|e| e.to_string())
                 .and_then(|s| {
-                    proxy::sync_project_proxies(
+                    proxy::sync_project_proxies_with_target(
                         &s,
                         &project_tag,
                         &clips,
                         &out_dir,
+                        Some(target),
                         &recipe,
                         generate_missing,
                         upload,
@@ -1564,6 +1730,7 @@ impl TapelibApp {
         }
         let cfg = self.current_cfg();
         let out_dir = cfg.proxy_dir.clone();
+        let target = self.proxy_target;
         let recipe = self.proxy_recipe.clone();
         let upload = self.upload_local_proxies;
         let tx = self.bg_tx.clone();
@@ -1578,11 +1745,12 @@ impl TapelibApp {
             let res = Session::connect(cfg)
                 .map_err(|e| e.to_string())
                 .and_then(|s| {
-                    proxy::generate_for_archived_clip(
+                    proxy::generate_for_archived_clip_with_target(
                         &s,
                         cid,
                         &original,
                         &out_dir,
+                        Some(target),
                         &recipe,
                         upload,
                         |pp| {
@@ -1609,8 +1777,11 @@ impl TapelibApp {
         }
         let cfg = self.current_cfg();
         let out_dir = cfg.proxy_dir.clone();
+        let target = self.proxy_target;
         let recipes = vec![
             self.proxy_recipe.clone(),
+            "h264-intra-quarter".into(),
+            "h264-intra-half".into(),
             "h264-gop12-half".into(),
             "h264-gop12-quarter".into(),
         ];
@@ -1618,7 +1789,7 @@ impl TapelibApp {
         self.active_job = Some(ActiveJob {
             title: "Checking Out Proxies".into(),
             stage: "Querying server".into(),
-            detail: format!("{} clip(s)", contents.len()),
+            detail: format!("{} clip(s) · {}", contents.len(), target.label()),
             done: 0,
             total: contents.len(),
         });
@@ -1626,15 +1797,22 @@ impl TapelibApp {
             let res = Session::connect(cfg)
                 .map_err(|e| e.to_string())
                 .and_then(|s| {
-                    proxy::checkout_from_server(&s, &contents, &out_dir, &recipes, |pp| {
-                        let _ = tx.send(BgEvent::JobProgress(ActiveJob {
-                            title: "Checking Out Proxies".into(),
-                            stage: pp.stage,
-                            detail: pp.current,
-                            done: pp.done,
-                            total: pp.total.max(1),
-                        }));
-                    })
+                    proxy::checkout_from_server_with_target(
+                        &s,
+                        &contents,
+                        &out_dir,
+                        Some(target),
+                        &recipes,
+                        |pp| {
+                            let _ = tx.send(BgEvent::JobProgress(ActiveJob {
+                                title: "Checking Out Proxies".into(),
+                                stage: pp.stage,
+                                detail: pp.current,
+                                done: pp.done,
+                                total: pp.total.max(1),
+                            }));
+                        },
+                    )
                     .map_err(|e| e.to_string())
                 });
             let _ = tx.send(BgEvent::CheckoutDone(res));

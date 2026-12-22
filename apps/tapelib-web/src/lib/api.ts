@@ -116,8 +116,17 @@ export const api = {
 	projects: () => ok(client.GET('/v1/projects')),
 	renderJobs: () => ok(client.GET('/v1/jobs/renders')),
 	decide: (d: ShootDecision) => ok(client.POST('/v1/shoot-decisions', { body: d })),
-	checkout: (contents: string[]) =>
-		ok(client.GET('/v1/checkout', { params: { query: { contents: contents.join(',') } } })),
+	checkout: (contents: string[], target?: string) =>
+		ok(
+			client.GET('/v1/checkout', {
+				params: {
+					query: {
+						contents: contents.join(','),
+						...(target ? { target } : {})
+					}
+				}
+			})
+		),
 	send: (file: File, format: string) =>
 		ok(
 			client.POST('/v1/projects', {

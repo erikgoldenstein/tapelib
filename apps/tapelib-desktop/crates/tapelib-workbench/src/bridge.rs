@@ -277,6 +277,7 @@ async fn status(State(st): State<BridgeState>) -> BridgeResult<serde_json::Value
         "bridge_version": 1,
         "server_url": cfg_now.server_url,
         "proxy_dir": cfg_now.proxy_dir,
+        "proxy_target": cfg_now.proxy_target,
         "proxy_recipe": cfg_now.proxy_recipe,
         "connected": health.is_ok(),
         "health": health.ok(),
@@ -346,7 +347,15 @@ async fn checkout_handler(
         } else {
             anyhow::bail!("provide shoot_id or contents");
         };
-        proxy::checkout_from_server(&s, &contents, &out_dir, &recipes, |_| {})
+        let target = s.cfg.proxy_target;
+        proxy::checkout_from_server_with_target(
+            &s,
+            &contents,
+            &out_dir,
+            Some(target),
+            &recipes,
+            |_| {},
+        )
     })
     .await
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -374,12 +383,14 @@ async fn generate_proxies_handler(
     let out_dir = req.out_dir.unwrap_or_else(|| cfg.proxy_dir.clone());
     let recipe = req.recipe.unwrap_or_else(|| cfg.proxy_recipe.clone());
     let upload = req.upload_to_server.unwrap_or(cfg.upload_local_proxies);
+    let target = cfg.proxy_target;
     let session = Session::connect(cfg).ok();
     let generated = tokio::task::spawn_blocking(move || {
-        proxy::generate_for_local_files(
+        proxy::generate_for_local_files_with_target(
             session.as_ref(),
             &req.paths,
             &out_dir,
+            Some(target),
             &recipe,
             upload,
             |_| {},

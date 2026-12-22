@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use tapelib_io::durable::{create_dir_all_durable, write_durable};
+use tapelib_media_gstreamer::proxy::ProxyTarget;
+use tapelib_media_gstreamer::sysbench::SystemBenchmark;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -25,7 +27,7 @@ pub enum ProxySelectionMode {
     Extended,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
     /// Server base URL (defaults to `https://tape.erik.gdn`).
@@ -34,7 +36,9 @@ pub struct DesktopConfig {
     pub auth: AuthMode,
     /// Default local folder where checked-out or locally-generated proxies are placed.
     pub proxy_dir: PathBuf,
-    /// Default local proxy encoding recipe (e.g. `h264-intra-quarter`, `prores-proxy-half`).
+    /// Resolution-independent proxy sizing target (`Auto540p`, `Auto720p`, `Auto1080p`, or `Fixed`).
+    pub proxy_target: ProxyTarget,
+    /// Base local proxy encoding recipe (codec/GOP/color, plus scale when `proxy_target` is Fixed).
     pub proxy_recipe: String,
     /// Whether proxy selection UI is in Simple (presets) or Extended (per-setting toggles) mode.
     pub proxy_selection_mode: ProxySelectionMode,
@@ -44,6 +48,8 @@ pub struct DesktopConfig {
     pub bridge_tcp_port: Option<u16>,
     /// Default direct mTLS server URL suggested when minting new `tapelib-enroll://v1/...` tokens.
     pub direct_server_url: String,
+    /// Most recent local system benchmark result, cached for quick display in Proxies & Edit.
+    pub last_benchmark: Option<SystemBenchmark>,
 }
 
 impl Default for DesktopConfig {
@@ -57,11 +63,13 @@ impl Default for DesktopConfig {
             server_url: "https://tape.erik.gdn".into(),
             auth: AuthMode::HttpsProxy,
             proxy_dir,
-            proxy_recipe: tapelib_media_gstreamer::proxy::DEFAULT.to_owned(),
+            proxy_target: ProxyTarget::Auto540p,
+            proxy_recipe: "h264-intra-quarter".to_owned(),
             proxy_selection_mode: ProxySelectionMode::Simple,
             upload_local_proxies: true,
             bridge_tcp_port: Some(17443),
             direct_server_url: "https://10.0.10.209:7443".into(),
+            last_benchmark: None,
         }
     }
 }

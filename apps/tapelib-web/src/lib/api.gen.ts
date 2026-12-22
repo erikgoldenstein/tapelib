@@ -1030,7 +1030,11 @@ export interface components {
             /** Format: int32 */
             v: number;
         };
-        /** @description One file of a checkout (J4): which proxy to fetch and the name it gets in the working folder. */
+        /**
+         * @description One file of a checkout (J4): which proxy to fetch and the name it gets in the working folder.
+         *     Carries both original and proxy geometry so offline editing, mid-edit proxy quality switching,
+         *     and resolution-independent conforming never need original footage on the editing machine.
+         */
         CheckoutItem: {
             content: components["schemas"]["ContentId"];
             /** @description `<stem>__vl-<tag>.<ext>`: the asset tag survives relinks in any editor. */
@@ -1038,6 +1042,25 @@ export interface components {
             made: unknown;
             /** @description The original's path on its carrier. */
             original: string;
+            /** Format: double */
+            original_duration_s?: number | null;
+            /** Format: double */
+            original_fps?: number | null;
+            /** Format: int32 */
+            original_height?: number | null;
+            original_start_tc?: string | null;
+            /**
+             * Format: int32
+             * @description Camera original pixel dimensions (preserved offline for resolution-independent conform).
+             */
+            original_width?: number | null;
+            /** Format: int32 */
+            proxy_height?: number | null;
+            /**
+             * Format: int32
+             * @description Actual pixel dimensions of the checked-out proxy file.
+             */
+            proxy_width?: number | null;
             recipe: string;
         };
         Clip: {
@@ -1126,6 +1149,63 @@ export interface components {
             shoot_name?: string | null;
             tags: string[];
         };
+        /** @description Canonical resolution-independent clip transform (static values + optional keyframes). */
+        ClipTransform: {
+            /**
+             * @description Normalized anchor / pivot point in source frame (`(0.5, 0.5)` = center).
+             * @default [
+             *       0.5,
+             *       0.5
+             *     ]
+             */
+            anchor: [
+                number,
+                number
+            ];
+            /**
+             * @description Normalized inward edge crop (`0.0..1.0`).
+             * @default {
+             *       "bottom": 0,
+             *       "left": 0,
+             *       "right": 0,
+             *       "top": 0
+             *     }
+             */
+            crop: components["schemas"]["Crop"];
+            /**
+             * @description Optional animated keyframes sorted by `time_s`.
+             * @default []
+             */
+            keyframes: components["schemas"]["TransformKeyframe"][];
+            /**
+             * @description Normalized offset from frame center (`(0.0, 0.0)` = centered).
+             * @default [
+             *       0,
+             *       0
+             *     ]
+             */
+            position: [
+                number,
+                number
+            ];
+            /**
+             * Format: double
+             * @description Clockwise rotation in degrees.
+             * @default 0
+             */
+            rotation_deg: number;
+            /**
+             * @description Resolution-independent scale (`(1.0, 1.0)` = 100% fill).
+             * @default [
+             *       1,
+             *       1
+             *     ]
+             */
+            scale: [
+                number,
+                number
+            ];
+        };
         /** @description A device clock's error over a validity range (measured with the QR clock, GPS, or entered). */
         ClockPeriod: {
             device: string;
@@ -1206,6 +1286,29 @@ export interface components {
         CreateTokenResp: {
             bundle: components["schemas"]["EnrollmentBundle"];
             uri: string;
+        };
+        /** @description Normalized crop fractions (`0.0..1.0`) measured inward from each edge of the source frame. */
+        Crop: {
+            /**
+             * Format: double
+             * @default 0
+             */
+            bottom: number;
+            /**
+             * Format: double
+             * @default 0
+             */
+            left: number;
+            /**
+             * Format: double
+             * @default 0
+             */
+            right: number;
+            /**
+             * Format: double
+             * @default 0
+             */
+            top: number;
         };
         DerivativeDetail: {
             derived: components["schemas"]["ContentId"];
@@ -1556,6 +1659,7 @@ export interface components {
             speed: number;
             /** Format: double */
             start_s: number;
+            transform?: components["schemas"]["ClipTransform"] | null;
         };
         /** @description One analyzed time window of a video clip (`docs/content-analysis.md` Observation). */
         SegmentObservation: {
@@ -1717,6 +1821,26 @@ export interface components {
             unreadable: string[];
             verification: string[];
             zero_length: string[];
+        };
+        /** @description A single keyframe on a clip's normalized transform at `time_s` seconds into the clip. */
+        TransformKeyframe: {
+            anchor?: [
+                number,
+                number
+            ] | null;
+            crop?: components["schemas"]["Crop"] | null;
+            position?: [
+                number,
+                number
+            ] | null;
+            /** Format: double */
+            rotation_deg?: number | null;
+            scale?: [
+                number,
+                number
+            ] | null;
+            /** Format: double */
+            time_s: number;
         };
         /** @description Live inference result for a pending upload (before or after hashing). */
         UploadCardInference: {
@@ -1974,6 +2098,11 @@ export interface operations {
                 contents: string;
                 /** @description Comma-separated recipes in preference order. */
                 recipes?: string;
+                /**
+                 * @description Optional resolution target (`auto-540p`, `auto-720p`, `auto-1080p`, or `fixed-full|half|quarter|eighth`).
+                 *     When set, resolves the optimal proxy scale per clip from its probed original dimensions.
+                 */
+                target?: string;
             };
             header?: never;
             path?: never;

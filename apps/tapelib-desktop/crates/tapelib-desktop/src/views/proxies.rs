@@ -8,7 +8,9 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use tapelib_workbench::config::ProxySelectionMode;
-use tapelib_workbench::proxy::{ProxyCodec, ProxyColor, ProxyGop, ProxyScale, RECIPE_CATALOG};
+use tapelib_workbench::proxy::{
+    ProxyCodec, ProxyColor, ProxyGop, ProxyScale, ProxyTarget, RECIPE_CATALOG,
+};
 
 use crate::app::TapelibApp;
 use crate::selectable_text::selectable_text;
@@ -57,8 +59,29 @@ pub fn render_proxy_selector(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .child(section_label("Local Encoding Recipe"))
+        .child(section_label("Target Resolution & Proxy Recipe"))
         .child(mode_toggle);
+
+    // Resolution-independent target sizing row (Auto 540p / 720p / 1080p)
+    let mut target_chips = div().flex().flex_wrap().gap(px(6.0));
+    for (idx, &target) in ProxyTarget::AUTO_PRESETS.iter().enumerate() {
+        let active = app.proxy_target == target;
+        target_chips = target_chips.child(
+            chip_button((prefix, 50 + idx), target.label(), active)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_proxy_target(target, cx))),
+        );
+    }
+    let target_block = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(target_chips)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(c(INK_TERTIARY))
+                .child(app.proxy_target.detail()),
+        );
 
     let body = match mode {
         ProxySelectionMode::Simple => {
@@ -114,8 +137,9 @@ pub fn render_proxy_selector(
 
             let mut scale_chips = div().flex().flex_wrap().gap(px(6.0));
             for (idx, &scale) in ProxyScale::ALL.iter().enumerate() {
+                let active = app.proxy_target == ProxyTarget::Fixed(scale);
                 scale_chips = scale_chips.child(
-                    chip_button((prefix, 200 + idx), scale.label(), spec.scale == scale).on_click(
+                    chip_button((prefix, 200 + idx), scale.label(), active).on_click(
                         cx.listener(move |this, _, _, cx| this.set_proxy_scale(scale, cx)),
                     ),
                 );
@@ -156,7 +180,7 @@ pub fn render_proxy_selector(
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(setting_row("Resolution", scale_chips))
+                .child(setting_row("Fixed override", scale_chips))
                 .child(setting_row("Codec", codec_chips))
                 .child(setting_row("Frame structure", gop_chips))
                 .child(setting_row("Color & chroma", color_chips))
@@ -194,6 +218,7 @@ pub fn render_proxy_selector(
         .flex_col()
         .gap(px(8.0))
         .child(header_row)
+        .child(target_block)
         .child(body)
         .into_any_element()
 }
@@ -362,19 +387,140 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         );
     }
 
+    // Quick System Benchmark card
+    let mut bench_card = panel()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(section_label("System Benchmark & Recommended Settings"))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(c(INK_SECONDARY))
+                                .child("Measures hardware decode, scrub latency, and CPU/RAM in ~3 seconds to propose optimal proxy settings for this machine."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(
+                            secondary_button("prox-run-bench", "Run Benchmark (~3s)", busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_system_benchmark(cx);
+                                })),
+                        )
+                        .when(app.last_benchmark.is_some(), |d| {
+                            d.child(
+                                primary_button("prox-apply-bench", "Apply Recommended", busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_benchmark_recommendation(cx);
+                                    })),
+                            )
+                        }),
+                ),
+        );
+
+    if let Some(bench) = &app.last_benchmark {
+        bench_card = bench_card
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(muted_pill(format!(
+                        "{} threads · {} GiB RAM",
+                        bench.system.cpu_cores, bench.system.ram_gib
+                    )))
+                    .child(muted_pill(format!("Decode: {}", bench.system.h264_decoder)))
+                    .child(muted_pill(format!("Encode: {}", bench.system.h264_encoder)))
+                    .child(muted_pill(format!(
+                        "Recommended: {} · {}",
+                        bench.recommended_target.label(),
+                        bench.recommended_spec.codec.short_label()
+                    ))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(c(INK_PRIMARY))
+                    .child(bench.rationale.clone()),
+            );
+        for m in &bench.measurements {
+            bench_card = bench_card.child(
+                div()
+                    .py(px(4.0))
+                    .border_t_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(INK_PRIMARY))
+                            .child(m.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!(
+                                "Decode {:.0} fps ({:.1}× RT) · Scrub {:.0} ms · Encode {:.1}× RT",
+                                m.decode_fps,
+                                m.decode_x_realtime,
+                                m.scrub_median_ms,
+                                m.encode_x_realtime
+                            )),
+                    ),
+            );
+        }
+    }
+
     // Local proxies inventory
     let mut local_list = panel().flex().flex_col().gap(px(8.0)).child(
         div()
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(8.0))
             .child(section_label(format!(
                 "Proxies Ready for Editing ({})",
                 app.local_proxies.len()
             )))
             .child(
-                secondary_button("prox-refresh-local", "Rescan Folder", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_local_proxies(cx))),
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .when(!app.local_proxies.is_empty(), |d| {
+                        d.child(
+                            secondary_button(
+                                "prox-switch-quality",
+                                format!("Switch Folder to {}", app.proxy_target.label()),
+                                busy,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_local_proxy_quality(true, cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        secondary_button("prox-refresh-local", "Rescan Folder", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_local_proxies(cx))),
+                    ),
             ),
     );
 
@@ -423,6 +569,21 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .when_some(
+                                match (
+                                    p.original_width,
+                                    p.original_height,
+                                    p.proxy_width,
+                                    p.proxy_height,
+                                ) {
+                                    (Some(ow), Some(oh), Some(pw), Some(ph)) => {
+                                        Some(format!("{ow}×{oh} → {pw}×{ph}"))
+                                    }
+                                    (_, _, Some(pw), Some(ph)) => Some(format!("{pw}×{ph}")),
+                                    _ => None,
+                                },
+                                |d, dims| d.child(muted_pill(dims)),
+                            )
                             .child(muted_pill(p.recipe.clone()))
                             .child(
                                 div()
@@ -532,6 +693,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         .gap(px(20.0))
         .child(header)
         .child(config_card)
+        .child(bench_card)
         .child(project_pools)
         .child(local_list)
         .child(edit_card)

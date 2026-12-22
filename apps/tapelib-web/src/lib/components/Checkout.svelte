@@ -6,12 +6,28 @@
 
 	let { contents }: { contents: string[] } = $props();
 
-	type Item = { content: string; recipe: string; file_name: string };
+	type Item = {
+		content: string;
+		recipe: string;
+		file_name: string;
+		original_width?: number | null;
+		original_height?: number | null;
+		proxy_width?: number | null;
+		proxy_height?: number | null;
+	};
 	let busy = $state(false);
 	let status = $state('');
 	let error = $state('');
+	let target = $state('auto-540p');
 	let links = $state<Item[]>([]);
 	let missing = $state<string[]>([]);
+
+	const TARGETS = [
+		{ id: 'auto-540p', label: 'Auto ~540p (Laptop)' },
+		{ id: 'auto-720p', label: 'Auto ~720p (Balanced)' },
+		{ id: 'auto-1080p', label: 'Auto ~1080p (Detail)' },
+		{ id: '', label: 'Server default' }
+	];
 
 	type DirHandle = {
 		getFileHandle(name: string, o: { create: boolean }): Promise<{
@@ -27,7 +43,7 @@
 		status = '';
 		links = [];
 		try {
-			const c = await api.checkout(contents);
+			const c = await api.checkout(contents, target || undefined);
 			missing = c.missing;
 			const items = c.items as Item[];
 			const pick = picker();
@@ -44,11 +60,14 @@
 				const out = await (await dir.getFileHandle(it.file_name, { create: true })).createWritable();
 				await res.body.pipeTo(out);
 			}
-			const manifest = await (await dir.getFileHandle('checkout.json', { create: true })).createWritable();
-			const w = manifest.getWriter();
-			await w.write(new TextEncoder().encode(JSON.stringify(c, null, 2)));
-			await w.close();
-			status = `Checked out ${items.length} proxies; they work offline from that folder.`;
+			const manifestBytes = new TextEncoder().encode(JSON.stringify(c, null, 2));
+			for (const name of ['manifest.json', 'checkout.json']) {
+				const manifest = await (await dir.getFileHandle(name, { create: true })).createWritable();
+				const w = manifest.getWriter();
+				await w.write(manifestBytes);
+				await w.close();
+			}
+			status = `Checked out ${items.length} proxies (${target || 'default'}); they work offline from that folder.`;
 		} catch (e) {
 			if ((e as Error).name !== 'AbortError') error = (e as Error).message;
 		} finally {
@@ -58,6 +77,11 @@
 </script>
 
 <div class="checkout" data-testid="checkout">
+	<select bind:value={target} disabled={busy} aria-label="Proxy target resolution">
+		{#each TARGETS as t (t.id)}
+			<option value={t.id}>{t.label}</option>
+		{/each}
+	</select>
 	<button type="button" class="small" disabled={busy || !contents.length} onclick={run}>
 		{busy ? 'Checking out…' : `Check out ${contents.length} for editing`}
 	</button>
@@ -69,7 +93,12 @@
 	{#if links.length}
 		<ul class="links">
 			{#each links as it (it.content + it.recipe)}
-				<li><a href={proxyUrl(it.content, it.recipe)} download={it.file_name}>{it.file_name}</a></li>
+				<li>
+					<a href={proxyUrl(it.content, it.recipe)} download={it.file_name}>{it.file_name}</a>
+					{#if it.original_width && it.proxy_width}
+						<span class="muted small-text">({it.original_width}×{it.original_height} → {it.proxy_width}×{it.proxy_height})</span>
+					{/if}
+				</li>
 			{/each}
 		</ul>
 	{/if}
