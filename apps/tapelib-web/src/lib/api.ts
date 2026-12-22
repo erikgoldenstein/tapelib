@@ -96,11 +96,20 @@ export const api = {
 export const proxyUrl = (content: string, recipe = 'h264-gop12-half') =>
 	`/v1/derived/${content}/${recipe}`;
 
-/** On-demand live remux/transcode URL (fragmented MP4). */
+/** On-demand live remux/transcode URL (fragmented MP4 fallback). */
 export const streamUrl = (content: string, quality = 'auto', start = 0) => {
 	const q = new URLSearchParams({ quality });
 	if (start > 0.05) q.set('start', start.toFixed(3));
 	return `/v1/contents/${content}/stream?${q.toString()}`;
+};
+
+/** On-demand VOD HLS multi-variant master playlist (native Safari + hls.js). */
+export const hlsMasterUrl = (content: string) => `/v1/contents/${content}/hls/master.m3u8`;
+
+/** On-demand VOD HLS single-quality media playlist. */
+export const hlsMediaUrl = (content: string, quality = 'auto') => {
+	const q = new URLSearchParams({ quality });
+	return `/v1/contents/${content}/hls/index.m3u8?${q.toString()}`;
 };
 
 /** Direct download URL of an original file. */

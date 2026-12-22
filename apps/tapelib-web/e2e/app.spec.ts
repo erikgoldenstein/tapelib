@@ -123,3 +123,66 @@ test('search clips, select results, deselect one, and assign hierarchical projec
 	await expect(tags).toContainText('animal-documentary');
 	await expect(tags).toContainText('animal-documentary-part-10');
 });
+
+test('live HLS playback and mid-clip seek work on an MPEG-TS video clip', async ({ page }) => {
+	// Generate a real 9-second MPEG-TS clip with H.265 + AAC via ffmpeg (same codec stack as HDZero DVR).
+	const { execFileSync } = await import('node:child_process');
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const path = await import('node:path');
+	const tmpTs = path.join(os.tmpdir(), `tapelib-e2e-${Date.now()}.ts`);
+	execFileSync('ffmpeg', [
+		'-y',
+		'-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=9',
+		'-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=9',
+		'-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+		'-c:a', 'aac', '-b:a', '96k',
+		'-f', 'mpegts', tmpTs
+	], { stdio: 'ignore' });
+	const tsBuf = fs.readFileSync(tmpTs);
+	fs.rmSync(tmpTs, { force: true });
+
+	// Upload via browser ingest so it lands in the live archive.
+	await page.goto('/ingests');
+	await page.getByLabel('Upload files').setInputFiles([
+		{ name: 'hdz_0999.ts', mimeType: 'video/mp2t', buffer: tsBuf }
+	]);
+	await page.getByLabel('Label').fill('hls-test-card');
+	await page.getByRole('button', { name: 'Start ingest' }).click();
+	await expect(page.getByTestId('upload-status')).toContainText('Ingest sealed', { timeout: 15000 });
+
+	// Look up the uploaded clip ID and navigate to its review page.
+	const clips = (await (await page.request.get('/v1/clips')).json()) as { id: string; primary: string }[];
+	const hdz = clips.find((c) => c.primary.includes('hdz_0999.ts'));
+	expect(hdz).toBeTruthy();
+
+	const hlsMasterResp = await page.request.get(`/v1/contents/${hdz!.id}/hls/master.m3u8`);
+	expect(hlsMasterResp.status()).toBe(200);
+	const masterText = await hlsMasterResp.text();
+	expect(masterText).toContain('#EXTM3U');
+	expect(masterText).toContain('index.m3u8?quality=720p');
+
+	await page.goto(`/review/${hdz!.id}`);
+	await expect(page.getByTestId('video-player')).toBeVisible();
+
+	// Wait for HLS.js to parse manifest and load the initial segment cleanly without error.
+	await page.waitForFunction(() => {
+		const v = document.querySelector('video');
+		return Boolean(v && v.readyState >= 2 && v.videoWidth > 0 && !v.error);
+	}, null, { timeout: 20000 });
+	await expect(page.locator('.player-error')).toHaveCount(0);
+
+	// Seek to ~60% (~5.4s, segment 1) on the timeline and verify playback starts from there, NOT 0:00.
+	const track = page.getByTestId('player-timeline');
+	const box = await track.boundingBox();
+	expect(box).toBeTruthy();
+	await page.mouse.move(box!.x + box!.width * 0.6, box!.y + box!.height / 2);
+	await page.mouse.down();
+	await page.mouse.up();
+
+	await page.waitForFunction(() => {
+		const v = document.querySelector('video');
+		return Boolean(v && v.readyState >= 2 && v.currentTime >= 4.0 && !v.error);
+	}, null, { timeout: 20000 });
+	await expect(page.locator('.player-error')).toHaveCount(0);
+});

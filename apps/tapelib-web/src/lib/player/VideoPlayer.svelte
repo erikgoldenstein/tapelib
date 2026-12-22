@@ -13,6 +13,10 @@
 		ctrl.updateConfig(config);
 	});
 
+	$effect(() => {
+		ctrl.bindVideo(ctrl.video);
+	});
+
 	onMount(() => ctrl.startLifecycle());
 
 	let scrubTrack = $state<HTMLElement>();
@@ -79,11 +83,10 @@
 		aria-label="Video viewport"
 		ondblclick={() => ctrl.toggleFullscreen()}
 	>
-		{#if ctrl.src}
+		{#if ctrl.hasSource}
 			<!-- svelte-ignore a11y_media_has_caption -->
 			<video
 				bind:this={ctrl.video}
-				src={ctrl.src}
 				poster={config.posterUrl}
 				preload="metadata"
 				playsinline
@@ -107,7 +110,7 @@
 				<span class="spinner" aria-hidden="true"></span>
 				<span class="overlay-label">Buffering…</span>
 			</div>
-		{:else if !ctrl.playing && ctrl.src}
+		{:else if !ctrl.playing && ctrl.hasSource}
 			<button
 				type="button"
 				class="big-play"
@@ -235,8 +238,7 @@
 					{ctrl.playbackRate}×
 				</button>
 				{#if menuOpen === 'speed'}
-					<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-					<div class="popover" onclick={(e) => e.stopPropagation()}>
+					<div class="popover" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
 						<div class="pop-title">Playback speed</div>
 						{#each SPEED_PRESETS as s (s)}
 							<button
@@ -272,8 +274,7 @@
 					{ctrl.activeQualityLabel}
 				</button>
 				{#if menuOpen === 'quality'}
-					<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-					<div class="popover quality-pop" onclick={(e) => e.stopPropagation()}>
+					<div class="popover quality-pop" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
 						<div class="pop-title">Playback source &amp; quality</div>
 						{#each ctrl.qualityOptions as opt (opt.key)}
 							<button
@@ -334,7 +335,7 @@
 	{/if}
 
 	<p class="shortcuts muted">
-		Space/K play · J −5s · L shuttle · ←/→ {ctrl.isLive ? '±2s' : `frame (${config.fps.toFixed(config.fps % 1 === 0 ? 0 : 2)} fps)`} · &lt;/&gt; speed · M mute · F fullscreen · 0–9 jump
+		Space/K play · J −5s · L shuttle · ←/→ {ctrl.usesFmp4Offset ? '±2s' : `frame (${config.fps.toFixed(config.fps % 1 === 0 ? 0 : 2)} fps)`} · &lt;/&gt; speed · M mute · F fullscreen · 0–9 jump
 	</p>
 </div>
 

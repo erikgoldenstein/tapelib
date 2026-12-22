@@ -18,7 +18,7 @@ buildNpmPackage {
     ];
   };
   # After changing package-lock.json: nix run nixpkgs#prefetch-npm-deps apps/tapelib-web/package-lock.json
-  npmDepsHash = "sha256-POjBp+Lir1qvkxxyfT8XPtakJAwdk9tvo91ZWsRUQ5o=";
+  npmDepsHash = "sha256-UM9BdGkdQeS4abzmoR/6AHn1YOa93uWlQ8i2nVIYhd8=";
   # Browsers come from the dev shell for e2e tests; the build needs none.
   env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
   installPhase = ''
