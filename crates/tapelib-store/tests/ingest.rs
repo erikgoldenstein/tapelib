@@ -888,3 +888,65 @@ fn ingests_between_fixity_plan_and_finish_are_not_misreported() {
         "rebuild = live"
     );
 }
+
+/// Scale: journal growth per scheduled seal check is constant at a large archive, and the
+/// catalog still rebuilds identically. Nightly only (`cargo test -- --ignored`); size from
+/// `TAPELIB_SCALE_FILES` (default 20 000).
+#[test]
+#[ignore = "slow; nightly"]
+fn at_scale_seal_checks_do_not_grow_the_journal_with_the_archive() {
+    let n: usize = std::env::var("TAPELIB_SCALE_FILES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let dir = t.path().join("card");
+    for i in 0..n {
+        let f = dir.join(format!("DCIM/{:03}GOPRO/GX{i:06}.MP4", 100 + i / 999));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, format!("scale clip {i}")).unwrap();
+    }
+    let mut a = open(&root);
+    let started = std::time::Instant::now();
+    ingest(&mut a, &FolderSource::new(&dir, "card").assume_read_only()).unwrap();
+    eprintln!("ingest of {n} files: {:?}", started.elapsed());
+
+    let journal_bytes = || -> u64 {
+        std::fs::read_dir(Archive::journal_dir(&root))
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    let policy = tapelib_store::fixity::Policy::default();
+    let seal_only = tapelib_store::fixity::RunOptions {
+        seal_check: true,
+        ..Default::default()
+    };
+    let mut growth = Vec::new();
+    for _ in 0..5 {
+        let before = journal_bytes();
+        let started = std::time::Instant::now();
+        let r = a.fixity(&policy, &seal_only).unwrap();
+        eprintln!("seal check: {:?}", started.elapsed());
+        assert_eq!(r.seal_checked, n, "{r:?}");
+        growth.push(journal_bytes() - before);
+    }
+    assert!(
+        growth.iter().all(|&g| g < 2048),
+        "each seal check adds a small, constant amount, whatever the archive size: {growth:?}"
+    );
+
+    let live = a.catalog().dump().unwrap();
+    drop(a);
+    let started = std::time::Instant::now();
+    drop(open(&root));
+    eprintln!("reopen from checkpoint: {:?}", started.elapsed());
+    for f in ["catalog.db", "catalog.db-wal", "catalog.db-shm"] {
+        let _ = std::fs::remove_file(root.join("catalog").join(f));
+    }
+    let started = std::time::Instant::now();
+    let rebuilt = open(&root).catalog().dump().unwrap();
+    eprintln!("rebuild from journal: {:?}", started.elapsed());
+    assert_eq!(live, rebuilt, "rebuild = live at scale");
+}
