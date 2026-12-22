@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS projects (project TEXT PRIMARY KEY, body TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS renders (project TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS asset_tags (content TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (content, tag)) STRICT;
 CREATE INDEX IF NOT EXISTS asset_tags_tag ON asset_tags(tag);
+CREATE TABLE IF NOT EXISTS sweeps (
+  seq INTEGER PRIMARY KEY, location TEXT NOT NULL, at TEXT NOT NULL, covered INTEGER NOT NULL,
+  digest TEXT NOT NULL, body TEXT NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS sweeps_location_at ON sweeps(location, at);
+CREATE INDEX IF NOT EXISTS verifications_content ON verifications(content, location);
 ";
 
 #[derive(Debug)]
@@ -289,6 +294,7 @@ impl Catalog {
             ("projects", "project"),
             ("renders", "project"),
             ("asset_tags", "content, tag"),
+            ("sweeps", "seq"),
         ] {
             let _ = writeln!(out, "## {table}");
             let mut st = self
@@ -550,12 +556,14 @@ impl Catalog {
     pub fn verifications_for(&self, c: ContentId) -> Result<Vec<VerificationDetailRow>> {
         let mut st = self.db.prepare(
             "SELECT vl.location, vl.at, vl.ok,
-                    (SELECT v.method FROM verifications v
+                    COALESCE((SELECT v.method FROM verifications v
                      WHERE v.content = vl.content AND v.location = vl.location AND v.at = vl.at
                      ORDER BY v.seq DESC LIMIT 1),
-                    (SELECT v.uncached FROM verifications v
+                     (SELECT '\"seal-check\"' FROM sweeps s WHERE s.location = vl.location AND s.at = vl.at LIMIT 1)),
+                    COALESCE((SELECT v.uncached FROM verifications v
                      WHERE v.content = vl.content AND v.location = vl.location AND v.at = vl.at
-                     ORDER BY v.seq DESC LIMIT 1)
+                     ORDER BY v.seq DESC LIMIT 1),
+                     (SELECT 1 FROM sweeps s WHERE s.location = vl.location AND s.at = vl.at LIMIT 1))
              FROM verification_latest vl
              WHERE vl.content = ?1
              ORDER BY vl.location",
@@ -1084,6 +1092,60 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                         del.execute(params![&cid, t])?;
                     }
                 }
+            }
+        }
+        kind::SWEEP => {
+            let p: event::Sweep = payload(e)?;
+            let excluded: std::collections::BTreeSet<String> =
+                p.excluded.iter().map(ToString::to_string).collect();
+            let covered: Vec<ContentId> = {
+                let mut st = tx.prepare_cached(
+                    "SELECT c.id FROM contents c JOIN ingests i ON i.id = c.ingest
+                     WHERE i.state = 'sealed' ORDER BY c.id",
+                )?;
+                let ids = st.query_map([], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for id in ids {
+                    let id = id?;
+                    if !excluded.contains(&id) {
+                        out.push(
+                            id.parse()
+                                .map_err(|_| Error::Invalid(format!("bad content id {id}")))?,
+                        );
+                    }
+                }
+                out
+            };
+            // The writer and the projection must agree on the renewed set (Inv. 13).
+            let digest = event::sweep_digest(&covered);
+            if covered.len() as u64 != p.covered || digest != p.digest {
+                return Err(Error::Invalid(format!(
+                    "fixity.sweep at seq {}: entry covers {} contents ({}), the catalog holds {} ({digest})",
+                    e.seq,
+                    p.covered,
+                    p.digest,
+                    covered.len()
+                )));
+            }
+            let at = ts(e.ts);
+            tx.execute(
+                "INSERT INTO sweeps(seq, location, at, covered, digest, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?,
+                    p.location,
+                    at,
+                    i64::try_from(p.covered).map_err(|_| Error::Invalid("covered".into()))?,
+                    p.digest,
+                    json(&p)?
+                ],
+            )?;
+            let mut latest = tx.prepare_cached(
+                "INSERT INTO verification_latest(content, location, at, ok) VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, ok = 1
+                 WHERE excluded.at > verification_latest.at",
+            )?;
+            for c in &covered {
+                latest.execute(params![c.to_string(), p.location, at])?;
             }
         }
         other => return Err(Error::UnknownKind(other.to_owned())),

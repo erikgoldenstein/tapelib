@@ -8,7 +8,8 @@
 //!   that everything is covered within the configured period.
 //! - **Sample** (daily): a random per-mille of all contents, re-hashed.
 //!
-//! Results are journal `verification` events; each run also writes `fixity/runs/<time>.json`
+//! Results are journal `verification` events (re-hashes) and one `fixity.sweep` summary per
+//! seal check (its size does not grow with the archive); each run also writes `fixity/runs/<time>.json`
 //! and refreshes `fixity/hashlist.b3` (`b3sum -c` from the archive root).
 
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use tapelib_core::event::{Method, Verification};
+use tapelib_core::event::{Method, Sweep, Verification, kind, sweep_digest};
 use tapelib_core::id::ContentId;
 use tapelib_io::durable::{create_dir_all_durable, write_durable};
 use tapelib_io::hash_uncached;
@@ -300,15 +301,26 @@ impl Archive {
         if o.seal_check {
             let (ok, suspect) = self.seal_check()?;
             report.seal_checked = ok.len() + suspect.len();
-            // Unchanged files renew currency without being read.
-            self.record_verification(&Verification {
-                location: loc.clone(),
-                method: Method::SealCheck,
-                ok,
-                failed: vec![],
-                tool: format!("{tool} seal-check"),
-                uncached: true,
-            })?;
+            // Unchanged files renew currency without being read. One summary entry: listing
+            // every content each run would grow the journal with the archive times the runs.
+            let ok_set: std::collections::BTreeSet<ContentId> = ok.iter().copied().collect();
+            let excluded: Vec<ContentId> = all
+                .iter()
+                .map(|(c, _)| *c)
+                .filter(|c| !ok_set.contains(c))
+                .collect();
+            if !ok_set.is_empty() {
+                self.record(
+                    kind::SWEEP,
+                    &Sweep {
+                        location: loc.clone(),
+                        covered: ok_set.len() as u64,
+                        digest: sweep_digest(&ok_set),
+                        excluded,
+                        tool: format!("{tool} seal-check"),
+                    },
+                )?;
+            }
             // A changed stat says nothing about the bytes: re-hash those files now and let
             // the bytes decide (a failure recorded for the stat alone would also outvote the
             // re-hash that proves the copy good). The breach itself is reported.

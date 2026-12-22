@@ -36,6 +36,9 @@ pub mod kind {
     pub const SHOOT: &str = "shoot.decision";
     /// Project / organizational tags added to or removed from contents (0..N projects per clip).
     pub const TAGS: &str = "asset.tags";
+    /// A seal-check sweep: every sealed content at a location, except the listed ones, was
+    /// found unchanged since its seal. One small entry per run, whatever the archive size.
+    pub const SWEEP: &str = "fixity.sweep";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -57,6 +60,7 @@ pub mod kind {
         RENDER,
         SHOOT,
         TAGS,
+        SWEEP,
     ];
 }
 
@@ -151,6 +155,38 @@ pub enum Method {
     Drill,
     /// Unchanged since seal (stat baseline, snapshot present): renews currency, no re-hash.
     SealCheck,
+}
+
+/// A seal-check sweep (`fixity.sweep`). It covers **every content held sealed when the entry
+/// is applied**, except `excluded`; the catalog knows that set at that point of the journal, so
+/// the entry does not list it. `covered` and `digest` let the projection (and anyone auditing
+/// the journal) check that the set the writer saw is the set being renewed.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sweep {
+    pub location: String,
+    /// Number of contents renewed.
+    pub covered: u64,
+    /// [`sweep_digest`] of the renewed contents.
+    pub digest: String,
+    /// Sealed contents not renewed (changed stat, missing snapshot): re-hashed and reported by
+    /// separate `verification` entries.
+    #[serde(default)]
+    pub excluded: Vec<ContentId>,
+    /// Tool and version that did the check.
+    pub tool: String,
+}
+
+/// BLAKE3 over the sorted content IDs, one `<id>\n` line each, lowercase hex.
+pub fn sweep_digest<'a>(ids: impl IntoIterator<Item = &'a ContentId>) -> String {
+    let mut v: Vec<String> = ids.into_iter().map(ToString::to_string).collect();
+    v.sort();
+    let mut h = blake3::Hasher::new();
+    for id in &v {
+        h.update(id.as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().to_hex().to_string()
 }
 
 /// One batch of verification results at one location (spec §5 `Verification`).

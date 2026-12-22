@@ -125,6 +125,7 @@ the rotation reminder + 14 days.
 | `Clip` | primary content ID | chapters, sidecars (content IDs, with versions), grouping rule + version (PLAN §What belongs together) |
 | `Location` | location ID | device, failure domain, store kind, capabilities, `max_age` |
 | `Verification` | journal seq | location, content IDs or a manifest hash, method (seal check, sample, full, read-back), tool + version, result |
+| `Sweep` (`fixity.sweep`) | journal seq | location, count and BLAKE3 digest of the renewed contents, excluded content IDs, tool + version. Renews every content held sealed at that point of the journal except the excluded ones; the projection recomputes the set and refuses a count or digest mismatch. Replaces per-content seal-check `Verification` entries, so its size does not grow with the archive. |
 | `Device` | device ID | identity evidence (embedded make/model/serial, layout hint), user name |
 | `ClockSession` | (device, first occurrence) | occurrences with a continuously running clock |
 | `ClockPeriod` | (device, validity range) | offset, drift, zone, measurement source |

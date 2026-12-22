@@ -652,3 +652,54 @@ fn a_reingest_replaces_a_copy_that_failed_fixity() {
     }
     assert_eq!(open(&root).content_path(c).unwrap().unwrap(), second);
 }
+
+#[test]
+fn seal_check_journals_one_constant_size_sweep_and_rebuilds_identically() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let mut a = open(&root);
+    // Many contents: the sweep entry must not list them.
+    let dir = t.path().join("card");
+    for i in 0..300 {
+        let f = dir.join(format!("DCIM/F{i:04}.MP4"));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, format!("clip {i}")).unwrap();
+    }
+    ingest(&mut a, &FolderSource::new(&dir, "card").assume_read_only()).unwrap();
+    let policy = tapelib_store::fixity::Policy::default();
+    let seal_only = tapelib_store::fixity::RunOptions {
+        seal_check: true,
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        let r = a.fixity(&policy, &seal_only).unwrap();
+        assert_eq!((r.seal_checked, r.rehashed), (300, 0), "{r:?}");
+    }
+    let mut sweeps = Vec::new();
+    tapelib_journal::replay(&Archive::journal_dir(&root), |e| {
+        if e.kind == tapelib_core::event::kind::SWEEP {
+            sweeps.push(e.payload.get().len());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sweeps.len(), 3);
+    assert!(
+        sweeps.iter().all(|&n| n < 512),
+        "sweep entries stay small: {sweeps:?}"
+    );
+    // Every content is current at the store, and the method is reported.
+    let c = ContentId::of(b"clip 7");
+    let v = a.catalog().verifications_for(c).unwrap();
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].ok);
+    assert_eq!(v[0].method.as_deref(), Some("\"seal-check\""));
+
+    let live = a.catalog().dump().unwrap();
+    drop(a);
+    std::fs::remove_file(root.join("catalog/catalog.db")).unwrap();
+    let _ = std::fs::remove_file(root.join("catalog/catalog.db-wal"));
+    let _ = std::fs::remove_file(root.join("catalog/catalog.db-shm"));
+    let rebuilt = open(&root).catalog().dump().unwrap();
+    assert_eq!(live, rebuilt, "rebuild-catalog = live (S3.5)");
+}
