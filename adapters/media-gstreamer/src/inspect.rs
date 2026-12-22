@@ -125,7 +125,11 @@ pub fn inspect(path: &Path) -> Result<MediaInspection> {
         .and_then(|s| s.caps())
         .and_then(|c| c.structure(0).map(|st| st.name().to_string()));
     #[allow(clippy::cast_precision_loss)]
-    let duration_s = info.duration().map(|d| d.nseconds() as f64 / 1e9);
+    let duration_s = info
+        .duration()
+        .map(|d| d.nseconds() as f64 / 1e9)
+        .filter(|d| *d > 0.0)
+        .or_else(|| duration_by_parsing(path));
     let seekable = info.is_seekable();
     let tags = collect_tags(info.tags().as_deref());
 
@@ -202,4 +206,42 @@ pub fn inspect(path: &Path) -> Result<MediaInspection> {
         audio,
         subtitles,
     })
+}
+
+/// The duration from the stream itself (demux and parse, no decoding), for files whose
+/// container does not state it: the discoverer reports 0 for short MPEG-TS clips, and VOD HLS
+/// needs a duration. Reads the file once; callers cache the inspection per content.
+fn duration_by_parsing(path: &Path) -> Option<f64> {
+    use std::sync::{Arc, Mutex};
+    let pipeline =
+        gst::parse::launch("filesrc name=src ! parsebin ! fakesink name=sink sync=false")
+            .ok()?
+            .downcast::<gst::Pipeline>()
+            .ok()?;
+    pipeline.by_name("src")?.set_property("location", path);
+    // (first PTS, last PTS + duration), over every buffer reaching the sink.
+    let span: Arc<Mutex<(Option<u64>, u64)>> = Arc::new(Mutex::new((None, 0)));
+    let s = span.clone();
+    pipeline.by_name("sink")?.static_pad("sink")?.add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_, info| {
+            if let Some(b) = info.buffer()
+                && let Some(pts) = b.pts()
+            {
+                let mut g = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let p = pts.nseconds();
+                g.0 = Some(g.0.map_or(p, |f| f.min(p)));
+                g.1 =
+                    g.1.max(p + b.duration().map_or(0, gst::ClockTime::nseconds));
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    crate::run_to_eos(&pipeline, Duration::from_secs(120)).ok()?;
+    let (first, end) = *span
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[allow(clippy::cast_precision_loss)]
+    let d = end.saturating_sub(first?) as f64 / 1e9;
+    (d > 0.0).then_some(d)
 }
