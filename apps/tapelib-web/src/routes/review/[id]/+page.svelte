@@ -16,12 +16,14 @@
 	import {
 		cameraConfidenceText,
 		cardStatusText,
+		clipLargeArrays,
 		fileName,
 		fmtBitrate,
 		fmtBytes,
 		fmtDate,
 		fmtDuration,
 		fmtMetaValue,
+		hasLargeArray,
 		levelText
 	} from '#lib/format.ts';
 	import VideoPlayer from '#lib/player/VideoPlayer.svelte';
@@ -40,6 +42,12 @@
 	let copied = $state('');
 	let newTag = $state('');
 	let tagBusy = $state(false);
+	let expandedMetaKeys = $state<Record<string, boolean>>({});
+	let showFullRawJson = $state(false);
+
+	function toggleMetaKey(key: string) {
+		expandedMetaKeys = { ...expandedMetaKeys, [key]: !expandedMetaKeys[key] };
+	}
 
 	async function addTag() {
 		const t = newTag.trim();
@@ -532,8 +540,17 @@
 					<h3>Container tags</h3>
 					<dl class="kv">
 						{#each containerTags as [k, v] (k)}
+							{@const big = hasLargeArray(v, 16)}
+							{@const open = Boolean(expandedMetaKeys[`ctag:${k}`])}
 							<dt>{k}</dt>
-							<dd class="wrap">{v}</dd>
+							<dd class="wrap">
+								{fmtMetaValue(v, open ? null : 16)}
+								{#if big}
+									<button type="button" class="copy-btn" onclick={() => toggleMetaKey(`ctag:${k}`)}>
+										{open ? 'Clip' : 'Open'}
+									</button>
+								{/if}
+							</dd>
 						{/each}
 					</dl>
 				{/if}
@@ -586,8 +603,17 @@
 				{#if probeEntries.length}
 					<dl class="kv">
 						{#each probeEntries as [k, v] (k)}
+							{@const big = hasLargeArray(v, 16)}
+							{@const open = Boolean(expandedMetaKeys[`probe:${k}`])}
 							<dt>{k}</dt>
-							<dd class="wrap">{fmtMetaValue(v)}</dd>
+							<dd class="wrap">
+								{fmtMetaValue(v, open ? null : 16)}
+								{#if big}
+									<button type="button" class="copy-btn" onclick={() => toggleMetaKey(`probe:${k}`)}>
+										{open ? 'Clip' : 'Open'}
+									</button>
+								{/if}
+							</dd>
 						{/each}
 					</dl>
 				{:else}
@@ -753,8 +779,8 @@
 						{#each meta.derivatives as d (d.recipe)}
 							<tr>
 								<td><code>{d.recipe}</code> <span class="muted">v{d.version}</span></td>
-								<td class="muted wrap">{fmtMetaValue(d.made)}</td>
-								<td><a href={d.url}>Open</a></td>
+								<td class="muted wrap">{fmtMetaValue(d.made, 16)}</td>
+								<td><a class="open-btn" href={d.url} target="_blank" rel="noopener">Open</a></td>
 							</tr>
 						{/each}
 					</tbody>
@@ -780,18 +806,30 @@
 	<details class="panel raw-json">
 		<summary>
 			<span>Raw metadata JSON</span>
-			<button
-				type="button"
-				class="small"
-				onclick={(e) => {
-					e.preventDefault();
-					copyText('json', JSON.stringify(meta, null, 2));
-				}}
-			>
-				{copied === 'json' ? 'Copied JSON' : 'Copy JSON'}
-			</button>
+			<span class="raw-actions">
+				<button
+					type="button"
+					class="small"
+					onclick={(e) => {
+						e.preventDefault();
+						showFullRawJson = !showFullRawJson;
+					}}
+				>
+					{showFullRawJson ? 'Clip arrays (16)' : 'Open full arrays'}
+				</button>
+				<button
+					type="button"
+					class="small"
+					onclick={(e) => {
+						e.preventDefault();
+						copyText('json', JSON.stringify(meta, null, 2));
+					}}
+				>
+					{copied === 'json' ? 'Copied JSON' : 'Copy JSON'}
+				</button>
+			</span>
 		</summary>
-		<pre>{JSON.stringify(meta, null, 2)}</pre>
+		<pre>{JSON.stringify(showFullRawJson ? meta : clipLargeArrays(meta, 16), null, 2)}</pre>
 	</details>
 {/if}
 
@@ -832,6 +870,17 @@
 	.sub-block:first-of-type { border-top: none; padding-top: 0; }
 	.wrap { overflow-wrap: anywhere; word-break: break-word; }
 	.copy-btn { font-size: 0.75rem; padding: 0.08rem 0.45rem; margin-left: 0.35rem; }
+	.open-btn {
+		display: inline-block;
+		font-size: 0.78rem;
+		padding: 0.14rem 0.5rem;
+		border: 1px solid var(--line);
+		border-radius: 5px;
+		text-decoration: none;
+		white-space: nowrap;
+	}
+	.open-btn:hover { border-color: var(--accent); }
+	.raw-actions { display: inline-flex; gap: 0.4rem; align-items: center; }
 	.small { font-size: 0.8rem; padding: 0.15rem 0.5rem; }
 	.small-note { font-size: 0.82rem; margin: 0 0 0.45rem; }
 	.note-list { margin: 0.25rem 0 0; padding-left: 1.1rem; font-size: 0.85rem; }

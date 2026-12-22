@@ -44,15 +44,67 @@ export function fmtBitrate(bps?: number | null): string {
 	return `${Math.round(bps / 1000)} kbps`;
 }
 
-export function fmtMetaValue(v: unknown): string {
+/**
+ * Recursively clips arrays longer than `maxItems` (default 16) so huge numeric arrays
+ * (e.g. waveform peaks, analysis strips, EXIF byte arrays) never flood the UI.
+ */
+export function clipLargeArrays(v: unknown, maxItems = 16): unknown {
+	if (Array.isArray(v)) {
+		if (v.length <= maxItems) {
+			return v.map((item) => clipLargeArrays(item, maxItems));
+		}
+		const head = v.slice(0, maxItems).map((item) => clipLargeArrays(item, maxItems));
+		return [...head, `… (+${v.length - maxItems} more)`];
+	}
+	if (v && typeof v === 'object') {
+		const out: Record<string, unknown> = {};
+		for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+			out[k] = clipLargeArrays(val, maxItems);
+		}
+		return out;
+	}
+	return v;
+}
+
+/** True when `v` contains an array (or comma/space-separated number list) longer than `maxItems`. */
+export function hasLargeArray(v: unknown, maxItems = 16): boolean {
+	if (Array.isArray(v)) {
+		return v.length > maxItems || v.some((item) => hasLargeArray(item, maxItems));
+	}
+	if (typeof v === 'string') {
+		const parts = v.split(/[,\s]+/).filter(Boolean);
+		if (parts.length > maxItems && parts.slice(0, maxItems + 1).every((p) => /^-?\d+(\.\d+)?$/.test(p))) {
+			return true;
+		}
+		return false;
+	}
+	if (v && typeof v === 'object') {
+		return Object.values(v as Record<string, unknown>).some((val) => hasLargeArray(val, maxItems));
+	}
+	return false;
+}
+
+function clipNumericString(s: string, maxItems: number): string {
+	const parts = s.split(/[,\s]+/).filter(Boolean);
+	if (parts.length > maxItems && parts.slice(0, maxItems + 1).every((p) => /^-?\d+(\.\d+)?$/.test(p))) {
+		return `${parts.slice(0, maxItems).join(', ')} … (+${parts.length - maxItems} more)`;
+	}
+	return s;
+}
+
+export function fmtMetaValue(v: unknown, maxArrayItems: number | null = 16): string {
 	if (v === null || v === undefined) return '—';
-	if (typeof v === 'string') return v;
+	if (typeof v === 'string') return maxArrayItems === null ? v : clipNumericString(v, maxArrayItems);
 	if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(4).replace(/\.?0+$/, '');
 	if (typeof v === 'boolean') return v ? 'yes' : 'no';
+	if (Array.isArray(v)) {
+		const clipped = maxArrayItems === null ? v : clipLargeArrays(v, maxArrayItems);
+		return JSON.stringify(clipped);
+	}
 	if (typeof v === 'object') {
 		const o = v as Record<string, unknown>;
-		if (typeof o.Text === 'string') return o.Text;
-		if (typeof o.Num === 'number') return fmtMetaValue(o.Num);
+		if (typeof o.Text === 'string') return fmtMetaValue(o.Text, maxArrayItems);
+		if (typeof o.Num === 'number') return fmtMetaValue(o.Num, maxArrayItems);
 		if (typeof o.Bool === 'boolean') return o.Bool ? 'yes' : 'no';
 		if (o.Time && typeof o.Time === 'object') {
 			const t = o.Time as { digits?: string; offset_min?: number | null };
@@ -68,7 +120,8 @@ export function fmtMetaValue(v: unknown): string {
 			}
 		}
 		if (typeof o.digits === 'string') return o.digits;
-		return JSON.stringify(v);
+		const clipped = maxArrayItems === null ? v : clipLargeArrays(v, maxArrayItems);
+		return JSON.stringify(clipped);
 	}
 	return String(v);
 }
