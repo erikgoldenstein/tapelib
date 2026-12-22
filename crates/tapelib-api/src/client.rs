@@ -29,16 +29,38 @@ fn err(e: impl std::fmt::Display) -> Error {
 impl Client {
     /// `base` like `https://nas.tapelib:7443`; PEM files for the CA and this client's identity.
     pub fn new(base: &str, ca: &Path, cert: &Path, key: &Path) -> Result<Self> {
+        Self::new_with_headers(base, ca, cert, key, &[])
+    }
+
+    /// Like [`Client::new`], attaching extra default HTTP headers to every request (e.g.
+    /// `x-tapelib-hw` from a worker node).
+    pub fn new_with_headers(
+        base: &str,
+        ca: &Path,
+        cert: &Path,
+        key: &Path,
+        headers: &[(&str, &str)],
+    ) -> Result<Self> {
         let read = |p: &Path| std::fs::read(p).map_err(|e| err(format!("{}: {e}", p.display())));
         let ca = Certificate::from_pem(&read(ca)?).map_err(err)?;
         let mut pem = read(cert)?;
         pem.extend_from_slice(&read(key)?);
         let id = Identity::from_pem(&pem).map_err(err)?;
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        for (k, v) in headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                default_headers.insert(name, val);
+            }
+        }
         let http = Http::builder()
             .use_rustls_tls()
             .tls_built_in_root_certs(false)
             .add_root_certificate(ca)
             .identity(id)
+            .default_headers(default_headers)
             .connect_timeout(Duration::from_secs(10))
             // No overall timeout (a seal or a large upload may take long), but a dead link
             // must fail the request instead of hanging it for the kernel's ~15 minutes of

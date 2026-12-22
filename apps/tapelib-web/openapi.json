@@ -2152,6 +2152,48 @@
         }
       }
     },
+    "/v1/jobs/overview": {
+      "get": {
+        "tags": [
+          "ops"
+        ],
+        "operationId": "jobs_overview",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of log entries to return (default 120, clamped to 10..=300).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pending job queues, quarantined clip count, and combined durable journal + live work logs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkOverview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/jobs/proxies": {
       "get": {
         "tags": [
@@ -2766,6 +2808,36 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ViewsReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workers": {
+      "get": {
+        "tags": [
+          "ops"
+        ],
+        "operationId": "workers_status",
+        "responses": {
+          "200": {
+            "description": "Connected/recently seen worker nodes and server capabilities",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkersStatus"
                 }
               }
             }
@@ -4560,6 +4632,37 @@
           }
         }
       },
+      "PendingJobQueue": {
+        "type": "object",
+        "description": "One job queue summary for the Settings & Workers dashboard.",
+        "required": [
+          "kind",
+          "recipe",
+          "waiting",
+          "completed",
+          "executor"
+        ],
+        "properties": {
+          "completed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "executor": {
+            "type": "string",
+            "description": "`worker`, `host`, `both`, or `off`."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "recipe": {
+            "type": "string"
+          },
+          "waiting": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "Plan": {
         "type": "object",
         "required": [
@@ -6000,6 +6103,171 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "WorkLogEntry": {
+        "type": "object",
+        "description": "One durable journal work entry or live operational/error log entry.",
+        "required": [
+          "ts",
+          "source",
+          "level",
+          "kind",
+          "actor",
+          "summary"
+        ],
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string",
+            "description": "`\"ok\"`, `\"info\"`, `\"warn\"`, or `\"error\"`."
+          },
+          "seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "description": "`\"journal\"` (permanent, survives restarts) or `\"live\"` (in-memory operational/error log)."
+          },
+          "summary": {
+            "type": "string"
+          },
+          "ts": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkOverview": {
+        "type": "object",
+        "description": "`GET /v1/jobs/overview` response: pending queues + quarantined count + work history & logs.",
+        "required": [
+          "pending",
+          "total_waiting",
+          "quarantined",
+          "logs"
+        ],
+        "properties": {
+          "logs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkLogEntry"
+            }
+          },
+          "pending": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PendingJobQueue"
+            }
+          },
+          "quarantined": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_waiting": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "WorkerNode": {
+        "type": "object",
+        "required": [
+          "name",
+          "serial",
+          "online",
+          "last_seen_s_ago",
+          "last_seen_at",
+          "last_route",
+          "capabilities",
+          "derivatives_uploaded",
+          "renders_uploaded"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "derivatives_uploaded": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "encoder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_route": {
+            "type": "string"
+          },
+          "last_seen_at": {
+            "type": "string"
+          },
+          "last_seen_s_ago": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean",
+            "description": "True when the worker checked in within the last 120 seconds."
+          },
+          "renders_uploaded": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "serial": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkersStatus": {
+        "type": "object",
+        "required": [
+          "host_location",
+          "analysis_mode",
+          "enrollment_enabled",
+          "workers"
+        ],
+        "properties": {
+          "analysis_mode": {
+            "$ref": "#/components/schemas/AnalysisExecutor"
+          },
+          "enrollment_enabled": {
+            "type": "boolean"
+          },
+          "host_location": {
+            "type": "string"
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkerNode"
+            }
           }
         }
       }

@@ -9,6 +9,7 @@ pub mod enroll;
 pub mod fixity;
 pub mod hls;
 pub mod media;
+pub mod worklog;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -64,6 +65,137 @@ pub struct AppState {
     pub library: Arc<LibraryMemo>,
     /// Revoked certificate serials.
     pub revocations: Arc<Revocations>,
+    /// Active/recently seen worker nodes (recorded from authenticated `Role::Worker` mTLS traffic).
+    pub workers: Arc<WorkerTracker>,
+    /// Live operational/error log ring buffer merged into `GET /v1/jobs/overview`.
+    pub live_log: Arc<worklog::LiveLog>,
+}
+
+/// Tracks worker nodes seen over mTLS (`CN = worker:<name>`), without touching the archive lock.
+#[derive(Debug, Default)]
+pub struct WorkerTracker {
+    entries: Mutex<std::collections::BTreeMap<String, WorkerEntry>>,
+}
+
+#[derive(Debug)]
+struct WorkerEntry {
+    name: String,
+    serial: String,
+    last_seen: std::time::Instant,
+    last_seen_at: String,
+    last_route: String,
+    encoder: Option<String>,
+    capabilities: std::collections::BTreeSet<String>,
+    derivatives_uploaded: u64,
+    renders_uploaded: u64,
+}
+
+impl WorkerTracker {
+    /// Returns `true` when this worker is seen for the first time since server start.
+    fn note(
+        &self,
+        peer: &Peer,
+        method: &axum::http::Method,
+        route: &str,
+        headers: &axum::http::HeaderMap,
+        ok: bool,
+    ) -> bool {
+        if peer.role != Role::Worker {
+            return false;
+        }
+        let hw = headers
+            .get("x-tapelib-hw")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .map(str::to_owned);
+        let now_str = jiff::Timestamp::now().to_string();
+        let Ok(mut g) = self.entries.lock() else {
+            return false;
+        };
+        let first_time = !g.contains_key(&peer.name);
+        let entry = g.entry(peer.name.clone()).or_insert_with(|| WorkerEntry {
+            name: peer.name.clone(),
+            serial: peer.serial.clone(),
+            last_seen: std::time::Instant::now(),
+            last_seen_at: now_str.clone(),
+            last_route: String::new(),
+            encoder: None,
+            capabilities: std::collections::BTreeSet::new(),
+            derivatives_uploaded: 0,
+            renders_uploaded: 0,
+        });
+        entry.serial.clone_from(&peer.serial);
+        entry.last_seen = std::time::Instant::now();
+        entry.last_seen_at = now_str;
+        entry.last_route = format!("{method} {route}");
+        if let Some(enc) = hw {
+            entry.encoder = Some(enc);
+        }
+        match route {
+            "/v1/jobs/derived" | "/v1/jobs/proxies" | "/v1/derived/{cid}/{recipe}" => {
+                entry.capabilities.insert("derivatives".to_owned());
+            }
+            "/v1/jobs/renders" | "/v1/renders/{id}" => {
+                entry.capabilities.insert("render".to_owned());
+            }
+            _ => {}
+        }
+        if ok && *method == axum::http::Method::POST {
+            if route == "/v1/derived/{cid}/{recipe}" {
+                entry.derivatives_uploaded += 1;
+            } else if route == "/v1/renders/{id}" {
+                entry.renders_uploaded += 1;
+            }
+        }
+        first_time
+    }
+
+    fn list(&self) -> Vec<WorkerNode> {
+        let Ok(g) = self.entries.lock() else {
+            return Vec::new();
+        };
+        g.values()
+            .map(|e| {
+                let ago = e.last_seen.elapsed().as_secs();
+                WorkerNode {
+                    name: e.name.clone(),
+                    serial: e.serial.clone(),
+                    online: ago <= 120,
+                    last_seen_s_ago: ago,
+                    last_seen_at: e.last_seen_at.clone(),
+                    last_route: e.last_route.clone(),
+                    encoder: e.encoder.clone(),
+                    capabilities: e.capabilities.iter().cloned().collect(),
+                    derivatives_uploaded: e.derivatives_uploaded,
+                    renders_uploaded: e.renders_uploaded,
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct WorkerNode {
+    pub name: String,
+    pub serial: String,
+    /// True when the worker checked in within the last 120 seconds.
+    pub online: bool,
+    pub last_seen_s_ago: u64,
+    pub last_seen_at: String,
+    pub last_route: String,
+    pub encoder: Option<String>,
+    pub capabilities: Vec<String>,
+    pub derivatives_uploaded: u64,
+    pub renders_uploaded: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct WorkersStatus {
+    pub host_location: String,
+    pub analysis_mode: config::AnalysisExecutor,
+    pub enrollment_enabled: bool,
+    pub workers: Vec<WorkerNode>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -251,6 +383,8 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
     use utoipa_axum::routes;
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(health))
+        .routes(routes!(workers_status))
+        .routes(routes!(jobs_overview))
         .routes(routes!(begin, list))
         .routes(routes!(status))
         .routes(routes!(scanned))
@@ -384,7 +518,82 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
         .into_response();
     }
     let actor = actor_of(&st.cfg, &peer, req.headers());
-    ACTOR.scope(actor, next.run(req)).await
+    let worker_headers = (peer.role == Role::Worker).then(|| req.headers().clone());
+    let resp = ACTOR.scope(actor, next.run(req)).await;
+    if let Some(hdrs) = worker_headers {
+        let status = resp.status();
+        let first_time = st.workers.note(&peer, &m, path, &hdrs, status.is_success());
+        if first_time {
+            let hw = hdrs
+                .get("x-tapelib-hw")
+                .and_then(|v| v.to_str().ok())
+                .map_or("unknown encoder", str::trim);
+            st.live_log.push(
+                "info",
+                "worker",
+                format!("worker:{}", peer.name),
+                format!("Worker connected ({hw})"),
+                Some(format!("cert serial: {}", peer.serial)),
+            );
+        }
+        if !status.is_success() {
+            st.live_log.push(
+                "error",
+                "worker",
+                format!("worker:{}", peer.name),
+                format!("{m} {path} returned HTTP {}", status.as_u16()),
+                None,
+            );
+        }
+    }
+    resp
+}
+
+#[utoipa::path(get, path = "/v1/workers", tag = "ops", responses((status = 200, description = "Connected/recently seen worker nodes and server capabilities", body = WorkersStatus), (status = "default", description = "Error", body = ApiError)))]
+async fn workers_status(State(st): State<AppState>) -> ApiResult<WorkersStatus> {
+    Ok(Json(WorkersStatus {
+        host_location: st.cfg.location.id.clone(),
+        analysis_mode: st.cfg.analysis.mode,
+        enrollment_enabled: st.cfg.tls.ca_key.is_some(),
+        workers: st.workers.list(),
+    }))
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct WorkLogQuery {
+    /// Maximum number of log entries to return (default 120, clamped to 10..=300).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[utoipa::path(get, path = "/v1/jobs/overview", tag = "ops", params(WorkLogQuery), responses((status = 200, description = "Pending job queues, quarantined clip count, and combined durable journal + live work logs", body = worklog::WorkOverview), (status = "default", description = "Error", body = ApiError)))]
+async fn jobs_overview(
+    State(st): State<AppState>,
+    Query(q): Query<WorkLogQuery>,
+) -> ApiResult<worklog::WorkOverview> {
+    let limit = q.limit.unwrap_or(120).clamp(10, 300);
+    let analysis_mode = st.cfg.analysis.mode;
+    let (pending, quarantined) = with_archive(&st, move |a| {
+        Ok(worklog::compute_pending_queues(a, analysis_mode)?)
+    })
+    .await?;
+    let total_waiting = pending.iter().map(|p| p.waiting).sum();
+
+    let jdir = tapelib_store::Archive::journal_dir(&st.cfg.root);
+    let mut logs = tokio::task::spawn_blocking(move || worklog::read_journal_tail(&jdir, limit))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    logs.extend(st.live_log.snapshot());
+    logs.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.seq.cmp(&a.seq)));
+    logs.truncate(limit);
+
+    Ok(Json(worklog::WorkOverview {
+        pending,
+        total_waiting,
+        quarantined,
+        logs,
+    }))
 }
 
 #[utoipa::path(get, path = "/v1/health", tag = "ops", responses((status = 200, body = Health), (status = "default", description = "Error", body = ApiError)))]
@@ -803,6 +1012,8 @@ pub async fn serve(
         reader: Arc::new(ReadPool::new(cfg.root.join("catalog/catalog.db"), 4)),
         library: Arc::default(),
         revocations: Arc::default(),
+        workers: Arc::default(),
+        live_log: Arc::default(),
     };
     if cfg.fixity.interval_s > 0 {
         tokio::spawn(fixity::scheduler(state.clone()));
@@ -1179,6 +1390,13 @@ async fn analysis_scheduler(st: AppState) {
             for (c, path) in list {
                 if let Err(e) = run_and_store_host_analysis(&st, c, &path).await {
                     tracing::warn!("host analysis failed for {c}: {e:?}");
+                    st.live_log.push(
+                        "error",
+                        "analysis",
+                        format!("tapelib-server@{}", st.cfg.location.device),
+                        format!("Host analysis failed for {c}"),
+                        Some(format!("{e:?}")),
+                    );
                 }
             }
         }

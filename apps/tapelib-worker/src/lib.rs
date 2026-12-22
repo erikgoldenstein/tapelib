@@ -150,8 +150,10 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 impl Worker {
     pub fn new(cfg: Config) -> Res<Self> {
         tapelib_media_gstreamer::init()?;
+        let hw = tapelib_media_gstreamer::hw::detect_h264().label();
         let s = &cfg.server;
-        let client = Client::new(&s.url, &s.ca, &s.cert, &s.key)?;
+        let client =
+            Client::new_with_headers(&s.url, &s.ca, &s.cert, &s.key, &[("x-tapelib-hw", hw)])?;
         std::fs::create_dir_all(&cfg.scratch)?;
         Ok(Self { cfg, client })
     }

@@ -153,6 +153,37 @@ fn every_kind_is_made_and_served() {
         );
     }
 
+    // The server's /v1/workers endpoint reports the worker node that just ran.
+    let viewer = tapelib_api::Client::new(
+        &format!("https://localhost:{port}"),
+        &p.join("ca.pem"),
+        &p.join("viewer.pem"),
+        &p.join("viewer.key"),
+    )
+    .unwrap();
+    let workers_json: serde_json::Value = viewer.get("/v1/workers").unwrap();
+    let w_list = workers_json["workers"].as_array().unwrap();
+    assert_eq!(w_list.len(), 1, "{workers_json}");
+    assert_eq!(w_list[0]["name"], "gpu");
+    assert_eq!(w_list[0]["online"], true);
+    assert!(w_list[0]["encoder"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(w_list[0]["derivatives_uploaded"], 6);
+
+    // /v1/jobs/overview reports zero waiting jobs now, 1 quarantined HEIC, and durable work logs.
+    let overview: serde_json::Value = viewer.get("/v1/jobs/overview").unwrap();
+    assert_eq!(overview["total_waiting"], 0, "{overview}");
+    assert_eq!(overview["quarantined"], 1, "{overview}");
+    let logs = overview["logs"].as_array().unwrap();
+    assert!(
+        logs.iter()
+            .any(|l| l["kind"] == "derivative.created" && l["level"] == "ok"),
+        "expected durable derived work logs: {overview}"
+    );
+    assert!(
+        logs.iter().any(|l| l["kind"] == "worker"),
+        "expected live worker connection log: {overview}"
+    );
+
     // A reader plays the clip through the generated playlist (byte ranges into one file).
     let hls_dir = std::fs::read_dir(root.join("derived/hls"))
         .unwrap()
