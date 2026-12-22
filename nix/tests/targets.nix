@@ -9,11 +9,11 @@
 let
   pki = pkgs.runCommand "tapelib-targets-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name nas --host nas --out $out/server
-    tapelib pki issue --dir $out --name me --role admin --out $out/admin
-    tapelib pki issue --dir $out --name smbnas --role verifier --out $out/smbnas
-    tapelib pki issue --dir $out --name offline-1 --role verifier --out $out/offline
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name nas --host nas --out $out/server
+    tape pki issue --dir $out --name me --role admin --out $out/admin
+    tape pki issue --dir $out --name smbnas --role verifier --out $out/smbnas
+    tape pki issue --dir $out --name offline-1 --role verifier --out $out/offline
     chmod a+r $out/*
   '';
   curl = "curl -sf --cacert ${pki}/ca.pem --cert ${pki}/admin.pem --key ${pki}/admin.key";
@@ -82,7 +82,7 @@ pkgs.testers.runNixOSTest {
 
     def replicate_in_background(to):
         nas.succeed("systemctl reset-failed rep.service 2>/dev/null || true")
-        nas.succeed(f"systemd-run --unit=rep --remain-after-exit tapelib replicate --root /srv/tapelib --to {to}")
+        nas.succeed(f"systemd-run --unit=rep --remain-after-exit tape replicate --root /srv/tapelib --to {to}")
 
     def replicate_result():
         nas.wait_until_succeeds("[ $(systemctl show rep -p SubState --value) = exited ] || [ $(systemctl show rep -p SubState --value) = failed ]", timeout=300)
@@ -114,7 +114,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("import at home: one copy, Ingested"):
         nas.succeed("mkdir -p /data/2019 && for i in 1 2 3; do head -c 33554432 /dev/urandom > /data/2019/clip$i.mov; done")
-        nas.succeed("tapelib import run --config /etc/tapelib/server.toml --label old-drive --assume-read-only /data")
+        nas.succeed("tape import run --config /etc/tapelib/server.toml --label old-drive --assume-read-only /data")
         nas.succeed("systemctl start tapelib-server")
         nas.wait_for_open_port(7443)
         lv = levels()
@@ -131,7 +131,7 @@ pkgs.testers.runNixOSTest {
         lv = levels()
         assert lv["SafeToFormat"] == 0, lv
         nas.succeed("tc qdisc del dev eth1 root")
-        out = json.loads(nas.succeed("tapelib replicate --root /srv/tapelib --to /mnt/smb/tapelib"))
+        out = json.loads(nas.succeed("tape replicate --root /srv/tapelib --to /mnt/smb/tapelib"))
         print(out)
         smbnas.succeed("! find /srv/share/tapelib -name '.*.part' | grep -q .")
         # The verifier runs on the machine that holds the disk, reading it directly.
@@ -152,7 +152,7 @@ pkgs.testers.runNixOSTest {
         n, dev = plug()
         nas.succeed(f"e2fsck -fy {dev} || [ $? -le 1 ]")
         nas.succeed(f"mount {dev} /mnt/usb")
-        out = json.loads(nas.succeed("tapelib replicate --root /srv/tapelib --to /mnt/usb/tapelib"))
+        out = json.loads(nas.succeed("tape replicate --root /srv/tapelib --to /mnt/usb/tapelib"))
         print(out)
         nas.succeed("! find /mnt/usb/tapelib -name '.*.part' | grep -q .")
         nas.succeed("sync && echo 3 > /proc/sys/vm/drop_caches")

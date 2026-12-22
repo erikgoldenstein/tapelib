@@ -70,12 +70,12 @@ pkgs.testers.runNixOSTest {
         return int(nas.succeed("find /srv/tapelib/originals -name SEALED 2>/dev/null | wc -l").strip())
 
     def verify_ok():
-        out = json.loads(nas.succeed("tapelib verify --config /etc/tapelib/server.toml --all"))
+        out = json.loads(nas.succeed("tape verify --config /etc/tapelib/server.toml --all"))
         assert out["failed"] == [], out
         nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")
 
     def run_import(src, label):
-        return nas.execute(f"tapelib import run --config /etc/tapelib/server.toml --label {label} --assume-read-only {src}")
+        return nas.execute(f"tape import run --config /etc/tapelib/server.toml --label {label} --assume-read-only {src}")
 
     nas.wait_for_unit("multi-user.target")
     for name, dev in (("arch", "/dev/vdb"), ("card", "/dev/vdc")):
@@ -130,7 +130,7 @@ pkgs.testers.runNixOSTest {
         assert rc == 0, out
         assert imports_sealed() == sealed_before + 1
         verify_ok()
-        nas.succeed("tapelib rebuild-catalog --root /srv/tapelib")
+        nas.succeed("tape rebuild-catalog --root /srv/tapelib")
 
     with subtest("read errors under a sealed file: reported as failed, never as good"):
         f = nas.succeed("find /srv/tapelib/originals -name take1.mov").strip()
@@ -139,7 +139,7 @@ pkgs.testers.runNixOSTest {
         start, length = extent(f)
         failing("arch", "/dev/vdb", start + length // 2, 64)
         drop_caches()
-        rc, out = nas.execute("tapelib verify --config /etc/tapelib/server.toml --all")
+        rc, out = nas.execute("tape verify --config /etc/tapelib/server.toml --all")
         assert rc == 1, (rc, out)
         out = json.loads(out)
         assert [x[0] for x in out["failed"]] == [content], out

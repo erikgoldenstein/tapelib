@@ -16,6 +16,6 @@ server (`systemctl stop tapelib-server`) before any command marked *(server stop
 Rules that hold in every incident:
 - Never format a card or delete a source because of an incident. Protection levels only go
   up from verified copies; when in doubt, keep the card.
-- Never edit files under `originals/` by hand. Repairs go through `tapelib repair`, which
+- Never edit files under `originals/` by hand. Repairs go through `tape repair`, which
   checks the good copy's hash first and journals the result.
 - The journal is the truth; the catalog can always be rebuilt from it.

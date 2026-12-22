@@ -1,10 +1,10 @@
-# ADR 0015 — Media work runs in an isolated `tapelib` subprocess (Invariant 14, clarified)
+# ADR 0015 — Media work runs in an isolated `tape` subprocess (Invariant 14, clarified)
 
 **Status:** accepted 2026-12-22; amends the wording of PLAN.md Invariant 14.
 
 **Context.** Invariant 14 says "native at runtime, no per-job shelling out", aimed at external
 tools (ffmpeg, exiftool) becoming runtime dependencies. But the server runs deep inspection,
-posters and on-demand transcodes as `tapelib inspect|poster|hls-stream|live-stream`, child
+posters and on-demand transcodes as `tape inspect|poster|hls-stream|live-stream`, child
 processes of its own binary. Read literally, that breaks the invariant. In fact it serves the
 invariant's purpose (no foreign tools) plus a stronger one: a demuxer crash or hang on a
 damaged card file must not take down the process that holds the journal lock.

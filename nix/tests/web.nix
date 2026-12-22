@@ -7,10 +7,10 @@
 let
   pki = pkgs.runCommand "tapelib-web-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name localhost --host localhost --out $out/server
-    tapelib pki issue --dir $out --name web-tls --host tapelib.test --host auth.tapelib.test --out $out/https
-    tapelib pki issue --dir $out --name web --role admin --out $out/web
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name localhost --host localhost --out $out/server
+    tape pki issue --dir $out --name web-tls --host tapelib.test --host auth.tapelib.test --out $out/https
+    tape pki issue --dir $out --name web --role admin --out $out/web
     chmod a+r $out/*
   '';
   users = pkgs.runCommand "authelia-users.yml" { nativeBuildInputs = [ pkgs.authelia ]; } ''

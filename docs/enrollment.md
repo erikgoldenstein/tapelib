@@ -32,9 +32,9 @@ Payload JSON:
 
 ## Protocol flow
 
-1. **Admin mints the artifact** (`POST /v1/enroll/tokens`, `Role::Admin` only — via `tapelib-desktop` → *Settings & Pairing* or `tapelib enroll token`).
+1. **Admin mints the artifact** (`POST /v1/enroll/tokens`, `Role::Admin` only — via `tapelib-desktop` → *Settings & Pairing* or `tape enroll token`).
 2. **User transfers the single URI** (clipboard, AirDrop/KDE Connect, QR code, password manager, or message) to the new device.
-3. **New device redeems it** (`tapelib-desktop` → *Settings & Pairing* or `tapelib enroll redeem <uri> --out-dir ~/.config/tapelib/pki`):
+3. **New device redeems it** (`tapelib-desktop` → *Settings & Pairing* or `tape enroll redeem <uri> --out-dir ~/.config/tapelib/pki`):
    - Parses and validates the URI.
    - Generates an ECDSA P-256 keypair and PKCS#10 CSR locally.
    - If `enroll_url` is present (e.g. `https://tape.erik.gdn`), posts `{ token, csr_pem }` over standard WebPKI HTTPS; otherwise fetches `GET /v1/enroll/ca`, verifies `sha256(ca_der) == ca_fp`, and then posts `{ token, csr_pem }` over a strict rustls connection pinned exclusively to that CA.

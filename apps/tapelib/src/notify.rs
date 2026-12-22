@@ -1,4 +1,4 @@
-//! `tapelib notify`: a user-session service that tells the person what happened to their
+//! `tape notify`: a user-session service that tells the person what happened to their
 //! footage (sealed, safe to format, failed, fixity failure, render ready) as desktop
 //! notifications and/or webhook posts. Reconnects forever; changes made while it was away are
 //! announced on reconnect.
@@ -19,7 +19,7 @@ pub fn run(
         .map(|u| Webhook::new(u))
         .collect::<Result<Vec<_>, _>>()?;
     let tell = |n: &Note| {
-        eprintln!("tapelib notify: {}: {}", n.title, n.body);
+        eprintln!("tape notify: {}: {}", n.title, n.body);
         if let Some(d) = &d {
             let _ = d.send(&n.title, &n.body, n.urgent);
         }
@@ -61,7 +61,7 @@ pub fn run(
             Ok(())
         })();
         if let Err(e) = r {
-            eprintln!("tapelib notify: {e}; reconnecting in {backoff}s");
+            eprintln!("tape notify: {e}; reconnecting in {backoff}s");
         }
         std::thread::sleep(Duration::from_secs(backoff));
         backoff = (backoff * 2).min(60);

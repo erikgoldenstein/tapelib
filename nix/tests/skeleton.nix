@@ -13,10 +13,10 @@
 let
   pki = pkgs.runCommand "tapelib-test-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name nas --host nas --host 10.100.0.1 --out $out/server
-    tapelib pki issue --dir $out --name laptop --role agent --out $out/laptop
-    tapelib pki issue --dir $out --name me --role admin --out $out/admin
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name nas --host nas --host 10.100.0.1 --out $out/server
+    tape pki issue --dir $out --name laptop --role agent --out $out/laptop
+    tape pki issue --dir $out --name me --role admin --out $out/admin
     chmod a+r $out/*
   '';
   wgKeys = pkgs.runCommand "wg-keys" { nativeBuildInputs = [ pkgs.wireguard-tools ]; } ''
@@ -128,7 +128,7 @@ pkgs.testers.runNixOSTest {
         nas.succeed(f"ascmhl diff {d}")
         nas.succeed(f"zfs holds tank/tapelib/originals@seal-{s['id']} | grep -q tapelib")
         nas.succeed(f"! zfs destroy tank/tapelib/originals@seal-{s['id']}")
-        nas.succeed("tapelib hashlist --root /srv/tapelib > /tmp/list.b3 && cd /srv/tapelib && b3sum -c /tmp/list.b3")
+        nas.succeed("tape hashlist --root /srv/tapelib > /tmp/list.b3 && cd /srv/tapelib && b3sum -c /tmp/list.b3")
         # Every file of the card (truth) is in the manifest.
         truth = json.loads(open("${cardImages}/1-asis.truth.json").read())
         files = [f for f in truth["files"]] if "files" in truth else []
@@ -146,12 +146,12 @@ pkgs.testers.runNixOSTest {
         unplug(2)
 
     with subtest("formatted and recorded again: recycled names, nothing overwritten"):
-        before = nas.succeed("tapelib hashlist --root /srv/tapelib | sort")
+        before = nas.succeed("tape hashlist --root /srv/tapelib | sort")
         plug("3-recorded", 3)
         nas.wait_until_succeeds("${curl} https://10.100.0.1:7443/v1/ingests | jq -e 'map(select(.state==\"sealed\")) | length == 3'", timeout=180)
-        after = nas.succeed("tapelib hashlist --root /srv/tapelib | sort")
+        after = nas.succeed("tape hashlist --root /srv/tapelib | sort")
         assert set(before.splitlines()) <= set(after.splitlines()), "an earlier original disappeared"
-        nas.succeed("tapelib hashlist --root /srv/tapelib > /tmp/list.b3 && cd /srv/tapelib && b3sum -c /tmp/list.b3")
+        nas.succeed("tape hashlist --root /srv/tapelib > /tmp/list.b3 && cd /srv/tapelib && b3sum -c /tmp/list.b3")
         unplug(3)
 
     with subtest("kill -9 between SEALED and the journal: completed on restart"):
@@ -169,8 +169,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("catalog = journal; fixity clean"):
         nas.succeed("systemctl stop tapelib-server")
-        nas.succeed("tapelib rebuild-catalog --root /srv/tapelib")
-        out = nas.succeed("tapelib verify --config /etc/tapelib/server.toml --all")
+        nas.succeed("tape rebuild-catalog --root /srv/tapelib")
+        out = nas.succeed("tape verify --config /etc/tapelib/server.toml --all")
         print(out)
         assert json.loads(out)["failed"] == []
         nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")

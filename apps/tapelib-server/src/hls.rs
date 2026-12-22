@@ -472,7 +472,7 @@ pub async fn media_playlist_response(
 }
 
 /// Serves `GET /v1/contents/{cid}/hls/seg/{index}.ts?quality=...`, starting or seeking an
-/// isolated `tapelib hls-stream` worker on demand and caching finalized segments.
+/// isolated `tape hls-stream` worker on demand and caching finalized segments.
 pub async fn segment_response(
     rt: Arc<MediaRuntime>,
     cid: ContentId,
@@ -588,7 +588,7 @@ pub async fn segment_response(
                         let _ = se.read_to_end(&mut bytes).await;
                         if !bytes.is_empty() {
                             let text = String::from_utf8_lossy(&bytes).trim().to_owned();
-                            tracing::debug!("tapelib hls-stream stderr: {text}");
+                            tracing::debug!("tape hls-stream stderr: {text}");
                             *buf_clone
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = text;

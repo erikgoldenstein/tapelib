@@ -13,9 +13,9 @@
 let
   pki = pkgs.runCommand "tapelib-immich-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name nas --host nas --host localhost --out $out/server
-    tapelib pki issue --dir $out --name me --role admin --out $out/admin
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name nas --host nas --host localhost --out $out/server
+    tape pki issue --dir $out --name me --role admin --out $out/admin
     chmod a+r $out/*
   '';
   photos = pkgs.runCommand "immich-photos" { nativeBuildInputs = [ pkgs.ffmpeg-headless pkgs.exiftool ]; } ''
@@ -98,14 +98,14 @@ pkgs.testers.runNixOSTest {
 
     def tapelib_immich(name, key):
         nas.succeed(f"sed 's/@KEY@/{key}/' {cfgs[name]} > /tmp/{name}.toml")
-        rc, out = nas.execute(f"tapelib immich --root /srv/tapelib --immich /tmp/{name}.toml 2>/tmp/{name}.err")
+        rc, out = nas.execute(f"tape immich --root /srv/tapelib --immich /tmp/{name}.toml 2>/tmp/{name}.err")
         assert rc == 0, (rc, out, nas.succeed(f"cat /tmp/{name}.err"))
         return json.loads(out)
 
     cfgs = {"views": "${cfgs.views}", "push": "${cfgs.push}"}
 
     nas.wait_for_unit("multi-user.target")
-    nas.succeed("tapelib import run --config /etc/tapelib/server.toml --label phone --assume-read-only ${photos}")
+    nas.succeed("tape import run --config /etc/tapelib/server.toml --label phone --assume-read-only ${photos}")
     nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")
     nas.succeed("systemctl start tapelib-server")
     nas.wait_for_open_port(7443)
@@ -146,7 +146,7 @@ pkgs.testers.runNixOSTest {
         call("POST", f"/libraries/{views}/scan", {}, token=token)
         nas.wait_until_succeeds(
             f"sed 's/@KEY@/{key}/' {cfgs['views']} > /tmp/views.toml && "
-            "tapelib immich --root /srv/tapelib --immich /tmp/views.toml | jq -e '. == {\"same\": 3}'",
+            "tape immich --root /srv/tapelib --immich /tmp/views.toml | jq -e '. == {\"same\": 3}'",
             timeout=600,
         )
         current = nas.succeed("find /srv/tapelib/views/by-shoot -name '*.JPG'").splitlines()

@@ -1,4 +1,4 @@
-//! A private CA for the homelab (no OpenSSL): `tapelib pki init` and `tapelib pki issue`.
+//! A private CA for the homelab (no OpenSSL): `tape pki init` and `tape pki issue`.
 
 use std::path::Path;
 

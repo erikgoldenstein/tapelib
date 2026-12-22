@@ -10,8 +10,8 @@ duplication.
 |---|---|---|---|
 | Proxy file | `GET /v1/derived/{cid}/{recipe}` (HTTP ranges) | worker, ahead of time (`h264-gop12-*`) | Scrubbing, checkout, most playback once the worker has run |
 | Worker HLS | `/v1/derived/{cid}/{recipe}/index.m3u8`, byte ranges into one file | worker, ahead of time (`hls` recipe) | Long clips: adaptive, seekable, no server CPU at play time |
-| On-demand HLS | `/v1/contents/{cid}/hls/{master,index}.m3u8`, `/hls/seg/{n}` | server, while playing (`tapelib hls-stream` subprocess) | Before the worker has made a proxy, at a chosen quality |
-| Live fragmented MP4 | `/v1/contents/{cid}/stream?quality&start` | server, while playing (`tapelib live-stream`) | Fallback for clients without MSE/HLS, and seeks the HLS path cannot serve yet |
+| On-demand HLS | `/v1/contents/{cid}/hls/{master,index}.m3u8`, `/hls/seg/{n}` | server, while playing (`tape hls-stream` subprocess) | Before the worker has made a proxy, at a chosen quality |
+| Live fragmented MP4 | `/v1/contents/{cid}/stream?quality&start` | server, while playing (`tape live-stream`) | Fallback for clients without MSE/HLS, and seeks the HLS path cannot serve yet |
 
 **Decision.** Keep all four, in that order of preference; the player (`apps/tapelib-web/src/lib/
 player`) falls back down the list. The on-demand paths are bounded: transcodes share one

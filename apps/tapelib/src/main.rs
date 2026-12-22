@@ -1,4 +1,4 @@
-//! `tapelib` — administration and checks. Commands that change the archive open it directly
+//! `tape` — administration and checks. Commands that change the archive open it directly
 //! and need the server stopped (single writer); read-only checks never take the lock.
 
 use std::path::{Path, PathBuf};
@@ -675,7 +675,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("tapelib: {e}");
+            eprintln!("tape: {e}");
             ExitCode::FAILURE
         }
     }
@@ -949,7 +949,7 @@ fn by_shoot_entries(
     let mut xmps = Vec::new();
     walk(&base, &mut xmps).map_err(|e| {
         format!(
-            "{}: {e} (build the views with sidecars first: `tapelib views --sidecars`)",
+            "{}: {e} (build the views with sidecars first: `tape views --sidecars`)",
             base.display()
         )
     })?;
@@ -977,8 +977,8 @@ fn by_shoot_entries(
     }
     if links > 0 {
         eprintln!(
-            "tapelib: {links} by-shoot entries are symlinks, and Immich does not follow symlinks (its \
-             scan finds nothing there): build the views as clones (`tapelib views --mode clones \
+            "tape: {links} by-shoot entries are symlinks, and Immich does not follow symlinks (its \
+             scan finds nothing there): build the views as clones (`tape views --mode clones \
              --sidecars`)"
         );
     }
@@ -1064,9 +1064,9 @@ fn immich_dates(root: &Path, cfg: &Path) -> R {
     }
     if counts.contains_key("reverted by Immich") {
         eprintln!(
-            "tapelib: Immich did not keep the pushed dates: it stores a date edit as a sidecar \
+            "tape: Immich did not keep the pushed dates: it stores a date edit as a sidecar \
              beside the file, and this library is read-only to it. Index the by-shoot views \
-             instead (`tapelib views --sidecars`, `library = \"by-shoot\"`): Immich then reads \
+             instead (`tape views --sidecars`, `library = \"by-shoot\"`): Immich then reads \
              tapelib's dates from tapelib's own sidecars."
         );
     }

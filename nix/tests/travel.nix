@@ -9,10 +9,10 @@
 let
   pki = pkgs.runCommand "tapelib-travel-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name nas --host nas --out $out/server
-    tapelib pki issue --dir $out --name laptop --role agent --out $out/laptop
-    tapelib pki issue --dir $out --name me --role admin --out $out/admin
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name nas --host nas --out $out/server
+    tape pki issue --dir $out --name laptop --role agent --out $out/laptop
+    tape pki issue --dir $out --name me --role admin --out $out/admin
     chmod a+r $out/*
   '';
   curl = "curl -sf --cacert ${pki}/ca.pem --cert ${pki}/admin.pem --key ${pki}/admin.key";

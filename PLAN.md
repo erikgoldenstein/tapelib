@@ -112,7 +112,7 @@ two devices but one failure domain.
 13. **Never fail silently.** Anything that breaks an invariant or reduces a guarantee is
     surfaced (log + metric + UI + report), never quietly worked around.
 14. **Native at runtime.** No external programs at runtime. tapelib's own binary may run as an
-    isolated child (`tapelib inspect|poster|hls-stream|live-stream`) so untrusted media parsing
+    isolated child (`tape inspect|poster|hls-stream|live-stream`) so untrusted media parsing
     cannot crash or hang the custody process: with a timeout, killed with its parent, returning
     data only (ADR 0015). External tools (exiftool, ffprobe,
     MediaInfo, ascmhl, b3sum, xxhsum, ffmpeg) only in tests, as oracles and fixture
@@ -219,7 +219,7 @@ Clock            system · fake (tests)
   merge, split), `descriptive.*` (tags, ratings), `annotation.*` (accepted/rejected proposals
   from content analysis), `override.format_anyway`, `delete` (tombstone).
 - Replicated with the originals; included in the exported hash list.
-- `tapelib rebuild-catalog` = replay journal over originals + MHL.
+- `tape rebuild-catalog` = replay journal over originals + MHL.
 
 ### What belongs together: ingests, occurrences, clips
 Recycled names make "same name" meaningless across formats, and the have-list (D1) means an
@@ -588,7 +588,7 @@ reconciliation. Every later phase deepens one part of this.
 - [x] Views (symlinks or block clones per probe); Immich date comparison + optional push (D3); XMP export.
 - [~] Operations: NixOS modules with systemd hardening and watchdog; `tracing`; Prometheus
       metrics (sync backlog, fixity coverage and age, copies per level, pool fill with alert
-      at 80 %, travel store usage); `tapelib verify | whereis | rebuild-derived |
+      at 80 %, travel store usage); `tape verify | whereis | rebuild-derived |
       rebuild-catalog | restore-drill`.
 - [x] `docs/runbooks/`: NAS lost, replica lost, catalog corrupt, laptop stolen while
       travelling, card reported bad, fixity failure.
@@ -639,7 +639,7 @@ reconciliation. Every later phase deepens one part of this.
 
 ## Phase 3 — Existing archive import (J0, in the simulation, then read-only on real data)
 
-- [x] **3.1 Inventory** (`tapelib import inventory <source>`): reads from a ZFS snapshot of the
+- [x] **3.1 Inventory** (`tape import inventory <source>`): reads from a ZFS snapshot of the
       source (or a read-only mount for drives); hashes; classifies each file: new · exact
       duplicate (within source or of an existing asset) · probable derivative (same name/
       duration, different hash — reported, not merged) · unreadable · excluded by rule (system

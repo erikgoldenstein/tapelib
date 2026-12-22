@@ -2,7 +2,7 @@
 
 How tapelib lists what already exists (PLAN.md 0.3 now, J0/Phase 3 later), and why each choice
 is the one it is. Tool: `tapelib-fixtures inventory` and `stats` (0.3); Phase 3 builds
-`tapelib import inventory` on the same rules. Decisions that change are logged at the end.
+`tape import inventory` on the same rules. Decisions that change are logged at the end.
 
 ## What an inventory is for
 

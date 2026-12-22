@@ -164,7 +164,7 @@
           key = "/nonexistent"
           EOF
           for d in $(find cards -mindepth 2 -maxdepth 2 -type d -name '[0-9]*' | sort); do
-            tapelib import run --config server.toml --assume-read-only \
+            tape import run --config server.toml --assume-read-only \
               --label "$(basename "$(dirname "$d")")-$(basename "$d")" "$d/card" > /dev/null
           done
           env -i PATH=${pkgs.lib.makeBinPath (with pkgs; [ bash coreutils findutils diffutils gnugrep jq b3sum self.packages.${system}.ascmhl ])} \

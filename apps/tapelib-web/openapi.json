@@ -4839,7 +4839,7 @@
         "properties": {
           "everything": {
             "type": "boolean",
-            "description": "Re-hash everything now, ignoring pacing and budget (drills, `tapelib verify --all`)."
+            "description": "Re-hash everything now, ignoring pacing and budget (drills, `tape verify --all`)."
           },
           "full": {
             "type": "boolean"

@@ -62,8 +62,8 @@ with ADR 0012 **66**, flat 83, OCFL 63. OCFL's lead comes from A18, and it pays 
 ### 4.1 Exit test: standard tools only (`nix build .#checks.x86_64-linux.exit-test`)
 
 Archive: all 13 snapshots of the 5 synthetic devices (`crates/tapelib-testkit/cards/*.toml`),
-imported with `tapelib import run`. Checked in an environment with only `bash coreutils findutils
-diffutils grep jq b3sum ascmhl` (`env -i`, `tapelib` absent).
+imported with `tape import run`. Checked in an environment with only `bash coreutils findutils
+diffutils grep jq b3sum ascmhl` (`env -i`, `tape` absent).
 1. `b3sum -c fixity/hashlist.b3`: 77/77 contents OK.
 2. `ascmhl-debug verify` per ingest folder: 13/13 OK.
 3. Every carrier rebuilt from `manifest.jsonl` and compared with the source card: 13/13

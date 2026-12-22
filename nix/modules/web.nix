@@ -25,7 +25,7 @@ in
       ca = lib.mkOption { type = lib.types.path; description = "CA of the tapelib PKI."; };
       certificate = lib.mkOption {
         type = lib.types.str;
-        description = "Client certificate (`tapelib pki issue --role admin|reader`), readable by nginx.";
+        description = "Client certificate (`tape pki issue --role admin|reader`), readable by nginx.";
       };
       key = lib.mkOption { type = lib.types.str; description = "Its key, readable by nginx only."; };
     };

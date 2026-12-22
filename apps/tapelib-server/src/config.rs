@@ -84,7 +84,7 @@ pub struct Fixity {
     #[serde(default = "default_budget")]
     pub budget_bytes: u64,
     /// Hash-list signing key (minisign, outside the archive tree): every exported list is
-    /// signed. `tapelib pki signing-key` creates one.
+    /// signed. `tape pki signing-key` creates one.
     #[serde(default)]
     pub signing_key: Option<std::path::PathBuf>,
 }
@@ -113,7 +113,7 @@ pub enum AnalysisExecutor {
     Off,
     /// Remote workers claim analysis jobs via `/v1/jobs/derived?kind=analysis`.
     Worker,
-    /// Only the archive host itself analyzes clips locally in isolated `tapelib analyze` subprocesses.
+    /// Only the archive host itself analyzes clips locally in isolated `tape analyze` subprocesses.
     Host,
     /// Both the archive host and remote workers can analyze clips without duplicating work.
     #[default]

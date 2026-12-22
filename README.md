@@ -13,3 +13,7 @@ or silently damaged over the years.
 
 You can edit on a weak laptop using small proxy files, then send the project home to be
 rendered from the original footage on a GPU server.
+
+## Command line
+
+Run `tape --help` to list commands. The Nix package also provides `tapelib` for existing scripts.

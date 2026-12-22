@@ -1,4 +1,4 @@
-//! `tapelib clock serve | measure`: the QR clock page (plain HTTP on the LAN; it serves nothing
+//! `tape clock serve | measure`: the QR clock page (plain HTTP on the LAN; it serves nothing
 //! but the time) and the offset of a device's clock from a recording of it.
 
 use std::io::{BufRead as _, BufReader, Write as _};

@@ -8,11 +8,11 @@
 let
   pki = pkgs.runCommand "tapelib-replica-pki" { nativeBuildInputs = [ tapelib pkgs.openssh ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name nas --host nas --out $out/server
-    tapelib pki issue --dir $out --name me --role admin --out $out/admin
-    tapelib pki issue --dir $out --name replica --role verifier --out $out/replica
-    tapelib pki signing-key --dir $out/sign
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name nas --host nas --out $out/server
+    tape pki issue --dir $out --name me --role admin --out $out/admin
+    tape pki issue --dir $out --name replica --role verifier --out $out/replica
+    tape pki signing-key --dir $out/sign
     ssh-keygen -q -t ed25519 -N "" -f $out/ssh
     chmod a+r $out/* $out/sign/*
   '';
@@ -90,7 +90,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("import a folder at home: one copy, Ingested"):
         nas.succeed("mkdir -p /data/2019 && for i in 1 2 3; do head -c 60000 /dev/urandom > /data/2019/clip$i.mov; done")
-        nas.succeed("tapelib import run --config /etc/tapelib/server.toml --label old-drive --assume-read-only /data")
+        nas.succeed("tape import run --config /etc/tapelib/server.toml --label old-drive --assume-read-only /data")
         nas.succeed("systemctl start tapelib-server")
         nas.wait_for_open_port(7443)
         lv = levels()
@@ -115,13 +115,13 @@ pkgs.testers.runNixOSTest {
         f = nas.succeed("ls /srv/tapelib/originals/imports/*/files/2019/clip2.mov").strip()
         rel = f.removeprefix("/srv/tapelib/")
         nas.succeed(f"chmod u+w {f} && printf 'X' | dd of={f} bs=1 seek=1000 conv=notrunc && chmod a-w {f}")
-        out = nas.fail("tapelib verify --config /etc/tapelib/server.toml --all")
+        out = nas.fail("tape verify --config /etc/tapelib/server.toml --all")
         cid = nas.succeed(f"grep -F '{rel}' /srv/tapelib/fixity/hashlist.ids | cut -d' ' -f1").strip()
         # The nas holds no key for the replica: the good copy comes through the test driver.
         good = replica.succeed(f"base64 -w0 /backup/tapelib/{rel}").strip()
         nas.succeed(f"echo {good} | base64 -d > /tmp/good")
-        nas.succeed(f"tapelib repair --config /etc/tapelib/server.toml {cid} --from /tmp/good")
-        nas.succeed("tapelib verify --config /etc/tapelib/server.toml --all")
+        nas.succeed(f"tape repair --config /etc/tapelib/server.toml {cid} --from /tmp/good")
+        nas.succeed("tape verify --config /etc/tapelib/server.toml --all")
         nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")
   '';
 }

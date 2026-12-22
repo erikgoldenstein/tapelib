@@ -440,7 +440,7 @@ pub fn sync_project_proxies(
     })
 }
 
-/// Checks out server-built proxies for `contents` into `out_dir` (exact same layout as `tapelib checkout`).
+/// Checks out server-built proxies for `contents` into `out_dir` (exact same layout as `tape checkout`).
 pub fn checkout_from_server(
     session: &Session,
     contents: &[ContentId],

@@ -8,11 +8,11 @@
 let
   pki = pkgs.runCommand "tapelib-gpunode-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name nas --host nas --out $out/server
-    tapelib pki issue --dir $out --name me --role admin --out $out/admin
-    tapelib pki issue --dir $out --name gpu --role worker --out $out/gpu
-    tapelib pki issue --dir $out --name viewer --role reader --out $out/viewer
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name nas --host nas --out $out/server
+    tape pki issue --dir $out --name me --role admin --out $out/admin
+    tape pki issue --dir $out --name gpu --role worker --out $out/gpu
+    tape pki issue --dir $out --name viewer --role reader --out $out/viewer
     chmod a+r $out/*
   '';
   media = pkgs.runCommand "gpunode-media" { nativeBuildInputs = [ pkgs.ffmpeg-headless ]; } ''
@@ -77,7 +77,7 @@ pkgs.testers.runNixOSTest {
 
     start_all()
     nas.wait_for_unit("multi-user.target")
-    nas.succeed("tapelib import run --config /etc/tapelib/server.toml --label old-drive --assume-read-only ${media}")
+    nas.succeed("tape import run --config /etc/tapelib/server.toml --label old-drive --assume-read-only ${media}")
     nas.succeed("systemctl start tapelib-server")
     nas.wait_for_open_port(7443)
 

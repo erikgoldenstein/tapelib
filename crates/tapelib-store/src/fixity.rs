@@ -57,7 +57,7 @@ pub struct RunOptions {
     pub full: bool,
     #[serde(default)]
     pub sample: bool,
-    /// Re-hash everything now, ignoring pacing and budget (drills, `tapelib verify --all`).
+    /// Re-hash everything now, ignoring pacing and budget (drills, `tape verify --all`).
     #[serde(default)]
     pub everything: bool,
 }

@@ -2,7 +2,7 @@
 //! card session inference.
 //!
 //! `tapelib-server` never links GStreamer directly: both deep container inspection
-//! (`tapelib inspect`) and live video transcoding/remuxing (`tapelib live-stream`) run in an
+//! (`tape inspect`) and live video transcoding/remuxing (`tape live-stream`) run in an
 //! isolated child process with `kill_on_drop(true)`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -140,35 +140,35 @@ impl MediaRuntime {
     }
 }
 
-/// Locates the sibling `tapelib` CLI executable (wrapped with `GST_PLUGIN_SYSTEM_PATH_1_0` in
-/// Nix builds), falling back to `TAPELIB_BIN` or `"tapelib"` on `PATH`.
+/// Locates the sibling `tape` CLI executable (wrapped with `GST_PLUGIN_SYSTEM_PATH_1_0` in
+/// Nix builds), falling back to `TAPELIB_BIN` or `"tape"` on `PATH`.
 pub fn tapelib_binary() -> PathBuf {
     if let Some(p) = std::env::var_os("TAPELIB_BIN")
         && !p.is_empty()
     {
         let p = PathBuf::from(p);
         if p.is_dir() {
-            return p.join("tapelib");
+            return p.join("tape");
         }
         return p;
     }
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("tapelib");
+        let sibling = exe.with_file_name("tape");
         if sibling.is_file() {
             return sibling;
         }
         // In `cargo test` (`target/debug/deps/api-...`), look one level up in `target/debug/tapelib`.
         if let Some(parent) = exe.parent().and_then(Path::parent) {
-            let up = parent.join("tapelib");
+            let up = parent.join("tape");
             if up.is_file() {
                 return up;
             }
         }
     }
-    PathBuf::from("tapelib")
+    PathBuf::from("tape")
 }
 
-/// Runs `tapelib inspect <path>` in an isolated subprocess, caching the result by `ContentId`.
+/// Runs `tape inspect <path>` in an isolated subprocess, caching the result by `ContentId`.
 pub async fn inspect_isolated(
     rt: &MediaRuntime,
     cid: ContentId,
@@ -194,7 +194,7 @@ pub async fn inspect_isolated(
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             Err(if err.is_empty() {
-                format!("tapelib inspect exited with {}", out.status)
+                format!("tape inspect exited with {}", out.status)
             } else {
                 err
             })
@@ -228,7 +228,7 @@ impl Stream for ChildBodyStream {
     }
 }
 
-/// Spawns `tapelib live-stream` and streams fragmented MP4 (`video/mp4`) to the HTTP response.
+/// Spawns `tape live-stream` and streams fragmented MP4 (`video/mp4`) to the HTTP response.
 pub async fn live_stream_response(
     rt: &MediaRuntime,
     path: &Path,
@@ -350,7 +350,7 @@ pub async fn live_stream_response(
             let _ = se.read_to_end(&mut sink).await;
             if !sink.is_empty() {
                 tracing::debug!(
-                    "tapelib live-stream stderr: {}",
+                    "tape live-stream stderr: {}",
                     String::from_utf8_lossy(&sink).trim()
                 );
             }
@@ -402,7 +402,7 @@ pub struct PosterQuery {
     pub width: Option<u32>,
 }
 
-/// Extracts and caches a JPEG preview frame via an isolated `tapelib poster` subprocess.
+/// Extracts and caches a JPEG preview frame via an isolated `tape poster` subprocess.
 pub async fn poster_response(
     rt: &MediaRuntime,
     cid: ContentId,
@@ -452,7 +452,7 @@ pub async fn poster_response(
             Ok(Ok(out)) => {
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 Err(if err.is_empty() {
-                    format!("tapelib poster exited with {}", out.status)
+                    format!("tape poster exited with {}", out.status)
                 } else {
                     err
                 })
@@ -497,7 +497,7 @@ pub struct SpriteQuery {
 
 /// Serves a hover-scrub JPEG sprite sheet: returns the worker's prebuilt `sprite-160` derivative
 /// with zero server transcode when present, otherwise generates and caches a compact on-demand
-/// contact sheet via an isolated `tapelib sprite` subprocess. Grid geometry is returned in
+/// contact sheet via an isolated `tape sprite` subprocess. Grid geometry is returned in
 /// `X-Sprite-*` response headers.
 pub async fn sprite_response(
     rt: &MediaRuntime,
@@ -569,7 +569,7 @@ pub async fn sprite_response(
             Ok(Ok(out)) => {
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 Err(if err.is_empty() {
-                    format!("tapelib sprite exited with {}", out.status)
+                    format!("tape sprite exited with {}", out.status)
                 } else {
                     err
                 })
@@ -614,7 +614,7 @@ fn build_sprite_http_response(jpeg: Bytes, meta: &SpriteMeta, source: &'static s
         .into_response()
 }
 
-/// Runs isolated `tapelib analyze <path> --out <tmp>` under the transcode permit pool,
+/// Runs isolated `tape analyze <path> --out <tmp>` under the transcode permit pool,
 /// returning `(full_json_bytes, summary_json_value)`.
 pub async fn run_host_analysis(
     rt: &MediaRuntime,
@@ -656,7 +656,7 @@ pub async fn run_host_analysis(
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             Err(if err.is_empty() {
-                format!("tapelib analyze exited with {}", out.status)
+                format!("tape analyze exited with {}", out.status)
             } else {
                 err
             })

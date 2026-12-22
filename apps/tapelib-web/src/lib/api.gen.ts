@@ -1451,7 +1451,7 @@ export interface components {
         /** @enum {string} */
         Role: "agent" | "verifier" | "reader" | "admin" | "worker";
         RunOptions: {
-            /** @description Re-hash everything now, ignoring pacing and budget (drills, `tapelib verify --all`). */
+            /** @description Re-hash everything now, ignoring pacing and budget (drills, `tape verify --all`). */
             everything?: boolean;
             full?: boolean;
             sample?: boolean;

@@ -187,7 +187,7 @@ within seconds. It also does not follow symlinks (a links view is empty to it). 
 - `independent` stays the default; push mode re-reads what it pushed (`verify_after_s`) and
   reports dates Immich did not keep as *reverted*, never as pushed, and does not remember them;
 - corrected dates reach Immich through tapelib's own sidecars: Immich indexes
-  `views/by-shoot` built as **clones** with sidecars (`tapelib views --mode clones --sidecars`,
+  `views/by-shoot` built as **clones** with sidecars (`tape views --mode clones --sidecars`,
   adapter `library = "by-shoot"`); a correction reaches Immich when the views are rebuilt and
   Immich rescans. On ZFS, clones cost no space with block cloning; elsewhere they are copies.
 - Edits made in Immich cannot persist on the read-only library in any mode.

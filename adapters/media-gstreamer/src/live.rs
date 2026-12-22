@@ -1,7 +1,7 @@
 //! On-demand live transcoding, remuxing, and poster frame extraction via `GStreamer`.
 //!
 //! - Live streaming produces fragmented MP4 (`video/mp4`) written to any `std::io::Write`
-//!   (typically stdout of an isolated `tapelib live-stream` subprocess).
+//!   (typically stdout of an isolated `tape live-stream` subprocess).
 //! - Seeking on unindexed MPEG-TS (`.ts`) jumps directly to the packet-aligned (`0x47`) byte
 //!   offset via `fdsrc` so jumping to the middle of a clip starts immediately at that point
 //!   rather than restarting from 0:00.

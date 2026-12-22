@@ -1,6 +1,6 @@
 <script lang="ts">
 	// J4 in one action: proxies of a selection, written into a folder the person picks (with
-	// `checkout.json`, so the desktop app and `tapelib` can relink and send the project later).
+	// `checkout.json`, so the desktop app and `tape` can relink and send the project later).
 	// Browsers without folder access get one download link per proxy instead.
 	import { api, proxyUrl } from '#lib/api.ts';
 

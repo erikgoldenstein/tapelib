@@ -174,7 +174,7 @@ impl Archive {
             .collect())
     }
 
-    /// Inv. 6 (`tapelib rebuild-derived`): re-hashes every derivative and render; missing or
+    /// Inv. 6 (`tape rebuild-derived`): re-hashes every derivative and render; missing or
     /// altered files are removed, so the workers make them again from the originals. With
     /// `all`, every derivative is removed (a full rebuild, e.g. after a recipe bump).
     pub fn rebuild_derived(&self, all: bool) -> Result<(usize, usize)> {

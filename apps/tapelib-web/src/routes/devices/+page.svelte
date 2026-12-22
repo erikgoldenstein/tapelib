@@ -41,8 +41,8 @@
 <h1>Devices and clocks</h1>
 <p class="muted">
 	A device's clock period corrects the time of every clip it recorded in that range; shoots regroup automatically.
-	Measure instead of guessing: run <code>tapelib clock serve</code>, open the page full screen on an NTP-synced screen,
-	film or photograph it with the device, then <code>tapelib clock measure &lt;file&gt; --device &lt;name&gt;</code>.
+	Measure instead of guessing: run <code>tape clock serve</code>, open the page full screen on an NTP-synced screen,
+	film or photograph it with the device, then <code>tape clock measure &lt;file&gt; --device &lt;name&gt;</code>.
 </p>
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 <table>

@@ -6,16 +6,16 @@
 #                  (found by fixity, repaired from the seal snapshot), injected read errors (zinject).
 #
 # Every fault ends the same way: the carrier is sealed exactly once (no second ingest, nothing
-# overwritten), and the archive passes `tapelib verify --all`, `b3sum -c` and `ascmhl-debug verify`.
+# overwritten), and the archive passes `tape verify --all`, `b3sum -c` and `ascmhl-debug verify`.
 { pkgs, tapelib, ascmhl, cardImages, part }:
 
 let
   pki = pkgs.runCommand "tapelib-test-pki" { nativeBuildInputs = [ tapelib ]; } ''
     mkdir -p $out
-    tapelib pki init --dir $out --name test
-    tapelib pki issue --dir $out --name nas --host nas --host 10.100.0.1 --out $out/server
-    tapelib pki issue --dir $out --name laptop --role agent --out $out/laptop
-    tapelib pki issue --dir $out --name me --role admin --out $out/admin
+    tape pki init --dir $out --name test
+    tape pki issue --dir $out --name nas --host nas --host 10.100.0.1 --out $out/server
+    tape pki issue --dir $out --name laptop --role agent --out $out/laptop
+    tape pki issue --dir $out --name me --role admin --out $out/admin
     chmod a+r $out/*
   '';
   wgKeys = pkgs.runCommand "wg-keys" { nativeBuildInputs = [ pkgs.wireguard-tools ]; } ''
@@ -48,7 +48,7 @@ let
 
     def verify_finds_damage():
         # Damage makes verify exit 1 (cron/systemd see it); the report still goes to stdout.
-        rc, out = nas.execute("tapelib verify --config /etc/tapelib/server.toml --all")
+        rc, out = nas.execute("tape verify --config /etc/tapelib/server.toml --all")
         assert rc == 1, (rc, out)
         return json.loads(out)
 
@@ -88,12 +88,12 @@ let
 
     def archive_checks():
         nas.succeed("systemctl stop tapelib-server")
-        out = json.loads(nas.succeed("tapelib verify --config /etc/tapelib/server.toml --all"))
+        out = json.loads(nas.succeed("tape verify --config /etc/tapelib/server.toml --all"))
         assert out["failed"] == [], out
         nas.succeed("cd /srv/tapelib && b3sum -c fixity/hashlist.b3")
         for d in nas.succeed("ls -d /srv/tapelib/originals/ingests/*/").split():
             nas.succeed(f"ascmhl-debug verify {d}")
-        nas.succeed("tapelib rebuild-catalog --root /srv/tapelib")
+        nas.succeed("tape rebuild-catalog --root /srv/tapelib")
         start_server()
 
     start_all()
@@ -207,8 +207,8 @@ let
         ingest_dir = rel.split("/")[2]
         snap = nas.succeed(f"ls -d /srv/tapelib/originals/.zfs/snapshot/seal-*/ingests/{ingest_dir}").split()[0]
         good = snap + "/" + "/".join(rel.split("/")[3:])
-        nas.succeed(f"tapelib repair --config /etc/tapelib/server.toml {content} --from {good}")
-        out = json.loads(nas.succeed("tapelib verify --config /etc/tapelib/server.toml --all"))
+        nas.succeed(f"tape repair --config /etc/tapelib/server.toml {content} --from {good}")
+        out = json.loads(nas.succeed("tape verify --config /etc/tapelib/server.toml --all"))
         assert out["failed"] == [], out
         start_server()
 
@@ -221,7 +221,7 @@ let
         print(out)
         assert any(x[0] == content for x in out["failed"]), out
         nas.succeed("zinject -c all")
-        out = json.loads(nas.succeed("tapelib verify --config /etc/tapelib/server.toml --all"))
+        out = json.loads(nas.succeed("tape verify --config /etc/tapelib/server.toml --all"))
         assert out["failed"] == [], out
         nas.succeed("zfs inherit primarycache tank/tapelib/originals")
         start_server()

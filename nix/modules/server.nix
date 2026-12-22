@@ -62,7 +62,7 @@ in
         ProtectControlGroups = true;
         RestrictSUIDSGID = true;
         LockPersonality = true;
-        # Child `tapelib` media subprocesses use GStreamer codecs (liborc/openh264/libav).
+        # Child `tape` media subprocesses use GStreamer codecs (liborc/openh264/libav).
         LimitNOFILE = 65536;
       };
     };

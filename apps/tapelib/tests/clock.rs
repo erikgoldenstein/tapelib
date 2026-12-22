@@ -1,4 +1,4 @@
-//! A camera 5 s fast films the QR clock: `tapelib clock measure` reports +5 s. The video is
+//! A camera 5 s fast films the QR clock: `tape clock measure` reports +5 s. The video is
 //! made here (QR frames of the true time; container time = true time + 5 s).
 #![allow(clippy::unwrap_used, clippy::many_single_char_names)]
 
@@ -65,7 +65,7 @@ fn measures_a_fast_camera() {
     drop(stdin);
     assert!(ff.wait().unwrap().success());
 
-    let o = Command::new(env!("CARGO_BIN_EXE_tapelib"))
+    let o = Command::new(env!("CARGO_BIN_EXE_tape"))
         .args(["clock", "measure", "--device", "cam-a"])
         .arg(&out)
         .output()

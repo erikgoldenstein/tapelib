@@ -36,10 +36,12 @@ rustPlatform.buildRustPackage {
   buildInputs = [ sqlite ] ++ gstPlugins;
   nativeCheckInputs = [ b3sum ascmhl minisign ];
 
-  postInstall = lib.concatMapStrings (b: lib.optionalString (builtins.elem b present) ''
+  postInstall = lib.concatMapStrings (b: ''
     wrapProgram $out/bin/${b} \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins}
-  '') [ "tapelib" "tapelib-worker" "tapelib-render" ];
+  '') [ "tape" "tapelib-worker" "tapelib-render" ] + ''
+    ln -s tape $out/bin/tapelib
+  '';
 
-  meta.mainProgram = "tapelib";
+  meta.mainProgram = "tape";
 }
