@@ -81,6 +81,8 @@ pub fn items(text: &str, rate: f64) -> Result<Vec<Item>, String> {
             target_url: None,
             effects: vec![],
             metadata_keys: vec![],
+            proxy_dims: None,
+            transform: None,
         });
         pos = Some(rec_out);
     }

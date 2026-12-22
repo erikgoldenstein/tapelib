@@ -3239,6 +3239,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tapelib-core",
+ "tapelib-edit",
  "tapelib-media",
  "tapelib-roundtrip",
  "tempfile",
@@ -3337,6 +3338,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "tapelib-core",
  "tapelib-edit",
  "tempfile",
 ]

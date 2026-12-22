@@ -45,30 +45,26 @@ pub fn resolve<'a>(m: &'a Manifest, url: &str) -> Result<&'a Asset> {
     }
 }
 
-/// Point every clip at its original. Any unresolved or ambiguous reference aborts
-/// (PLAN.md: rejected loudly, never guessed).
+/// Point every clip at its original and rescale any source-pixel spatial metadata
+/// (e.g. FilmCraft `metadata.filmcraft` Motion anchor/crop/keyframes) by `original ÷ proxy`.
+/// Any unresolved or ambiguous reference aborts (PLAN.md: rejected loudly, never guessed).
 pub fn conform(timeline: &mut Value, m: &Manifest) -> Result<usize> {
-    let mut n = 0;
-    let mut errors = Vec::new();
-    walk_refs(timeline, &mut |r| {
-        if let Some(url) = r
-            .get("target_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        {
-            match resolve(m, &url) {
-                Ok(a) => {
-                    r["target_url"] = Value::String(format!("file://{}", a.original.display()));
-                    n += 1;
-                }
-                Err(e) => errors.push(e.to_string()),
-            }
-        }
-    });
-    if !errors.is_empty() {
-        bail!("conform refused: {}", errors.join("; "));
-    }
-    Ok(n)
+    let report = tapelib_edit::conform::conform_otio(timeline, &|url| {
+        let a = resolve(m, url).map_err(|e| e.to_string())?;
+        let orig_dims = (a.original_width > 0 && a.original_height > 0)
+            .then(|| tapelib_edit::Dimensions::new(a.original_width, a.original_height));
+        let proxy_dims = (a.proxy_width > 0 && a.proxy_height > 0)
+            .then(|| tapelib_edit::Dimensions::new(a.proxy_width, a.proxy_height));
+        Ok(tapelib_edit::conform::MediaTarget {
+            id: tapelib_core::id::ContentId::of(a.id.as_bytes()),
+            target_url: format!("file://{}", a.original.display()),
+            original_dims: orig_dims,
+            source_dims: proxy_dims,
+            target_dims: orig_dims,
+        })
+    })
+    .map_err(|errs| anyhow::anyhow!("conform refused: {}", errs.join("; ")))?;
+    Ok(report.clips_updated)
 }
 
 #[derive(Debug, Serialize)]
@@ -304,6 +300,10 @@ mod tests {
             timecode: None,
             vfr: false,
             frames: 200,
+            original_width: 1920,
+            original_height: 1080,
+            proxy_width: 960,
+            proxy_height: 540,
         };
         Manifest {
             v: 1,

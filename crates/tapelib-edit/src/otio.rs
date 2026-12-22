@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::transform::{ClipTransform, Dimensions};
+
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug, Clone, Serialize)]
@@ -26,6 +28,12 @@ pub struct Item {
     /// Effect schemas, with `time_scalar` where present.
     pub effects: Vec<Value>,
     pub metadata_keys: Vec<String>,
+    /// Media dimensions declared on the clip/reference (if available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_dims: Option<Dimensions>,
+    /// Canonical resolution-independent spatial transform extracted from clip metadata or filters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<ClipTransform>,
 }
 
 fn rt(v: &Value) -> Option<(f64, f64)> {
@@ -95,6 +103,29 @@ pub fn items(timeline: &Value) -> Result<Vec<Item>> {
                 |(_, d)| d,
             );
             let is_transition = schema.starts_with("Transition");
+            let target_url = mr
+                .and_then(|m| m.get("target_url"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let proxy_dims = child
+                .pointer("/metadata/tapelib/active_dims")
+                .or_else(|| child.pointer("/metadata/tapelib/proxy_dims"))
+                .and_then(|v| serde_json::from_value::<Dimensions>(v.clone()).ok())
+                .or_else(|| {
+                    let b = mr?.get("available_image_bounds")?;
+                    let w = b.pointer("/max/x")?.as_f64()?
+                        - b.pointer("/min/x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let h = b.pointer("/max/y")?.as_f64()?
+                        - b.pointer("/min/y").and_then(Value::as_f64).unwrap_or(0.0);
+                    if w > 0.0 && h > 0.0 {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        Some(Dimensions::new(w.round() as u32, h.round() as u32))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| target_url.as_deref().and_then(crate::proxy_dims_of));
+            let transform = crate::conform::extract_otio_transform(child, proxy_dims);
             out.push(Item {
                 track: ti,
                 kind: kind.clone(),
@@ -106,10 +137,7 @@ pub fn items(timeline: &Value) -> Result<Vec<Item>> {
                 source_start: sr.map(|(s, _)| s.0),
                 available_start: ar.map(|(s, _)| s.0),
                 available_duration: ar.map(|(_, d)| d.0),
-                target_url: mr
-                    .and_then(|m| m.get("target_url"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                target_url,
                 effects: child
                     .get("effects")
                     .and_then(Value::as_array)
@@ -130,6 +158,8 @@ pub fn items(timeline: &Value) -> Result<Vec<Item>> {
                     .and_then(Value::as_object)
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default(),
+                proxy_dims,
+                transform,
             });
             if !is_transition {
                 pos += dur;

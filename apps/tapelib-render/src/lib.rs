@@ -53,6 +53,7 @@ pub fn expand(plan: &Plan) -> Vec<FrameRef> {
                 start_s,
                 frames,
                 speed,
+                ..
             } => {
                 #[allow(clippy::cast_precision_loss)]
                 v.extend(
@@ -129,6 +130,7 @@ impl Renderer for Native {
                     start_s,
                     frames,
                     speed,
+                    transform,
                 } => Step::Clip {
                     path: originals
                         .get(content)
@@ -136,6 +138,7 @@ impl Renderer for Native {
                     start_s: *start_s,
                     frames: *frames,
                     speed: *speed,
+                    transform: transform.clone(),
                 },
             });
         }

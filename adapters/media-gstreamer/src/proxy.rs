@@ -17,10 +17,12 @@ pub enum ProxyScale {
     Half,
     /// Quarter resolution (`1/4`).
     Quarter,
+    /// Eighth resolution (`1/8`, e.g. 8K → 960×540).
+    Eighth,
 }
 
 impl ProxyScale {
-    pub const ALL: &[Self] = &[Self::Full, Self::Half, Self::Quarter];
+    pub const ALL: &[Self] = &[Self::Full, Self::Half, Self::Quarter, Self::Eighth];
 
     #[must_use]
     pub const fn div(self) -> u32 {
@@ -28,6 +30,7 @@ impl ProxyScale {
             Self::Full => 1,
             Self::Half => 2,
             Self::Quarter => 4,
+            Self::Eighth => 8,
         }
     }
 
@@ -37,6 +40,7 @@ impl ProxyScale {
             Self::Full => "full",
             Self::Half => "half",
             Self::Quarter => "quarter",
+            Self::Eighth => "eighth",
         }
     }
 
@@ -46,7 +50,164 @@ impl ProxyScale {
             Self::Full => "Full (1/1)",
             Self::Half => "Half (1/2)",
             Self::Quarter => "Quarter (1/4)",
+            Self::Eighth => "Eighth (1/8)",
         }
+    }
+}
+
+/// Resolution-independent proxy sizing policy.
+///
+/// Auto targets measure the source clip's **short edge** (`min(w, h)`) — so landscape 16:9 and
+/// vertical 9:16 footage behave identically — and deterministically pick the power-of-two
+/// [`ProxyScale`] (`1/1`, `1/2`, `1/4`, `1/8`) whose output short edge is geometrically closest
+/// to the target without upscaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyTarget {
+    /// Target ~540p short edge (4K → 1/4 = 960×540, 1080p → 1/2 = 960×540, 720p → 1/1).
+    #[default]
+    Auto540p,
+    /// Target ~720p short edge (4K → 1/2 = 1920×1080 or 1/4, 1440p → 1/2 = 720p, 1080p → 1/2).
+    Auto720p,
+    /// Target ~1080p short edge (8K → 1/4, 4K → 1/2 = 1920×1080, ≤1440p → 1/1).
+    Auto1080p,
+    /// Explicit fixed scale divisor regardless of source resolution.
+    Fixed(ProxyScale),
+}
+
+impl ProxyTarget {
+    pub const AUTO_PRESETS: &[Self] = &[Self::Auto540p, Self::Auto720p, Self::Auto1080p];
+
+    #[must_use]
+    pub const fn target_short_edge(self) -> Option<u32> {
+        match self {
+            Self::Auto540p => Some(540),
+            Self::Auto720p => Some(720),
+            Self::Auto1080p => Some(1080),
+            Self::Fixed(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Auto540p => "auto-540p",
+            Self::Auto720p => "auto-720p",
+            Self::Auto1080p => "auto-1080p",
+            Self::Fixed(ProxyScale::Full) => "fixed-full",
+            Self::Fixed(ProxyScale::Half) => "fixed-half",
+            Self::Fixed(ProxyScale::Quarter) => "fixed-quarter",
+            Self::Fixed(ProxyScale::Eighth) => "fixed-eighth",
+        }
+    }
+
+    #[must_use]
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto-540p" | "540p" | "laptop" => Some(Self::Auto540p),
+            "auto-720p" | "720p" | "balanced" => Some(Self::Auto720p),
+            "auto-1080p" | "1080p" | "detail" => Some(Self::Auto1080p),
+            "fixed-full" | "full" => Some(Self::Fixed(ProxyScale::Full)),
+            "fixed-half" | "half" => Some(Self::Fixed(ProxyScale::Half)),
+            "fixed-quarter" | "quarter" => Some(Self::Fixed(ProxyScale::Quarter)),
+            "fixed-eighth" | "eighth" => Some(Self::Fixed(ProxyScale::Eighth)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto540p => "Auto ~540p (Laptop)",
+            Self::Auto720p => "Auto ~720p (Balanced)",
+            Self::Auto1080p => "Auto ~1080p (Detail)",
+            Self::Fixed(s) => s.label(),
+        }
+    }
+
+    #[must_use]
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::Auto540p => "8K→1/8, 4K→1/4 (960×540), 1080p→1/2 (960×540), ≤720p→Full",
+            Self::Auto720p => "8K→1/4, 4K→1/2, 1440p→1/2 (720p), ≤1080p→Full",
+            Self::Auto1080p => "8K→1/4 (1080p), 4K→1/2 (1080p), ≤1440p→Full",
+            Self::Fixed(ProxyScale::Full) => "Always 1/1 source resolution",
+            Self::Fixed(ProxyScale::Half) => "Always 1/2 source resolution",
+            Self::Fixed(ProxyScale::Quarter) => "Always 1/4 source resolution",
+            Self::Fixed(ProxyScale::Eighth) => "Always 1/8 source resolution",
+        }
+    }
+
+    /// Deterministically picks the best power-of-two [`ProxyScale`] for a clip of `orig_w × orig_h`.
+    #[must_use]
+    pub fn resolve_scale(self, orig_w: u32, orig_h: u32) -> ProxyScale {
+        let Some(target) = self.target_short_edge() else {
+            return match self {
+                Self::Fixed(s) => s,
+                _ => ProxyScale::Half,
+            };
+        };
+        let short = orig_w.min(orig_h);
+        if short == 0 || short <= target {
+            return ProxyScale::Full;
+        }
+        let target_f = f64::from(target);
+        let short_f = f64::from(short);
+        // Pick the power-of-two divisor whose output short edge is geometrically closest to
+        // `target` (minimizing |ln(out / target)|). Break ties in favor of the smaller proxy
+        // (larger divisor) to keep laptop playback smooth.
+        let mut best = ProxyScale::Full;
+        let mut best_dist = (short_f / target_f).ln().abs();
+        for &scale in &[ProxyScale::Half, ProxyScale::Quarter, ProxyScale::Eighth] {
+            let out = short_f / f64::from(scale.div());
+            let dist = (out / target_f).ln().abs();
+            if dist <= best_dist + 1e-9 {
+                best = scale;
+                best_dist = dist;
+            }
+        }
+        best
+    }
+
+    /// Resolves `base` (carrying codec/GOP/color) against a clip's original dimensions.
+    #[must_use]
+    pub fn resolve_recipe(self, base: ProxySpec, orig_w: u32, orig_h: u32) -> Recipe {
+        let mut spec = base.normalized();
+        spec.scale = self.resolve_scale(orig_w, orig_h);
+        spec.recipe()
+    }
+
+    /// Ordered recipe preference list for checking out a clip of `orig_w × orig_h`:
+    /// exact target recipe first, then same-codec nearby scales, then standard defaults.
+    #[must_use]
+    pub fn preference_recipes(
+        self,
+        base: ProxySpec,
+        orig_w: u32,
+        orig_h: u32,
+    ) -> Vec<&'static str> {
+        let primary = self.resolve_recipe(base, orig_w, orig_h);
+        let mut out = vec![primary.name];
+        let mut spec = base.normalized();
+        // Prefer nearby scales of the same codec/GOP/color before falling back to other recipes.
+        for &s in ProxyScale::ALL {
+            spec.scale = s;
+            let name = spec.recipe().name;
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        for fallback in [
+            "h264-intra-quarter",
+            "h264-intra-half",
+            "h264-gop12-half",
+            "h264-gop12-quarter",
+        ] {
+            if !out.contains(&fallback) {
+                out.push(fallback);
+            }
+        }
+        out
     }
 }
 
@@ -358,6 +519,11 @@ pub const ALL: &[Recipe] = &[
         codec: Codec::ProresProxy,
         div: 4,
     },
+    Recipe {
+        name: "prores-proxy-eighth",
+        codec: Codec::ProresProxy,
+        div: 8,
+    },
     // DNxHR LB (8-bit 4:2:2, All-Intra, MXF)
     Recipe {
         name: "dnxhr-lb-full",
@@ -373,6 +539,11 @@ pub const ALL: &[Recipe] = &[
         name: "dnxhr-lb-quarter",
         codec: Codec::DnxhrLb,
         div: 4,
+    },
+    Recipe {
+        name: "dnxhr-lb-eighth",
+        codec: Codec::DnxhrLb,
+        div: 8,
     },
     // DNxHR HQX (10-bit 4:2:2, All-Intra, MXF)
     Recipe {
@@ -390,6 +561,11 @@ pub const ALL: &[Recipe] = &[
         codec: Codec::DnxhrHqx,
         div: 4,
     },
+    Recipe {
+        name: "dnxhr-hqx-eighth",
+        codec: Codec::DnxhrHqx,
+        div: 8,
+    },
     // H.264 All-Intra (8-bit 4:2:0, MOV)
     Recipe {
         name: "h264-intra-full",
@@ -405,6 +581,11 @@ pub const ALL: &[Recipe] = &[
         name: "h264-intra-quarter",
         codec: Codec::H264 { gop: 1 },
         div: 4,
+    },
+    Recipe {
+        name: "h264-intra-eighth",
+        codec: Codec::H264 { gop: 1 },
+        div: 8,
     },
     // H.264 GOP-12 (8-bit 4:2:0, MOV)
     Recipe {
@@ -422,6 +603,11 @@ pub const ALL: &[Recipe] = &[
         codec: Codec::H264 { gop: 12 },
         div: 4,
     },
+    Recipe {
+        name: "h264-gop12-eighth",
+        codec: Codec::H264 { gop: 12 },
+        div: 8,
+    },
     // H.264 GOP-24 (8-bit 4:2:0, MOV)
     Recipe {
         name: "h264-gop24-full",
@@ -438,6 +624,11 @@ pub const ALL: &[Recipe] = &[
         codec: Codec::H264 { gop: 24 },
         div: 4,
     },
+    Recipe {
+        name: "h264-gop24-eighth",
+        codec: Codec::H264 { gop: 24 },
+        div: 8,
+    },
 ];
 
 impl Recipe {
@@ -447,6 +638,7 @@ impl Recipe {
         let scale = match self.div {
             1 => ProxyScale::Full,
             4 => ProxyScale::Quarter,
+            8 => ProxyScale::Eighth,
             _ => ProxyScale::Half,
         };
         let (codec, gop, color) = match self.codec {
@@ -545,6 +737,14 @@ pub struct Made {
     pub asset: String,
     pub width: u32,
     pub height: u32,
+    /// Original source dimensions preserved alongside the proxy for resolution-independent conform.
+    #[serde(default)]
+    pub source_width: u32,
+    #[serde(default)]
+    pub source_height: u32,
+    /// Linear divisor applied (`1`, `2`, `4`, `8`).
+    #[serde(default)]
+    pub scale_div: u32,
     /// Declared constant timebase (frames per second as a fraction).
     pub fps: (i32, i32),
     pub source_frames: u64,
@@ -642,6 +842,9 @@ pub fn make(
         asset: asset.to_owned(),
         width: w,
         height: h,
+        source_width: info.width,
+        source_height: info.height,
+        scale_div: recipe.div,
         fps,
         source_frames: src_scan.frames,
         proxy_frames: proxy_scan.frames,
@@ -686,5 +889,71 @@ mod tests {
         // Switching back to 8-bit 4:2:0 returns to H.264 All-Intra 1/4.
         assert!(spec.set_color(ProxyColor::Bit8_420).is_some());
         assert_eq!(spec.recipe_name(), "h264-intra-quarter");
+    }
+
+    #[test]
+    fn auto_target_deterministically_picks_clean_power_of_two_scales() {
+        // Auto 540p: 4K -> 1/4 (960x540), 1080p -> 1/2 (960x540), 720p -> 1/1, 8K -> 1/8 (960x540)
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_scale(7680, 4320),
+            ProxyScale::Eighth
+        );
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_scale(3840, 2160),
+            ProxyScale::Quarter
+        );
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_scale(1920, 1080),
+            ProxyScale::Half
+        );
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_scale(1280, 720),
+            ProxyScale::Full
+        );
+        // Vertical 9:16 video measures short edge so it gets identical scaling to landscape.
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_scale(2160, 3840),
+            ProxyScale::Quarter
+        );
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_scale(1080, 1920),
+            ProxyScale::Half
+        );
+        // Auto 1080p: 4K -> 1/2 (1920x1080), 1080p -> 1/1, 8K -> 1/4 (1920x1080)
+        assert_eq!(
+            ProxyTarget::Auto1080p.resolve_scale(3840, 2160),
+            ProxyScale::Half
+        );
+        assert_eq!(
+            ProxyTarget::Auto1080p.resolve_scale(1920, 1080),
+            ProxyScale::Full
+        );
+        assert_eq!(
+            ProxyTarget::Auto1080p.resolve_scale(7680, 4320),
+            ProxyScale::Quarter
+        );
+
+        let base = ProxySpec {
+            scale: ProxyScale::Quarter,
+            codec: ProxyCodec::H264,
+            gop: ProxyGop::AllIntra,
+            color: ProxyColor::Bit8_420,
+        };
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_recipe(base, 3840, 2160).name,
+            "h264-intra-quarter"
+        );
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_recipe(base, 1920, 1080).name,
+            "h264-intra-half"
+        );
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_recipe(base, 1280, 720).name,
+            "h264-intra-full"
+        );
+        assert_eq!(
+            ProxyTarget::Auto540p.resolve_recipe(base, 7680, 4320).name,
+            "h264-intra-eighth"
+        );
     }
 }

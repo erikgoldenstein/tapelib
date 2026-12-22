@@ -16,6 +16,7 @@ blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tapelib-core = { path = "../../crates/tapelib-core" }
 tapelib-edit = { path = "../../crates/tapelib-edit" }
 
 [dev-dependencies]

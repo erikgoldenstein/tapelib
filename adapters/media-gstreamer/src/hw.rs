@@ -72,6 +72,98 @@ impl H264Backend {
 
 static DETECTED_H264: OnceLock<H264Backend> = OnceLock::new();
 
+/// Selected H.264 decoder backend available on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H264DecoderBackend {
+    Nvdec { factory: &'static str },
+    Va { factory: &'static str },
+    Software { factory: &'static str },
+}
+
+impl H264DecoderBackend {
+    #[must_use]
+    pub const fn factory_name(self) -> &'static str {
+        match self {
+            Self::Nvdec { factory } | Self::Va { factory } | Self::Software { factory } => factory,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_hardware(self) -> bool {
+        !matches!(self, Self::Software { .. })
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvdec {
+                factory: "nvh264dec",
+            } => "nvdec (nvh264dec)",
+            Self::Nvdec { .. } => "nvdec (nvautogpuh264dec)",
+            Self::Va {
+                factory: "vah264dec",
+            } => "vaapi (vah264dec)",
+            Self::Va { .. } => "vaapi (vaapih264dec)",
+            Self::Software {
+                factory: "avdec_h264",
+            } => "cpu (avdec_h264)",
+            Self::Software { .. } => "cpu (openh264dec)",
+        }
+    }
+}
+
+static DETECTED_H264_DEC: OnceLock<H264DecoderBackend> = OnceLock::new();
+
+/// Probes the best working H.264 decoder once per process and caches the result.
+#[must_use]
+pub fn detect_h264_decoder() -> H264DecoderBackend {
+    *DETECTED_H264_DEC.get_or_init(probe_h264_decoder_uncached)
+}
+
+/// Runs H.264 decoder detection without reading or updating the process-wide cache.
+#[must_use]
+pub fn probe_h264_decoder_uncached() -> H264DecoderBackend {
+    let _ = gst::init();
+    let mode = std::env::var("TAPELIB_HWACCEL")
+        .unwrap_or_else(|_| "auto".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+
+    let probe_sw = || {
+        for factory in ["avdec_h264", "openh264dec"] {
+            if probe_factory(factory) {
+                return H264DecoderBackend::Software { factory };
+            }
+        }
+        H264DecoderBackend::Software {
+            factory: "avdec_h264",
+        }
+    };
+    let probe_nv = || {
+        for factory in ["nvh264dec", "nvautogpuh264dec"] {
+            if probe_factory(factory) {
+                return Some(H264DecoderBackend::Nvdec { factory });
+            }
+        }
+        None
+    };
+    let probe_va_dec = || {
+        for factory in ["vah264dec", "vaapih264dec"] {
+            if probe_factory(factory) {
+                return Some(H264DecoderBackend::Va { factory });
+            }
+        }
+        None
+    };
+
+    match mode.as_str() {
+        "none" | "cpu" | "software" | "openh264" => probe_sw(),
+        "nvenc" | "nvidia" | "cuda" => probe_nv().unwrap_or_else(probe_sw),
+        "va" | "vaapi" | "igpu" | "intel" => probe_va_dec().unwrap_or_else(probe_sw),
+        _ => probe_nv().or_else(probe_va_dec).unwrap_or_else(probe_sw),
+    }
+}
+
 /// Probes the best working H.264 encoder once per process and caches the result.
 #[must_use]
 pub fn detect_h264() -> H264Backend {

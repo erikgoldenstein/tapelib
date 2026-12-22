@@ -12,6 +12,7 @@ pub mod live;
 pub mod player;
 pub mod proxy;
 pub mod render;
+pub mod sysbench;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

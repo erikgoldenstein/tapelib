@@ -3,13 +3,16 @@
 //! name, VFR sources must be used at their declared timebase, and the result is a render plan
 //! over originals. Nothing is guessed: any doubt rejects the project with the reason.
 
+pub mod conform;
 pub mod edl;
 pub mod fcp7;
 pub mod otio;
 pub mod tc;
+pub mod transform;
 
 use serde::{Deserialize, Serialize};
 use tapelib_core::id::ContentId;
+pub use transform::{ClipTransform, Crop, Dimensions, SampledTransform, TransformKeyframe};
 
 /// Hex digits of the BLAKE3 embedded in proxy file names (`C0001__vl-0123456789abcdef.mov`).
 pub const TAG_LEN: usize = 16;
@@ -42,6 +45,22 @@ pub fn tag_of(url: &str) -> Option<String> {
     (t.len() >= TAG_LEN).then(|| t[..TAG_LEN].to_ascii_lowercase())
 }
 
+/// Optional proxy dimensions encoded in a filename (`__p960x540`), if present.
+#[must_use]
+pub fn proxy_dims_of(url: &str) -> Option<Dimensions> {
+    let name = otio::url_path(url);
+    let name = name.file_name()?.to_str()?;
+    let i = name.rfind("__p")?;
+    let rest = &name[i + 3..];
+    let dims_str: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == 'x' || *c == 'X')
+        .collect();
+    let (w, h) = dims_str.split_once(['x', 'X'])?;
+    let d = Dimensions::new(w.parse().ok()?, h.parse().ok()?);
+    d.is_valid().then_some(d)
+}
+
 /// What the archive knows about an asset an edit may reference.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
@@ -52,6 +71,12 @@ pub struct Asset {
     /// Start timecode of the original (`HH:MM:SS:FF`), for EDL and OTIO source times.
     #[serde(default)]
     pub start_tc: Option<String>,
+    /// Original camera dimensions, preserved even when originals are offline.
+    #[serde(default)]
+    pub original_dims: Option<Dimensions>,
+    /// Known proxy dimensions if edited on a proxy that omits image bounds.
+    #[serde(default)]
+    pub proxy_dims: Option<Dimensions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +127,9 @@ pub enum Segment {
         start_s: f64,
         frames: u64,
         speed: f64,
+        /// Optional resolution-independent normalized spatial transform (zoom, pan, anchor, rotation, crop, keyframes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<ClipTransform>,
     },
 }
 
@@ -222,6 +250,7 @@ pub fn plan_items(items: &[otio::Item], assets: &[Asset]) -> Result<Plan, Vec<Re
             start_s: (it.source_start.unwrap_or(0.0) - avail) / rate_c,
             frames,
             speed: otio::time_scalar(it),
+            transform: it.transform.clone().filter(|t| !t.is_identity()),
         });
     }
     if errors.is_empty() {
@@ -260,12 +289,16 @@ mod tests {
             timebase: Some(25.0),
             vfr: false,
             start_tc: None,
+            original_dims: None,
+            proxy_dims: None,
         };
         let v = Asset {
             id: ContentId::of(b"v"),
             timebase: Some(30.0),
             vfr: true,
             start_tc: None,
+            original_dims: None,
+            proxy_dims: None,
         };
         let ua = format!(
             "file:///w/{}",
@@ -285,7 +318,8 @@ mod tests {
                 content: a.id,
                 start_s: 0.4,
                 frames: 20,
-                speed: 1.0
+                speed: 1.0,
+                transform: None,
             }
         );
         let e = plan(
@@ -322,12 +356,16 @@ mod formats {
             timebase: Some(25.0),
             vfr: false,
             start_tc: Some("01:00:00:00".into()),
+            original_dims: None,
+            proxy_dims: None,
         };
         let b = Asset {
             id: ContentId::of(b"b"),
             timebase: Some(25.0),
             vfr: false,
             start_tc: None,
+            original_dims: None,
+            proxy_dims: None,
         };
         (a, b)
     }
@@ -341,6 +379,7 @@ mod formats {
                 start_s: 0.4,
                 frames: 30,
                 speed: 1.0,
+                transform: None,
             },
             Segment::Gap { frames: 5 },
             Segment::Clip {
@@ -348,6 +387,7 @@ mod formats {
                 start_s: 2.0,
                 frames: 20,
                 speed: 2.0,
+                transform: None,
             },
         ]
     }

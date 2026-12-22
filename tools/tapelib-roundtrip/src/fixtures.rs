@@ -22,6 +22,14 @@ pub struct Asset {
     pub timecode: Option<String>,
     pub vfr: bool,
     pub frames: u32,
+    #[serde(default)]
+    pub original_width: u32,
+    #[serde(default)]
+    pub original_height: u32,
+    #[serde(default)]
+    pub proxy_width: u32,
+    #[serde(default)]
+    pub proxy_height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +61,10 @@ struct Spec {
     ext: &'static str,
     timecode: Option<&'static str>,
     vfr: bool,
+    orig_w: u32,
+    orig_h: u32,
+    proxy_w: u32,
+    proxy_h: u32,
 }
 
 const SPECS: &[Spec] = &[
@@ -62,6 +74,10 @@ const SPECS: &[Spec] = &[
         ext: "mov",
         timecode: Some("01:00:00:00"),
         vfr: false,
+        orig_w: 1920,
+        orig_h: 1080,
+        proxy_w: 960,
+        proxy_h: 540,
     },
     Spec {
         stem: "B002",
@@ -69,6 +85,10 @@ const SPECS: &[Spec] = &[
         ext: "mov",
         timecode: Some("02:00:00:00"),
         vfr: false,
+        orig_w: 1920,
+        orig_h: 1080,
+        proxy_w: 960,
+        proxy_h: 540,
     },
     Spec {
         stem: "PXL_C003",
@@ -76,18 +96,69 @@ const SPECS: &[Spec] = &[
         ext: "mp4",
         timecode: None,
         vfr: true,
+        orig_w: 1920,
+        orig_h: 1080,
+        proxy_w: 960,
+        proxy_h: 540,
+    },
+];
+
+/// Mixed-resolution corpus: 1/4 proxy (1920×1080 → 480×270), 1/2 proxy (1280×720 → 640×360),
+/// and 1/1 proxy (640×360 → 640×360) coexisting in one timeline.
+const MIXED_SPECS: &[Spec] = &[
+    Spec {
+        stem: "CAM_A_QTR",
+        clip: 1,
+        ext: "mov",
+        timecode: Some("01:00:00:00"),
+        vfr: false,
+        orig_w: 1920,
+        orig_h: 1080,
+        proxy_w: 480,
+        proxy_h: 270,
+    },
+    Spec {
+        stem: "CAM_B_HALF",
+        clip: 2,
+        ext: "mov",
+        timecode: Some("02:00:00:00"),
+        vfr: false,
+        orig_w: 1280,
+        orig_h: 720,
+        proxy_w: 640,
+        proxy_h: 360,
+    },
+    Spec {
+        stem: "CAM_C_FULL",
+        clip: 3,
+        ext: "mov",
+        timecode: None,
+        vfr: false,
+        orig_w: 640,
+        orig_h: 360,
+        proxy_w: 640,
+        proxy_h: 360,
     },
 ];
 
 /// Writes `originals/`, `proxies/` and `manifest.json` into `out` (which must not exist).
 pub fn generate(out: &Path, seconds: u32) -> Result<Manifest> {
+    generate_with_specs(out, seconds, SPECS)
+}
+
+/// Writes a mixed-resolution fixture set (1/4, 1/2, and 1/1 proxy ratios in one manifest).
+pub fn generate_mixed(out: &Path, seconds: u32) -> Result<Manifest> {
+    generate_with_specs(out, seconds, MIXED_SPECS)
+}
+
+fn generate_with_specs(out: &Path, seconds: u32, specs: &[Spec]) -> Result<Manifest> {
     std::fs::create_dir(out).with_context(|| format!("creating {}", out.display()))?;
     let (orig_dir, proxy_dir) = (out.join("originals"), out.join("proxies"));
     std::fs::create_dir(&orig_dir)?;
     std::fs::create_dir(&proxy_dir)?;
-    let secs = seconds.to_string();
+    let dur_str = seconds.to_string();
     let mut assets = Vec::new();
-    for s in SPECS {
+    for s in specs {
         let original = orig_dir.join(format!("{}.{}", s.stem, s.ext));
         let o = original.to_str().context("non-UTF-8 path")?;
         let strip = geq_filter(s.clip);
@@ -104,11 +175,11 @@ pub fn generate(out: &Path, seconds: u32) -> Result<Manifest> {
         } else {
             ("25", strip)
         };
-        let src = format!("testsrc2=size=1920x1080:rate={rate}");
+        let src = format!("testsrc2=size={}x{}:rate={rate}", s.orig_w, s.orig_h);
         let mut args: Vec<&str> = vec!["-f", "lavfi", "-i", &src];
         args.extend(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]);
         args.extend([
-            "-t", &secs, "-vf", &vf, "-c:v", "libx264", "-crf", "14", "-g", "25",
+            "-t", &dur_str, "-vf", &vf, "-c:v", "libx264", "-crf", "14", "-g", "25",
         ]);
         args.extend(["-c:a", "pcm_s16le", "-ac", "2"]);
         if s.vfr {
@@ -125,15 +196,9 @@ pub fn generate(out: &Path, seconds: u32) -> Result<Manifest> {
         let proxy = proxy_dir.join(format!("{}__vl-{id}.mov", s.stem));
         let p = proxy.to_str().context("non-UTF-8 path")?;
         let comment = format!("tapelib-asset={id}");
+        let scale_vf = format!("scale={}:{}", s.proxy_w, s.proxy_h);
         let mut pargs: Vec<&str> = vec!["-i", o, "-map", "0:v", "-map", "0:a"];
-        pargs.extend([
-            "-vf",
-            "scale=960:540",
-            "-c:v",
-            "prores_ks",
-            "-profile:v",
-            "0",
-        ]);
+        pargs.extend(["-vf", &scale_vf, "-c:v", "prores_ks", "-profile:v", "0"]);
         pargs.extend(["-c:a", "pcm_s16le", "-fps_mode", "passthrough"]);
         pargs.extend(["-metadata", &comment, "-movflags", "+use_metadata_tags"]);
         if let Some(tc) = s.timecode {
@@ -152,6 +217,10 @@ pub fn generate(out: &Path, seconds: u32) -> Result<Manifest> {
             timecode: s.timecode.map(str::to_owned),
             vfr: s.vfr,
             frames,
+            original_width: s.orig_w,
+            original_height: s.orig_h,
+            proxy_width: s.proxy_w,
+            proxy_height: s.proxy_h,
         });
     }
     let m = Manifest { v: 1, assets };
