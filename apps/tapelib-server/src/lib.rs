@@ -1282,10 +1282,18 @@ async fn content_analysis(
     Ok(Json(parsed))
 }
 
-#[utoipa::path(post, path = "/v1/contents/{cid}/analyze", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, description = "Full clip-quality analysis (returned immediately if cached, or computed on the host)", body = tapelib_core::analysis::ClipAnalysis), (status = "default", description = "Error", body = ApiError)))]
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct AnalyzeQ {
+    /// When true, recomputes analysis on the host even if a current-version result is cached.
+    force: Option<bool>,
+}
+
+#[utoipa::path(post, path = "/v1/contents/{cid}/analyze", tag = "contents", params(("cid" = String, Path, description = "Content ID"), AnalyzeQ), responses((status = 200, description = "Full clip-quality analysis (returned immediately if current version is cached, or computed on the host)", body = tapelib_core::analysis::ClipAnalysis), (status = "default", description = "Error", body = ApiError)))]
 async fn content_analyze_now(
     State(st): State<AppState>,
     UrlPath(cid): UrlPath<String>,
+    Query(q): Query<AnalyzeQ>,
 ) -> ApiResult<tapelib_core::analysis::ClipAnalysis> {
     let c = content_id(&cid)?;
     let (orig_path, existing) = with_archive(&st, move |a| {
@@ -1301,9 +1309,11 @@ async fn content_analyze_now(
     })
     .await?;
 
-    if let Some(p) = existing
+    if !q.force.unwrap_or(false)
+        && let Some(p) = existing
         && let Ok(bytes) = tokio::fs::read(&p).await
         && let Ok(parsed) = serde_json::from_slice::<tapelib_core::analysis::ClipAnalysis>(&bytes)
+        && parsed.version >= tapelib_core::analysis::CLIP_QUALITY_VERSION
     {
         return Ok(Json(parsed));
     }

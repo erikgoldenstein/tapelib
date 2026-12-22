@@ -577,11 +577,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "When true, recomputes analysis on the host even if a current-version result is cached.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Full clip-quality analysis (returned immediately if cached, or computed on the host)",
+            "description": "Full clip-quality analysis (returned immediately if current version is cached, or computed on the host)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3503,7 +3512,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/TimeWindow",
-                "description": "Highest-scoring contiguous segment, when the clip has usable footage."
+                "description": "Highest-scoring contiguous clean span, when the clip has usable footage."
               },
               {
                 "type": "null"
@@ -3519,9 +3528,45 @@
             "items": {
               "type": "string"
             },
-            "description": "Clip-level flags (e.g. `sharp`, `steady`, `blurry`, `shaky`, `dark`, `overexposed`)."
+            "description": "Clip-level objective trait flags."
+          },
+          "impact_times": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Timestamps (seconds) of detected crash/impact spikes."
+          },
+          "max_motion": {
+            "type": "number",
+            "format": "float"
+          },
+          "max_shake": {
+            "type": "number",
+            "format": "float"
           },
           "mean_exposure": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_highlight_clip": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_luma": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_motion": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_shadow_clip": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_shake": {
             "type": "number",
             "format": "float"
           },
@@ -3554,18 +3599,18 @@
               "type": "number",
               "format": "double"
             },
-            "description": "Timestamps (seconds) of detected shot/scene cuts."
+            "description": "Timestamps (seconds) of detected hard shot/scene cuts."
           },
           "segments": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SegmentObservation"
             },
-            "description": "Ordered time windows across the clip (rendered under the video player)."
+            "description": "Ordered time windows across the clip (rendered as multi-lane graphs under the player)."
           },
           "summary": {
             "type": "string",
-            "description": "One-line human-readable takeaway for clip selection."
+            "description": "Concise objective profile summary (e.g. `\"Focus 81% · Smooth motion · 1 impact\"`)."
           },
           "version": {
             "type": "integer",
@@ -3576,7 +3621,7 @@
       },
       "ClipAnalysisSummary": {
         "type": "object",
-        "description": "Compact summary embedded in the catalog's `derivatives.made` JSON so the library overview can\ndisplay quality badges and mini heatmaps for hundreds of clips without reading JSON files.",
+        "description": "Compact summary embedded in the catalog's `derivatives.made` JSON so the library overview can\ndynamically re-score, filter, and render multi-metric sparklines for hundreds of clips live\nunder any creative intent lens without extra requests.",
         "required": [
           "analyzer",
           "version",
@@ -3607,13 +3652,60 @@
             "type": "number",
             "format": "double"
           },
+          "exposure_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket exposure strip (≤24 buckets)."
+          },
           "flags": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
+          "focus_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket focus strip (≤24 buckets) for live library lens scoring."
+          },
+          "impact_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_motion": {
+            "type": "number",
+            "format": "float"
+          },
+          "max_shake": {
+            "type": "number",
+            "format": "float"
+          },
           "mean_exposure": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_highlight_clip": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_motion": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_shadow_clip": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_shake": {
             "type": "number",
             "format": "float"
           },
@@ -3624,6 +3716,15 @@
           "mean_stability": {
             "type": "number",
             "format": "float"
+          },
+          "motion_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket motion speed strip (≤24 buckets)."
           },
           "overall_score": {
             "type": "number",
@@ -3637,12 +3738,21 @@
             "format": "int32",
             "minimum": 0
           },
+          "shake_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket camera shake strip (≤24 buckets)."
+          },
           "strip": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/QualityBand"
             },
-            "description": "Compact per-segment quality bands (downsampled to at most 24 buckets) for library-card\nmini heatmaps."
+            "description": "Compact per-segment quality bands (downsampled to at most 24 buckets)."
           },
           "summary": {
             "type": "string"
@@ -4989,7 +5099,7 @@
       },
       "QualityBand": {
         "type": "string",
-        "description": "Coarse usability band for quick visual scanning in the library overview and playback bar.",
+        "description": "Coarse technical usability band (retained for backwards compatibility; prefer intent lenses).",
         "enum": [
           "good",
           "fair",
@@ -5343,7 +5453,7 @@
       },
       "SegmentObservation": {
         "type": "object",
-        "description": "One analyzed time window of a video clip (`docs/content-analysis.md` Observation).",
+        "description": "One analyzed time window of a video clip (`docs/content-analysis.md` Observation).\n\nEvery metric is an objective, deterministic measurement in `0.0..=1.0` so editors can\ndynamically filter, invert, and extract moments for any creative intent without re-analyzing.",
         "required": [
           "start_s",
           "end_s",
@@ -5354,6 +5464,11 @@
           "stability"
         ],
         "properties": {
+          "contrast": {
+            "type": "number",
+            "format": "float",
+            "description": "Normalized 10th–90th percentile luma contrast spread in `0.0..=1.0`."
+          },
           "end_s": {
             "type": "number",
             "format": "double"
@@ -5361,36 +5476,70 @@
           "exposure": {
             "type": "number",
             "format": "float",
-            "description": "Exposure balance score in `0.0..=1.0` (penalizes clipped blacks/highlights)."
+            "description": "Exposure balance in `0.0..=1.0` (penalizes clipped shadows/highlights and extreme luma)."
           },
           "flags": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Concise tags explaining why this window scored well or poorly (`sharp`, `steady`,\n`blurry`, `shaky`, `dark`, `overexposed`, `scene-cut`)."
+            "description": "Concise transparent tags describing observed traits (`sharp`, `soft-focus`, `smooth-motion`,\n`fast-motion`, `static`, `shaky`, `impact`, `dark`, `overexposed`, `clipped-highlights`,\n`scene-cut`)."
+          },
+          "highlight_clip": {
+            "type": "number",
+            "format": "float",
+            "description": "Fraction of pixels blown out in highlights (`0.0..=1.0`)."
+          },
+          "impact": {
+            "type": "boolean",
+            "description": "True when a sudden violent impact / crash / tumble spike occurs inside this window."
+          },
+          "jerk": {
+            "type": "number",
+            "format": "float",
+            "description": "Peak frame-to-frame motion acceleration / direction-reversal spike in `0.0..=1.0`."
+          },
+          "mean_luma": {
+            "type": "number",
+            "format": "float",
+            "description": "Mean normalized brightness in `0.0..=1.0`."
+          },
+          "motion": {
+            "type": "number",
+            "format": "float",
+            "description": "Camera/scene movement speed in `0.0..=1.0` (`0.0` = static, `0.4` = smooth glide/pan, `1.0` = fast action)."
           },
           "quality": {
             "type": "number",
             "format": "float",
-            "description": "Composite usability score in `0.0..=1.0`."
+            "description": "Technical cleanliness composite in `0.0..=1.0` (focus + exposure + low shake)."
           },
           "rating": {
             "$ref": "#/components/schemas/QualityBand"
           },
           "scene_cut": {
             "type": "boolean",
-            "description": "True when a shot/scene cut occurs at the start of this window."
+            "description": "True when a clean hard shot/scene cut occurs inside this window."
+          },
+          "shadow_clip": {
+            "type": "number",
+            "format": "float",
+            "description": "Fraction of pixels crushed in deep shadows (`0.0..=1.0`)."
+          },
+          "shake": {
+            "type": "number",
+            "format": "float",
+            "description": "Camera instability / jitter / tumble / crash intensity in `0.0..=1.0`."
           },
           "sharpness": {
             "type": "number",
             "format": "float",
-            "description": "Focus/sharpness score in `0.0..=1.0` (higher = crisper edges)."
+            "description": "Subject focus sharpness in `0.0..=1.0` (top-tile edge gradient energy; immune to sky/bokeh)."
           },
           "stability": {
             "type": "number",
             "format": "float",
-            "description": "Camera steadiness in `0.0..=1.0` (higher = steadier framing)."
+            "description": "Coherent smoothness in `0.0..=1.0` (`1.0 - shake`; high during smooth FPV glides & pans)."
           },
           "start_s": {
             "type": "number",
@@ -5761,7 +5910,7 @@
       },
       "TimeWindow": {
         "type": "object",
-        "description": "Best contiguous usable range inside a clip.",
+        "description": "A matched contiguous time span inside a clip.",
         "required": [
           "start_s",
           "end_s",
