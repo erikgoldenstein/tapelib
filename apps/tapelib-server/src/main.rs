@@ -44,10 +44,7 @@ fn main() -> ExitCode {
                 tracing::info!("listening on {a}");
             }
         });
-        tapelib_server::serve(cfg, archive, tx, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+        tapelib_server::serve(cfg, archive, tx, shutdown_signal()).await
     });
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -55,5 +52,27 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => tracing::info!("received SIGINT, shutting down"),
+        () = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
 }

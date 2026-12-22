@@ -79,11 +79,12 @@ impl Watch {
             kind::VERIFICATION => {
                 if let Ok(v) = serde_json::from_value::<event::Verification>(r.payload.clone())
                     && !v.failed.is_empty()
+                    && !v.tool.ends_with(" reclaim")
                 {
                     out.push(note(
                         format!("Fixity failure at {}", v.location),
                         format!(
-                            "{} file(s) did not verify; tapelib will repair them from a good copy",
+                            "{} file(s) did not verify; stop the server and run `tape repair` from a verified copy",
                             v.failed.len()
                         ),
                         true,
@@ -233,9 +234,16 @@ mod tests {
         assert!(
             n[0].urgent
                 && n[0].title == "Fixity failure at nas"
-                && n[0].body.starts_with("2 file(s)"),
+                && n[0].body.starts_with("2 file(s)")
+                && n[0].body.contains("tape repair"),
             "{n:?}"
         );
+        // Intentional travel reclaim clears a location's verification without alarming as corruption.
+        let reclaim = Record {
+            kind: kind::VERIFICATION.into(),
+            payload: serde_json::json!({"location": "laptop/disk", "method": "copy", "ok": [], "failed": [c], "tool": "tapelib-agent 0.0.0 reclaim", "uncached": true}),
+        };
+        assert_eq!(w.record(&reclaim), vec![]);
         let r = Record {
             kind: kind::RENDER.into(),
             payload: serde_json::json!({"project": tapelib_core::id::ContentId::of(b"p"), "derived": tapelib_core::id::ContentId::of(b"d"), "path": "derived/render/x/edit.mov", "made": {}, "tool": "t"}),

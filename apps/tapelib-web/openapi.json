@@ -6756,6 +6756,13 @@
           "you"
         ],
         "properties": {
+          "journal_damage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Journal chain damage reported by the latest fixity seal check, if any."
+          },
           "journal_seq": {
             "type": "integer",
             "format": "int64",
@@ -6773,6 +6780,11 @@
               "string",
               "null"
             ]
+          },
+          "seal_changed": {
+            "type": "integer",
+            "description": "Number of breached seals reported by the latest fixity seal check.",
+            "minimum": 0
           },
           "version": {
             "type": "string"

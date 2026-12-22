@@ -60,7 +60,11 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         ),
         None => (
             verify_tree(&cli.tree, &list, cli.sample.max(1)),
-            Method::Full,
+            if cli.sample > 1 {
+                Method::Sample
+            } else {
+                Method::Full
+            },
         ),
     };
     let failed = failed_ids(&ids, &r);

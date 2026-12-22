@@ -136,6 +136,45 @@ impl Open {
     }
 }
 
+/// Staged files to re-hash outside the archive lock ([`Archive::plan_verify`]).
+#[derive(Debug, Clone)]
+pub struct VerifyPlan {
+    id: IngestId,
+    source: SourceEvidence,
+    here: Vec<(ContentId, PathBuf)>,
+}
+
+/// Result of [`VerifyPlan::execute`], ready for [`Archive::finish_verify`].
+#[derive(Debug)]
+pub struct VerifyOutcome {
+    id: IngestId,
+    evidence: Evidence,
+}
+
+impl VerifyPlan {
+    /// Re-reads every staged content uncached without holding the archive lock.
+    #[must_use]
+    pub fn execute(self) -> VerifyOutcome {
+        let mut ev = Evidence {
+            uncached: self.source.uncached,
+            ..Evidence::default()
+        };
+        for (c, path) in &self.here {
+            // An unreadable object is missing from the evidence: verify fails for that file.
+            if let Ok(r) = hash_uncached(path) {
+                ev.uncached &= r.is_guaranteed();
+                ev.store_reread.insert(*c, r.digests.id);
+            }
+        }
+        ev.source_reread = self.source.reread.into_iter().collect();
+        ev.camera_checksums = self.source.camera_checksums.into_iter().collect();
+        VerifyOutcome {
+            id: self.id,
+            evidence: ev,
+        }
+    }
+}
+
 pub struct Archive {
     cfg: Config,
     journal: Journal,
@@ -145,6 +184,10 @@ pub struct Archive {
     open: BTreeMap<IngestId, Open>,
     offers: BTreeMap<IngestId, Vec<Offered>>,
     read_only: Option<String>,
+    /// Journal damage observed by the latest fixity run (exposed in health & metrics).
+    pub(crate) journal_damage: Option<String>,
+    /// Count of breached seals observed by the latest fixity run (exposed in health & metrics).
+    pub(crate) seal_changed: usize,
     _lock: File,
     /// Notes from opening (recovered torn tail, resumed ingests).
     pub recovery_notes: Vec<String>,
@@ -289,6 +332,8 @@ impl Archive {
             open: BTreeMap::new(),
             offers: BTreeMap::new(),
             read_only,
+            journal_damage: None,
+            seal_changed: 0,
             _lock: lock,
             recovery_notes: notes,
             failpoints: failpoints.clone(),
@@ -317,7 +362,15 @@ impl Archive {
             Some(r) => format!("{} for {r}", self.cfg.actor),
             None => self.cfg.actor.clone(),
         };
-        let appended = self.journal.append_at(now, &actor, kind, payload)?;
+        let appended = match self.journal.append_at(now, &actor, kind, payload) {
+            Ok(a) => a,
+            Err(e) => {
+                // Once a journal write fails (e.g. full disk), surface read-only immediately in
+                // health and metrics instead of hiding it behind the journal's internal flag.
+                self.read_only = Some(format!("journal write failed: {e}"));
+                return Err(e.into());
+            }
+        };
         // Read the entry back as written (the catalog consumes journal entries only).
         let raw =
             serde_json::value::to_raw_value(payload).map_err(tapelib_journal::Error::Payload)?;
@@ -332,7 +385,14 @@ impl Archive {
             hash: appended.hash,
             pos: appended.pos,
         };
-        self.catalog.apply(&entry)?;
+        if let Err(e) = self.catalog.apply(&entry) {
+            // The journal already moved ahead; refuse further writes until restarted/rebuilt.
+            self.read_only = Some(format!(
+                "catalog projection failed after journal seq {}: {e}",
+                appended.seq
+            ));
+            return Err(e.into());
+        }
         if let Some(f) = &self.on_event {
             f(&entry);
         }
@@ -618,11 +678,23 @@ impl Archive {
 
     /// `ingest.verified`: the store re-reads every staged content uncached (a), the source's
     /// second read (b) and camera checksums (c) come from the agent.
+    ///
+    /// For servers that must not hold the archive lock while hashing a whole card, use
+    /// [`Archive::plan_verify`], [`VerifyPlan::execute`] without the lock, and
+    /// [`Archive::finish_verify`].
     pub fn verify(&mut self, id: IngestId, source: &SourceEvidence) -> Result<Option<String>> {
-        let Open::Staged(st) = self.take(id)? else {
+        let plan = self.plan_verify(id, source)?;
+        let outcome = plan.execute();
+        self.finish_verify(outcome)
+    }
+
+    /// Prepares an ingest verification under the archive lock: checks state, persists source
+    /// evidence durably, and collects the staged object paths to hash outside the lock.
+    pub fn plan_verify(&mut self, id: IngestId, source: &SourceEvidence) -> Result<VerifyPlan> {
+        let Some(Open::Staged(st)) = self.open.get(&id) else {
             return Err(Error::WrongState {
                 id,
-                state: "other",
+                state: self.open.get(&id).map_or("closed", Open::name),
                 expected: "staged",
             });
         };
@@ -633,38 +705,39 @@ impl Archive {
             &serde_json::to_vec(source).map_err(tapelib_journal::Error::Payload)?,
         )
         .map_err(io_at(&d))?;
-        self.verify_staged(id, st, source)
-    }
-
-    fn verify_staged(
-        &mut self,
-        id: IngestId,
-        st: Ingest<core_ingest::Staged>,
-        source: &SourceEvidence,
-    ) -> Result<Option<String>> {
-        let mut ev = Evidence {
-            uncached: source.uncached,
-            ..Evidence::default()
-        };
-        let here: BTreeSet<ContentId> = st
+        let here: Vec<(ContentId, PathBuf)> = st
             .state()
             .manifest
             .files
             .iter()
             .filter(|f| f.stored == Some(Stored::Here))
             .filter_map(|f| f.content)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|c| (c, self.object(c)))
             .collect();
-        for c in &here {
-            // An unreadable object is missing from the evidence: verify fails for that file.
-            if let Ok(r) = hash_uncached(&self.object(*c)) {
-                ev.uncached &= r.is_guaranteed();
-                ev.store_reread.insert(*c, r.digests.id);
-            }
-        }
-        ev.source_reread = source.reread.iter().cloned().collect();
-        ev.camera_checksums = source.camera_checksums.iter().cloned().collect();
-        let store_reread = ev.store_reread.len();
-        let v = st.verify(&ev);
+        Ok(VerifyPlan {
+            id,
+            source: source.clone(),
+            here,
+        })
+    }
+
+    /// Completes a verification executed by [`VerifyPlan::execute`], checking evidence and
+    /// journaling `ingest.verified` under the archive lock.
+    pub fn finish_verify(&mut self, outcome: VerifyOutcome) -> Result<Option<String>> {
+        let id = outcome.id;
+        let Open::Staged(st) = self.take(id)? else {
+            return Err(Error::WrongState {
+                id,
+                state: "other",
+                expected: "staged",
+            });
+        };
+        let store_reread = outcome.evidence.store_reread.len();
+        let source_reread = outcome.evidence.source_reread.len();
+        let camera_checksums = outcome.evidence.camera_checksums.len();
+        let v = st.verify(&outcome.evidence);
         let v = self.failing(id, v)?;
         let reduced = v.state().reduced_guarantee.clone();
         self.record(
@@ -672,8 +745,8 @@ impl Archive {
             &event::Verified {
                 ingest: id,
                 store_reread,
-                source_reread: source.reread.len(),
-                camera_checksums: source.camera_checksums.len(),
+                source_reread,
+                camera_checksums,
                 reduced_guarantee: reduced.clone(),
             },
         )?;
@@ -719,6 +792,16 @@ impl Archive {
     #[must_use]
     pub fn read_only(&self) -> Option<&str> {
         self.read_only.as_deref()
+    }
+
+    #[must_use]
+    pub fn journal_damage(&self) -> Option<&str> {
+        self.journal_damage.as_deref()
+    }
+
+    #[must_use]
+    pub fn seal_changed(&self) -> usize {
+        self.seal_changed
     }
 
     /// Records a "format anyway" override (S2.9).

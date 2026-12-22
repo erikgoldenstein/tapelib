@@ -28,6 +28,21 @@ pub struct Config {
     pub locations: Vec<LocationCfg>,
 }
 
+impl Config {
+    /// Effective full re-hash period in days (D5: 90 days off ZFS, 365 days on ZFS unless
+    /// explicitly configured via `fixity.full_period_days`).
+    #[must_use]
+    pub fn effective_full_period_days(&self) -> i64 {
+        if self.fixity.full_period_days > 0 {
+            self.fixity.full_period_days
+        } else if self.immutability == "zfs" {
+            365
+        } else {
+            90
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocationCfg {
@@ -197,7 +212,8 @@ fn default_store() -> String {
     "local".into()
 }
 fn default_period() -> i64 {
-    365
+    // 0 means "auto per D5": 90 days off ZFS, 365 days on ZFS.
+    0
 }
 fn default_sample() -> u32 {
     1

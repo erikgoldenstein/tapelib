@@ -659,6 +659,8 @@ async fn health(State(st): State<AppState>, Extension(peer): Extension<Peer>) ->
         journal_seq: s.journal_seq,
         read_only: s.read_only,
         open_ingests: s.open_ingests,
+        journal_damage: s.journal_damage,
+        seal_changed: s.seal_changed,
         you: format!(
             "{}:{}",
             serde_json::to_value(peer.role)
@@ -772,7 +774,13 @@ async fn verify(
     Json(ev): Json<SourceEvidence>,
 ) -> ApiResult<serde_json::Value> {
     let id = ingest_id(&id)?;
-    let r = with_archive(&st, move |a| Ok(a.verify(id, &ev)?)).await?;
+    // Plan under the archive lock, hash every staged file uncached WITHOUT holding the lock,
+    // then record the verified state under the lock.
+    let plan = with_archive(&st, move |a| Ok(a.plan_verify(id, &ev)?)).await?;
+    let outcome = tokio::task::spawn_blocking(move || plan.execute())
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    let r = with_archive(&st, move |a| Ok(a.finish_verify(outcome)?)).await?;
     Ok(Json(serde_json::json!({ "reduced_guarantee": r })))
 }
 
@@ -1079,7 +1087,10 @@ pub async fn serve(
     archive.on_event(move |e| {
         let _ = tx.send(LiveEvent::Journal(sse_record(e)));
     });
+    let revocations = Arc::new(Revocations::load(&cfg.tls)?);
     let analysis_rt = Arc::new(analysis::AnalysisRuntime::open(&cfg)?);
+    let snapshot = Arc::new(SnapshotCell::default());
+    snapshot.refresh(&archive);
     let state = AppState {
         events,
         staging: archive.staging(),
@@ -1090,10 +1101,10 @@ pub async fn serve(
         media: Arc::new(media::MediaRuntime::new(cfg.root.clone())),
         analysis: analysis_rt,
         fixity_gate: Arc::default(),
-        snapshot: Arc::default(),
+        snapshot,
         reader: Arc::new(ReadPool::new(cfg.root.join("catalog/catalog.db"), 4)),
         library: Arc::default(),
-        revocations: Arc::default(),
+        revocations,
         workers: Arc::default(),
         live_log: Arc::default(),
     };
@@ -1119,7 +1130,14 @@ pub async fn serve(
     tokio::pin!(shutdown);
     loop {
         let (tcp, addr) = tokio::select! {
-            r = listener.accept() => r?,
+            r = listener.accept() => match r {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!("accept failed (continuing): {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
             () = &mut shutdown => return Ok(()),
         };
         let tls = tls.clone();
@@ -2433,6 +2451,8 @@ pub struct Snapshot {
     pub journal_seq: u64,
     pub read_only: Option<String>,
     pub open_ingests: usize,
+    pub journal_damage: Option<String>,
+    pub seal_changed: usize,
 }
 
 #[derive(Debug, Default)]
@@ -2445,6 +2465,8 @@ impl SnapshotCell {
             journal_seq: a.journal_seq(),
             read_only: a.read_only().map(str::to_owned),
             open_ingests: a.open_ingests().len(),
+            journal_damage: a.journal_damage().map(str::to_owned),
+            seal_changed: a.seal_changed(),
         };
         *self
             .0
@@ -2868,6 +2890,29 @@ fn norm_serial(s: &str) -> String {
 pub struct Revocations(Mutex<(Option<std::time::SystemTime>, Vec<String>)>);
 
 impl Revocations {
+    /// Eagerly loads `tls.revoked_file` at startup; fails closed (`Err`) if configured and
+    /// unreadable so the server never starts accepting revoked certificates.
+    pub fn load(tls: &config::Tls) -> std::io::Result<Self> {
+        let Some(path) = &tls.revoked_file else {
+            return Ok(Self::default());
+        };
+        let meta = std::fs::metadata(path)?;
+        let mtime = meta.modified().ok();
+        let text = std::fs::read_to_string(path)?;
+        let list: Vec<String> = text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .filter(|l| !l.is_empty())
+            .map(norm_serial)
+            .collect();
+        tracing::info!(
+            "revocation list {} loaded at startup: {} serials",
+            path.display(),
+            list.len()
+        );
+        Ok(Self(Mutex::new((mtime, list))))
+    }
+
     fn is_revoked(&self, tls: &config::Tls, serial: &str) -> bool {
         let s = norm_serial(serial);
         if tls.revoked.iter().any(|r| norm_serial(r) == s) {
@@ -2933,6 +2978,25 @@ mod revocation_tests {
         assert!(
             r.is_revoked(&tls, "1b00"),
             "a vanished list keeps its revocations"
+        );
+    }
+
+    #[test]
+    fn missing_revocation_file_fails_closed_at_startup() {
+        let t = tempfile::tempdir().unwrap();
+        let missing = t.path().join("does-not-exist.revoked");
+        let tls = config::Tls {
+            ca: "/ca".into(),
+            ca_key: None,
+            cert: "/c".into(),
+            key: "/k".into(),
+            revoked: vec![],
+            revoked_file: Some(missing),
+            trusted_proxies: vec![],
+        };
+        assert!(
+            Revocations::load(&tls).is_err(),
+            "unreadable configured revocation file must refuse startup (fail closed)"
         );
     }
 }

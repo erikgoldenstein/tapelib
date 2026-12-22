@@ -49,6 +49,23 @@ impl Archive {
             )],
         );
         g(
+            "tapelib_journal_damaged",
+            "1 when the latest fixity journal verification found chain damage.",
+            &[(
+                String::new(),
+                if self.journal_damage().is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+            )],
+        );
+        g(
+            "tapelib_seal_changed",
+            "Sealed files whose stat/baseline/snapshot changed since seal in the latest fixity run.",
+            &[(String::new(), n(self.seal_changed()))],
+        );
+        g(
             "tapelib_open_ingests",
             "Ingests not sealed or failed yet.",
             &[(String::new(), n(self.open_ingests().len()))],

@@ -40,7 +40,8 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            full_period: SignedDuration::from_hours(24 * 365),
+            // D5: 90 days off ZFS (ZFS overrides to 365 days in server config).
+            full_period: SignedDuration::from_hours(24 * 90),
             sample_per_mille: 1,
             budget_bytes: 50 << 30,
             interval: SignedDuration::from_hours(24),
@@ -547,16 +548,22 @@ impl Archive {
             at: out.now.to_string(),
             ..RunReport::default()
         };
+        let hashed_before = self.last_rehash(&loc)?;
         if let Some((ok, suspect)) = out.seal {
             report.seal_checked = ok.len() + suspect.len();
             // Contents sealed, re-ingested or reclaimed while the files were read are not
-            // renewed: only a content whose holder is still the one that was checked.
+            // renewed: only a content whose holder is still the one that was checked AND whose
+            // cryptographic hash is still within `full_period` (D5: a stat-only seal check never
+            // extends cryptographic freshness past the full re-hash period).
             let checked: BTreeSet<(ContentId, IngestId)> = ok.into_iter().collect();
             let current = self.catalog.sealed_contents()?;
             let mut renewed = BTreeSet::new();
             let mut excluded = Vec::new();
             for (c, h) in &current {
-                if checked.contains(&(*c, h.ingest)) {
+                let hash_fresh = hashed_before
+                    .get(c)
+                    .is_some_and(|t| out.now.duration_since(*t) < out.policy.full_period);
+                if checked.contains(&(*c, h.ingest)) && hash_fresh {
                     renewed.insert(*c);
                 } else {
                     excluded.push(*c);
@@ -574,11 +581,16 @@ impl Archive {
                     },
                 )?;
             }
+            self.seal_changed = suspect.len();
             report.seal_changed = suspect;
         }
         match out.journal {
-            Some(Ok(seq)) => report.journal_verified = Some(seq),
+            Some(Ok(seq)) => {
+                self.journal_damage = None;
+                report.journal_verified = Some(seq);
+            }
             Some(Err(why)) => {
+                self.journal_damage = Some(why.clone());
                 report.journal_damage = Some(why);
             }
             None => {}

@@ -100,6 +100,12 @@ pub struct Health {
     pub journal_seq: u64,
     pub read_only: Option<String>,
     pub open_ingests: usize,
+    /// Journal chain damage reported by the latest fixity seal check, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_damage: Option<String>,
+    /// Number of breached seals reported by the latest fixity seal check.
+    #[serde(default)]
+    pub seal_changed: usize,
     /// The caller as the server sees it.
     pub you: String,
 }

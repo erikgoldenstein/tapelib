@@ -2127,11 +2127,15 @@ export interface components {
         FieldType: "string" | "number" | "integer" | "boolean" | "array" | "object";
         /** @description `GET /v1/health` */
         Health: {
+            /** @description Journal chain damage reported by the latest fixity seal check, if any. */
+            journal_damage?: string | null;
             /** Format: int64 */
             journal_seq: number;
             location: string;
             open_ingests: number;
             read_only?: string | null;
+            /** @description Number of breached seals reported by the latest fixity seal check. */
+            seal_changed?: number;
             version: string;
             /** @description The caller as the server sees it. */
             you: string;
