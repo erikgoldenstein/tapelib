@@ -106,9 +106,9 @@ pub struct FieldConflict {
 pub struct ResolvedField<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective: Option<String>,
-    #[serde(default)]
+    #[serde(default = "Vec::new")]
     pub candidates: Vec<FieldCandidate<T>>,
-    #[serde(default)]
+    #[serde(default = "Vec::new")]
     pub conflicts: Vec<FieldConflict>,
 }
 

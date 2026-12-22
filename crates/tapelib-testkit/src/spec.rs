@@ -184,6 +184,9 @@ pub struct Take {
     #[serde(default = "default_duration")]
     pub duration_s: f64,
     pub files: Vec<FileSpec>,
+    /// Optional visual (QR) or audio markers embedded during this take (`docs/content-analysis.md`).
+    #[serde(default)]
+    pub markers: Vec<crate::markers::MarkerSpec>,
 }
 
 fn default_duration() -> f64 {

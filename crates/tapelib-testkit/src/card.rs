@@ -16,6 +16,10 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
+use crate::markers::{
+    DefaultMarkerRenderer, MarkerRenderer, MarkerSpec, MarkerTruth, RenderedMarker,
+    encode_marker_payload,
+};
 use crate::media::{self, Moment};
 use crate::spec::{Fault, FileSpec, Kind, MetadataTime, OnFormat, Spec, Step};
 
@@ -28,12 +32,17 @@ pub struct Origin {
     pub take: Option<u32>,
     pub take_kind: Option<String>,
     pub chapter: Option<u32>,
+    /// Continuous clock session index on this synthetic device (increments on power-on reset).
+    pub clock_session: u32,
     pub true_start: Timestamp,
     /// Device clock at the start, as local time without zone.
     pub device_local: DateTime,
     /// The time written into the file's metadata, if any.
     pub embedded_time: Option<String>,
     pub fault: Option<Fault>,
+    /// Independent ground-truth markers embedded inside this file, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<MarkerTruth>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +75,7 @@ struct Device<'a> {
     zone: TimeZone,
     now: Timestamp,
     session_start: Timestamp,
+    clock_session: u32,
     counter: u32,
     dir: u32,
     in_dir: u32,
@@ -100,6 +110,7 @@ pub fn generate(spec: &Spec, out: &Path) -> Result<Vec<PathBuf>> {
         zone: TimeZone::fixed(parse_offset(&spec.clock.utc_offset)?),
         now: spec.start,
         session_start: spec.start,
+        clock_session: 1,
         counter: spec.naming.counter_start,
         dir: spec.naming.dir_start,
         in_dir: 0,
@@ -145,10 +156,14 @@ fn secs(s: f64) -> Result<SignedDuration> {
 
 impl Device<'_> {
     /// The device clock's local time at true time `t`.
+    /// Applies oscillator drift both on continuous clocks AND relative to `session_start`
+    /// after a power-on clock reset.
     fn local(&self, t: Timestamp) -> Result<DateTime> {
         let c = &self.spec.clock;
         if let Some(reset) = c.resets_to {
-            return Ok(reset.checked_add(t.duration_since(self.session_start))?);
+            let elapsed = t.duration_since(self.session_start).as_secs_f64();
+            let drifted = elapsed * (1.0 + c.drift_ppm / 1e6);
+            return Ok(reset.checked_add(secs(drifted)?)?);
         }
         let elapsed = t.duration_since(self.spec.start).as_secs_f64();
         let dev = t + secs(c.offset_s + elapsed * c.drift_ppm / 1e6)?;
@@ -258,7 +273,14 @@ impl Device<'_> {
         })
     }
 
-    fn write(&mut self, rel: &str, f: &FileSpec, origin: Origin, duration_s: f64) -> Result<()> {
+    fn write(
+        &mut self,
+        rel: &str,
+        f: &FileSpec,
+        origin: Origin,
+        duration_s: f64,
+        rendered_markers: &[RenderedMarker],
+    ) -> Result<()> {
         if self.files.contains_key(rel) {
             bail!("{rel}: the device would overwrite an existing file");
         }
@@ -282,11 +304,52 @@ impl Device<'_> {
             identity: &self.spec.identity,
             duration_s,
             seed: &seed,
+            markers: rendered_markers,
         };
         media::write(&path, f, &m)?;
         self.set_mtime(&path, origin.device_local)?;
         self.files.insert(rel.to_owned(), origin);
         Ok(())
+    }
+
+    fn build_markers(
+        &self,
+        specs: &[MarkerSpec],
+        file_true_start: Timestamp,
+        file_duration_s: f64,
+    ) -> Result<(Vec<MarkerTruth>, Vec<RenderedMarker>)> {
+        let renderer = DefaultMarkerRenderer;
+        let mut truths = Vec::new();
+        let mut assets = Vec::new();
+        for ms in specs {
+            if ms.at_s < 0.0 || ms.at_s >= file_duration_s {
+                continue;
+            }
+            let marker_true = file_true_start + secs(ms.at_s)?;
+            let marker_local = self.local(marker_true)?;
+            let dev_instant = self.zone.to_timestamp(marker_local)?;
+            #[allow(clippy::cast_possible_truncation)]
+            let expected_offset_us = dev_instant.duration_since(marker_true).as_micros() as i64;
+            let (raw_payload, loc) = encode_marker_payload(&ms.payload, marker_true);
+            assets.push(renderer.render(ms, &raw_payload)?);
+            #[allow(clippy::cast_possible_truncation)]
+            let media_us = (ms.at_s * 1_000_000.0).round() as i64;
+            #[allow(clippy::cast_possible_truncation)]
+            let duration_us = (ms.duration_s * 1_000_000.0).round() as i64;
+            truths.push(MarkerTruth {
+                carrier: ms.carrier,
+                media_us,
+                duration_us,
+                true_time: marker_true,
+                device_local: marker_local,
+                expected_offset_us,
+                raw_payload,
+                expected_project: ms.payload.project.clone(),
+                expected_note: ms.payload.note.clone(),
+                expected_location: loc,
+            });
+        }
+        Ok((truths, assets))
     }
 
     fn record(&mut self, kind: &str, count: u32, gap_s: f64, fault: Option<Fault>) -> Result<()> {
@@ -296,6 +359,9 @@ impl Device<'_> {
             .get(kind)
             .with_context(|| format!("no take kind {kind:?}"))?;
         if self.spec.clock.resets_to.is_some() {
+            if self.takes > 0 {
+                self.clock_session += 1;
+            }
             self.session_start = self.now; // power-on: a clock without battery restarts
         }
         for i in 0..count {
@@ -317,17 +383,28 @@ impl Device<'_> {
             for c in 1..=chapters {
                 let t = start + secs(take.duration_s * f64::from(c - 1))?;
                 let local = self.local(t)?;
+                let (marker_truths, rendered_markers) = if c == 1 && !take.markers.is_empty() {
+                    self.build_markers(&take.markers, t, take.duration_s)?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 for (fi, f) in take.files.iter().enumerate() {
                     if c > f.chapters {
                         continue;
                     }
                     let rel = self.path_for(f, n, c, start_local, kind)?;
+                    let file_markers = if fi == 0 {
+                        marker_truths.clone()
+                    } else {
+                        Vec::new()
+                    };
                     let origin = Origin {
                         role: if fi == 0 { "primary" } else { "sidecar" },
                         kind: Some(f.kind),
                         take: Some(self.takes),
                         take_kind: Some(kind.to_owned()),
                         chapter: (f.chapters > 1).then_some(c),
+                        clock_session: self.clock_session,
                         true_start: t,
                         device_local: local,
                         embedded_time: match f.kind {
@@ -341,11 +418,17 @@ impl Device<'_> {
                             _ => None,
                         },
                         fault: None,
+                        markers: file_markers,
                     };
                     if fi == 0 {
                         primary_last = Some(rel.clone());
                     }
-                    self.write(&rel, f, origin, take.duration_s)?;
+                    let render_for_file = if fi == 0 {
+                        rendered_markers.as_slice()
+                    } else {
+                        &[]
+                    };
+                    self.write(&rel, f, origin, take.duration_s, render_for_file)?;
                 }
             }
             self.now = start + secs(take.duration_s * f64::from(chapters))?;
@@ -403,10 +486,12 @@ impl Device<'_> {
                 take: None,
                 take_kind: None,
                 chapter: None,
+                clock_session: self.clock_session,
                 true_start: self.now,
                 device_local: local,
                 embedded_time: None,
                 fault: None,
+                markers: Vec::new(),
             },
         );
         Ok(())
@@ -448,6 +533,7 @@ impl Device<'_> {
             take: None,
             take_kind: None,
             chapter: None,
+            clock_session: self.clock_session,
             true_start: self.now,
             device_local: local,
             embedded_time: if f.kind == Kind::Video && carries_time(f) {
@@ -456,8 +542,9 @@ impl Device<'_> {
                 None
             },
             fault: None,
+            markers: Vec::new(),
         };
-        self.write(rel, f, origin, 1.0)
+        self.write(rel, f, origin, 1.0, &[])
     }
 
     fn snapshot(&self, name: &str) -> Result<PathBuf> {

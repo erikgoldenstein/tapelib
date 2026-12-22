@@ -128,7 +128,7 @@ pub fn corrected(
     let period = device.and_then(|d| {
         periods
             .iter()
-            .find(|p| p.device == d && raw.civil >= p.from && p.to.is_none_or(|t| raw.civil < t))
+            .rfind(|p| p.device == d && raw.civil >= p.from && p.to.is_none_or(|t| raw.civil < t))
     });
     let instant = match (raw.offset_min, period) {
         (Some(off), _) => TimeZone::fixed(

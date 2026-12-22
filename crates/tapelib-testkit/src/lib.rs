@@ -3,6 +3,7 @@
 //! steps (`card`) yields card trees with ground truth. Specs live in `cards/*.toml`.
 
 pub mod card;
+pub mod markers;
 pub mod media;
 pub mod spec;
 

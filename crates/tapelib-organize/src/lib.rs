@@ -12,7 +12,9 @@
 
 pub mod camera;
 pub mod cards;
+pub mod resolve;
 pub mod search;
+pub mod sessions;
 pub mod tags;
 pub mod time;
 
@@ -149,8 +151,9 @@ fn pixels(f: &FileFact) -> u64 {
 }
 
 /// Two recordings of one take (a proxy, a sub-stream, the tracks of a multitrack recorder):
-/// identical embedded start (and BWF sample position), duration within 0.5 s, both video or
-/// both audio.
+/// requires positive relationship evidence (compatible camera/stem or multitrack track naming)
+/// in addition to identical embedded start, BWF sample position, and duration within 0.5 s so
+/// independent cameras or reset clocks (`2000-01-01T00:00:00`) are never falsely merged.
 fn same_take(a: &FileFact, b: &FileFact) -> bool {
     let (Some(pa), Some(pb)) = (a.probe.as_ref(), b.probe.as_ref()) else {
         return false;
@@ -161,10 +164,66 @@ fn same_take(a: &FileFact, b: &FileFact) -> bool {
     let (Some(da), Some(db)) = (pa.num("duration_s"), pb.num("duration_s")) else {
         return false;
     };
-    ta == tb
+    if !(ta == tb
         && pa.num("bwf_time_reference") == pb.num("bwf_time_reference")
         && (da - db).abs() < 0.5
-        && pa.num("width").is_some() == pb.num("width").is_some()
+        && pa.num("width").is_some() == pb.num("width").is_some())
+    {
+        return false;
+    }
+
+    // Require positive relationship evidence: compatible device identity (not conflicting models)
+    // AND either a shared recording stem/suffix, a known proxy folder relationship, or multitrack
+    // audio naming in the same directory.
+    let dev_a = device_of(a);
+    let dev_b = device_of(b);
+    if let (Some(da), Some(db)) = (&dev_a, &dev_b)
+        && da != db
+    {
+        return false;
+    }
+    let (dir_a, stem_a, _) = split_name(&a.path);
+    let (dir_b, stem_b, _) = split_name(&b.path);
+    let sa = stem_a.to_ascii_lowercase();
+    let sb = stem_b.to_ascii_lowercase();
+    if sa == sb || sa.starts_with(&sb) || sb.starts_with(&sa) {
+        return true;
+    }
+    // Proxy / sub-stream folders (e.g. `THMBNL/`, `SUB/`, `PROXY/`, `GL010001.LRV` <-> `GX010001.MP4`).
+    let proxy_dir = |d: &str| {
+        let up = d.to_ascii_uppercase();
+        up.contains("SUB") || up.contains("PROXY") || up.contains("THMB") || up.contains("LRV")
+    };
+    if proxy_dir(dir_a) || proxy_dir(dir_b) {
+        return true;
+    }
+    // Same-stem trailing digits (e.g. GoPro `GX010001` vs `GL010001`, Sony `C0001` vs `C0001S01`).
+    let tail_digits = |s: &str| -> String {
+        s.chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    };
+    let first_digits = tail_digits(&sa);
+    let second_digits = tail_digits(&sb);
+    if first_digits.len() >= 3 && first_digits == second_digits {
+        return true;
+    }
+    // Multitrack audio in the same directory (e.g. `ZOOM0001_Tr1.WAV` & `ZOOM0001_Tr2.WAV`).
+    if dir_a == dir_b && pa.num("width").is_none() {
+        let common_prefix = sa
+            .bytes()
+            .zip(sb.bytes())
+            .take_while(|(x, y)| x == y)
+            .count();
+        if common_prefix >= 4 {
+            return true;
+        }
+    }
+    false
 }
 
 /// `f` lives next to `p` and its stem starts with `p`'s (`C0001M01.XML` → `C0001.MP4`).

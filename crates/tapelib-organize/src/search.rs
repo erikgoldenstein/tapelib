@@ -748,9 +748,55 @@ pub fn matches_analysis(parsed: &ParsedQuery, analysis: Option<&ClipAnalysisSumm
     false
 }
 
-/// Returns `true` when `item` satisfies every constraint in `parsed`.
+/// Explicit speech-search coverage status for one clip (`docs/content-analysis.md`).
+/// Prevents false-positive matches on unanalyzed clips once transcripts are enabled.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeechCoverage {
+    /// Clip has a transcript and matches every requested speech phrase.
+    Match,
+    /// Clip has a transcript and does not match the requested speech phrases.
+    NoMatch,
+    /// Clip has audio (or unknown audio) and has not been transcribed yet.
+    Unanalyzed,
+    /// Clip cannot carry speech (e.g. still image or confirmed silent).
+    Unavailable,
+}
+
+/// Evaluates explicit speech coverage for one clip against `parsed.speech_phrases`.
 #[must_use]
-pub fn matches_clip(parsed: &ParsedQuery, item: &SearchableClip<'_>) -> bool {
+pub fn evaluate_speech_coverage(
+    parsed: &ParsedQuery,
+    transcript: Option<&str>,
+    has_audio: bool,
+) -> SpeechCoverage {
+    if parsed.speech_phrases.is_empty() {
+        return SpeechCoverage::Match;
+    }
+    match transcript {
+        Some(tr) => {
+            let low = tr.to_ascii_lowercase();
+            if parsed.speech_phrases.iter().all(|p| low.contains(p)) {
+                SpeechCoverage::Match
+            } else {
+                SpeechCoverage::NoMatch
+            }
+        }
+        None if !has_audio => SpeechCoverage::Unavailable,
+        None => SpeechCoverage::Unanalyzed,
+    }
+}
+
+/// Returns `true` when `item` satisfies every constraint in `parsed`.
+/// When `strict_speech` is true (transcripts exist in the archive), unanalyzed clips
+/// never match a speech query — eliminating false positives.
+#[must_use]
+pub fn matches_clip_with_speech_mode(
+    parsed: &ParsedQuery,
+    item: &SearchableClip<'_>,
+    strict_speech: bool,
+) -> bool {
     if parsed.is_empty() {
         return true;
     }
@@ -835,19 +881,22 @@ pub fn matches_clip(parsed: &ParsedQuery, item: &SearchableClip<'_>) -> bool {
     if !matches_analysis(parsed, item.analysis) {
         return false;
     }
-    // Future audio-analysis seam: when transcripts exist on clips, enforce every speech phrase.
-    // Until audio analysis is enabled (`transcript: None`), keep matches and surface the caveat in `notes`.
-    if !parsed.speech_phrases.is_empty()
-        && let Some(transcript) = item.transcript
-    {
-        let tr_low = transcript.to_ascii_lowercase();
-        for phrase in &parsed.speech_phrases {
-            if !tr_low.contains(phrase) {
-                return false;
-            }
+    if !parsed.speech_phrases.is_empty() {
+        match evaluate_speech_coverage(parsed, item.transcript, true) {
+            SpeechCoverage::NoMatch | SpeechCoverage::Unavailable => return false,
+            SpeechCoverage::Unanalyzed if strict_speech => return false,
+            SpeechCoverage::Match | SpeechCoverage::Unanalyzed => {}
         }
     }
     true
+}
+
+/// Returns `true` when `item` satisfies every constraint in `parsed` (permissive on unanalyzed
+/// speech until transcripts are enabled; use [`matches_clip_with_speech_mode`] with
+/// `strict_speech = true` once transcripts are indexed).
+#[must_use]
+pub fn matches_clip(parsed: &ParsedQuery, item: &SearchableClip<'_>) -> bool {
+    matches_clip_with_speech_mode(parsed, item, false)
 }
 
 #[cfg(test)]
@@ -910,6 +959,7 @@ mod tests {
             shake_strip: shake,
             highlight_strip: highlights,
             shadow_strip: shadows,
+            coverage_mask: Vec::new(),
         }
     }
 
