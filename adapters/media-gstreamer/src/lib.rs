@@ -37,6 +37,65 @@ pub fn ct(d: Duration) -> gst::ClockTime {
     gst::ClockTime::from_nseconds(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Prevents video decoders (`avdec_*`, `vah264dec`/`vah265dec`, `nvh264dec`/`nvh265dec`) from
+/// decoding reference-less P/B frames after mid-GOP seeks (especially in MPEG-TS or open-GOP
+/// streams), which otherwise render as solid green/grey frames with motion residual outlines.
+///
+/// Connects to `deep-element-added` on `bin` (a `Pipeline` or `decodebin`) and for every video
+/// decoder:
+/// 1. Disables corrupt frame output (`output-corrupt=false`, `discard-corrupted-frames=true`).
+/// 2. Installs a sink-pad probe that drops `DELTA_UNIT` buffers on start and after every
+///    `FlushStop` until a clean keyframe arrives.
+pub fn install_keyframe_gate(bin: &gst::Bin) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    bin.connect_deep_element_added(|_bin, _sub, el| {
+        let is_video_dec = el.factory().is_some_and(|f| {
+            let klass = f.klass();
+            klass.contains("Decoder") && klass.contains("Video")
+        });
+        if !is_video_dec {
+            return;
+        }
+        if el.find_property("output-corrupt").is_some() {
+            el.set_property("output-corrupt", false);
+        }
+        if el.find_property("discard-corrupted-frames").is_some() {
+            el.set_property("discard-corrupted-frames", true);
+        }
+        let Some(sink_pad) = el.static_pad("sink") else {
+            return;
+        };
+        let awaiting_keyframe = Arc::new(AtomicBool::new(true));
+        sink_pad.add_probe(
+            gst::PadProbeType::BUFFER
+                | gst::PadProbeType::EVENT_DOWNSTREAM
+                | gst::PadProbeType::EVENT_FLUSH,
+            move |_pad, info| match &info.data {
+                Some(gst::PadProbeData::Event(ev)) => {
+                    if ev.type_() == gst::EventType::FlushStop {
+                        awaiting_keyframe.store(true, Ordering::Relaxed);
+                    }
+                    gst::PadProbeReturn::Ok
+                }
+                Some(gst::PadProbeData::Buffer(buf)) => {
+                    if awaiting_keyframe.load(Ordering::Relaxed) {
+                        let flags = buf.flags();
+                        if flags.contains(gst::BufferFlags::DELTA_UNIT)
+                            || flags.contains(gst::BufferFlags::CORRUPTED)
+                        {
+                            return gst::PadProbeReturn::Drop;
+                        }
+                        awaiting_keyframe.store(false, Ordering::Relaxed);
+                    }
+                    gst::PadProbeReturn::Ok
+                }
+                _ => gst::PadProbeReturn::Ok,
+            },
+        );
+    });
+}
+
 pub fn uri(path: &Path) -> Result<String> {
     let abs = std::fs::canonicalize(path)?;
     Ok(gst::glib::filename_to_uri(&abs, None)?.to_string())

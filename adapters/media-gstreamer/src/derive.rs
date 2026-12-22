@@ -73,6 +73,17 @@ impl Recipe {
         }
     }
 
+    /// Per-recipe version (bumped when that recipe's output changes so workers regenerate it).
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        match self.kind {
+            // v2: keyframe-gated seeks eliminate corrupted green/grey P-frame tiles on MPEG-TS/open-GOP.
+            Kind::Sprite { .. } => 2,
+            Kind::Waveform | Kind::Hls { .. } => VERSION,
+            Kind::ClipQuality => tapelib_core::analysis::CLIP_QUALITY_VERSION,
+        }
+    }
+
     /// Makes the derivative of `src` at `out`; returns what the server stores as `made`.
     pub fn make(&self, src: &Path, out: &Path) -> Result<serde_json::Value> {
         Ok(match self.kind {
@@ -134,7 +145,15 @@ fn sprite_grid(
     out: &Path,
 ) -> Result<Sprite> {
     let info = discover(src)?;
-    let dur = info.duration_s.max(0.001);
+    let dur = if info.duration_s > 0.01 {
+        info.duration_s
+    } else {
+        crate::inspect::inspect(src)
+            .ok()
+            .and_then(|m| m.duration_s)
+            .unwrap_or(0.001)
+            .max(0.001)
+    };
     let interval_s = (dur / f64::from(max_tiles)).max(min_interval_s);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let count = ((dur / interval_s).ceil() as u32).clamp(1, max_tiles);
@@ -147,13 +166,14 @@ fn sprite_grid(
     let columns = count.min(max_columns);
     let rows = count.div_ceil(columns);
     let desc = format!(
-        "filesrc name=src ! decodebin ! videoconvert ! videoscale ! \
+        "filesrc name=src ! decodebin name=dec ! videoconvert ! videoscale ! \
          video/x-raw,format=RGB,width={tw},height={th},pixel-aspect-ratio=1/1 ! \
          appsink name=sink sync=false max-buffers=1"
     );
     let pipeline = gst::parse::launch(&desc)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
     pipeline
         .by_name("src")
         .ok_or_else(|| anyhow!("src"))?
@@ -169,18 +189,18 @@ fn sprite_grid(
     let (w, h) = (tw as usize, th as usize);
     let sheet_w = w * columns as usize;
     let mut sheet = vec![0u8; sheet_w * h * rows as usize * 3];
-    // Fast keyframe seeks on normal clips; accurate seeks on very short clips so tiles differ
-    // even when a short clip has only one or two keyframes.
+    // Fast keyframe seeks snapped strictly before `t` on normal clips; accurate seeks on very
+    // short clips. Combined with `install_keyframe_gate`, decoders never see orphan P-frames.
     let seek_flags = if dur < 10.0 {
         gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
     } else {
-        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT
+        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE
     };
     let mut filled = 0u32;
     for i in 0..count {
         let t = Duration::from_secs_f64((f64::from(i) * interval_s).min((dur - 0.05).max(0.0)));
-        if i > 0 {
-            let _ = pipeline.seek_simple(seek_flags, ct(t));
+        if i > 0 && pipeline.seek_simple(seek_flags, ct(t)).is_err() {
+            break;
         }
         let Some(sample) = sink.try_pull_preroll(ct(Duration::from_secs(30))) else {
             break;
@@ -198,16 +218,26 @@ fn sprite_grid(
         filled += 1;
     }
     let _ = pipeline.set_state(gst::State::Null);
-    let actual_count = filled.max(1);
-    encode_jpeg(&sheet, sheet_w, h * rows as usize, jpeg_quality, out)?;
+    if filled == 0 {
+        bail!("no frames decoded for sprite sheet");
+    }
+    let actual_rows = filled.div_ceil(columns);
+    let used_len = sheet_w * h * actual_rows as usize * 3;
+    encode_jpeg(
+        &sheet[..used_len],
+        sheet_w,
+        h * actual_rows as usize,
+        jpeg_quality,
+        out,
+    )?;
     Ok(Sprite {
-        version: VERSION,
+        version: 2,
         interval_s,
         tile_width: tw,
         tile_height: th,
         columns,
-        rows,
-        count: actual_count,
+        rows: actual_rows,
+        count: filled,
     })
 }
 
@@ -448,5 +478,85 @@ mod tests {
             parse_playlist(m),
             vec![(4.0, "seg00000.ts".into()), (1.5, "seg00001.ts".into())]
         );
+    }
+
+    #[test]
+    fn preview_sprite_on_long_gop_mpegts_has_no_corrupt_tiles() {
+        crate::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ts_path = dir.path().join("long_gop.ts");
+        let jpg_path = dir.path().join("sprite.jpg");
+
+        // Build a 15s 30fps MPEG-TS clip with a 5s GOP (150 frames between keyframes) using
+        // vivid SMPTE color bars so any corrupted grey/green P-frame tile immediately drops
+        // chroma spread.
+        let make_desc = format!(
+            "videotestsrc num-buffers=450 pattern=smpte ! \
+             video/x-raw,format=I420,width=320,height=180,framerate=30/1 ! \
+             openh264enc gop-size=150 rate-control=bitrate bitrate=400000 complexity=low ! \
+             h264parse config-interval=-1 ! mpegtsmux ! filesink location={}",
+            ts_path.display()
+        );
+        let pipe = gst::parse::launch(&make_desc)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        run_to_eos(&pipe, Duration::from_secs(60)).unwrap();
+
+        let meta = preview_sprite(&ts_path, 160, 12, &jpg_path).unwrap();
+        assert!(
+            meta.count >= 6,
+            "expected multiple sprite tiles, got {meta:?}"
+        );
+
+        let dec_desc = format!(
+            "filesrc location={} ! jpegdec ! videoconvert ! video/x-raw,format=RGB ! \
+             appsink name=sink sync=false",
+            jpg_path.display()
+        );
+        let dec_pipe = gst::parse::launch(&dec_desc)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let sink = dec_pipe
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        dec_pipe.set_state(gst::State::Paused).unwrap();
+        let _ = dec_pipe.state(ct(Duration::from_secs(10)));
+        let sample = sink.try_pull_preroll(ct(Duration::from_secs(10))).unwrap();
+        let caps = sample.caps().unwrap();
+        let st = caps.structure(0).unwrap();
+        let sheet_h = st.get::<i32>("height").unwrap().cast_unsigned() as usize;
+        let buf = sample.buffer().unwrap();
+        let map = buf.map_readable().unwrap();
+        let stride = map.len() / sheet_h;
+        let _ = dec_pipe.set_state(gst::State::Null);
+
+        let tw = meta.tile_width as usize;
+        let th = meta.tile_height as usize;
+        for i in 0..meta.count {
+            let col = (i % meta.columns) as usize;
+            let row = (i / meta.columns) as usize;
+            let mut chroma_sum = 0u64;
+            let mut pixels = 0u64;
+            for y in 0..th {
+                let off = (row * th + y) * stride + col * tw * 3;
+                for x in 0..tw {
+                    let r = i32::from(map[off + x * 3]);
+                    let g = i32::from(map[off + x * 3 + 1]);
+                    let b = i32::from(map[off + x * 3 + 2]);
+                    let spread = r.max(g).max(b) - r.min(g).min(b);
+                    chroma_sum += u64::from(spread.unsigned_abs());
+                    pixels += 1;
+                }
+            }
+            let avg_chroma = chroma_sum / pixels.max(1);
+            assert!(
+                avg_chroma > 40,
+                "tile {i} appears corrupted/washed-out (avg RGB spread = {avg_chroma})"
+            );
+        }
     }
 }

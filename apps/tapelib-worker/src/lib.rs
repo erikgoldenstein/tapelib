@@ -105,7 +105,7 @@ impl Job {
             Self::Proxy(r) => ("proxy", RECIPES_VERSION, r.container().1),
             Self::Derive(r) => {
                 let (k, e) = r.kind_ext();
-                (k, derive::VERSION, e)
+                (k, r.version(), e)
             }
             Self::Thumb => ("thumb", thumb::VERSION, "jpg"),
         }

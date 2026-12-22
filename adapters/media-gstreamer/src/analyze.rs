@@ -120,6 +120,7 @@ fn sample_keyframe_seeks(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<F
     let pipeline = gst::parse::launch(&desc)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
     pipeline
         .by_name("src")
         .ok_or_else(|| anyhow!("src"))?
@@ -145,11 +146,15 @@ fn sample_keyframe_seeks(src: &Path, tw: u32, th: u32, dur: f64) -> Result<Vec<F
     for i in 0..count {
         #[allow(clippy::cast_precision_loss)]
         let t = (i as f64 * step_s).min((dur - 0.05).max(0.0));
-        if i > 0 {
-            let _ = pipeline.seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
-                ct(Duration::from_secs_f64(t)),
-            );
+        if i > 0
+            && pipeline
+                .seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
+                    ct(Duration::from_secs_f64(t)),
+                )
+                .is_err()
+        {
+            break;
         }
         let Some(sample) = sink.try_pull_preroll(ct(Duration::from_secs(20))) else {
             break;

@@ -338,6 +338,7 @@ fn build_transcode_pipeline(
     let bitrate = ((f64::from(w) * f64::from(h) * fps_f * 0.075) as u32).clamp(350_000, 6_000_000);
 
     let pipeline = gst::Pipeline::new();
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
     let dec = gst::ElementFactory::make("decodebin").build()?;
     let (mux, sink) = make_mux_and_sink()?;
     let sink_el: gst::Element = sink.clone().upcast();
@@ -731,6 +732,7 @@ fn build_hls_transcode_pipeline(
     let (w, h, fps, gop, bitrate) = transcode_profile(src_w, src_h, src_fps, max_height);
 
     let pipeline = gst::Pipeline::new();
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
     let dec = gst::ElementFactory::make("decodebin").build()?;
     pipeline.add_many([&src, &dec, &split])?;
     gst::Element::link_many([&src, &dec])?;
@@ -1034,6 +1036,7 @@ pub fn poster_jpeg(input: &Path, at_s: Option<f64>, max_width: u32) -> Result<Ve
     let (src_el, _keep_file, pre_seeked) = make_source_element(input, &info, target_s)?;
 
     let pipeline = gst::Pipeline::new();
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
     let dec = gst::ElementFactory::make("decodebin").build()?;
     let sink = gst_app::AppSink::builder()
         .sync(false)
@@ -1106,20 +1109,25 @@ pub fn poster_jpeg(input: &Path, at_s: Option<f64>, max_width: u32) -> Result<Ve
 
     if !pre_seeked && target_s > 0.05 {
         let _ = pipeline.seek_simple(
-            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
             ct(Duration::from_secs_f64(target_s)),
         );
         let _ = pipeline.state(ct(Duration::from_secs(10)));
     }
 
-    let sample = sink
-        .try_pull_preroll(ct(Duration::from_secs(10)))
-        .ok_or_else(|| anyhow!("no poster frame decoded"))?;
-    let bytes = sample
-        .buffer()
-        .ok_or_else(|| anyhow!("poster sample has no buffer"))?
-        .map_readable()?
-        .to_vec();
+    let sample = sink.try_pull_preroll(ct(Duration::from_secs(10)));
     let _ = pipeline.set_state(gst::State::Null);
-    Ok(bytes)
+    if let Some(sample) = sample {
+        let bytes = sample
+            .buffer()
+            .ok_or_else(|| anyhow!("poster sample has no buffer"))?
+            .map_readable()?
+            .to_vec();
+        return Ok(bytes);
+    }
+    // If a mid-stream seek landed past the last keyframe in an MPEG-TS clip, retry from 0s.
+    if target_s > 0.05 {
+        return poster_jpeg(input, Some(0.0), max_width);
+    }
+    Err(anyhow!("no poster frame decoded"))
 }
