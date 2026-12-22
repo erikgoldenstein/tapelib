@@ -735,3 +735,88 @@ fn overdue_contents_skip_pacing_but_not_the_hard_budget() {
     assert_eq!(r.rehashed, 3, "the hard budget still holds: {r:?}");
     assert_eq!(r.overdue, 7, "{r:?}");
 }
+
+#[test]
+fn open_resumes_from_the_checkpoint_and_the_seal_check_verifies_the_whole_chain() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let mut a = open(&root);
+    ingest(&mut a, &card(&t.path().join("card"))).unwrap();
+    let seq = a.journal_seq();
+    drop(a);
+
+    // Damage early in the journal: a reopen from the checkpoint does not read it…
+    let jfile = std::fs::read_dir(root.join("journal"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.len() == 4))
+        .and_then(|y| std::fs::read_dir(y).unwrap().next())
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = std::fs::read_to_string(&jfile).unwrap();
+    // Same length: the checkpoint offsets later in the file stay valid.
+    let damaged = text.replacen("\"actor\":\"test\"", "\"actor\":\"tesT\"", 1);
+    assert_ne!(text, damaged);
+    std::fs::write(&jfile, &damaged).unwrap();
+    let mut a = open(&root);
+    assert!(
+        a.recovery_notes.iter().all(|n| !n.contains("whole chain")),
+        "{:?}",
+        a.recovery_notes
+    );
+    // …the scheduled seal check does, and says so.
+    let r = a
+        .fixity(
+            &tapelib_store::fixity::Policy::default(),
+            &tapelib_store::fixity::RunOptions {
+                seal_check: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(r.journal_damage.is_some(), "{r:?}");
+    drop(a);
+
+    // Repaired journal: verified up to the last entry.
+    let now = std::fs::read_to_string(&jfile).unwrap();
+    std::fs::write(
+        &jfile,
+        now.replacen("\"actor\":\"tesT\"", "\"actor\":\"test\"", 1),
+    )
+    .unwrap();
+    let mut a = open(&root);
+    let r = a
+        .fixity(
+            &tapelib_store::fixity::Policy::default(),
+            &tapelib_store::fixity::RunOptions {
+                seal_check: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r.journal_damage, None);
+    assert!(r.journal_verified.unwrap() >= seq);
+}
+
+#[test]
+fn a_catalog_from_another_journal_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (r1, r2) = (t.path().join("one"), t.path().join("two"));
+    let mut a = open(&r1);
+    ingest(&mut a, &card(&t.path().join("card"))).unwrap();
+    drop(a);
+    let mut b = open(&r2);
+    ingest(&mut b, &card(&t.path().join("card2"))).unwrap();
+    drop(b);
+    for f in ["catalog.db", "catalog.db-wal", "catalog.db-shm"] {
+        let _ = std::fs::remove_file(r2.join("catalog").join(f));
+        if r1.join("catalog").join(f).exists() {
+            std::fs::copy(r1.join("catalog").join(f), r2.join("catalog").join(f)).unwrap();
+        }
+    }
+    assert!(
+        Archive::open(cfg(&r2), Box::new(NoImmutability), Arc::new(SystemClock)).is_err(),
+        "a foreign catalog must not be caught up silently"
+    );
+}

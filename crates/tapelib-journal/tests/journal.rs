@@ -300,3 +300,76 @@ proptest! {
         prop_assert_eq!(kinds(d.path()).len() as u64, n + 1);
     }
 }
+
+#[test]
+fn open_from_a_checkpoint_verifies_only_what_follows() {
+    let d = tempfile::tempdir().unwrap();
+    let j = fill(d.path(), 5);
+    let cp = j.checkpoint().unwrap();
+    assert_eq!(cp.seq, 5);
+    drop(j);
+    // Positions written by append are the ones a walk finds.
+    let mut last = None;
+    replay(d.path(), |e| {
+        last = Some(e.pos.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(last.as_ref(), Some(&cp.pos));
+
+    let (mut j, _) = Journal::open(d.path()).unwrap();
+    j.append_at(ts("2026-12-07T10:00:00Z"), "test", "k", &json!({"n": 6}))
+        .unwrap();
+    drop(j);
+    let mut seen = Vec::new();
+    let (j, rec) = Journal::open_from(d.path(), Some(&cp), |e| {
+        seen.push(e.seq);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((seen, rec.entries, j.last_seq()), (vec![6], 6, 6));
+}
+
+#[test]
+fn a_checkpoint_that_does_not_match_is_refused_and_verify_upto_finds_old_damage() {
+    let d = tempfile::tempdir().unwrap();
+    let j = fill(d.path(), 4);
+    let mut cp = j.checkpoint().unwrap();
+    drop(j);
+    cp.hash = "00".repeat(32);
+    assert!(matches!(
+        Journal::open_from(d.path(), Some(&cp), |_| Ok(())),
+        Err(Error::Checkpoint(_))
+    ));
+
+    // Damage in the prefix: opening from a good checkpoint does not read it, verify_upto does.
+    let j = fill(d.path(), 0);
+    let cp = j.checkpoint().unwrap();
+    drop(j);
+    let f = &files(d.path())[0];
+    let text = fs::read_to_string(f)
+        .unwrap()
+        .replacen("\"i\":0", "\"i\":9", 1);
+    fs::write(f, text).unwrap();
+    assert!(Journal::open_from(d.path(), Some(&cp), |_| Ok(())).is_ok());
+    assert!(matches!(
+        tapelib_journal::verify_upto(d.path(), cp.seq),
+        Err(Error::Damaged { .. })
+    ));
+}
+
+#[test]
+fn verify_upto_stops_before_a_line_being_written() {
+    let d = tempfile::tempdir().unwrap();
+    let j = fill(d.path(), 3);
+    let h = j.checkpoint().unwrap().hash;
+    drop(j);
+    let f = &files(d.path())[0];
+    fs::OpenOptions::new()
+        .append(true)
+        .open(f)
+        .unwrap()
+        .write_all(b"{\"v\":1,\"seq\":4")
+        .unwrap();
+    assert_eq!(tapelib_journal::verify_upto(d.path(), 3).unwrap(), h);
+}

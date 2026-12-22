@@ -66,7 +66,7 @@ pub async fn scheduler(st: AppState) {
         )
         .await;
         match r {
-            Ok(rep) if rep.failed.is_empty() => {
+            Ok(rep) if rep.failed.is_empty() && rep.journal_damage.is_none() => {
                 if due_daily {
                     last_daily = Some(std::time::Instant::now());
                 }
@@ -81,7 +81,12 @@ pub async fn scheduler(st: AppState) {
                 if due_daily {
                     last_daily = Some(std::time::Instant::now());
                 }
-                tracing::error!("FIXITY FAILURE: {:?}", rep.failed);
+                if let Some(why) = &rep.journal_damage {
+                    tracing::error!("JOURNAL DAMAGE: {why}");
+                }
+                if !rep.failed.is_empty() {
+                    tracing::error!("FIXITY FAILURE: {:?}", rep.failed);
+                }
             }
             Err(e) => tracing::error!("fixity run failed: {}", e.1.message),
         }

@@ -5,7 +5,8 @@
 //! - Entry: `v`, `seq` (from 1, no gaps), `ts`, `actor`, `kind`, `payload`, `prev` (BLAKE3 of
 //!   the previous line's bytes). The chain hashes bytes, so readers never re-serialize.
 //! - An append is acknowledged only after the line is fsynced (S3.1).
-//! - Opening verifies the whole chain (S3.2), recovers a torn tail by moving it aside (S3.3) and
+//! - Opening verifies the chain (S3.2) from the start or from a [`Checkpoint`] (the prefix is then
+//!   checked by [`verify_upto`] on a schedule), recovers a torn tail by moving it aside (S3.3) and
 //!   refuses any other damage; entries of a newer schema make the journal read-only (S3.4).
 
 use std::fs::{self, File, OpenOptions};
@@ -33,6 +34,8 @@ pub enum Error {
     },
     #[error("journal is read-only: {0}")]
     ReadOnly(String),
+    #[error("journal checkpoint does not match: {0}")]
+    Checkpoint(String),
     #[error("payload is not serializable: {0}")]
     Payload(#[from] serde_json::Error),
 }
@@ -59,6 +62,8 @@ pub struct Entry {
     pub prev: String,
     /// BLAKE3 of this entry's line (what the next entry's `prev` must be).
     pub hash: String,
+    /// Where the line is.
+    pub pos: Position,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +103,7 @@ pub struct Recovery {
 pub struct Appended {
     pub seq: u64,
     pub hash: String,
+    pub pos: Position,
 }
 
 /// The journal, open for appending.
@@ -108,6 +114,8 @@ pub struct Journal {
     last_seq: u64,
     last_hash: String,
     last_ts: Option<Timestamp>,
+    last_pos: Option<Position>,
+    max_v: u32,
     read_only: Option<String>,
 }
 
@@ -148,20 +156,117 @@ fn fsync_dir(dir: &Path) -> Result<()> {
         .map_err(io_at(dir))
 }
 
-/// Walks every entry in order, verifying the chain; calls `each` per verified entry.
-/// `on_tail` decides what to do with a damaged last line of the last file: returning
-/// `true` means "torn, handled"; `false` makes it an error.
+/// Where an entry's line is in the journal: file relative to the journal directory and the
+/// byte range of the line (without its newline).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    pub file: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// A verified point of the chain to resume from: the entry `seq` with line hash `hash` at
+/// `pos`. Opening from a checkpoint re-checks that line's bytes and verifies only what follows,
+/// so opening does not grow with the journal's history; [`verify_upto`] checks the prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub seq: u64,
+    pub hash: String,
+    pub pos: Position,
+    /// Highest schema version up to `seq` (a newer one makes the journal read-only).
+    pub max_v: u32,
+}
+
+/// Walk state: last verified entry.
+struct Head {
+    seq: u64,
+    hash: String,
+    last_ts: Option<Timestamp>,
+    read_only: Option<String>,
+    pos: Option<Position>,
+    max_v: u32,
+}
+
+fn rel(dir: &Path, path: &Path) -> String {
+    path.strip_prefix(dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn schema_note(seq: u64, v: u32) -> String {
+    format!("entry {seq} has schema v{v} (this build writes v{VERSION})")
+}
+
+/// Checks a checkpoint against the bytes on disk; returns the head it stands for.
+fn check_point(dir: &Path, cp: &Checkpoint) -> Result<Head> {
+    let path = dir.join(&cp.pos.file);
+    let bad =
+        |reason: &str| Error::Checkpoint(format!("seq {} at {}: {reason}", cp.seq, path.display()));
+    let bytes = fs::read(&path).map_err(|_| bad("file unreadable"))?;
+    let (s, e) = (
+        usize::try_from(cp.pos.start).map_err(|_| bad("offset"))?,
+        usize::try_from(cp.pos.end).map_err(|_| bad("offset"))?,
+    );
+    if s > e || e >= bytes.len() || bytes[e] != b'\n' || (s > 0 && bytes[s - 1] != b'\n') {
+        return Err(bad("not a line boundary"));
+    }
+    let line = &bytes[s..e];
+    if blake3::hash(line).to_hex().as_str() != cp.hash {
+        return Err(bad("line hash differs"));
+    }
+    let l: Line = serde_json::from_slice(line).map_err(|_| bad("unparsable line"))?;
+    if l.seq != cp.seq {
+        return Err(bad("seq differs"));
+    }
+    let max_v = cp.max_v.max(l.v);
+    Ok(Head {
+        seq: cp.seq,
+        hash: cp.hash.clone(),
+        last_ts: Some(l.ts),
+        read_only: (max_v > VERSION).then(|| schema_note(cp.seq, max_v)),
+        pos: Some(cp.pos.clone()),
+        max_v,
+    })
+}
+
+/// Walks the entries in order from `from` (or the start), verifying the chain; calls `each`
+/// per verified entry after it, which returns `false` to stop. `on_tail` decides what to do
+/// with a damaged last line of the last file: returning `true` means "torn, handled"; `false`
+/// makes it an error.
 fn walk(
     dir: &Path,
-    mut each: impl FnMut(&Entry) -> Result<()>,
+    from: Option<&Checkpoint>,
+    mut each: impl FnMut(&Entry) -> Result<bool>,
     mut on_tail: impl FnMut(&Path, u64, usize, u64) -> Result<bool>,
-) -> Result<(u64, String, Option<Timestamp>, Option<String>)> {
-    let (mut seq, mut hash, mut last_ts, mut read_only) = (0u64, GENESIS.to_owned(), None, None);
+) -> Result<Head> {
+    let mut head = match from {
+        Some(cp) => check_point(dir, cp)?,
+        None => Head {
+            seq: 0,
+            hash: GENESIS.to_owned(),
+            last_ts: None,
+            read_only: None,
+            pos: None,
+            max_v: 0,
+        },
+    };
     let list = files(dir)?;
+    let start_file = from.map(|cp| dir.join(&cp.pos.file));
     for (fi, path) in list.iter().enumerate() {
+        if let Some(sf) = &start_file
+            && path < sf
+        {
+            continue;
+        }
         let bytes = fs::read(path).map_err(io_at(path))?;
         let last_file = fi + 1 == list.len();
-        let mut offset = 0usize;
+        let mut offset = match (from, &start_file) {
+            (Some(cp), Some(sf)) if path == sf => usize::try_from(cp.pos.end)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1),
+            _ => 0,
+        };
         let mut lineno = 0usize;
         while offset < bytes.len() {
             lineno += 1;
@@ -176,32 +281,35 @@ fn walk(
                     && end.is_none_or(|e| {
                         e + 1 == bytes.len() || bytes[e + 1..].iter().all(|&b| b == 0)
                     });
-                if is_tail && on_tail(path, offset as u64, lineno, seq + 1)? {
-                    return Ok((seq, hash, last_ts, read_only));
+                if is_tail && on_tail(path, offset as u64, lineno, head.seq + 1)? {
+                    return Ok(head);
                 }
                 let reason = if end.is_none() {
                     "incomplete line"
                 } else {
                     "unparsable line"
                 };
-                return Err(damaged(path, lineno, seq + 1, reason));
+                return Err(damaged(path, lineno, head.seq + 1, reason));
             };
-            let damaged_here = |reason: String| damaged(path, lineno, seq + 1, &reason);
-            if l.seq != seq + 1 {
+            let damaged_here = |reason: String| damaged(path, lineno, head.seq + 1, &reason);
+            if l.seq != head.seq + 1 {
                 return Err(damaged_here(format!("seq {} out of order", l.seq)));
             }
-            if l.prev != hash {
+            if l.prev != head.hash {
                 return Err(damaged_here(
                     "prev does not match the previous entry's hash".into(),
                 ));
             }
-            if l.v > VERSION && read_only.is_none() {
-                read_only = Some(format!(
-                    "entry {} has schema v{} (this build writes v{VERSION})",
-                    l.seq, l.v
-                ));
+            if l.v > VERSION && head.read_only.is_none() {
+                head.read_only = Some(schema_note(l.seq, l.v));
             }
             let h = blake3::hash(line).to_hex().to_string();
+            let line_end = end.unwrap_or(bytes.len());
+            let pos = Position {
+                file: rel(dir, path),
+                start: offset as u64,
+                end: line_end as u64,
+            };
             let entry = Entry {
                 v: l.v,
                 seq: l.seq,
@@ -211,15 +319,21 @@ fn walk(
                 payload: l.payload,
                 prev: l.prev,
                 hash: h.clone(),
+                pos: pos.clone(),
             };
-            each(&entry)?;
-            seq = entry.seq;
-            hash = h;
-            last_ts = Some(entry.ts);
-            offset = end.map_or(bytes.len(), |e| e + 1);
+            let go_on = each(&entry)?;
+            head.seq = entry.seq;
+            head.hash = h;
+            head.last_ts = Some(entry.ts);
+            head.pos = Some(pos);
+            head.max_v = head.max_v.max(entry.v);
+            if !go_on {
+                return Ok(head);
+            }
+            offset = line_end + 1;
         }
     }
-    Ok((seq, hash, last_ts, read_only))
+    Ok(head)
 }
 
 fn damaged(file: &Path, line: usize, seq: u64, reason: &str) -> Error {
@@ -234,38 +348,102 @@ fn damaged(file: &Path, line: usize, seq: u64, reason: &str) -> Error {
 /// Reads and verifies every entry without modifying anything (a torn tail is an error here;
 /// `Journal::open` recovers it).
 pub fn replay(dir: &Path, each: impl FnMut(&Entry) -> Result<()>) -> Result<u64> {
-    walk(dir, each, |_, _, _, _| Ok(false)).map(|(seq, ..)| seq)
+    replay_from(dir, None, each)
+}
+
+/// [`replay`] from a checkpoint: `each` gets the entries after it.
+pub fn replay_from(
+    dir: &Path,
+    from: Option<&Checkpoint>,
+    mut each: impl FnMut(&Entry) -> Result<()>,
+) -> Result<u64> {
+    walk(
+        dir,
+        from,
+        |e| each(e).map(|()| true),
+        |_, _, _, _| Ok(false),
+    )
+    .map(|h| h.seq)
+}
+
+/// Verifies the chain from the start up to entry `seq` and returns that entry's hash. Safe
+/// while a writer appends: it stops before the line being written.
+pub fn verify_upto(dir: &Path, seq: u64) -> Result<String> {
+    if seq == 0 {
+        return Ok(GENESIS.to_owned());
+    }
+    let h = walk(dir, None, |e| Ok(e.seq < seq), |_, _, _, _| Ok(false))?;
+    if h.seq == seq {
+        Ok(h.hash)
+    } else {
+        Err(Error::Checkpoint(format!(
+            "the journal ends at seq {}, expected at least {seq}",
+            h.seq
+        )))
+    }
 }
 
 impl Journal {
-    /// Opens (or creates) the journal at `dir`: verifies the chain, recovers a torn tail.
+    /// Opens (or creates) the journal at `dir`: verifies the whole chain, recovers a torn tail.
     pub fn open(dir: &Path) -> Result<(Self, Recovery)> {
+        Self::open_from(dir, None, |_| Ok(()))
+    }
+
+    /// Opens from a checkpoint (see [`Checkpoint`]): re-checks the checkpoint's line, verifies
+    /// the chain after it, recovers a torn tail and calls `each` for every entry after the
+    /// checkpoint (a projection catching up). Without a checkpoint this is [`Journal::open`].
+    pub fn open_from(
+        dir: &Path,
+        from: Option<&Checkpoint>,
+        mut each: impl FnMut(&Entry) -> Result<()>,
+    ) -> Result<(Self, Recovery)> {
         fs::create_dir_all(dir).map_err(io_at(dir))?;
         let mut torn = None;
-        let (last_seq, last_hash, last_ts, read_only) = walk(
+        let head = walk(
             dir,
-            |_| Ok(()),
+            from,
+            |e| each(e).map(|()| true),
             |path, offset, _line, seq| {
                 torn = Some(move_torn_tail(dir, path, offset, seq)?);
                 Ok(true)
             },
         )?;
+        let read_only = head.read_only.clone();
+        let entries = head.seq;
         let j = Self {
             dir: dir.to_owned(),
             current: None,
-            last_seq,
-            last_hash,
-            last_ts,
+            last_seq: head.seq,
+            last_hash: head.hash,
+            last_ts: head.last_ts,
+            last_pos: head.pos,
+            max_v: head.max_v,
             read_only: read_only.clone(),
         };
         Ok((
             j,
             Recovery {
-                entries: last_seq,
+                entries,
                 torn,
                 read_only,
             },
         ))
+    }
+
+    /// The last entry as a checkpoint to open from next time, if there is one.
+    #[must_use]
+    pub fn checkpoint(&self) -> Option<Checkpoint> {
+        self.last_pos.as_ref().map(|pos| Checkpoint {
+            seq: self.last_seq,
+            hash: self.last_hash.clone(),
+            pos: pos.clone(),
+            max_v: self.max_v,
+        })
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     #[must_use]
@@ -311,18 +489,33 @@ impl Journal {
         let file = self.file(&path)?;
         let mut buf = line.clone().into_bytes();
         buf.push(b'\n');
-        let written = file.write_all(&buf).and_then(|()| file.sync_data());
-        if let Err(e) = written {
-            // The state of the file is unknown now; refuse further appends until reopened.
-            self.read_only = Some(format!("append failed: {e}"));
-            self.current = None;
-            return Err(io_at(&path)(e));
-        }
+        let start = file.metadata().map(|m| m.len());
+        let written = start.and_then(|start| {
+            file.write_all(&buf)
+                .and_then(|()| file.sync_data())
+                .map(|()| start)
+        });
+        let start = match written {
+            Ok(s) => s,
+            Err(e) => {
+                // The state of the file is unknown now; refuse further appends until reopened.
+                self.read_only = Some(format!("append failed: {e}"));
+                self.current = None;
+                return Err(io_at(&path)(e));
+            }
+        };
         let hash = blake3::hash(line.as_bytes()).to_hex().to_string();
+        let pos = Position {
+            file: rel(&self.dir, &path),
+            start,
+            end: start + line.len() as u64,
+        };
         self.last_seq = seq;
         self.last_hash.clone_from(&hash);
         self.last_ts = Some(file_ts);
-        Ok(Appended { seq, hash })
+        self.last_pos = Some(pos.clone());
+        self.max_v = self.max_v.max(VERSION);
+        Ok(Appended { seq, hash, pos })
     }
 
     fn file(&mut self, path: &Path) -> Result<&mut File> {

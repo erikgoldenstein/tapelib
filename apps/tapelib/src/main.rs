@@ -366,6 +366,9 @@ fn run(cli: Cli) -> R {
                 },
             )?;
             print(&r);
+            if let Some(why) = &r.journal_damage {
+                return Err(format!("the journal chain does not verify: {why}").into());
+            }
             if !r.failed.is_empty() {
                 // One content can fail several checks (seal check and re-hash).
                 let n = r

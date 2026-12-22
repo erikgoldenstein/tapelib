@@ -241,35 +241,110 @@ impl Catalog {
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('hash', ?1)",
             [&e.hash],
         )?;
+        let max_v: u32 = tx
+            .query_row("SELECT value FROM meta WHERE key='max_v'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('max_v', ?1)",
+            [max_v.max(e.v).to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('pos', ?1)",
+            [json(&e.pos)?],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Applies every journal entry after the catalog's last one (S3.5 when the catalog is new).
-    pub fn catch_up(&mut self, journal_dir: &Path) -> Result<u64> {
-        let from = self.last_seq()?;
-        let mut err = None;
-        let mut n = 0;
-        let r = tapelib_journal::replay(journal_dir, |e| {
-            if e.seq > from && err.is_none() {
-                if let Err(x) = self.apply(e) {
-                    err = Some(x);
-                } else {
-                    n += 1;
-                }
-            }
-            Ok(())
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
-        let last = r.map_err(|e| Error::Invalid(e.to_string()))?;
-        if from > last {
+    /// The journal position the catalog has applied up to, to open the journal from.
+    pub fn checkpoint(&self) -> Result<Option<tapelib_journal::Checkpoint>> {
+        let get = |k: &str| -> Result<Option<String>> {
+            Ok(self
+                .db
+                .query_row("SELECT value FROM meta WHERE key=?1", [k], |r| r.get(0))
+                .optional()?)
+        };
+        let (Some(hash), Some(pos)) = (get("hash")?, get("pos")?) else {
+            return Ok(None);
+        };
+        let Ok(pos) = serde_json::from_str(&pos) else {
+            return Ok(None);
+        };
+        Ok(Some(tapelib_journal::Checkpoint {
+            seq: self.last_seq()?,
+            hash,
+            pos,
+            max_v: get("max_v")?.and_then(|v| v.parse().ok()).unwrap_or(0),
+        }))
+    }
+
+    /// Records where the journal stands when the catalog is already at its last entry (an
+    /// older catalog without a checkpoint, after a full verification).
+    pub fn set_checkpoint(&mut self, cp: &tapelib_journal::Checkpoint) -> Result<()> {
+        if self.last_seq()? != cp.seq {
             return Err(Error::Invalid(format!(
-                "catalog at seq {from} is ahead of the journal at {last}"
+                "checkpoint at seq {} but the catalog is at {}",
+                cp.seq,
+                self.last_seq()?
             )));
         }
-        Ok(n)
+        let tx = self.db.transaction()?;
+        for (k, v) in [
+            ("hash", cp.hash.clone()),
+            ("pos", json(&cp.pos)?),
+            ("max_v", cp.max_v.to_string()),
+        ] {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![k, v],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The applier for a journal walk (`Journal::open_from`, `replay_from`): applies entries
+    /// after the catalog's last one, checks that the walk passes the catalog's own last entry
+    /// (a catalog from another journal is refused), and keeps the first error for the caller
+    /// instead of aborting the walk.
+    pub fn applier(&mut self) -> Result<Applier<'_>> {
+        let from = self.last_seq()?;
+        let hash: Option<String> = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key='hash'", [], |r| r.get(0))
+            .optional()?;
+        Ok(Applier {
+            catalog: self,
+            from,
+            hash,
+            applied: 0,
+            err: None,
+        })
+    }
+
+    /// Applies every journal entry after the catalog's last one (S3.5 when the catalog is new),
+    /// reading the journal from the catalog's checkpoint when it still matches.
+    pub fn catch_up(&mut self, journal_dir: &Path) -> Result<u64> {
+        let cp = self.checkpoint()?;
+        let mut ap = self.applier()?;
+        let r = match tapelib_journal::replay_from(journal_dir, cp.as_ref(), |e| {
+            ap.apply(e);
+            Ok(())
+        }) {
+            Err(tapelib_journal::Error::Checkpoint(_)) => {
+                tapelib_journal::replay(journal_dir, |e| {
+                    ap.apply(e);
+                    Ok(())
+                })
+            }
+            r => r,
+        };
+        let last = r.map_err(|e| Error::Invalid(e.to_string()))?;
+        ap.finish(last)
     }
 
     /// Canonical text form: every table, rows sorted, for comparing live and rebuilt catalogs.
@@ -1151,4 +1226,54 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
         other => return Err(Error::UnknownKind(other.to_owned())),
     }
     Ok(())
+}
+
+/// Applies journal entries to a catalog during a walk (see [`Catalog::applier`]).
+#[derive(Debug)]
+pub struct Applier<'a> {
+    catalog: &'a mut Catalog,
+    from: u64,
+    hash: Option<String>,
+    applied: u64,
+    err: Option<Error>,
+}
+
+impl Applier<'_> {
+    /// Feeds one verified entry (in order).
+    pub fn apply(&mut self, e: &Entry) {
+        if self.err.is_some() {
+            return;
+        }
+        if e.seq == self.from
+            && let Some(h) = &self.hash
+            && *h != e.hash
+        {
+            self.err = Some(Error::Invalid(format!(
+                "the catalog's entry {} has hash {h}, the journal's {}: the catalog belongs to another journal; rebuild it",
+                e.seq, e.hash
+            )));
+            return;
+        }
+        if e.seq > self.from {
+            match self.catalog.apply(e) {
+                Ok(()) => self.applied += 1,
+                Err(x) => self.err = Some(x),
+            }
+        }
+    }
+
+    /// The outcome once the walk ended at journal seq `last`: entries applied, or the first
+    /// error.
+    pub fn finish(self, last: u64) -> Result<u64> {
+        if let Some(e) = self.err {
+            return Err(e);
+        }
+        if self.from > last {
+            return Err(Error::Invalid(format!(
+                "catalog at seq {} is ahead of the journal at {last}",
+                self.from
+            )));
+        }
+        Ok(self.applied)
+    }
 }

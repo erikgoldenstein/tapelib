@@ -1760,6 +1760,11 @@ mod sse_tests {
             payload: serde_json::value::to_raw_value(payload).unwrap(),
             prev: String::new(),
             hash: String::new(),
+            pos: tapelib_journal::Position {
+                file: String::new(),
+                start: 0,
+                end: 0,
+            },
         }
     }
 

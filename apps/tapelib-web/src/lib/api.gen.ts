@@ -1272,6 +1272,14 @@ export interface components {
                 string,
                 string
             ][];
+            /** @description Why the journal chain did not verify; an alarm like `failed`. */
+            journal_damage?: string | null;
+            /**
+             * Format: int64
+             * @description With the seal check: the journal chain was verified from its first entry up to this
+             *     seq (opening verifies only what follows the catalog's checkpoint).
+             */
+            journal_verified?: number | null;
             /** @description Contents never verified here or overdue for a full re-hash after this run. */
             overdue: number;
             rehashed: number;

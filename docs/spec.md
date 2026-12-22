@@ -97,7 +97,7 @@ the rotation reminder + 14 days.
 | ID | Rule | FMEA | Test |
 |---|---|---|---|
 | S3.1 | An entry is acknowledged only after its line is written and the file fsynced; a new file also fsyncs its directory. | J3 | `int: journal fsync order (strace-free: a failing-fsync store)` |
-| S3.2 | Replay verifies the whole chain (`seq` continuity, `prev` hashes) and refuses to continue past a break, naming the entry. | J3 | `unit: tampered entry, missing entry, reordered files` |
+| S3.2 | Replay verifies the chain (`seq` continuity, `prev` hashes) and refuses to continue past a break, naming the entry. Opening the archive verifies from the catalog's checkpoint (the last applied entry, re-checked byte for byte) or, without a usable one, from the start; the daily seal check verifies the whole chain up to the current entry and reports damage as an alarm. A catalog whose last entry is not in the journal is refused. | J3 | `unit: tampered entry, missing entry, reordered files, checkpoint mismatch, damage before checkpoint` |
 | S3.3 | Recovery: a last line without `\n` or not parsable is a torn write (never acknowledged, by S3.1); it is moved to `journal/torn/<file>.<seq>` and the file truncated to the last complete line. Damage anywhere else stops the journal (read-only mode, alert). | J3, T3 | `unit: torn tail recovered`, `unit: mid-file damage refused` |
 | S3.4 | Schema evolution: readers accept every past `v`; an unknown `kind` or a newer `v` puts the writer in read-only mode instead of guessing. | J1 | `unit: future entry → read-only` |
 | S3.5 | `rebuild-catalog` = replay journal + read manifests; the result is identical to the live catalog after a canonical dump. | J1, J2, J7 | `sim: delete catalog → rebuild → diff empty` |

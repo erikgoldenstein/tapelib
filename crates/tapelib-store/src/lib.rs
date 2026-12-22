@@ -235,16 +235,38 @@ impl Archive {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::Locked(lock_path.clone()))?;
 
-        let (journal, rec) = Journal::open(&Self::journal_dir(&cfg.root))?;
+        // One pass over the journal: verify it from the catalog's checkpoint (or from the
+        // start) and catch the catalog up in the same walk. Opening thus costs what was
+        // written since the last run, not the whole history; the prefix is verified on a
+        // schedule (`verify_journal`).
+        let jdir = Self::journal_dir(&cfg.root);
+        let db = cfg.root.join("catalog/catalog.db");
+        let mut catalog = Catalog::open(&db)?;
         let mut notes = Vec::new();
+        let cp = catalog.checkpoint()?;
+        let (journal, rec, applied) = match open_journal(&jdir, &mut catalog, cp.as_ref()) {
+            Err(Error::Journal(tapelib_journal::Error::Checkpoint(why))) => {
+                notes.push(format!(
+                    "journal: catalog checkpoint not usable ({why}); verified the whole chain"
+                ));
+                open_journal(&jdir, &mut catalog, None)?
+            }
+            r => r?,
+        };
         if let Some(t) = &rec.torn {
             notes.push(format!("journal: torn tail moved to {}", t.display()));
         }
         let mut read_only = rec.read_only.clone();
-        let db = cfg.root.join("catalog/catalog.db");
-        let mut catalog = Catalog::open(&db)?;
-        match catalog.catch_up(&Self::journal_dir(&cfg.root)) {
-            Ok(_) => {}
+        match applied {
+            Ok(_) => {
+                // A catalog from before checkpoints: record one now that the chain is verified.
+                if cp.is_none()
+                    && let Some(jcp) = journal.checkpoint()
+                    && catalog.last_seq()? == jcp.seq
+                {
+                    catalog.set_checkpoint(&jcp)?;
+                }
+            }
             Err(tapelib_catalog::Error::UnknownKind(k)) => {
                 read_only = Some(format!(
                     "journal has event kind {k:?} this version does not know (S3.4)"
@@ -301,6 +323,7 @@ impl Archive {
             payload: raw,
             prev: String::new(),
             hash: appended.hash,
+            pos: appended.pos,
         };
         self.catalog.apply(&entry)?;
         if let Some(f) = &self.on_event {
@@ -1094,4 +1117,23 @@ impl Archive {
         }
         Ok(normalized)
     }
+}
+
+/// Opens the journal from `cp` and applies what follows to the catalog in the same walk.
+fn open_journal(
+    dir: &Path,
+    catalog: &mut Catalog,
+    cp: Option<&tapelib_journal::Checkpoint>,
+) -> Result<(
+    Journal,
+    tapelib_journal::Recovery,
+    std::result::Result<u64, tapelib_catalog::Error>,
+)> {
+    let mut ap = catalog.applier()?;
+    let (journal, rec) = Journal::open_from(dir, cp, |e| {
+        ap.apply(e);
+        Ok(())
+    })?;
+    let applied = ap.finish(journal.last_seq());
+    Ok((journal, rec, applied))
 }

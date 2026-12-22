@@ -77,6 +77,13 @@ pub struct RunReport {
     pub seal_changed: Vec<(ContentId, String)>,
     /// Contents never verified here or overdue for a full re-hash after this run.
     pub overdue: usize,
+    /// With the seal check: the journal chain was verified from its first entry up to this
+    /// seq (opening verifies only what follows the catalog's checkpoint).
+    #[serde(default)]
+    pub journal_verified: Option<u64>,
+    /// Why the journal chain did not verify; an alarm like `failed`.
+    #[serde(default)]
+    pub journal_damage: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +135,8 @@ pub struct FixityPlan {
     ingests: Vec<IngestCheck>,
     /// Last re-hash per content at this location.
     hashed: BTreeMap<ContentId, Timestamp>,
+    /// Journal directory and the last entry to verify the chain up to (with the seal check).
+    journal: Option<(PathBuf, tapelib_journal::Checkpoint)>,
 }
 
 /// One batch of re-hash results.
@@ -149,6 +158,8 @@ pub struct FixityOutcome {
     /// Seal check: unchanged (content, holder) and changed (content, path).
     seal: Option<(Vec<(ContentId, IngestId)>, Vec<(ContentId, String)>)>,
     batches: Vec<Batch>,
+    /// Journal chain check: the seq verified, or the damage found.
+    journal: Option<std::result::Result<u64, String>>,
 }
 
 fn rehash_items(method: Method, tool_suffix: &'static str, list: &[&Item]) -> Batch {
@@ -201,7 +212,18 @@ impl FixityPlan {
             items,
             ingests,
             hashed,
+            journal,
         } = self;
+        let journal = journal.map(
+            |(dir, cp)| match tapelib_journal::verify_upto(&dir, cp.seq) {
+                Ok(h) if h == cp.hash => Ok(cp.seq),
+                Ok(h) => Err(format!(
+                    "entry {} hashes to {h}, the writer has {}",
+                    cp.seq, cp.hash
+                )),
+                Err(e) => Err(e.to_string()),
+            },
+        );
         // Contents re-hashed in this run are not re-hashed or sampled again in it.
         let mut done: BTreeSet<ContentId> = BTreeSet::new();
         let mut batches = Vec::new();
@@ -315,6 +337,7 @@ impl FixityPlan {
             policy,
             seal,
             batches,
+            journal,
         }
     }
 }
@@ -495,6 +518,13 @@ impl Archive {
             items,
             ingests,
             hashed: self.last_rehash(&self.cfg.location.id)?,
+            journal: if o.seal_check {
+                self.journal
+                    .checkpoint()
+                    .map(|cp| (self.journal.dir().to_owned(), cp))
+            } else {
+                None
+            },
         })
     }
 
@@ -535,6 +565,13 @@ impl Archive {
                 )?;
             }
             report.seal_changed = suspect;
+        }
+        match out.journal {
+            Some(Ok(seq)) => report.journal_verified = Some(seq),
+            Some(Err(why)) => {
+                report.journal_damage = Some(why);
+            }
+            None => {}
         }
         for b in out.batches {
             report.rehashed += b.ok.len() + b.failed.len();

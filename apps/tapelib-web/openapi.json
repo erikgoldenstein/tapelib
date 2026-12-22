@@ -4326,6 +4326,22 @@
               ]
             }
           },
+          "journal_damage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the journal chain did not verify; an alarm like `failed`."
+          },
+          "journal_verified": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "With the seal check: the journal chain was verified from its first entry up to this\nseq (opening verifies only what follows the catalog's checkpoint).",
+            "minimum": 0
+          },
           "overdue": {
             "type": "integer",
             "description": "Contents never verified here or overdue for a full re-hash after this run.",
