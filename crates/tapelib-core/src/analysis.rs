@@ -96,6 +96,10 @@ pub struct SegmentObservation {
     /// True when a sudden violent impact / crash / tumble spike occurs inside this window.
     #[serde(default)]
     pub impact: bool,
+    /// Contiguous sampling span index (segments across disjoint sparse bursts have distinct
+    /// span IDs and are never merged across uncovered temporal gaps).
+    #[serde(default)]
+    pub coverage_span: u32,
     /// Concise transparent tags describing observed traits (`sharp`, `soft-focus`, `smooth-motion`,
     /// `fast-motion`, `static`, `shaky`, `impact`, `dark`, `overexposed`, `clipped-highlights`,
     /// `scene-cut`).
@@ -240,6 +244,10 @@ pub struct ClipAnalysisSummary {
     /// Quantized `0..=100` per-bucket crushed-shadow fraction strip (≤24 buckets, peak-preserving).
     #[serde(default)]
     pub shadow_strip: Vec<u8>,
+    /// Optional per-bucket coverage mask (`true` = observed, `false` = uncovered temporal gap).
+    /// Empty means legacy dense summary (all buckets treated as observed).
+    #[serde(default)]
+    pub coverage_mask: Vec<bool>,
 }
 
 impl ClipAnalysis {
@@ -254,6 +262,7 @@ impl ClipAnalysis {
         let shake_strip = downsample_metric(&self.segments, 24, |s| s.shake, true);
         let highlight_strip = downsample_metric(&self.segments, 24, |s| s.highlight_clip, true);
         let shadow_strip = downsample_metric(&self.segments, 24, |s| s.shadow_clip, true);
+        let coverage_mask = compute_coverage_mask(&self.segments, self.duration_s, strip.len());
         ClipAnalysisSummary {
             analyzer: self.analyzer.clone(),
             version: self.version,
@@ -281,6 +290,7 @@ impl ClipAnalysis {
             shake_strip,
             highlight_strip,
             shadow_strip,
+            coverage_mask,
         }
     }
 }
@@ -517,7 +527,13 @@ impl SelectFilter {
         }
         let mut flags = Vec::with_capacity(n);
         let mut hits = 0usize;
+        let mut covered = 0usize;
         for i in 0..n {
+            if sum.coverage_mask.get(i).copied() == Some(false) {
+                flags.push(false);
+                continue;
+            }
+            covered += 1;
             let focus = f32::from(sum.focus_strip[i]) / 100.0;
             let exposure = f32::from(sum.exposure_strip[i]) / 100.0;
             let motion = f32::from(sum.motion_strip[i]) / 100.0;
@@ -542,12 +558,19 @@ impl SelectFilter {
             flags.push(ok);
         }
         #[allow(clippy::cast_precision_loss)]
-        (flags, hits as f32 / n as f32)
+        let ratio = if covered == 0 {
+            0.0
+        } else {
+            hits as f32 / covered as f32
+        };
+        (flags, ratio)
     }
 
     /// Extracts merged contiguous matching moments from a full [`ClipAnalysis`].
+    /// Never merges segments across temporal gaps or disjoint sparse coverage spans.
     #[must_use]
     pub fn extract_moments(&self, analysis: &ClipAnalysis) -> Vec<SelectMoment> {
+        const GAP_TOLERANCE_S: f64 = 0.25;
         let segs = &analysis.segments;
         let mut out = Vec::new();
         let mut i = 0;
@@ -557,7 +580,12 @@ impl SelectFilter {
                 continue;
             }
             let start = i;
-            while i < segs.len() && self.matches_segment(&segs[i]) {
+            i += 1;
+            while i < segs.len()
+                && self.matches_segment(&segs[i])
+                && segs[i].coverage_span == segs[i - 1].coverage_span
+                && segs[i].start_s <= segs[i - 1].end_s + GAP_TOLERANCE_S
+            {
                 i += 1;
             }
             let slice = &segs[start..i];
@@ -638,6 +666,41 @@ fn downsample_metric(
     out
 }
 
+fn compute_coverage_mask(
+    segments: &[SegmentObservation],
+    duration_s: f64,
+    buckets: usize,
+) -> Vec<bool> {
+    if segments.is_empty() || buckets == 0 || duration_s <= 0.0 {
+        return Vec::new();
+    }
+    let span_count = segments
+        .iter()
+        .map(|s| s.coverage_span)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let covered_s: f64 = segments
+        .iter()
+        .map(|s| (s.end_s - s.start_s).max(0.0))
+        .sum();
+    // Dense coverage: omit mask to keep legacy summaries compact.
+    if span_count <= 1 && covered_s >= duration_s * 0.85 {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let bucket_w = duration_s / buckets as f64;
+    (0..buckets)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let b_start = i as f64 * bucket_w;
+            let b_end = b_start + bucket_w;
+            segments
+                .iter()
+                .any(|s| s.end_s > b_start && s.start_s < b_end)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,8 +733,51 @@ mod tests {
             contrast: 0.6,
             scene_cut: false,
             impact,
+            coverage_span: 0,
             flags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn extract_moments_does_not_bridge_sparse_gaps() {
+        let mut s1 = seg(0.0, 1.0, 0.85, 0.80, 0.45, 0.08, false);
+        s1.coverage_span = 0;
+        let mut s2 = seg(30.0, 31.0, 0.85, 0.80, 0.45, 0.08, false);
+        s2.coverage_span = 1;
+        let analysis = ClipAnalysis {
+            analyzer: CLIP_QUALITY_ANALYZER.to_owned(),
+            version: CLIP_QUALITY_VERSION,
+            duration_s: 60.0,
+            overall_score: 0.8,
+            rating: QualityBand::Good,
+            summary: String::new(),
+            best_window: None,
+            flags: Vec::new(),
+            scene_cuts: Vec::new(),
+            impact_times: Vec::new(),
+            mean_sharpness: 0.85,
+            mean_exposure: 0.80,
+            mean_stability: 0.92,
+            mean_motion: 0.45,
+            max_motion: 0.45,
+            mean_shake: 0.08,
+            max_shake: 0.08,
+            mean_luma: 0.5,
+            mean_shadow_clip: 0.0,
+            mean_highlight_clip: 0.0,
+            segments: vec![s1, s2],
+            proposals: Vec::new(),
+        };
+        let mut f = SelectLens::CinematicSmooth.filter();
+        f.min_duration_s = 0.5;
+        let moments = f.extract_moments(&analysis);
+        assert_eq!(
+            moments.len(),
+            2,
+            "must not bridge a 29s gap into one moment"
+        );
+        assert!((moments[0].end_s - 1.0).abs() < 1e-6);
+        assert!((moments[1].start_s - 30.0).abs() < 1e-6);
     }
 
     #[test]

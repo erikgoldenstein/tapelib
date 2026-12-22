@@ -58,7 +58,7 @@ pub fn decode_gray(w: usize, h: usize, px: &[u8]) -> Option<i64> {
     let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| px[y * w + x]);
     img.detect_grids().into_iter().find_map(|g| {
         let (_, text) = g.decode().ok()?;
-        text.strip_prefix(PREFIX)?.trim().parse().ok()
+        tapelib_analysis::marker::MarkerCodec::parse(&text).map(|m| m.unix_ms)
     })
 }
 

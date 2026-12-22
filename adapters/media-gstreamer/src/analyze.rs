@@ -892,6 +892,7 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             contrast,
             scene_cut,
             impact,
+            coverage_span: 0,
             flags,
         });
     }

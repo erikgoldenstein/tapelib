@@ -3022,6 +3022,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapelib-analysis"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tapelib-core",
+ "thiserror",
+ "utoipa",
+]
+
+[[package]]
 name = "tapelib-api"
 version = "0.0.0"
 dependencies = [
@@ -3062,6 +3075,7 @@ dependencies = [
  "rqrr",
  "serde",
  "serde_json",
+ "tapelib-analysis",
  "tapelib-core",
 ]
 
@@ -3106,6 +3120,7 @@ dependencies = [
  "rqrr",
  "serde",
  "serde_json",
+ "tapelib-analysis",
  "tempfile",
  "tiny_http",
  "walkdir",

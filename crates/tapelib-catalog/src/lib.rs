@@ -41,7 +41,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// another version is emptied on open and rebuilt from the journal (the journal is the truth).
 /// 2: the latest sealed holder of a content wins (a re-ingest replaces a copy that failed).
 /// 3: `asset_tags` table for hierarchical project tags.
-pub const PROJECTION: u32 = 3;
+/// 4: `annotation_decisions` table for durable `annotation.accepted` / `annotation.rejected` events.
+pub const PROJECTION: u32 = 4;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -79,6 +80,16 @@ CREATE INDEX IF NOT EXISTS asset_tags_tag ON asset_tags(tag);
 CREATE TABLE IF NOT EXISTS sweeps (
   seq INTEGER PRIMARY KEY, location TEXT NOT NULL, at TEXT NOT NULL, covered INTEGER NOT NULL,
   digest TEXT NOT NULL, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS annotation_decisions (
+  seq INTEGER PRIMARY KEY,
+  decision TEXT NOT NULL,
+  proposal_id TEXT NOT NULL,
+  semantic_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  at TEXT NOT NULL,
+  body TEXT NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS annotation_decisions_proposal ON annotation_decisions(proposal_id);
+CREATE INDEX IF NOT EXISTS annotation_decisions_semantic ON annotation_decisions(semantic_key);
 CREATE INDEX IF NOT EXISTS sweeps_location_at ON sweeps(location, at);
 CREATE INDEX IF NOT EXISTS verifications_content ON verifications(content, location);
 ";
@@ -139,6 +150,23 @@ pub struct VerificationDetailRow {
     pub ok: bool,
     pub method: Option<String>,
     pub uncached: Option<bool>,
+}
+
+/// One projected `annotation.accepted` or `annotation.rejected` journal row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationDecisionRow {
+    pub seq: u64,
+    pub proposal_id: String,
+    pub semantic_key: String,
+    pub kind: String,
+    pub at: String,
+    pub body: AnnotationDecisionBody,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnnotationDecisionBody {
+    Accepted(event::AnnotationAccepted),
+    Rejected(event::AnnotationRejected),
 }
 
 fn domain_str(d: FailureDomain) -> &'static str {
@@ -381,6 +409,7 @@ impl Catalog {
             ("renders", "project"),
             ("asset_tags", "content, tag"),
             ("sweeps", "seq"),
+            ("annotation_decisions", "seq"),
         ] {
             let _ = writeln!(out, "## {table}");
             let mut st = self
@@ -904,6 +933,53 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Durable annotation decisions (`annotation.accepted` / `annotation.rejected`) in journal order.
+    pub fn annotation_decisions(&self) -> Result<Vec<AnnotationDecisionRow>> {
+        let mut st = self.db.prepare(
+            "SELECT seq, decision, proposal_id, semantic_key, kind, at, body
+             FROM annotation_decisions ORDER BY seq",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, decision, proposal_id, semantic_key, kind_, at, body) = row?;
+            let parsed = match decision.as_str() {
+                "accepted" => AnnotationDecisionBody::Accepted(
+                    serde_json::from_str(&body)
+                        .map_err(|e| Error::Invalid(format!("annotation.accepted {seq}: {e}")))?,
+                ),
+                "rejected" => AnnotationDecisionBody::Rejected(
+                    serde_json::from_str(&body)
+                        .map_err(|e| Error::Invalid(format!("annotation.rejected {seq}: {e}")))?,
+                ),
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unknown annotation decision {other}"
+                    )));
+                }
+            };
+            out.push(AnnotationDecisionRow {
+                seq: u64::try_from(seq).unwrap_or(0),
+                proposal_id,
+                semantic_key,
+                kind: kind_,
+                at,
+                body: parsed,
+            });
+        }
+        Ok(out)
+    }
+
     /// The carrier facts recorded when an ingest was detected.
     pub fn carrier(&self, id: IngestId) -> Result<Option<tapelib_core::ingest::CarrierFacts>> {
         let s: Option<String> = self
@@ -1233,6 +1309,36 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             for c in &covered {
                 latest.execute(params![c.to_string(), p.location, at])?;
             }
+        }
+        kind::ANNOTATION_ACCEPTED => {
+            let p: event::AnnotationAccepted = payload(e)?;
+            tx.execute(
+                "INSERT INTO annotation_decisions(seq, decision, proposal_id, semantic_key, kind, at, body)
+                 VALUES (?1, 'accepted', ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?,
+                    p.proposal_id,
+                    p.semantic_key,
+                    p.kind,
+                    ts(e.ts),
+                    json(&p)?,
+                ],
+            )?;
+        }
+        kind::ANNOTATION_REJECTED => {
+            let p: event::AnnotationRejected = payload(e)?;
+            tx.execute(
+                "INSERT INTO annotation_decisions(seq, decision, proposal_id, semantic_key, kind, at, body)
+                 VALUES (?1, 'rejected', ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?,
+                    p.proposal_id,
+                    p.semantic_key,
+                    p.kind,
+                    ts(e.ts),
+                    json(&p)?,
+                ],
+            )?;
         }
         other => return Err(Error::UnknownKind(other.to_owned())),
     }

@@ -19,7 +19,7 @@ pub fn payload(unix_ms: i64) -> String {
 
 #[must_use]
 pub fn parse_payload(s: &str) -> Option<i64> {
-    s.strip_prefix(PREFIX)?.parse().ok()
+    tapelib_analysis::marker::MarkerCodec::parse(s).map(|m| m.unix_ms)
 }
 
 /// A QR code as a square boolean matrix (true = dark), with its side length in modules.

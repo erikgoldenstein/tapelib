@@ -39,6 +39,10 @@ pub mod kind {
     /// A seal-check sweep: every sealed content at a location, except the listed ones, was
     /// found unchanged since its seal. One small entry per run, whatever the archive size.
     pub const SWEEP: &str = "fixity.sweep";
+    /// An accepted analysis proposal or user/policy annotation decision (docs/content-analysis.md).
+    pub const ANNOTATION_ACCEPTED: &str = "annotation.accepted";
+    /// A rejected analysis proposal (suppressed across identical reanalysis).
+    pub const ANNOTATION_REJECTED: &str = "annotation.rejected";
     /// Every kind this version understands; anything else puts a writer in read-only mode.
     pub const ALL: &[&str] = &[
         LOCATION,
@@ -61,6 +65,8 @@ pub mod kind {
         SHOOT,
         TAGS,
         SWEEP,
+        ANNOTATION_ACCEPTED,
+        ANNOTATION_REJECTED,
     ];
 }
 
@@ -351,4 +357,136 @@ pub struct TagChange {
     pub add: Vec<String>,
     #[serde(default)]
     pub remove: Vec<String>,
+}
+
+/// Byte-safe identifier of one file occurrence within a sealed ingest manifest.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OccurrenceKey {
+    pub ingest: IngestId,
+    /// Raw path bytes from the carrier manifest (lossless for non-UTF-8 paths).
+    pub path: Vec<u8>,
+}
+
+/// A point in one recording's original-relative media timeline.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MediaPointRef {
+    pub content: ContentId,
+    /// Microseconds from the start of the recording's original timeline.
+    pub media_us: i64,
+}
+
+/// Durable target scope of an accepted or rejected annotation decision.
+/// Self-contained so catalog replay never depends on derived analysis artifacts.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum AnnotationTarget {
+    Clip {
+        content: ContentId,
+    },
+    Range {
+        content: ContentId,
+        start_us: i64,
+        end_us: i64,
+    },
+    Session {
+        device: String,
+        first_occurrence: OccurrenceKey,
+    },
+    Window {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+        start: jiff::Timestamp,
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+        end: jiff::Timestamp,
+        #[serde(default)]
+        devices: Vec<String>,
+    },
+    Shoot {
+        shoot: ContentId,
+    },
+    Relation {
+        points: Vec<MediaPointRef>,
+    },
+}
+
+/// Reference to one validated observation record that backed an annotation decision.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationEvidence {
+    pub run_id: String,
+    pub ordinal: u64,
+}
+
+/// Provenance authority tier for a durable annotation fact.
+/// Kept distinct from confidence and from who accepted it (an auto-accepted marker measurement
+/// remains `Measurement`, never acquiring `User` authority).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnnotationSource {
+    Inferred,
+    Metadata,
+    Measurement,
+    User,
+}
+
+/// Versioned identity of an interpreter rule that produced a proposal.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleRef {
+    pub id: String,
+    pub version: u32,
+}
+
+/// Who or what accepted or rejected an annotation proposal.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum DecisionActor {
+    User { actor: String },
+    Policy { name: String, version: u32 },
+}
+
+/// Durable journal record (`annotation.accepted`): self-contained fact + provenance + scope so
+/// deleting all derived analysis artifacts and rebuilding the catalog preserves every decision.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnnotationAccepted {
+    pub schema: u32,
+    pub proposal_id: String,
+    /// Stable semantic fingerprint across equivalent interpreter revisions.
+    pub semantic_key: String,
+    /// Annotation kind: `clock-offset`, `location`, `project`, `note`, `tag`, `person`, `chapter`, ...
+    pub kind: String,
+    pub target: AnnotationTarget,
+    /// Self-contained accepted payload value (must reconstruct the fact without observations).
+    pub value: serde_json::Value,
+    pub source: AnnotationSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<RuleRef>,
+    #[serde(default)]
+    pub evidence: Vec<AnnotationEvidence>,
+    pub actor: DecisionActor,
+    /// Earlier journal sequence number superseded or reversed by this decision, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_seq: Option<u64>,
+}
+
+/// Durable journal record (`annotation.rejected`): suppresses a proposal across identical
+/// reanalysis and supports explicit reversal via `supersedes_seq`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationRejected {
+    pub schema: u32,
+    pub proposal_id: String,
+    pub semantic_key: String,
+    pub kind: String,
+    pub target: AnnotationTarget,
+    pub actor: DecisionActor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_seq: Option<u64>,
 }
