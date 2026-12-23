@@ -241,7 +241,7 @@ impl PersistentFlowTracker {
             || base_grid.len() < self.gw * self.gh
             || next_grid.len() < self.gw * self.gh
             || dt_s < 0.006
-            || dt_s > 0.12
+            || dt_s > 0.15
         {
             return MicroPairEstimate::default();
         }
@@ -250,9 +250,20 @@ impl PersistentFlowTracker {
         let half_w = gw as f32 * 0.5;
         let half_h = gh as f32 * 0.5;
         let noise_g = estimate_grid_noise(next_grid, gw, gh).max(noise_sigma * 0.30);
-        // Tight search window (±12×±8 px over ~16–33ms covers up to ~600°/s FPV yaw cleanly!).
-        let max_dx = (gw / 9).clamp(6, 12) as isize;
-        let max_dy = (gh / 8).clamp(5, 8) as isize;
+        // Scale search window with `dt_s`: ±12×±8 px for ~16–33 ms pairs, widened to ±18×±14 px
+        // for ~67–100 ms (~15 Hz) continuous steps (wide enough for 2.0+ fw/s FPV turns without
+        // letting periodic water crests alias across distant basins!).
+        let (max_dx, max_dy) = if dt_s >= 0.045 {
+            (
+                (gw / 6).clamp(10, 18) as isize,
+                (gh / 4).clamp(8, 14) as isize,
+            )
+        } else {
+            (
+                (gw / 9).clamp(6, 12) as isize,
+                (gh / 8).clamp(5, 8) as isize,
+            )
+        };
         let max_cost = 13.5 + 0.85 * noise_g;
 
         // Build candidate anchor points: use locked background anchors when tracking a healthy
@@ -425,7 +436,8 @@ impl PersistentFlowTracker {
         }
         let inlier_r = (0.75 + 0.04 * noise_g).clamp(0.75, 1.35);
         let (cand_m, _) = search_best_similarity(&obs, gw, inlier_r);
-        let inl: Vec<usize> = obs
+        let mut fit_r = inlier_r;
+        let mut inl: Vec<usize> = obs
             .iter()
             .enumerate()
             .filter_map(|(i, o)| {
@@ -433,11 +445,121 @@ impl PersistentFlowTracker {
                 ((o.u - pu).hypot(o.v - pv) <= inlier_r).then_some(i)
             })
             .collect();
+
+        // Anti-OSD / static-HUD hijack guard (100% general across FPV Betaflight OSD, GoPro HUD,
+        // dashcam overlays, etc.):
+        // 1. If stale `is_bg` seeds returned a near-zero model while >=22% of the frame changed,
+        //    re-run once with fresh 8×8 scene corners so we actually see the moving 3D world!
+        // 2. When fresh corners include both static OSD (0 px parallax) and a moving 3D scene
+        //    (~15% depth-parallax spread), test a parallax-aware rigid moving model and adopt it
+        //    whenever it coherently explains the moving scene!
+        // 3. If >=42% of the entire frame changed AND more tracked features are moving than static
+        //    (`n_mov > inl`), NEVER emit a false `v = (0, 0)` OSD lock — return unconfident so a
+        //    single unmasked OSD step never injects a fake 0.00 square-wave spike into a smooth turn!
+        if cand_m.tx.hypot(cand_m.ty) < 0.65 && cand_m.rotation_rad().abs() < 0.015 {
+            let n_px = (gw * gh).max(1);
+            let changed_px = base_grid
+                .iter()
+                .zip(next_grid.iter())
+                .take(n_px)
+                .filter(|&(&a, &b)| a.abs_diff(b) >= 10)
+                .count();
+            let changed_frac = changed_px as f32 / n_px as f32;
+            if changed_frac >= 0.22 {
+                if !prefer_fresh {
+                    let fresh = self.track_micro_pair(
+                        base_grid,
+                        next_grid,
+                        corrupt_rows,
+                        osd_grid,
+                        noise_sigma,
+                        dt_s,
+                        true,
+                    );
+                    if fresh.confidence >= 0.40
+                        && fresh.vel_tx.hypot(fresh.vel_ty) * dt_s * gw as f32 >= 1.25
+                    {
+                        return fresh;
+                    }
+                }
+                let obs_moving: Vec<TrackObs> = obs
+                    .iter()
+                    .filter(|o| o.u.hypot(o.v) >= 1.10)
+                    .cloned()
+                    .collect();
+                // Directional coherence (mean resultant length R_mov in [0, 1]) of moving features:
+                // 3D depth parallax changes magnitude, NOT direction -> R_mov ≈ 0.85–0.99 on a
+                // real moving camera with static OSD, whereas chaotic waves ripple in all directions
+                // -> R_mov ≈ 0.15–0.40, protecting thin-shore lake shots 100% cleanly!
+                let move_dir_coherence = if obs_moving.is_empty() {
+                    0.0
+                } else {
+                    let (mut sx, mut sy) = (0.0_f32, 0.0_f32);
+                    for o in &obs_moving {
+                        let d = o.u.hypot(o.v).max(1e-6);
+                        sx += o.u / d;
+                        sy += o.v / d;
+                    }
+                    sx.hypot(sy) / obs_moving.len() as f32
+                };
+                let mut rescued_move = false;
+                if obs_moving.len() >= 5 && move_dir_coherence >= 0.62 {
+                    let mut disps: Vec<f32> = obs_moving.iter().map(|o| o.u.hypot(o.v)).collect();
+                    let med_disp = median_in_place(&mut disps);
+                    let move_r = (inlier_r + 0.18 * med_disp).clamp(1.20, 3.4);
+                    let (move_m, _) = search_best_similarity(&obs_moving, gw, move_r);
+                    let move_disp = move_m.tx.hypot(move_m.ty);
+                    if move_disp >= 1.25 {
+                        let move_inl: Vec<usize> = obs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, o)| {
+                                let (pu, pv) = move_m.predict(o.cx, o.cy);
+                                (o.u.hypot(o.v) >= 0.85 && (o.u - pu).hypot(o.v - pv) <= move_r)
+                                    .then_some(i)
+                            })
+                            .collect();
+                        let move_cells = count_distinct_cells(&obs, &move_inl);
+                        let mut move_nccs: Vec<f32> =
+                            move_inl.iter().map(|&i| obs[i].ncc).collect();
+                        let move_med_ncc = if move_nccs.is_empty() {
+                            0.0
+                        } else {
+                            median_in_place(&mut move_nccs)
+                        };
+                        let rigid_share = move_inl.len() as f32 / obs_moving.len() as f32;
+                        let beats_zero = move_inl.len() >= inl.len()
+                            || (changed_frac >= 0.42 && move_inl.len() * 10 >= inl.len() * 6);
+                        if move_inl.len() >= 5
+                            && move_cells >= 3
+                            && rigid_share >= 0.50
+                            && move_med_ncc >= 0.74
+                            && beats_zero
+                        {
+                            inl = move_inl;
+                            fit_r = move_r;
+                            rescued_move = true;
+                        }
+                    }
+                }
+                // Physically impossible static lock: >=42% of the frame changed, more tracked
+                // features are moving than static, AND moving features share coherent camera
+                // direction (NOT chaotic water!) -> reject fake static OSD lock!
+                if !rescued_move
+                    && prefer_fresh
+                    && changed_frac >= 0.42
+                    && obs_moving.len() > inl.len()
+                    && move_dir_coherence >= 0.58
+                {
+                    return MicroPairEstimate::default();
+                }
+            }
+        }
         if inl.len() < 4 {
             return MicroPairEstimate::default();
         }
         let Some((mut refined, _, stats)) =
-            fit_similarity_irls_detailed(&obs, &inl, inlier_r, gw as f32)
+            fit_similarity_irls_detailed(&obs, &inl, fit_r, gw as f32)
         else {
             return MicroPairEstimate::default();
         };

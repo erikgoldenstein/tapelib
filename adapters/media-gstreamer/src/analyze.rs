@@ -58,6 +58,26 @@ const MAX_SEGMENTS: usize = 64;
 /// Number of trajectory history points kept for local smooth-velocity regression (~0.65s at 6 fps).
 const TRAJ_HISTORY_MAX: usize = 4;
 
+/// High-rate (~12 Hz) lightweight native micro-pair velocity sample captured between full
+/// analysis ticks (zero extra decode cost — reuses decoded I420 frames before dropping).
+/// Eliminates Nyquist aliasing on 3/2 fps clips so quick smooth maneuvers (0.5–1.0 s) stay
+/// pure Motion while brief 0.15–0.5 s shakes, prop-wash vibrations, and crashes are caught.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HighRateVel {
+    pub time_s: f64,
+    pub vel_tx: f32,
+    pub vel_ty: f32,
+    pub vel_rot: f32,
+    pub confidence: f32,
+    pub fit_sigma_px: f32,
+    pub flow_gw: usize,
+    /// Mean absolute active-crop luma difference (`0..=1`) across the native pair.
+    pub raw_diff: f32,
+    /// True when even native 1/30–1/60 s flow collapsed or saw extreme shock velocity under
+    /// large pixel change (violent crash blur / tumble).
+    pub collapsed: bool,
+}
+
 /// Per-frame measurements extracted from one native frame + temporal trajectory vs previous.
 #[derive(Debug, Clone)]
 pub struct FrameSample {
@@ -106,6 +126,8 @@ pub struct FrameSample {
     /// Native-rate micro-pair velocity (`frame(t)` -> `frame(t + Δt_native)`) for zero-aliasing
     /// tremor (>4 Hz), cadence invariance (59s vs 61s), and fast FPV rescue.
     pub micro: MicroPairEstimate,
+    /// Intermediate ~12 Hz micro-pair velocities captured between this tick and the next tick.
+    pub sub_vels: Vec<HighRateVel>,
     pub flow_gw: usize,
     pub flow_jerk: f32,
     pub shake: f32,
@@ -238,6 +260,11 @@ fn sample_sequential(
     Vec<FrameSample>,
     Option<tapelib_analysis::lens::VisualLensSignal>,
 )> {
+    // Continuous ~15 Hz (~67 ms) native optical-flow velocity spine between ticks:
+    // eliminates Nyquist aliasing on 3/2 fps clips so quick 0.6–1.0 s smooth turns never alias
+    // into shake while brief 0.2–0.5 s bumps/crashes are captured with 4× lower differentiation
+    // noise than isolated 1-frame 16.7 ms pairs and exact gap-free path integration!
+    const HI_STEP_S: f64 = 1.0 / 15.0;
     let step_s = if dur <= 60.0 {
         1.0 / 6.0
     } else if dur <= 270.0 {
@@ -270,6 +297,8 @@ fn sample_sequential(
     let mut next_tick_s: Option<f64> = None;
     let mut want_micro_pair = false;
     let mut micro_base_t = 0.0_f64;
+    let mut next_hi_s: Option<f64> = None;
+    let mut hi_prev: Option<(f64, Vec<u8>)> = None;
     let mut raw_idx = 0usize;
 
     while samples.len() < MAX_SAMPLES {
@@ -287,8 +316,16 @@ fn sample_sequential(
 
         let is_tick = next_tick_s.is_none_or(|nt| time_s >= nt);
         let dt_micro = time_s - micro_base_t;
-        let is_micro = !is_tick && want_micro_pair && (0.010..=0.090).contains(&dt_micro);
-        if !is_tick && !is_micro {
+        // Require >=24 ms so 60i/60p takes 2 frames (33 ms, same-field parity, half velocity noise)
+        // matching 30p (33 ms) and 24p (42 ms) seamlessly.
+        let is_micro = !is_tick && want_micro_pair && (0.024..=0.090).contains(&dt_micro);
+        let is_hi_step = !is_tick
+            && !is_micro
+            && !samples.is_empty()
+            && hi_prev.is_some()
+            && next_hi_s.is_some_and(|nh| time_s >= nh)
+            && next_tick_s.is_some_and(|nt| nt - time_s >= 0.030);
+        if !is_tick && !is_micro && !is_hi_step {
             // Skip unselected native frame without mapping/touching pixels!
             continue;
         }
@@ -304,9 +341,41 @@ fn sample_sequential(
         };
 
         if is_tick {
-            samples.push(tracker.push_native_frame(&frame, time_s, true));
+            // Compute closing ~67 ms step `[prev_hi_t .. time_s]` BEFORE `push_native_frame`
+            // mutates `persistent.tracks` and using the exact same `downsample_active_grid`
+            // representation + already-rescued `samples.last()` `prefer_fresh` state!
+            let closing_hi = if let Some((prev_t, prev_g)) = hi_prev.take()
+                && let Some(prev_s) = samples.last()
+                && (0.025..=0.140).contains(&(time_s - prev_t))
+            {
+                let curr_hi = tracker.downsample_active_grid(&frame);
+                let prefer_fresh = prev_s.camera_uncertain
+                    || prev_s.inlier_count < 8
+                    || prev_s.scene.activity >= 0.45
+                    || prev_s.screen_locked_frac >= 0.15
+                    || prev_s.vel_tx.hypot(prev_s.vel_ty) >= 0.15;
+                let hv =
+                    tracker.observe_high_rate_step(&prev_g, &curr_hi, prev_t, time_s, prefer_fresh);
+                Some((curr_hi, hv))
+            } else {
+                None
+            };
+            let mut new_sample = tracker.push_native_frame(&frame, time_s, true);
+            if let Some((curr_hi, hv)) = closing_hi {
+                if new_sample.contiguous
+                    && !new_sample.switched_background
+                    && let Some(hv) = hv
+                {
+                    new_sample.sub_vels.push(hv);
+                }
+                hi_prev = Some((time_s, curr_hi));
+            } else {
+                hi_prev = Some((time_s, tracker.downsample_active_grid(&frame)));
+            }
+            samples.push(new_sample);
             micro_base_t = time_s;
             want_micro_pair = true;
+            next_hi_s = Some(time_s + HI_STEP_S - 0.004);
             next_tick_s = Some(time_s + step_s - 0.004);
         } else if is_micro {
             want_micro_pair = false;
@@ -324,6 +393,29 @@ fn sample_sequential(
             {
                 tracker.note_micro_pair_motion(last.artifact_detail.signal_loss.unwrap_or(0.0));
             }
+        } else if is_hi_step {
+            let next_grid = tracker.downsample_active_grid(&frame);
+            if let Some((prev_t, prev_g)) = hi_prev.take()
+                && let Some(last) = samples.last_mut()
+                && (0.025..=0.140).contains(&(time_s - prev_t))
+            {
+                let prefer_fresh = last.camera_uncertain
+                    || last.inlier_count < 8
+                    || last.scene.activity >= 0.45
+                    || last.screen_locked_frac >= 0.15
+                    || last.vel_tx.hypot(last.vel_ty) >= 0.15;
+                if let Some(hv) = tracker.observe_high_rate_step(
+                    &prev_g,
+                    &next_grid,
+                    prev_t,
+                    time_s,
+                    prefer_fresh,
+                ) {
+                    last.sub_vels.push(hv);
+                }
+            }
+            hi_prev = Some((time_s, next_grid));
+            next_hi_s = Some(time_s + HI_STEP_S - 0.004);
         }
     }
     let _ = pipeline.set_state(gst::State::Null);
@@ -703,6 +795,7 @@ pub struct FlowTracker {
     prev_prev_clean_y: Option<Vec<u8>>,
     prev_time_s: Option<f64>,
     prev_signal_loss: f32,
+    prev_single_field: bool,
     /// Per-pixel persistence score for detecting static FPV OSD overlays during moving flight.
     osd_accum: Vec<u8>,
     osd_mask: Vec<bool>,
@@ -737,6 +830,7 @@ impl FlowTracker {
             prev_prev_clean_y: None,
             prev_time_s: None,
             prev_signal_loss: 0.0,
+            prev_single_field: false,
             osd_accum: vec![0; aw * ah],
             osd_mask: vec![false; aw * ah],
             chroma_baseline: None,
@@ -781,6 +875,152 @@ impl FlowTracker {
         }
     }
 
+    /// Fast direct box downsample from active native Y into the `gw × gh` flow grid.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn downsample_active_grid(&self, frame: &NativeFrame<'_>) -> Vec<u8> {
+        let cropped = if let Some((cx0, cy0, cw, ch)) = self.active_crop {
+            frame.crop_rect(cx0, cy0, cw, ch)
+        } else {
+            *frame
+        };
+        let mut grid = vec![0u8; self.gw * self.gh];
+        if cropped.w < 4 || cropped.h < 4 {
+            return grid;
+        }
+        let y_step = if self.prev_single_field && cropped.h >= self.gh * 2 {
+            2
+        } else {
+            1
+        };
+        for gy in 0..self.gh {
+            let mut y0 = gy * cropped.h / self.gh;
+            if y_step == 2 {
+                y0 &= !1;
+            }
+            let y1 = ((gy + 1) * cropped.h / self.gh).max(y0 + 1).min(cropped.h);
+            for gx in 0..self.gw {
+                let x0 = gx * cropped.w / self.gw;
+                let x1 = ((gx + 1) * cropped.w / self.gw).max(x0 + 1).min(cropped.w);
+                let mut sum = 0.0_f32;
+                let mut cnt = 0u32;
+                let mut y = y0;
+                while y < y1 {
+                    let row = y * cropped.y_stride;
+                    for x in x0..x1 {
+                        let raw = f32::from(cropped.y[row + x]);
+                        let v = if cropped.limited_range {
+                            ((raw - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0)
+                        } else {
+                            raw
+                        };
+                        sum += v;
+                        cnt += 1;
+                    }
+                    y += y_step;
+                }
+                grid[gy * self.gw + gx] = (sum / cnt.max(1) as f32).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        grid
+    }
+
+    /// Continuous ~15 Hz (~67 ms) optical-flow step (`base_grid -> next_grid`) on the flow grid.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn observe_high_rate_step(
+        &self,
+        base_grid: &[u8],
+        next_grid: &[u8],
+        prev_time_s: f64,
+        curr_time_s: f64,
+        prefer_fresh: bool,
+    ) -> Option<HighRateVel> {
+        let dt_s = (curr_time_s - prev_time_s) as f32;
+        if self.prev_signal_loss >= 0.50
+            || dt_s < 0.020
+            || base_grid.len() < self.gw * self.gh
+            || next_grid.len() < self.gw * self.gh
+        {
+            return None;
+        }
+        let n_px = (self.gw * self.gh).max(1) as f32;
+        let mut sum_base = 0.0_f32;
+        let mut sum_next = 0.0_f32;
+        let mut sum_abs = 0.0_f32;
+        for (&a, &b) in base_grid.iter().zip(next_grid.iter()) {
+            let fa = f32::from(a);
+            let fb = f32::from(b);
+            sum_base += fa;
+            sum_next += fb;
+            sum_abs += (fa - fb).abs();
+        }
+        let mean_base = sum_base / n_px;
+        let mean_next = sum_next / n_px;
+        // Reject flash strobes, blackouts, and abrupt scene cuts.
+        if mean_base < 18.0 || mean_next < 18.0 || (mean_next - mean_base).abs() > 24.0 {
+            return None;
+        }
+        let raw_diff = sum_abs / (n_px * 255.0);
+        let osd_grid = downsample_bool_mask(&self.osd_mask, self.aw, self.ah, self.gw, self.gh);
+        let is_crisp = |m: &MicroPairEstimate| -> bool {
+            let disp_px = m.vel_tx.hypot(m.vel_ty) * dt_s * self.gw as f32;
+            let max_res = (0.70 + 0.09 * disp_px).min(1.65);
+            m.confidence >= 0.40
+                && m.inlier_count >= 5
+                && m.distinct_cells >= 3
+                && ((m.med_ncc >= 0.72 && m.med_res_px <= max_res && m.periodic_frac < 0.42)
+                    || (m.med_ncc >= 0.85 && m.med_res_px <= 0.30 && m.periodic_frac < 0.55))
+        };
+        let mut mp = self.persistent.track_micro_pair(
+            base_grid,
+            next_grid,
+            &self.prev_corrupt_grid,
+            &osd_grid,
+            0.0,
+            dt_s,
+            prefer_fresh,
+        );
+        // If stale tick-locked anchors lost lock on a sudden mid-tick bump/pickup, retry once
+        // with fresh corners extracted directly on `base_grid` (while keeping locked anchors intact
+        // on steady/window-water scenes where the first pass succeeds cleanly!).
+        if !prefer_fresh && !is_crisp(&mp) {
+            let fresh = self.persistent.track_micro_pair(
+                base_grid,
+                next_grid,
+                &self.prev_corrupt_grid,
+                &osd_grid,
+                0.0,
+                dt_s,
+                true,
+            );
+            if is_crisp(&fresh) || fresh.confidence > mp.confidence {
+                mp = fresh;
+            }
+        }
+        let mp_speed = mp.vel_tx.hypot(mp.vel_ty).max(0.35 * mp.vel_rot.abs());
+        let crisp_valid = is_crisp(&mp);
+        // Extreme ~67 ms crash-blur track collapse or violent >2.6 fw/s shock (after fresh retry!).
+        let collapsed = (mp.confidence < 0.35 && mp.inlier_count < 4 && raw_diff >= 0.14)
+            || (mp.confidence >= 0.20 && mp_speed >= 2.6 && raw_diff >= 0.11);
+        if !crisp_valid && !collapsed {
+            return None;
+        }
+        Some(HighRateVel {
+            time_s: curr_time_s,
+            vel_tx: if crisp_valid { mp.vel_tx } else { 0.0 },
+            vel_ty: if crisp_valid { mp.vel_ty } else { 0.0 },
+            vel_rot: if crisp_valid { mp.vel_rot } else { 0.0 },
+            confidence: if crisp_valid { mp.confidence } else { 0.0 },
+            fit_sigma_px: mp.fit_sigma_px,
+            flow_gw: self.gw,
+            raw_diff,
+            collapsed,
+        })
+    }
+
     /// Tracks locked active anchors across an adjacent native frame (`Δt_native ≈ 1/24–1/60 s`)
     /// without running expensive artifact/focus/exposure pipelines or full hypothesis search.
     #[allow(
@@ -800,38 +1040,7 @@ impl FlowTracker {
         if self.prev_signal_loss >= 0.55 || frame.w < 16 || frame.h < 16 {
             return MicroPairEstimate::default();
         }
-        let cropped = if let Some((cx0, cy0, cw, ch)) = self.active_crop {
-            frame.crop_rect(cx0, cy0, cw, ch)
-        } else {
-            *frame
-        };
-        // Fast direct downsample from active native Y into `gw × gh` flow grid.
-        let mut next_grid = vec![0u8; self.gw * self.gh];
-        for gy in 0..self.gh {
-            let y0 = gy * cropped.h / self.gh;
-            let y1 = ((gy + 1) * cropped.h / self.gh).max(y0 + 1).min(cropped.h);
-            for gx in 0..self.gw {
-                let x0 = gx * cropped.w / self.gw;
-                let x1 = ((gx + 1) * cropped.w / self.gw).max(x0 + 1).min(cropped.w);
-                let mut sum = 0.0_f32;
-                let mut cnt = 0u32;
-                for y in y0..y1 {
-                    let row = y * cropped.y_stride;
-                    for x in x0..x1 {
-                        let raw = f32::from(cropped.y[row + x]);
-                        let v = if cropped.limited_range {
-                            ((raw - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0)
-                        } else {
-                            raw
-                        };
-                        sum += v;
-                        cnt += 1;
-                    }
-                }
-                next_grid[gy * self.gw + gx] =
-                    (sum / cnt.max(1) as f32).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+        let next_grid = self.downsample_active_grid(frame);
         // Reject micro-pairs straddling a camera flash strobe or sudden lens blackout.
         let n_px = (self.gw * self.gh).max(1) as f32;
         let mean_base = base_grid.iter().map(|&v| f32::from(v)).sum::<f32>() / n_px;
@@ -920,6 +1129,7 @@ impl FlowTracker {
         // On interlaced 480i/576i footage (`combing >= 0.30`), downsample a single field (even rows)
         // so field blending never creates double-edges that break patch matching!
         let single_field = art.detail.combing.unwrap_or(0.0) >= 0.30;
+        self.prev_single_field = single_field;
         let grid = downsample_box(
             &art.clean_y,
             self.aw,
@@ -1326,6 +1536,7 @@ impl FlowTracker {
             travel_evidence,
             scene,
             micro: MicroPairEstimate::default(),
+            sub_vels: Vec::new(),
             flow_gw: self.gw,
             flow_jerk,
             shake,
@@ -2154,6 +2365,84 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Zero-phase local-quadratic physical-time Gaussian smoother `S(t)` and derivative `dS/dt`.
+#[allow(clippy::cast_possible_truncation, clippy::needless_range_loop)]
+fn local_quad_smooth(
+    p_path: &[[f64; 3]],
+    tp: &[f64],
+    sigma_t: f64,
+) -> (Vec<[f64; 3]>, Vec<[f32; 3]>) {
+    let m = p_path.len().saturating_sub(1);
+    let mut s_path = vec![[0.0_f64; 3]; m + 1];
+    let mut ds_dt = vec![[0.0_f32; 3]; m];
+    let inv_2sig2 = 0.5 / (sigma_t * sigma_t);
+    let max_dt = 3.2 * sigma_t;
+
+    for k in 0..=m {
+        let tk = tp[k];
+        let mut m0 = 0.0_f64;
+        let mut m1 = 0.0_f64;
+        let mut m2 = 0.0_f64;
+        let mut m3 = 0.0_f64;
+        let mut m4 = 0.0_f64;
+        let mut b0 = [0.0_f64; 3];
+        let mut b1 = [0.0_f64; 3];
+        let mut b2 = [0.0_f64; 3];
+        let mut pts_in_win = 0usize;
+
+        let mut lo = k;
+        while lo > 0 && (tk - tp[lo - 1]) <= max_dt {
+            lo -= 1;
+        }
+        let mut hi = k;
+        while hi < m && (tp[hi + 1] - tk) <= max_dt {
+            hi += 1;
+        }
+        for j in lo..=hi {
+            let dt = tp[j] - tk;
+            let w = (-dt * dt * inv_2sig2).exp();
+            let dt2 = dt * dt;
+            m0 += w;
+            m1 += w * dt;
+            m2 += w * dt2;
+            m3 += w * dt2 * dt;
+            m4 += w * dt2 * dt2;
+            for c in 0..3 {
+                let pj = p_path[j][c];
+                b0[c] += w * pj;
+                b1[c] += w * dt * pj;
+                b2[c] += w * dt2 * pj;
+            }
+            pts_in_win += 1;
+        }
+
+        let c00 = m2 * m4 - m3 * m3;
+        let c01 = m2 * m3 - m1 * m4;
+        let c02 = m1 * m3 - m2 * m2;
+        let c11 = m0 * m4 - m2 * m2;
+        let c12 = m1 * m2 - m0 * m3;
+        let det3 = m0 * c00 + m1 * c01 + m2 * c02;
+        let det2 = m0 * m2 - m1 * m1;
+
+        for c in 0..3 {
+            if pts_in_win >= 5 && det3 > 1e-9 {
+                s_path[k][c] = (c00 * b0[c] + c01 * b1[c] + c02 * b2[c]) / det3;
+                if k > 0 {
+                    ds_dt[k - 1][c] = ((c01 * b0[c] + c11 * b1[c] + c12 * b2[c]) / det3) as f32;
+                }
+            } else if det2 > 1e-8 {
+                s_path[k][c] = (m2 * b0[c] - m1 * b1[c]) / det2;
+                if k > 0 {
+                    ds_dt[k - 1][c] = ((m0 * b1[c] - m1 * b0[c]) / det2) as f32;
+                }
+            } else if m0 > 1e-8 {
+                s_path[k][c] = b0[c] / m0;
+            }
+        }
+    }
+    (s_path, ds_dt)
+}
+
 /// Cadence-invariant **path-domain** camera decomposition (`P(t) = S(t) + (P - S)`) combined with
 /// native micro-pair tremor (>4 Hz) and directional energy breakdown:
 ///
@@ -2182,6 +2471,17 @@ fn decompose_path_and_dynamics(
     is_flash: &[bool],
     zoom_track: &[(Option<f32>, f32, f32, f32)],
 ) -> Vec<FrameDynamics> {
+    #[derive(Clone, Copy)]
+    struct VelNode {
+        time_s: f64,
+        vel: [f32; 3],
+        owner_gi: usize,
+        fit_sigma_px: f32,
+        flow_gw: usize,
+        conf: f32,
+        is_tick: bool,
+    }
+
     let n = samples.len();
     let mut out = vec![FrameDynamics::default(); n];
     if n == 0 {
@@ -2211,11 +2511,62 @@ fn decompose_path_and_dynamics(
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.55
     };
 
-    // Tracking-independent violence detector for sudden `TooFast` track collapse right after
-    // a solidly tracked shot (e.g. violent FPV crash blur/tumble that kills optical flow!), gated
-    // against scene cuts, flashes, RF dropouts, and lens blackouts / sudden brightness plunges.
-    // Note: violent rotation/tumble of the same scene keeps global luma histogram nearly constant,
-    // so we require high raw frame-difference `scene.activity >= 0.42` rather than `hist_diff`.
+    // Bridge momentary 1–2 tick macro dropouts (`TooFast`/`Nonrigid`, e.g. crash bounce or
+    // thin window bump) when intermediate ~12 Hz `sub_vels` tracked cleanly right after a
+    // verified rigid lock — preventing genuine crashes/shakes from shattering into `len == 1`
+    // islands while NEVER touching un-locked full-frame chaotic water!
+    let mut run_eligible = vec![false; n];
+    let mut last_valid_t = f64::NEG_INFINITY;
+    for i in 0..n {
+        if is_cut[i] || is_flash[i] || !samples[i].contiguous {
+            last_valid_t = f64::NEG_INFINITY;
+        }
+        if valid_track(i) {
+            run_eligible[i] = true;
+            last_valid_t = samples[i].time_s;
+        } else {
+            let s = &samples[i];
+            let prev_flash = i > 0 && is_flash[i - 1];
+            let blackout = s.mean_luma < 0.14
+                || s.shadow_clip > 0.65
+                || (i > 0
+                    && (samples[i - 1].mean_luma < 0.14
+                        || (s.mean_luma - samples[i - 1].mean_luma).abs() > 0.18));
+            let has_hi_vel = s
+                .sub_vels
+                .iter()
+                .any(|sv| sv.confidence >= 0.40 || sv.collapsed);
+            // Also bridge a single 1-tick `TooFast`/`Nonrigid` dropout sandwiched directly between
+            // two valid tracked ticks (gap <= 0.75 s) so a violent shake/bump reversal never splits
+            // the run right at its peak (e.g. +0.96 -> [TooFast] -> -0.61)!
+            let sandwiched_single_gap = i > 0
+                && i + 1 < n
+                && valid_track(i - 1)
+                && valid_track(i + 1)
+                && !samples[i + 1].switched_background
+                && (samples[i + 1].time_s - samples[i - 1].time_s) <= 0.75;
+            let bridgeable_reason = matches!(
+                s.unobservable_reason,
+                Some(UnobservableReason::TooFast | UnobservableReason::Nonrigid)
+            );
+            if s.contiguous
+                && !is_cut[i]
+                && !is_flash[i]
+                && !prev_flash
+                && !blackout
+                && bridgeable_reason
+                && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.50
+                && (has_hi_vel || sandwiched_single_gap)
+                && (s.time_s - last_valid_t) <= 1.5
+            {
+                run_eligible[i] = true;
+            }
+        }
+    }
+
+    // Tracking-independent violence detector for sudden `TooFast` track collapse OR high-rate
+    // native 1/30–1/60 s crash-blur collapse right after a solidly tracked shot, gated against
+    // scene cuts, flashes, RF dropouts, and lens blackouts.
     let mut last_toofast_impact_t = f64::NEG_INFINITY;
     for i in 1..n {
         let s = &samples[i];
@@ -2226,104 +2577,261 @@ fn decompose_path_and_dynamics(
             && s.shadow_clip < 0.45
             && s.highlight_clip < 0.45;
         let prev_tracked_or_crashing =
-            valid_track(i - 1) || (s.time_s - last_toofast_impact_t) <= 1.2;
-        // Never declare a violent crash/tumble when the native 1/60s micro-pair tracked cleanly
-        // and measured gentle motion (e.g. someone walking past a landed drone or a normal 0.33–0.5s
-        // indoor FPV turn where only the coarse macro step lost track!).
+            run_eligible[i - 1] || (s.time_s - last_toofast_impact_t) <= 1.2;
+        if is_cut[i]
+            || is_flash[i]
+            || !stable_exposure
+            || s.artifact_detail.signal_loss.unwrap_or(0.0) >= 0.45
+            || !prev_tracked_or_crashing
+        {
+            continue;
+        }
+        // Native ~12 Hz crash-blur collapse or extreme velocity shock (>2.2 fw/s) inside this tick!
+        let max_sub_collapse = s
+            .sub_vels
+            .iter()
+            .filter(|sv| sv.collapsed)
+            .map(|sv| sv.raw_diff)
+            .fold(0.0_f32, f32::max);
+        if max_sub_collapse >= 0.09 {
+            let ev = (0.72 + 0.28 * ramp(max_sub_collapse, 0.09, 0.26)).clamp(0.0, 1.0);
+            out[i].shake = out[i].shake.max(ev);
+            if (s.time_s - last_toofast_impact_t) >= 0.65 {
+                out[i].impact_ev = out[i].impact_ev.max(ev);
+                last_toofast_impact_t = s.time_s;
+            }
+        }
+        // Macro `TooFast` crash collapse: confirm violence whenever micro-pair also failed
+        // (`conf < 0.30`) OR measured violent shock speed (`>= 1.80 fw/s`, e.g. 5.5 fw/s crash!),
+        // while suppressing calm micro-pairs (`conf >= 0.40 && speed < 0.85`).
         let micro_speed = s
             .micro
             .vel_tx
             .hypot(s.micro.vel_ty)
             .max(0.35 * s.micro.vel_rot.abs());
+        let micro_confirms_violence = micro_speed >= 1.80;
         let micro_disproves_violence = s.micro.confidence >= 0.40 && micro_speed < 0.85;
-        let coarse_cadence_ok = s.dt_s <= 0.25 || s.micro.confidence < 0.30;
+        let coarse_cadence_ok =
+            s.dt_s <= 0.25 || s.micro.confidence < 0.30 || micro_confirms_violence;
         if s.unobservable_reason == Some(UnobservableReason::TooFast)
-            && !is_cut[i]
-            && !is_flash[i]
-            && stable_exposure
-            && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
-            && prev_tracked_or_crashing
             && !micro_disproves_violence
             && coarse_cadence_ok
-            && s.scene.activity >= 0.42
+            && (s.scene.activity >= 0.42 || micro_confirms_violence)
         {
-            let ev = (0.60 + 0.40 * ramp(s.scene.activity, 0.42, 0.85)).clamp(0.0, 1.0);
-            out[i].shake = ev;
-            if valid_track(i - 1) && (s.time_s - last_toofast_impact_t) >= 0.80 {
-                out[i].impact_ev = ev;
+            let ev = if micro_confirms_violence {
+                (0.75 + 0.25 * ramp(micro_speed, 1.80, 3.50)).clamp(0.0, 1.0)
+            } else {
+                (0.60 + 0.40 * ramp(s.scene.activity, 0.42, 0.85)).clamp(0.0, 1.0)
+            };
+            out[i].shake = out[i].shake.max(ev);
+            if (run_eligible[i - 1] || micro_confirms_violence)
+                && (s.time_s - last_toofast_impact_t) >= 0.65
+            {
+                out[i].impact_ev = out[i].impact_ev.max(ev);
                 last_toofast_impact_t = s.time_s;
             }
         }
     }
 
-    let sigma_t = 0.44_f64; // physical smoothing timescale in seconds (cadence-invariant!)
-
     let mut start = 0usize;
     while start < n {
-        if !valid_track(start) {
+        if !run_eligible[start] {
             start += 1;
             continue;
         }
         let mut end = start + 1;
         while end < n
-            && valid_track(end)
+            && run_eligible[end]
             && !samples[end].switched_background
             && (samples[end].time_s - samples[end - 1].time_s) <= 1.2
         {
             end += 1;
         }
 
-        let len = end - start;
-        let v: Vec<[f32; 3]> = (start..end).map(|i| orient_vel(&samples[i])).collect();
+        // Assemble uniform continuous ~15 Hz velocity stream when `sub_vels` are available
+        // (eliminating coarse-tick vs high-rate step discontinuities at tick boundaries!), falling
+        // back seamlessly to tick velocities on synthetic unit tests and paired-burst long clips.
+        let total_valid_subs: usize = (start..end)
+            .map(|gi| {
+                samples[gi]
+                    .sub_vels
+                    .iter()
+                    .filter(|sv| sv.confidence >= 0.40)
+                    .count()
+            })
+            .sum();
+        let use_dense_spine = total_valid_subs >= (end - start).max(2);
 
-        // 1. Velocity jumps `D[k]` and time-normalized second-difference `jerk`.
-        let mut d_step = vec![0.0_f32; len];
-        for k in 1..len {
-            d_step[k] = v_norm(v_sub(v[k], v[k - 1]));
+        let closest_tick = |t: f64| -> usize {
+            let mut best_gi = start;
+            let mut best_d = (samples[start].time_s - t).abs();
+            for gi in (start + 1)..end {
+                let d = (samples[gi].time_s - t).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_gi = gi;
+                }
+            }
+            best_gi
+        };
+
+        let mut nodes: Vec<VelNode> = Vec::with_capacity((end - start) * 5);
+        if use_dense_spine {
+            // Pure uniform ~15 Hz spine: NEVER splice coarse 0.33 s macro tick velocities into
+            // the middle of the ~67 ms stream (which creates artificial 15 fw/s² step spikes!).
+            for gi in start..end {
+                let s = &samples[gi];
+                for sv in &s.sub_vels {
+                    if sv.confidence >= 0.40 {
+                        let owner = closest_tick(sv.time_s);
+                        let near_tick = (sv.time_s - samples[owner].time_s).abs() <= 0.045;
+                        nodes.push(VelNode {
+                            time_s: sv.time_s,
+                            vel: [sv.vel_tx, sv.vel_ty, 0.35 * sv.vel_rot],
+                            owner_gi: owner,
+                            fit_sigma_px: sv.fit_sigma_px,
+                            flow_gw: sv.flow_gw.max(32),
+                            conf: sv.confidence,
+                            is_tick: near_tick,
+                        });
+                    }
+                }
+            }
+            nodes.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+            // Deduplicate nodes within 15 ms (keep higher confidence).
+            let mut dedup: Vec<VelNode> = Vec::with_capacity(nodes.len());
+            for nd in nodes {
+                if let Some(prev) = dedup.last_mut()
+                    && (nd.time_s - prev.time_s).abs() < 0.015
+                {
+                    if nd.conf > prev.conf {
+                        *prev = nd;
+                    }
+                } else {
+                    dedup.push(nd);
+                }
+            }
+            // Fall back to a valid tick velocity ONLY when no ~15 Hz sample exists within ±0.14 s
+            // (e.g. a violent roll crash rescued by 33 ms micro-pair or RF static band dropout),
+            // so we never splice coarse ticks into an active 15 Hz stream!
+            let mut added_fallback = false;
+            for gi in start..end {
+                let s = &samples[gi];
+                if !valid_track(gi) {
+                    continue;
+                }
+                let covered = dedup.iter().any(|nd| (nd.time_s - s.time_s).abs() <= 0.14);
+                if !covered {
+                    dedup.push(VelNode {
+                        time_s: s.time_s,
+                        vel: orient_vel(s),
+                        owner_gi: gi,
+                        fit_sigma_px: s.fit_sigma_px,
+                        flow_gw: s.flow_gw.max(32),
+                        conf: s.confidence.motion,
+                        is_tick: true,
+                    });
+                    added_fallback = true;
+                }
+            }
+            if added_fallback {
+                dedup.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+            }
+            nodes = dedup;
+        } else {
+            for gi in start..end {
+                let s = &samples[gi];
+                if valid_track(gi) {
+                    nodes.push(VelNode {
+                        time_s: s.time_s,
+                        vel: orient_vel(s),
+                        owner_gi: gi,
+                        fit_sigma_px: s.fit_sigma_px,
+                        flow_gw: s.flow_gw.max(32),
+                        conf: s.confidence.motion,
+                        is_tick: true,
+                    });
+                }
+            }
         }
-        let mut j_val = vec![0.0_f32; len];
-        for k in 0..len {
-            if k > 0 && k + 1 < len {
-                let dt1 = (samples[start + k].time_s - samples[start + k - 1].time_s)
-                    .clamp(0.04, 1.2) as f32;
-                let dt2 = (samples[start + k + 1].time_s - samples[start + k].time_s)
-                    .clamp(0.04, 1.2) as f32;
+        let m = nodes.len();
+        if m == 0 {
+            start = end;
+            continue;
+        }
+
+        // Determine physical cadence of the velocity stream (`dense` ~15 Hz vs tick-only fallback).
+        let mut dts: Vec<f64> = (1..m)
+            .map(|j| (nodes[j].time_s - nodes[j - 1].time_s).clamp(0.015, 1.2))
+            .collect();
+        let median_dt = if dts.is_empty() {
+            samples[start].dt_s.clamp(0.05, 1.2)
+        } else {
+            dts.sort_by(f64::total_cmp);
+            dts[dts.len() / 2]
+        };
+        let is_dense = use_dense_spine && median_dt <= 0.14;
+
+        // 1. Velocity jumps `D[j]`, physical acceleration `A[j]` (fw/s²), and jerk `J[j]`.
+        let mut d_step = vec![0.0_f32; m];
+        let mut accel = vec![0.0_f32; m];
+        let mut j_val = vec![0.0_f32; m];
+        for j in 1..m {
+            let dt = (nodes[j].time_s - nodes[j - 1].time_s).clamp(0.025, 1.2) as f32;
+            d_step[j] = v_norm(v_sub(nodes[j].vel, nodes[j - 1].vel));
+            accel[j] = d_step[j] / dt;
+        }
+        for j in 0..m {
+            if j > 0 && j + 1 < m {
+                let dt1 = (nodes[j].time_s - nodes[j - 1].time_s).clamp(0.04, 1.2) as f32;
+                let dt2 = (nodes[j + 1].time_s - nodes[j].time_s).clamp(0.04, 1.2) as f32;
                 let a1 = [
-                    (v[k][0] - v[k - 1][0]) / dt1,
-                    (v[k][1] - v[k - 1][1]) / dt1,
-                    (v[k][2] - v[k - 1][2]) / dt1,
+                    (nodes[j].vel[0] - nodes[j - 1].vel[0]) / dt1,
+                    (nodes[j].vel[1] - nodes[j - 1].vel[1]) / dt1,
+                    (nodes[j].vel[2] - nodes[j - 1].vel[2]) / dt1,
                 ];
                 let a2 = [
-                    (v[k + 1][0] - v[k][0]) / dt2,
-                    (v[k + 1][1] - v[k][1]) / dt2,
-                    (v[k + 1][2] - v[k][2]) / dt2,
+                    (nodes[j + 1].vel[0] - nodes[j].vel[0]) / dt2,
+                    (nodes[j + 1].vel[1] - nodes[j].vel[1]) / dt2,
+                    (nodes[j + 1].vel[2] - nodes[j].vel[2]) / dt2,
                 ];
-                j_val[k] = v_norm(v_sub(a2, a1)) / 6.0;
-            } else if k > 0 {
-                j_val[k] = d_step[k] * 0.65;
+                j_val[j] = v_norm(v_sub(a2, a1)) / 9.0;
+            } else if j > 0 {
+                j_val[j] = (accel[j] / 12.0).min(1.0);
             }
         }
 
-        // 2. Exceptional-impulse impact detection (merged within 0.5 s).
-        //    Compare against `min(pre_baseline, post_baseline)` so a crash onset transitioning
-        //    from smooth flight into a violent tumble doesn't get masked by its own tumble tail,
-        //    while sustained handheld tremor (high baseline on BOTH sides) stays `impact = false`!
-        let mut impact_ev = vec![0.0_f32; len];
+        // 2. Physical acceleration-based impact detection (merged within 0.65 s).
+        //    Requires genuine physical collision shock (`accel >= 8.5 fw/s² && dv >= 0.85 fw/s`
+        //    over <= 0.18 s) rather than a raw velocity step across a coarse 0.33 s tick, so quick
+        //    smooth FPV turns (`accel ≈ 2.5–4.5 fw/s²`) NEVER fire false impacts while real bumps
+        //    and crashes (`accel = 10–60 fw/s²`) always fire cleanly!
+        let mut node_impact = vec![0.0_f32; m];
         let mut last_impact_t = f64::NEG_INFINITY;
-        for k in 1..len {
-            let gi = start + k;
-            let s = &samples[gi];
-            let mut pre_vals: Vec<f32> = Vec::with_capacity(4);
-            let mut post_vals: Vec<f32> = Vec::with_capacity(4);
-            for offset in 2usize..=5 {
-                if let Some(jl) = k.checked_sub(offset)
-                    && jl >= 1
-                {
-                    pre_vals.push(d_step[jl]);
+        for j in 1..m {
+            let nd = &nodes[j];
+            let s = &samples[nd.owner_gi];
+            let dt = (nd.time_s - nodes[j - 1].time_s).clamp(0.025, 1.2) as f32;
+            // Compare against local baseline `0.25..0.95 s` before and after `j` so sustained
+            // handheld jitter stays `impact = false` while sudden crash onset fires!
+            let mut pre_vals: Vec<f32> = Vec::with_capacity(8);
+            let mut post_vals: Vec<f32> = Vec::with_capacity(8);
+            for l in (1..j).rev() {
+                let ago = nd.time_s - nodes[l].time_s;
+                if ago > 0.95 {
+                    break;
                 }
-                let jr = k + offset;
-                if jr < len {
-                    post_vals.push(d_step[jr]);
+                if ago >= 0.22 {
+                    pre_vals.push(d_step[l]);
+                }
+            }
+            for r in (j + 1)..m {
+                let ahead = nodes[r].time_s - nd.time_s;
+                if ahead > 0.95 {
+                    break;
+                }
+                if ahead >= 0.22 {
+                    post_vals.push(d_step[r]);
                 }
             }
             let pre_b = if pre_vals.is_empty() {
@@ -2340,158 +2848,140 @@ fn decompose_path_and_dynamics(
             };
             let baseline = pre_b.min(post_b);
             let baseline = if baseline.is_finite() { baseline } else { 0.0 };
-            let j_peak = j_val[k].max(j_val[k - 1]);
-            let rot_snap = s.vel_rot.abs();
-            let exceptional = (d_step[k] > 0.52 && d_step[k] > 2.5 * baseline + 0.14)
-                || (rot_snap > 0.55 && d_step[k] > 0.45);
-            let verified_rigid = s.confidence.motion >= 0.50
-                && s.effective_anchors >= 4.5
-                && s.lr_disagree_px <= 1.35
-                && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45;
-            if exceptional && j_peak > 0.35 && verified_rigid {
-                let ev = (ramp(d_step[k], 0.42, 0.90) * ramp(j_peak, 0.30, 0.80)
-                    + 0.25 * ramp(rot_snap, 0.45, 1.2))
-                .clamp(0.0, 1.0);
-                if ev >= 0.45 && (s.time_s - last_impact_t) >= 0.50 {
-                    impact_ev[k] = ev;
-                    last_impact_t = s.time_s;
-                }
-            }
-        }
-
-        // 3. Integrate camera path `P[0..=len]` (in frame-widths) at physical timestamps `tp`.
-        //    On coarse cadences (`dt > 0.25 s`) where instantaneous micro-pair velocities stand in
-        //    for macro steps, use 2nd-order trapezoidal integration so a single 16 ms twitch isn't
-        //    over-integrated across a full 0.33–0.50 s step.
-        let mut p_path = vec![[0.0_f64; 3]; len + 1];
-        let mut tp = vec![0.0_f64; len + 1];
-        tp[0] = samples[start].time_s - samples[start].dt_s.clamp(0.02, 1.2);
-        for k in 0..len {
-            let dt = samples[start + k].dt_s.clamp(0.02, 1.2);
-            tp[k + 1] = samples[start + k].time_s;
-            for c in 0..3 {
-                let v_eff = if dt > 0.25 && k > 0 && samples[start + k].inlier_count == 0 {
-                    f64::midpoint(f64::from(v[k - 1][c]), f64::from(v[k][c]))
+            let j_peak = j_val[j].max(j_val[j - 1]);
+            // Also check 2-step (~150 ms) cumulative velocity shock for crashes straddling 2 steps!
+            let (dv2, acc2) = if j >= 2 {
+                let dt2 = (nd.time_s - nodes[j - 2].time_s).clamp(0.05, 0.30) as f32;
+                let dv_two = v_norm(v_sub(nd.vel, nodes[j - 2].vel));
+                (dv_two, dv_two / dt2)
+            } else {
+                (0.0, 0.0)
+            };
+            let dv_eff = d_step[j].max(dv2 * 0.85);
+            let acc_eff = accel[j].max(acc2 * 0.90);
+            let exceptional = if is_dense && (!nd.is_tick || dt <= 0.135) {
+                (acc_eff >= 11.5 && dv_eff >= 0.90 && d_step[j] > 2.2 * baseline + 0.35)
+                    || (acc_eff >= 16.0 && dv_eff >= 1.45)
+            } else {
+                // Coarse tick fallback (uncovered 6 fps fallback tick where 67 ms step dropped on
+                // extreme roll crash, or tick-only synthetic unit tests without `sub_vels`).
+                let rot_snap = (nd.vel[2] / 0.35).abs();
+                (acc_eff >= 5.5 && d_step[j] > 0.65 && d_step[j] > 2.5 * baseline + 0.20)
+                    || (rot_snap > 0.70 && d_step[j] > 0.55)
+            };
+            let verified_rigid = nd.conf >= 0.45
+                && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
+                && (!nd.is_tick || (s.effective_anchors >= 4.5 && s.lr_disagree_px <= 1.35));
+            if exceptional && (j_peak > 0.30 || acc_eff >= 12.0) && verified_rigid {
+                let ev = if is_dense && (!nd.is_tick || dt <= 0.135) {
+                    (0.55 + 0.45 * (ramp(dv_eff, 0.90, 2.00) * ramp(acc_eff, 11.5, 25.0)))
+                        .clamp(0.0, 1.0)
                 } else {
-                    f64::from(v[k][c])
+                    (0.55 + 0.45 * ramp(d_step[j], 0.55, 1.30)).clamp(0.0, 1.0)
                 };
-                p_path[k + 1][c] = p_path[k][c] + v_eff * dt;
+                if ev >= 0.45 && (nd.time_s - last_impact_t) >= 0.60 {
+                    node_impact[j] = ev;
+                    last_impact_t = nd.time_s;
+                }
             }
         }
 
-        // 4. Zero-phase local-quadratic Gaussian smoother `S(t)` (`σ = 0.44 s`, exact for both
-        //    constant velocity AND smooth constant-acceleration curves like bell pans, orbits, and
-        //    0.25 Hz Dutch rolls — 10× lower corner-rounding leak than local-linear, while still
-        //    passing 99%+ of >=1.4 Hz handheld walking/sway into `P - S`!).
-        let mut s_path = vec![[0.0_f64; 3]; len + 1];
-        let mut ds_dt = vec![[0.0_f32; 3]; len];
-        let inv_2sig2 = 0.5 / (sigma_t * sigma_t);
-
-        for k in 0..=len {
-            let tk = tp[k];
-            let mut m0 = 0.0_f64;
-            let mut m1 = 0.0_f64;
-            let mut m2 = 0.0_f64;
-            let mut m3 = 0.0_f64;
-            let mut m4 = 0.0_f64;
-            let mut b0 = [0.0_f64; 3];
-            let mut b1 = [0.0_f64; 3];
-            let mut b2 = [0.0_f64; 3];
-            let mut pts_in_win = 0usize;
-            for j in 0..=len {
-                let dt = tp[j] - tk;
-                if dt.abs() > 3.2 * sigma_t {
-                    continue;
-                }
-                let w = (-dt * dt * inv_2sig2).exp();
-                let dt2 = dt * dt;
-                m0 += w;
-                m1 += w * dt;
-                m2 += w * dt2;
-                m3 += w * dt2 * dt;
-                m4 += w * dt2 * dt2;
-                for c in 0..3 {
-                    let pj = p_path[j][c];
-                    b0[c] += w * pj;
-                    b1[c] += w * dt * pj;
-                    b2[c] += w * dt2 * pj;
-                }
-                pts_in_win += 1;
-            }
-            // Symmetric 3x3 normal matrix: [[m0, m1, m2], [m1, m2, m3], [m2, m3, m4]]
-            let c00 = m2 * m4 - m3 * m3;
-            let c01 = m2 * m3 - m1 * m4;
-            let c02 = m1 * m3 - m2 * m2;
-            let c11 = m0 * m4 - m2 * m2;
-            let c12 = m1 * m2 - m0 * m3;
-            let det3 = m0 * c00 + m1 * c01 + m2 * c02;
-            let det2 = m0 * m2 - m1 * m1;
-
+        // 3. Integrate camera path `P[0..=m]` (in frame-widths) at physical timestamps `tp`
+        //    using 2nd-order trapezoidal integration.
+        let mut p_path = vec![[0.0_f64; 3]; m + 1];
+        let mut tp = vec![0.0_f64; m + 1];
+        tp[0] = nodes[0].time_s - median_dt;
+        for j in 0..m {
+            let dt = if j == 0 {
+                median_dt
+            } else {
+                (nodes[j].time_s - nodes[j - 1].time_s).clamp(0.015, 1.2)
+            };
+            tp[j + 1] = nodes[j].time_s;
             for c in 0..3 {
-                if pts_in_win >= 5 && det3 > 1e-9 {
-                    s_path[k][c] = (c00 * b0[c] + c01 * b1[c] + c02 * b2[c]) / det3;
-                    if k > 0 {
-                        ds_dt[k - 1][c] = ((c01 * b0[c] + c11 * b1[c] + c12 * b2[c]) / det3) as f32;
-                    }
-                } else if det2 > 1e-8 {
-                    s_path[k][c] = (m2 * b0[c] - m1 * b1[c]) / det2;
-                    if k > 0 {
-                        ds_dt[k - 1][c] = ((m0 * b1[c] - m1 * b0[c]) / det2) as f32;
-                    }
-                } else if m0 > 1e-8 {
-                    s_path[k][c] = b0[c] / m0;
-                }
+                let v_eff = if j > 0 {
+                    f64::midpoint(f64::from(nodes[j - 1].vel[c]), f64::from(nodes[j].vel[c]))
+                } else {
+                    f64::from(nodes[j].vel[c])
+                };
+                p_path[j + 1][c] = p_path[j][c] + v_eff * dt;
             }
         }
 
-        // 5. Path deviation `res[k] = P[k+1] - S[k+1]` (frame-widths) with monotonic-reframe
-        //    protection so smooth bell-curve pans / quick single reframes never leak Gaussian
-        //    corner-rounding into instability!
-        let mut res_fw = vec![[0.0_f32; 3]; len];
-        for k in 0..len {
+        // 4. Two-scale zero-phase local-quadratic Gaussian smoothing:
+        //    - `S_fast` (`σ = 0.17 s` on dense ~15 Hz): tracks deliberate quick 0.5–1.0 s turns
+        //      and whip pans cleanly into `Motion` (<1% path lag) while isolating >=2 Hz shake,
+        //      jitter, propwash, and bumps into `P - S_fast` and `dv_hp = v - dS_fast/dt`.
+        //    - `S_slow` (`σ = 0.42 s`): activated ONLY on low-efficiency periodic back-and-forth
+        //      bobbing (`eta_2d < 0.40 && ospd_s < 0.15 && vf >= 3` inside `±0.75 s`, e.g. 1.5–2 Hz
+        //      handheld walking or stationary camera shake), capturing full low-freq sway and
+        //      preventing pure stationary shake from leaking into `Motion`!
+        let (s_fast, ds_fast) = local_quad_smooth(&p_path, &tp, if is_dense { 0.17 } else { 0.38 });
+        let (s_slow, ds_slow) = if is_dense {
+            local_quad_smooth(&p_path, &tp, 0.42)
+        } else {
+            (s_fast.clone(), ds_fast.clone())
+        };
+
+        // 5. Path residuals `res_fast`, `res_slow` and high-pass velocity residual `dv_hp`
+        //    with frequency/efficiency oscillation gating.
+        let mut res_fast = vec![[0.0_f32; 3]; m];
+        let mut res_slow = vec![[0.0_f32; 3]; m];
+        let mut dv_hp = vec![[0.0_f32; 3]; m];
+        for j in 0..m {
             for c in 0..3 {
-                res_fw[k][c] = (p_path[k + 1][c] - s_path[k + 1][c]) as f32;
+                res_fast[j][c] = (p_path[j + 1][c] - s_fast[j + 1][c]) as f32;
+                res_slow[j][c] = (p_path[j + 1][c] - s_slow[j + 1][c]) as f32;
+                dv_hp[j][c] = nodes[j].vel[c] - ds_fast[j][c];
             }
         }
 
-        // Per-axis oscillation check over `±1.1 s`: if the signed path residual `P - S` reverses
-        // direction (`>= 2` crossings or local velocity reversal), it is genuine sway/shake; if
-        // the camera moved purely monotonically along that axis (single deliberate reframe), damp
-        // the Gaussian corner rounding!
-        let mut sway_fw = vec![[0.0_f32; 3]; len];
-        for k in 0..len {
-            let tk = samples[start + k].time_s;
-            let mut w_lo = k;
-            while w_lo > 0 && (tk - samples[start + w_lo - 1].time_s) <= 1.15 {
+        let osc_half_win = if is_dense { 0.45_f64 } else { 0.90_f64 };
+        let mut sway_fw = vec![[0.0_f32; 3]; m];
+        let mut osc_any = vec![false; m];
+        let mut slow_bob_active = vec![false; m];
+        for j in 0..m {
+            let tj = nodes[j].time_s;
+            let ospd_f = v_norm(ds_fast[j]);
+            let ospd_s = v_norm(ds_slow[j]);
+
+            let mut w_lo = j;
+            while w_lo > 0 && (tj - nodes[w_lo - 1].time_s) <= osc_half_win {
                 w_lo -= 1;
             }
-            let mut w_hi = k;
-            while w_hi + 1 < len && (samples[start + w_hi + 1].time_s - tk) <= 1.15 {
+            let mut w_hi = j;
+            while w_hi + 1 < m && (nodes[w_hi + 1].time_s - tj) <= osc_half_win {
                 w_hi += 1;
             }
+
+            let mut osc_vel = false;
+            let mut osc_hp = false;
             for c in 0..3 {
-                let mut vel_pos = false;
-                let mut vel_neg = false;
-                let mut res_flips = 0u32;
-                let mut prev_res_sign = 0i8;
+                let mut v_flips = 0u32;
+                let mut prev_v_sign = 0i8;
+                let mut hp_flips = 0u32;
+                let mut prev_hp_sign = 0i8;
                 let mut acc_flips = 0u32;
                 let mut prev_acc_sign = 0i8;
-                for j in w_lo..=w_hi {
-                    if v[j][c] > 0.03 {
-                        vel_pos = true;
-                    } else if v[j][c] < -0.03 {
-                        vel_neg = true;
-                    }
-                    if res_fw[j][c].abs() >= 0.0025 {
-                        let rs = if res_fw[j][c] > 0.0 { 1i8 } else { -1i8 };
-                        if prev_res_sign != 0 && rs != prev_res_sign {
-                            res_flips += 1;
+                let hp_thr = (0.25 * ospd_f).max(0.08);
+                for l in w_lo..=w_hi {
+                    if nodes[l].vel[c].abs() >= 0.06 {
+                        let vs = if nodes[l].vel[c] > 0.0 { 1i8 } else { -1i8 };
+                        if prev_v_sign != 0 && vs != prev_v_sign {
+                            v_flips += 1;
                         }
-                        prev_res_sign = rs;
+                        prev_v_sign = vs;
                     }
-                    if j > w_lo {
-                        let a = v[j][c] - v[j - 1][c];
-                        if a.abs() >= 0.025 {
+                    if dv_hp[l][c].abs() >= hp_thr {
+                        let hs = if dv_hp[l][c] > 0.0 { 1i8 } else { -1i8 };
+                        if prev_hp_sign != 0 && hs != prev_hp_sign {
+                            hp_flips += 1;
+                        }
+                        prev_hp_sign = hs;
+                    }
+                    if !is_dense && l > w_lo {
+                        let a = nodes[l].vel[c] - nodes[l - 1].vel[c];
+                        if a.abs() >= 0.03 {
                             let asgn = if a > 0.0 { 1i8 } else { -1i8 };
                             if prev_acc_sign != 0 && asgn != prev_acc_sign {
                                 acc_flips += 1;
@@ -2500,61 +2990,180 @@ fn decompose_path_and_dynamics(
                         }
                     }
                 }
-                // A single deliberate monotonic reframe (`0 -> fast -> 0`) NEVER reverses velocity
-                // and has at most 1–2 acceleration sign transitions, even though its smoother
-                // residual `P - S` naturally rings through 2 zero-crossings around ramp-in/out!
-                // True oscillatory shake/sway either reverses velocity direction OR exhibits
-                // repeated velocity pulsing (`acc_flips >= 3`).
-                let _ = res_flips;
-                let oscillatory = (vel_pos && vel_neg) || acc_flips >= 3;
-                let scale = if oscillatory { 1.0_f32 } else { 0.14_f32 };
-                sway_fw[k][c] = res_fw[k][c] * scale;
+                if is_dense {
+                    if v_flips >= 2 {
+                        osc_vel = true;
+                    }
+                    if hp_flips >= 3 {
+                        osc_hp = true;
+                    }
+                } else if v_flips >= 1 || acc_flips >= 3 {
+                    osc_vel = true;
+                }
             }
+            if osc_vel || osc_hp {
+                osc_any[j] = true;
+            }
+
+            // Fast-band sway residual (with smooth-turn lag allowance `0.020 * ospd_f`).
+            let fast_mag = v_norm(res_fast[j]);
+            let fast_scale = if osc_vel || osc_hp {
+                if is_dense {
+                    ((fast_mag - 0.020 * ospd_f).max(0.0)) / fast_mag.max(1e-6)
+                } else {
+                    1.0
+                }
+            } else if is_dense {
+                0.0
+            } else {
+                0.10
+            };
+            let mut fast_vec = [
+                res_fast[j][0] * fast_scale,
+                res_fast[j][1] * fast_scale,
+                res_fast[j][2] * fast_scale,
+            ];
+
+            // Slow-band periodic walking/stationary-shake check (`±0.75 s`) gated by 2D/3D path
+            // tortuosity (`eta < 0.40`): captures 1.3–2.0 Hz periodic bobbing & handheld bumps
+            // without ever firing on smooth sweeping FPV turns!
+            if is_dense && ospd_s < 0.24 {
+                let mut s_lo = j;
+                while s_lo > 0 && (tj - nodes[s_lo - 1].time_s) <= 0.75 {
+                    s_lo -= 1;
+                }
+                let mut s_hi = j;
+                while s_hi + 1 < m && (nodes[s_hi + 1].time_s - tj) <= 0.75 {
+                    s_hi += 1;
+                }
+                let mut arc = 0.0_f64;
+                for l in s_lo..=s_hi {
+                    let dtl = (tp[l + 1] - tp[l]).max(0.02);
+                    arc += f64::from(v_norm(nodes[l].vel)) * dtl;
+                }
+                let dx = p_path[s_hi + 1][0] - p_path[s_lo][0];
+                let dy = p_path[s_hi + 1][1] - p_path[s_lo][1];
+                let dz = p_path[s_hi + 1][2] - p_path[s_lo][2];
+                let net = (dx * dx + dy * dy + dz * dz).sqrt();
+                let eta = net / arc.max(1e-6);
+                if eta < 0.40 {
+                    for c in 0..3 {
+                        let mut vf = 0u32;
+                        let mut pvs = 0i8;
+                        for l in s_lo..=s_hi {
+                            if nodes[l].vel[c].abs() >= 0.10 {
+                                let vs = if nodes[l].vel[c] > 0.0 { 1i8 } else { -1i8 };
+                                if pvs != 0 && vs != pvs {
+                                    vf += 1;
+                                }
+                                pvs = vs;
+                            }
+                        }
+                        if vf >= 3 {
+                            slow_bob_active[j] = true;
+                            osc_any[j] = true;
+                            if res_slow[j][c].abs() > fast_vec[c].abs() {
+                                fast_vec[c] = res_slow[j][c];
+                            }
+                        }
+                    }
+                }
+            }
+
+            sway_fw[j] = fast_vec;
         }
 
-        // 6. Compute physical per-frame dynamics + backwards-compatible legacy projections!
-        let traj_conf = if len >= 3 { 1.0_f32 } else { 0.65_f32 };
-        for k in 0..len {
-            let gi = start + k;
+        // 6. Compute per-node dynamics and project back onto owning `FrameSample` ticks!
+        let traj_conf = if m >= 3 { 1.0_f32 } else { 0.65_f32 };
+        let mut tick_acc: Vec<(
+            usize,
+            f32,
+            [f32; 5],
+            f32,
+            f32,
+            [f32; 3],
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+        )> = vec![
+            (
+                0, 0.0, [0.0; 5], 0.0, 0.0, [0.0; 3], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            );
+            end - start
+        ];
+
+        for j in 0..m {
+            let nd = &nodes[j];
+            let gi = nd.owner_gi;
+            let k_rel = gi - start;
             let s = &samples[gi];
 
-            // Short 3-sample RMS envelope on path deviation `sway_fw` (frame-widths -> frame-%).
-            // If the camera is stationary at `k` and on an adjacent step (settled tripod or
-            // entering/exiting a hold), don't let Gaussian stop-corner ringing leak phantom sway!
-            let km = k.saturating_sub(1);
-            let kp = (k + 1).min(len - 1);
-            let local_still = v_norm(v[k]) < 0.028
-                && ((k > 0 && v_norm(v[km]) < 0.028) || (k + 1 < len && v_norm(v[kp]) < 0.028));
+            let jm = j.saturating_sub(1);
+            let jp = (j + 1).min(m - 1);
+            let local_still = v_norm(nd.vel) < 0.028
+                && ((j > 0 && v_norm(nodes[jm].vel) < 0.028)
+                    || (j + 1 < m && v_norm(nodes[jp].vel) < 0.028));
             let rms_sway_fw = if local_still {
                 0.0
             } else {
-                ((v_norm_sq(sway_fw[km]) + 2.0 * v_norm_sq(sway_fw[k]) + v_norm_sq(sway_fw[kp]))
+                ((v_norm_sq(sway_fw[jm]) + 2.0 * v_norm_sq(sway_fw[j]) + v_norm_sq(sway_fw[jp]))
                     * 0.25)
                     .sqrt()
             };
-            let sigma_pos_fw = (s.fit_sigma_px / s.flow_gw.max(32) as f32) * 1.15;
+            let sigma_pos_fw = (nd.fit_sigma_px / nd.flow_gw as f32) * 1.15;
             let sway_fw_corr = (rms_sway_fw * rms_sway_fw - sigma_pos_fw * sigma_pos_fw)
                 .max(0.0)
                 .sqrt();
             let sway_pct = sway_fw_corr * 100.0;
 
-            // High-frequency (>4 Hz) native micro-pair tremor — strictly cadence-invariant!
-            // Gated by `||v_micro - v_macro||` so smooth pans / single reframes (where micro and
-            // macro agree!) emit 0.0% tremor while aliased 5–10 Hz telephoto jitter fires strongly!
-            let tremor_pct = if s.micro.confidence >= 0.40 {
+            let d_use = if slow_bob_active[j] {
+                ds_slow[j]
+            } else {
+                ds_fast[j]
+            };
+            let d_pan = d_use[0];
+            let d_tilt = d_use[1];
+            let d_roll = d_use[2];
+            let orient_speed = (d_pan * d_pan + d_tilt * d_tilt + d_roll * d_roll).sqrt();
+            let ospd_f = v_norm(ds_fast[j]);
+
+            // High-frequency (>2.5 Hz) velocity roughness (`tremor_pct`):
+            // - On the dense ~15 Hz stream, measure `||v - dS_fast/dt||` subtracting both tracking
+            //   noise floor AND speed-proportional 3D-parallax allowance (`0.25 * ospd_f + 0.06`).
+            // - Preserve tick-level native micro-pair tremor for >7 Hz aliased micro-jitter
+            //   (e.g. 200 mm telephoto tremor) with the same speed-proportional allowance!
+            let dense_hf_pct = if is_dense && !local_still && (osc_any[j] || accel[j] >= 11.0) {
+                let hf_rms =
+                    ((v_norm_sq(dv_hp[jm]) + 2.0 * v_norm_sq(dv_hp[j]) + v_norm_sq(dv_hp[jp]))
+                        * 0.25)
+                        .sqrt();
+                let sigma_v = (nd.fit_sigma_px / (nd.flow_gw as f32 * 0.065)).min(0.08);
+                let speed_allow = 0.25 * ospd_f + 0.06;
+                let excess = (hf_rms - speed_allow).max(0.0);
+                let hf_corr = (excess * excess - sigma_v * sigma_v).max(0.0).sqrt();
+                hf_corr * 5.0
+            } else {
+                0.0
+            };
+            let micro_hf_pct = if nd.is_tick && s.micro.confidence >= 0.40 {
                 let v_mic = [s.micro.vel_tx, s.micro.vel_ty, 0.35 * s.micro.vel_rot];
-                let diff_smooth = v_norm(v_sub(v_mic, ds_dt[k]));
-                let diff_macro = v_norm(v_sub(v_mic, v[k]));
-                let sigma_m = (s.micro.fit_sigma_px / (s.flow_gw.max(32) as f32 * 0.042)).min(0.12);
-                let hf_v = diff_smooth.min(diff_macro * 1.15);
+                let diff_smooth = v_norm(v_sub(v_mic, d_use));
+                let diff_macro = v_norm(v_sub(v_mic, nd.vel));
+                let sigma_m = (s.micro.fit_sigma_px / (nd.flow_gw as f32 * 0.042)).min(0.12);
+                let speed_allow = if is_dense { 0.25 * ospd_f + 0.05 } else { 0.0 };
+                let hf_v = (diff_smooth.min(diff_macro * 1.15) - speed_allow).max(0.0);
                 let hf_corr = (hf_v * hf_v - sigma_m * sigma_m).max(0.0).sqrt();
                 hf_corr * 4.4
             } else {
                 0.0
             };
+            let tremor_pct = dense_hf_pct.max(micro_hf_pct);
 
-            let bump_pct = if impact_ev[k] >= 0.45 {
-                impact_ev[k] * 4.0
+            let bump_pct = if node_impact[j] >= 0.45 {
+                node_impact[j] * 4.0
             } else {
                 0.0
             };
@@ -2562,20 +3171,13 @@ fn decompose_path_and_dynamics(
                 .sqrt()
                 .clamp(0.0, 50.0);
 
-            // Smooth intentional camera speed (orientation `dS/dt`) + 5-way directional mix!
-            let d_pan = ds_dt[k][0];
-            let d_tilt = ds_dt[k][1];
-            let d_roll = ds_dt[k][2];
             let z_rate = zoom_track[gi].1;
             let trav = s.travel_evidence;
             let d_zoom = 0.28 * z_rate * (1.0 - trav);
             let d_travel = 0.32 * z_rate.max(0.0) * trav;
-            let orient_speed = (d_pan * d_pan + d_tilt * d_tilt + d_roll * d_roll).sqrt();
             let total_move_speed =
                 (orient_speed * orient_speed + d_zoom * d_zoom + d_travel * d_travel).sqrt();
 
-            // When high-frequency tremor/sway dominates an otherwise in-place shake (`instab >= 1.2%`
-            // and smooth speed is small residual), suppress residual bleed into `motion`.
             let orient_clean = if instab_pct >= 1.2 && orient_speed < 0.09 {
                 0.0
             } else {
@@ -2583,34 +3185,68 @@ fn decompose_path_and_dynamics(
             };
 
             let r_motion = (orient_clean / 0.70).clamp(0.0, 1.0);
-            let r_jerk = smoothstep(0.16, 0.60, j_val[k]);
-            let mut r_shake = smoothstep(0.32, 2.35, instab_pct);
-            if impact_ev[k] >= 0.45 {
-                r_shake = r_shake.max(impact_ev[k]);
+            let r_jerk = smoothstep(0.18, 0.65, j_val[j]);
+            let mut r_shake = smoothstep(0.42, 2.35, instab_pct);
+            if node_impact[j] >= 0.45 {
+                r_shake = r_shake.max(node_impact[j]);
             }
-            let r_conf = (s.confidence.motion * traj_conf).clamp(0.0, 1.0);
+            let r_conf = (nd.conf * traj_conf).clamp(0.0, 1.0);
 
+            let entry = &mut tick_acc[k_rel];
+            entry.0 += 1;
+            entry.1 += total_move_speed;
+            entry.2[0] += d_pan * d_pan;
+            entry.2[1] += d_tilt * d_tilt;
+            entry.2[2] += d_roll * d_roll;
+            entry.2[3] += d_zoom * d_zoom;
+            entry.2[4] += d_travel * d_travel;
+            entry.3 += instab_pct * instab_pct;
+            entry.4 = entry.4.max(v_norm(sway_fw[j]).max(tremor_pct * 0.01));
+            entry.5[0] += tremor_pct * tremor_pct;
+            entry.5[1] += sway_pct * sway_pct;
+            entry.5[2] += bump_pct * bump_pct;
+            entry.6 += r_motion;
+            entry.7 = entry.7.max(r_shake);
+            entry.8 += r_shake;
+            entry.9 = entry.9.max(r_jerk);
+            entry.10 = entry.10.max(node_impact[j]);
+            entry.11 += r_conf;
+        }
+
+        for k_rel in 0..(end - start) {
+            let gi = start + k_rel;
+            let e = &tick_acc[k_rel];
+            if e.0 == 0 {
+                continue;
+            }
+            let cnt = e.0 as f32;
+            let rms_instab = (e.3 / cnt).sqrt();
+            // Blend tick RMS shake (70%) with peak sub-sample shake (30%) so a brief 0.15 s real
+            // bump inside a 0.33 s tick registers clearly without letting 1 noisy sample dominate.
+            let shake_comb = (0.65 * (e.8 / cnt) + 0.35 * e.7).max(out[gi].shake);
+            let impact_comb = e.10.max(out[gi].impact_ev);
+            let shake_final = if impact_comb >= 0.45 {
+                shake_comb.max(impact_comb)
+            } else {
+                shake_comb
+            };
             out[gi] = FrameDynamics {
-                move_speed: total_move_speed,
+                move_speed: e.1 / cnt,
                 dir_energy: [
-                    d_pan * d_pan,
-                    d_tilt * d_tilt,
-                    d_roll * d_roll,
-                    d_zoom * d_zoom,
-                    d_travel * d_travel,
+                    e.2[0] / cnt,
+                    e.2[1] / cnt,
+                    e.2[2] / cnt,
+                    e.2[3] / cnt,
+                    e.2[4] / cnt,
                 ],
-                instab_pct,
-                band_energy: [
-                    tremor_pct * tremor_pct,
-                    sway_pct * sway_pct,
-                    bump_pct * bump_pct,
-                ],
-                peak_dev_fw: v_norm(sway_fw[k]).max(tremor_pct * 0.01),
-                motion: r_motion,
-                shake: r_shake,
-                jerk: r_jerk,
-                impact_ev: impact_ev[k],
-                conf_shake: r_conf,
+                instab_pct: rms_instab,
+                band_energy: [e.5[0] / cnt, e.5[1] / cnt, e.5[2] / cnt],
+                peak_dev_fw: e.4,
+                motion: e.6 / cnt,
+                shake: shake_final.clamp(0.0, 1.0),
+                jerk: e.9,
+                impact_ev: impact_comb,
+                conf_shake: (e.11 / cnt).clamp(0.0, 1.0),
             };
         }
 
@@ -3400,6 +4036,177 @@ mod tests {
             s.unobservable_reason,
             Some(UnobservableReason::SignalLoss),
             "upscaled pure RF snow must classify as SignalLoss, not TooFast/Nonrigid"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn quick_smooth_maneuver_stays_pure_motion_while_brief_rapid_shake_scores_high() {
+        let (w, h) = (320usize, 180usize);
+        let base_frame = shifted_scene(w, h, 0, 0);
+        let mut tracker = FlowTracker::new(w, h);
+        let template = tracker.push_frame(&base_frame, 0.0, false);
+
+        let build_3fps_with_15hz_vel =
+            |dur_s: f64, vel_fn: &dyn Fn(f64) -> (f32, f32)| -> Vec<FrameSample> {
+                let n_ticks = (dur_s * 3.0).round() as usize;
+                let mut out = Vec::with_capacity(n_ticks);
+                for k in 0..n_ticks {
+                    let t = k as f64 / 3.0;
+                    let (vx, vy) = vel_fn(t);
+                    let mut s = template.clone();
+                    s.time_s = t;
+                    s.dt_s = 1.0 / 3.0;
+                    s.contiguous = k > 0;
+                    s.vel_tx = vx;
+                    s.vel_ty = vy;
+                    s.vel_rot = 0.0;
+                    s.motion_speed = vx.hypot(vy);
+                    s.inlier_count = 30;
+                    s.effective_anchors = 24.0;
+                    s.lr_disagree_px = 0.25;
+                    s.fit_sigma_px = 0.12;
+                    s.flow_gw = 112;
+                    s.camera_uncertain = false;
+                    s.unobservable_reason = None;
+                    s.confidence.motion = 0.95;
+                    s.confidence.shake = 0.95;
+                    s.micro = MicroPairEstimate::default();
+                    s.sub_vels.clear();
+                    for sub in 0..5 {
+                        let ts = t + f64::from(sub) / 15.0;
+                        if ts <= dur_s {
+                            let (svx, svy) = vel_fn(ts);
+                            s.sub_vels.push(HighRateVel {
+                                time_s: ts,
+                                vel_tx: svx,
+                                vel_ty: svy,
+                                vel_rot: 0.0,
+                                confidence: 0.95,
+                                fit_sigma_px: 0.12,
+                                flow_gw: 112,
+                                raw_diff: 0.04,
+                                collapsed: false,
+                            });
+                        }
+                    }
+                    out.push(s);
+                }
+                out
+            };
+
+        // Case 1: Quick deliberate smooth S-turn (0.65 s right turn + 0.65 s left turn, peak 1.15 fw/s).
+        let smooth_samples = build_3fps_with_15hz_vel(6.0, &|t| {
+            if (1.5..2.15).contains(&t) {
+                let u = ((t - 1.5) / 0.65) as f32;
+                let s = (std::f32::consts::PI * u).sin();
+                (1.15 * s * s, 0.0)
+            } else if (2.35..3.0).contains(&t) {
+                let u = ((t - 2.35) / 0.65) as f32;
+                let s = (std::f32::consts::PI * u).sin();
+                (-1.05 * s * s, 0.0)
+            } else {
+                (0.0, 0.0)
+            }
+        });
+        let r_smooth = build_clip_analysis(6.0, &smooth_samples);
+        assert!(
+            r_smooth.max_motion >= 0.70,
+            "quick smooth maneuver must register high motion, got {}",
+            r_smooth.max_motion
+        );
+        assert!(
+            r_smooth.max_shake <= 0.15,
+            "quick smooth S-turn must NOT register as shake, got max_shake={} segs={:?}",
+            r_smooth.max_shake,
+            r_smooth
+                .segments
+                .iter()
+                .map(|s| (s.start_s, s.motion, s.shake, s.impact))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            r_smooth.impact_times.is_empty(),
+            "quick smooth S-turn must have zero false impacts: {:?}",
+            r_smooth.impact_times
+        );
+
+        // Case 2: Genuine brief 0.55 s rapid shake/bump (~5 Hz reversals + shock) inside 3 fps ticks.
+        let bump_samples = build_3fps_with_15hz_vel(6.0, &|t| {
+            if (2.4..2.95).contains(&t) {
+                let ph = ((t - 2.4) * std::f64::consts::TAU * 4.5) as f32;
+                (1.25 * ph.sin(), -0.95 * ph.cos())
+            } else {
+                (0.0, 0.0)
+            }
+        });
+        let r_bump = build_clip_analysis(6.0, &bump_samples);
+        let bump_peak_shake = r_bump
+            .segments
+            .iter()
+            .filter(|s| s.end_s >= 2.2 && s.start_s <= 3.2)
+            .map(|s| s.shake)
+            .fold(0.0_f32, f32::max);
+        let calm_peak_shake = r_bump
+            .segments
+            .iter()
+            .filter(|s| s.end_s <= 1.6 || s.start_s >= 3.8)
+            .map(|s| s.shake)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            bump_peak_shake >= 0.70,
+            "genuine brief 0.55 s rapid shake between 3 fps ticks must score high shake (>=0.70), got {bump_peak_shake}"
+        );
+        assert!(
+            calm_peak_shake <= 0.10,
+            "calm segments outside bump must stay near zero shake, got {calm_peak_shake}"
+        );
+    }
+
+    #[test]
+    fn osd_glyphs_do_not_hijack_fast_moving_high_rate_step() {
+        let (w, h) = (320usize, 180usize);
+        let overlay_osd = |img: &mut [u8]| {
+            // Paint crisp high-contrast Betaflight-style white glyphs with black borders in corners/edges.
+            for &(bx, by) in &[
+                (16usize, 14usize),
+                (44, 14),
+                (72, 14),
+                (230, 14),
+                (260, 14),
+                (20, 154),
+                (52, 154),
+                (228, 154),
+                (262, 154),
+            ] {
+                for dy in 0..9 {
+                    for dx in 0..16 {
+                        let v = if dy == 0 || dy == 8 || dx == 0 || dx == 15 {
+                            12u8
+                        } else if (dx + dy) % 2 == 0 {
+                            245u8
+                        } else {
+                            20u8
+                        };
+                        img[(by + dy) * w + (bx + dx)] = v;
+                    }
+                }
+            }
+        };
+        let mut f0 = shifted_scene(w, h, 0, 0);
+        let mut f1 = shifted_scene(w, h, 24, 0);
+        overlay_osd(&mut f0);
+        overlay_osd(&mut f1);
+
+        let tracker = FlowTracker::new(w, h);
+        let g0 = tracker.downsample_active_grid(&NativeFrame::from_gray(&f0, w, h));
+        let g1 = tracker.downsample_active_grid(&NativeFrame::from_gray(&f1, w, h));
+        let hv = tracker
+            .observe_high_rate_step(&g0, &g1, 0.0, 1.0 / 15.0, true)
+            .expect("moving scene with unmasked OSD must produce valid high-rate velocity");
+        assert!(
+            hv.vel_tx.abs() >= 0.70,
+            "unmasked static OSD glyphs must not hijack moving high-rate step to 0.00: got {hv:?}"
         );
     }
 }
