@@ -6,6 +6,7 @@
 
 pub mod analyze;
 mod analyze_dsp;
+mod analyze_flow;
 pub mod derive;
 pub mod hw;
 pub mod inputs;

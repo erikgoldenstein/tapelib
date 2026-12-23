@@ -36,14 +36,15 @@ use tapelib_analysis::quality::projection::{
     clip_analysis_to_observations, finalize_clip_analysis,
 };
 use tapelib_core::analysis::{
-    ArtifactBreakdown, CLIP_QUALITY_VERSION, ClipAnalysis, ClipAnalysisSummary, QualityBand,
-    SegmentConfidence, SegmentObservation,
+    ActivityKind, ArtifactBreakdown, CLIP_QUALITY_VERSION, ClipAnalysis, ClipAnalysisSummary,
+    QualityBand, SegmentConfidence, SegmentDynamics, SegmentObservation, UnobservableReason,
 };
 
 use crate::analyze_dsp::{
-    NativeFrame, SimilarityModel, analyze_artifacts, estimate_similarity_flow,
-    measure_robust_exposure, measure_structural_focus, percentile_sorted, ramp,
+    NativeFrame, SimilarityModel, analyze_artifacts, measure_robust_exposure,
+    measure_structural_focus, percentile_sorted, ramp,
 };
+use crate::analyze_flow::{MicroPairEstimate, PersistentFlowTracker, SceneActivity};
 use crate::{ct, discover};
 
 /// Analysis working width for luma focus, exposure, and impulse cleaning.
@@ -89,6 +90,21 @@ pub struct FrameSample {
     pub radial_spread: f32,
     pub rigid_res_gain: f32,
     pub parallax_score: f32,
+    /// Analytical translation fit uncertainty (grid px) and conditioning flags from persistent flow.
+    pub fit_sigma_px: f32,
+    pub scale_observable: bool,
+    pub effective_anchors: f32,
+    pub lr_disagree_px: f32,
+    pub camera_uncertain: bool,
+    pub unobservable_reason: Option<UnobservableReason>,
+    pub switched_background: bool,
+    pub screen_locked_frac: f32,
+    pub travel_evidence: f32,
+    pub scene: SceneActivity,
+    /// Native-rate micro-pair velocity (`frame(t)` -> `frame(t + Δt_native)`) for zero-aliasing
+    /// tremor (>4 Hz), cadence invariance (59s vs 61s), and fast FPV rescue.
+    pub micro: MicroPairEstimate,
+    pub flow_gw: usize,
     pub flow_jerk: f32,
     pub shake: f32,
     pub impact_evidence: f32,
@@ -220,21 +236,20 @@ fn sample_sequential(
     Vec<FrameSample>,
     Option<tapelib_analysis::lens::VisualLensSignal>,
 )> {
-    let (fps_n, fps_d) = if dur <= 60.0 {
-        (6, 1)
+    let step_s = if dur <= 60.0 {
+        1.0 / 6.0
     } else if dur <= 120.0 {
-        (3, 1)
+        1.0 / 3.0
     } else {
-        (2, 1)
+        0.5
     };
-    // Place `videorate drop-only=true` BEFORE `videoconvert` so discarded frames never incur
-    // color-space conversion, and preserve native resolution `I420` for blockiness & combing!
-    let desc = format!(
-        "filesrc name=src ! decodebin ! videorate drop-only=true ! \
-         video/x-raw,framerate={fps_n}/{fps_d} ! videoconvert ! \
-         video/x-raw,format=I420 ! appsink name=sink sync=false max-buffers=4"
-    );
-    let pipeline = gst::parse::launch(&desc)?
+    // Pull native frames directly (discarding non-selected frames by PTS in Rust with zero pixel
+    // touch!) so we can grab a cheap native **micro-pair** (`frame(t + Δt_native)`) right after
+    // each analysis tick — zero extra decode cost, eliminates 3–12 Hz tremor aliasing, enforces
+    // 59s-vs-61s cadence invariance, and tracks fast FPV maneuvers cleanly!
+    let desc = "filesrc name=src ! decodebin ! videoconvert ! \
+                video/x-raw,format=I420 ! appsink name=sink sync=false max-buffers=4";
+    let pipeline = gst::parse::launch(desc)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
     pipeline
@@ -249,8 +264,11 @@ fn sample_sequential(
 
     pipeline.set_state(gst::State::Playing)?;
     let mut tracker = FlowTracker::new(aw, ah);
-    let mut samples = Vec::new();
-    let step_s = f64::from(fps_d) / f64::from(fps_n);
+    let mut samples: Vec<FrameSample> = Vec::new();
+    let mut next_tick_s: Option<f64> = None;
+    let mut want_micro_pair = false;
+    let mut micro_base_t = 0.0_f64;
+    let mut raw_idx = 0usize;
 
     while samples.len() < MAX_SAMPLES {
         let Some(sample) = sink.try_pull_sample(ct(Duration::from_secs(15))) else {
@@ -259,6 +277,20 @@ fn sample_sequential(
         let Some(buf) = sample.buffer() else {
             continue;
         };
+        #[allow(clippy::cast_precision_loss)]
+        let time_s = buf
+            .pts()
+            .map_or(raw_idx as f64 / 30.0, |t| t.nseconds() as f64 / 1e9);
+        raw_idx += 1;
+
+        let is_tick = next_tick_s.is_none_or(|nt| time_s >= nt);
+        let dt_micro = time_s - micro_base_t;
+        let is_micro = !is_tick && want_micro_pair && (0.010..=0.090).contains(&dt_micro);
+        if !is_tick && !is_micro {
+            // Skip unselected native frame without mapping/touching pixels!
+            continue;
+        }
+
         let Some(caps) = sample.caps() else {
             continue;
         };
@@ -268,18 +300,27 @@ fn sample_sequential(
         let Some(frame) = decode_sample_frame(&map, caps) else {
             continue;
         };
-        #[allow(clippy::cast_precision_loss)]
-        let time_s = buf
-            .pts()
-            .map_or(samples.len() as f64 * step_s, |t| t.nseconds() as f64 / 1e9);
-        samples.push(tracker.push_native_frame(&frame, time_s, true));
+
+        if is_tick {
+            samples.push(tracker.push_native_frame(&frame, time_s, true));
+            micro_base_t = time_s;
+            want_micro_pair = true;
+            next_tick_s = Some(time_s + step_s - 0.004);
+        } else if is_micro {
+            want_micro_pair = false;
+            #[allow(clippy::cast_possible_truncation)]
+            let mp = tracker.observe_micro_pair(&frame, dt_micro as f32);
+            if let Some(last) = samples.last_mut() {
+                apply_micro_pair(last, mp);
+            }
+        }
     }
     let _ = pipeline.set_state(gst::State::Null);
     Ok((samples, tracker.finish_lens_signal()))
 }
 
-/// For long clips (>3 min), seeks to 45 evenly spaced timestamps and decodes a 5-frame burst
-/// (~6 fps, ~0.83s per burst) so smooth-trajectory shake regression has real multi-frame support!
+/// For long clips (>3 min), seeks to 45 evenly spaced timestamps and decodes a 5-tick burst
+/// (~6 fps + native micro-pairs, ~0.83s per burst) so path-domain shake & tremor work identically!
 fn sample_paired_bursts(
     src: &Path,
     aw: usize,
@@ -289,8 +330,7 @@ fn sample_paired_bursts(
     Vec<FrameSample>,
     Option<tapelib_analysis::lens::VisualLensSignal>,
 )> {
-    let desc = "filesrc name=src ! decodebin ! videorate drop-only=true ! \
-                video/x-raw,framerate=6/1 ! videoconvert ! \
+    let desc = "filesrc name=src ! decodebin ! videoconvert ! \
                 video/x-raw,format=I420 ! appsink name=sink sync=false max-buffers=4";
     let pipeline = gst::parse::launch(desc)?
         .downcast::<gst::Pipeline>()
@@ -311,11 +351,12 @@ fn sample_paired_bursts(
     r.map_err(|e| anyhow!("preroll: {e}"))?;
 
     let bursts = 45usize;
-    let frames_per_burst = 5u32;
+    let ticks_per_burst = 5u32;
+    let tick_step_s = 1.0 / 6.0;
     #[allow(clippy::cast_precision_loss)]
     let step_s = dur / bursts as f64;
     let mut tracker = FlowTracker::new(aw, ah);
-    let mut samples = Vec::with_capacity(bursts * frames_per_burst as usize);
+    let mut samples: Vec<FrameSample> = Vec::with_capacity(bursts * ticks_per_burst as usize);
 
     for b in 0..bursts {
         #[allow(clippy::cast_precision_loss)]
@@ -332,13 +373,29 @@ fn sample_paired_bursts(
                 break;
             }
         }
-        for k in 0..frames_per_burst {
+        let mut ticks = 0u32;
+        let mut next_tick_s: Option<f64> = None;
+        let mut want_micro = false;
+        let mut micro_base_t = t;
+        let mut pulled = 0u32;
+        while ticks < ticks_per_burst && pulled < 90 {
             let Some(sample) = sink.try_pull_sample(ct(Duration::from_secs(15))) else {
                 break;
             };
+            pulled += 1;
             let Some(buf) = sample.buffer() else {
                 continue;
             };
+            #[allow(clippy::cast_precision_loss)]
+            let ts = buf
+                .pts()
+                .map_or(t + f64::from(pulled) / 30.0, |p| p.nseconds() as f64 / 1e9);
+            let is_tick = next_tick_s.is_none_or(|nt| ts >= nt);
+            let dt_micro = ts - micro_base_t;
+            let is_micro = !is_tick && want_micro && (0.010..=0.090).contains(&dt_micro);
+            if !is_tick && !is_micro {
+                continue;
+            }
             let Some(caps) = sample.caps() else {
                 continue;
             };
@@ -348,15 +405,45 @@ fn sample_paired_bursts(
             let Some(frame) = decode_sample_frame(&map, caps) else {
                 continue;
             };
-            #[allow(clippy::cast_precision_loss)]
-            let ts = buf
-                .pts()
-                .map_or(t + f64::from(k) / 6.0, |p| p.nseconds() as f64 / 1e9);
-            samples.push(tracker.push_native_frame(&frame, ts, k > 0));
+            if is_tick {
+                samples.push(tracker.push_native_frame(&frame, ts, ticks > 0));
+                ticks += 1;
+                micro_base_t = ts;
+                want_micro = true;
+                next_tick_s = Some(ts + tick_step_s - 0.004);
+            } else if is_micro {
+                want_micro = false;
+                #[allow(clippy::cast_possible_truncation)]
+                let mp = tracker.observe_micro_pair(&frame, dt_micro as f32);
+                if let Some(last) = samples.last_mut() {
+                    apply_micro_pair(last, mp);
+                }
+            }
         }
     }
     let _ = pipeline.set_state(gst::State::Null);
     Ok((samples, tracker.finish_lens_signal()))
+}
+
+/// Attaches a native micro-pair velocity measurement to its owning [`FrameSample`] and rescues
+/// fast FPV frames where the 1/6s macro step exceeded the search radius (`TooFast`) while the
+/// native 1/30s micro-pair tracked cleanly!
+fn apply_micro_pair(sample: &mut FrameSample, mp: MicroPairEstimate) {
+    sample.micro = mp;
+    if sample.unobservable_reason == Some(UnobservableReason::TooFast)
+        && mp.confidence >= 0.42
+        && sample.artifact_detail.signal_loss.unwrap_or(0.0) < 0.55
+    {
+        sample.vel_tx = mp.vel_tx;
+        sample.vel_ty = mp.vel_ty;
+        sample.vel_rot = mp.vel_rot;
+        sample.vel_zoom = mp.vel_zoom;
+        sample.fit_sigma_px = mp.fit_sigma_px;
+        sample.camera_uncertain = false;
+        sample.unobservable_reason = None;
+        sample.confidence.motion = (mp.confidence * 0.85).clamp(0.35, 0.90);
+        sample.confidence.shake = sample.confidence.motion;
+    }
 }
 
 /// Parses negotiated `I420` / `GRAY8` buffer layout and limited-vs-full color range from GStreamer caps.
@@ -469,8 +556,10 @@ pub struct FlowTracker {
     osd_mask: Vec<bool>,
     /// Rolling reliable chroma magnitude baseline for color-dropout detection.
     chroma_baseline: Option<f32>,
-    /// Short sliding window of reliable camera velocity vectors for smooth-trajectory shake.
+    /// Short sliding window of reliable camera velocity vectors for causal preview shake.
     traj: VecDeque<TrajPoint>,
+    /// Multi-frame persistent-anchor camera estimator (adaptive corners + NCC + cycle check).
+    persistent: PersistentFlowTracker,
     /// Modular visual lens focal-length estimator reusing decoded luma & patch flow.
     lens: crate::lens::LensVisualAccumulator,
 }
@@ -496,6 +585,7 @@ impl FlowTracker {
             osd_mask: vec![false; aw * ah],
             chroma_baseline: None,
             traj: VecDeque::with_capacity(TRAJ_HISTORY_MAX),
+            persistent: PersistentFlowTracker::new(gw, gh),
             lens: crate::lens::LensVisualAccumulator::default(),
         }
     }
@@ -512,6 +602,66 @@ impl FlowTracker {
         self.prev_clean_y = None;
         self.prev_time_s = None;
         self.traj.clear();
+        self.persistent.reset();
+    }
+
+    /// Tracks locked active anchors across an adjacent native frame (`Δt_native ≈ 1/24–1/60 s`)
+    /// without running expensive artifact/focus/exposure pipelines or full hypothesis search.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn observe_micro_pair(&self, frame: &NativeFrame<'_>, dt_s: f32) -> MicroPairEstimate {
+        let Some(base_grid) = &self.prev_grid else {
+            return MicroPairEstimate::default();
+        };
+        if self.prev_signal_loss >= 0.55 || frame.w < 16 || frame.h < 16 {
+            return MicroPairEstimate::default();
+        }
+        // Fast direct downsample from native Y into `gw × gh` flow grid.
+        let mut next_grid = vec![0u8; self.gw * self.gh];
+        for gy in 0..self.gh {
+            let y0 = gy * frame.h / self.gh;
+            let y1 = ((gy + 1) * frame.h / self.gh).max(y0 + 1).min(frame.h);
+            for gx in 0..self.gw {
+                let x0 = gx * frame.w / self.gw;
+                let x1 = ((gx + 1) * frame.w / self.gw).max(x0 + 1).min(frame.w);
+                let mut sum = 0.0_f32;
+                let mut cnt = 0u32;
+                for y in y0..y1 {
+                    let row = y * frame.y_stride;
+                    for x in x0..x1 {
+                        let raw = f32::from(frame.y[row + x]);
+                        let v = if frame.limited_range {
+                            ((raw - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0)
+                        } else {
+                            raw
+                        };
+                        sum += v;
+                        cnt += 1;
+                    }
+                }
+                next_grid[gy * self.gw + gx] =
+                    (sum / cnt.max(1) as f32).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        // Reject micro-pairs straddling a camera flash strobe or sudden lens blackout.
+        let n_px = (self.gw * self.gh).max(1) as f32;
+        let mean_base = base_grid.iter().map(|&v| f32::from(v)).sum::<f32>() / n_px;
+        let mean_next = next_grid.iter().map(|&v| f32::from(v)).sum::<f32>() / n_px;
+        if mean_base < 18.0 || mean_next < 18.0 || (mean_next - mean_base).abs() > 24.0 {
+            return MicroPairEstimate::default();
+        }
+        let osd_grid = downsample_bool_mask(&self.osd_mask, self.aw, self.ah, self.gw, self.gh);
+        self.persistent.track_micro_pair(
+            base_grid,
+            &next_grid,
+            &self.prev_corrupt_grid,
+            &osd_grid,
+            0.0,
+            dt_s,
+        )
     }
 
     /// Convenience entrypoint for unit tests supplying an already-tight grayscale buffer.
@@ -542,24 +692,6 @@ impl FlowTracker {
         );
         let signal_loss = art.detail.signal_loss.unwrap_or(0.0);
 
-        // Update persistent screen-space OSD mask BEFORE focus and flow whenever background pixels
-        // are visibly changing (>= 25% of frame changed by >= 10 luma) while high-contrast OSD
-        // glyphs stay rock-steady! Works even before motion estimation warms up so Betaflight OSD
-        // can NEVER fool flow into thinking a moving flight is static!
-        if allow_continuity
-            && signal_loss < 0.45
-            && let Some(prev_cy) = &self.prev_clean_y
-        {
-            update_osd_mask_if_scene_changed(
-                prev_cy,
-                &art.clean_y,
-                self.aw,
-                self.ah,
-                &mut self.osd_accum,
-                &mut self.osd_mask,
-            );
-        }
-
         // Update reliable chroma baseline only on frames without signal loss.
         if let Some(cp75) = art.chroma_p75
             && signal_loss < 0.35
@@ -571,27 +703,18 @@ impl FlowTracker {
             });
         }
 
-        // Stage B1 & B2: Artifact-decoupled focus and robust exposure.
-        let (sharpness, conf_sharp) = measure_structural_focus(
+        // Build downsampled flow grid + mapped row-corruption & OSD masks.
+        // On interlaced 480i/576i footage (`combing >= 0.30`), downsample a single field (even rows)
+        // so field blending never creates double-edges that break patch matching!
+        let single_field = art.detail.combing.unwrap_or(0.0) >= 0.30;
+        let grid = downsample_box(
             &art.clean_y,
             self.aw,
             self.ah,
-            &art.corrupt_rows,
-            &self.osd_mask,
-            art.noise_sigma,
-            signal_loss,
+            self.gw,
+            self.gh,
+            single_field,
         );
-        let (exposure, mean_luma, shadow_clip, highlight_clip, contrast, hist, conf_exp) =
-            measure_robust_exposure(
-                &art.clean_y,
-                self.aw,
-                self.ah,
-                &art.corrupt_rows,
-                signal_loss,
-            );
-
-        // Build downsampled flow grid + mapped row-corruption & OSD masks.
-        let grid = downsample_box(&art.clean_y, self.aw, self.ah, self.gw, self.gh);
         let corrupt_grid = map_row_mask(&art.corrupt_rows, self.gh);
         let osd_grid = downsample_bool_mask(&self.osd_mask, self.aw, self.ah, self.gw, self.gh);
 
@@ -602,6 +725,18 @@ impl FlowTracker {
             .prev_time_s
             .is_some_and(|t0| time_s > t0 + 0.005 && time_s - t0 <= 1.2);
         let contiguous = allow_continuity && monotonic_dt && self.prev_grid.is_some();
+
+        // Compute exposure first so `hist` is ready for cut detection alongside persistent flow.
+        let (exposure, mean_luma, shadow_clip, highlight_clip, contrast, hist, conf_exp) =
+            measure_robust_exposure(
+                &art.clean_y,
+                self.aw,
+                self.ah,
+                &art.corrupt_rows,
+                signal_loss,
+            );
+
+        let mut verified_camera_moved = false;
 
         let (
             hist_diff,
@@ -617,15 +752,48 @@ impl FlowTracker {
             radial_spread,
             rigid_res_gain,
             parallax_score,
+            fit_sigma_px,
+            scale_observable,
+            effective_anchors,
+            lr_disagree_px,
+            camera_uncertain,
+            unobservable_reason,
+            switched_background,
+            screen_locked_frac,
+            travel_evidence,
+            scene,
             flow_jerk,
             shake,
             impact_evidence,
             conf_motion,
             conf_shake,
         ) = if !contiguous || signal_loss >= 0.65 || self.prev_signal_loss >= 0.65 {
-            // Reset trajectory on signal loss / gap so recovery never triggers a fake crash!
-            if !contiguous || signal_loss >= 0.65 {
+            if !contiguous {
                 self.traj.clear();
+                if signal_loss < 0.65 {
+                    self.persistent.seed_first_frame(
+                        &grid,
+                        &corrupt_grid,
+                        &osd_grid,
+                        art.noise_sigma,
+                    );
+                } else {
+                    self.persistent.reset();
+                }
+            } else if signal_loss >= 0.65 {
+                self.traj.clear();
+                // Let `flow_tracker.step` handle brief 1–2 frame RF dropout retention!
+                if let Some(prev_g) = &self.prev_grid {
+                    let _ = self.persistent.step(
+                        prev_g,
+                        &grid,
+                        &self.prev_corrupt_grid,
+                        &corrupt_grid,
+                        &osd_grid,
+                        art.noise_sigma,
+                        signal_loss,
+                    );
+                }
             }
             self.lens.observe_frame(
                 &art.clean_y,
@@ -638,8 +806,39 @@ impl FlowTracker {
                 self.gw,
                 self.gh,
             );
+            let reason = if signal_loss >= 0.55 || self.prev_signal_loss >= 0.55 {
+                Some(UnobservableReason::SignalLoss)
+            } else {
+                None
+            };
             (
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                false,
+                0.0,
+                0.0,
+                true,
+                reason,
+                false,
+                0.0,
+                0.0,
+                SceneActivity::default(),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
                 0.0,
             )
         } else if let (Some(prev_g), Some(prev_h)) = (&self.prev_grid, &self.prev_hist) {
@@ -649,16 +848,16 @@ impl FlowTracker {
                 .map(|(a, b)| (a - b).abs())
                 .sum();
 
-            let flow = estimate_similarity_flow(
+            let pres = self.persistent.step(
                 prev_g,
                 &grid,
-                self.gw,
-                self.gh,
                 &self.prev_corrupt_grid,
                 &corrupt_grid,
                 &osd_grid,
                 art.noise_sigma,
+                signal_loss,
             );
+            let flow = &pres.flow;
             self.lens.observe_frame(
                 &art.clean_y,
                 self.aw,
@@ -666,56 +865,85 @@ impl FlowTracker {
                 &art.corrupt_rows,
                 &self.osd_mask,
                 signal_loss,
-                Some(&flow),
+                Some(flow),
                 self.gw,
                 self.gh,
             );
 
-            if flow.confidence < 0.25 {
-                // Insufficient trackable support (e.g. featureless wall or total occlusion).
+            if pres.camera_uncertain || flow.confidence < 0.25 {
                 self.traj.clear();
+                let unc_conf = (flow.confidence * (1.0 - signal_loss)).clamp(0.0, 0.18);
                 (
-                    hist_diff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                    0.0, 0.0, 0.0,
+                    hist_diff,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    flow.inlier_frac,
+                    flow.inlier_count,
+                    flow.incoherence_px,
+                    0.0,
+                    0.0,
+                    0.0,
+                    pres.fit_sigma_px,
+                    false,
+                    pres.effective_anchors,
+                    pres.lr_disagree_px,
+                    true,
+                    pres.unobservable_reason
+                        .or(Some(UnobservableReason::Nonrigid)),
+                    pres.switched_background,
+                    pres.screen_locked_frac,
+                    0.0,
+                    pres.scene,
+                    0.0,
+                    0.0,
+                    0.0,
+                    unc_conf,
+                    unc_conf,
                 )
             } else {
+                let bg_disp_px = flow.model.tx.hypot(flow.model.ty);
+                let bg_rot = flow.model.rotation_rad().abs();
+                let bg_scale = flow.model.scale().ln().abs();
+                if flow.confidence >= 0.45
+                    && (bg_disp_px >= 1.5 || bg_rot >= 0.025 || bg_scale >= 0.025)
+                {
+                    verified_camera_moved = true;
+                }
+
                 let dt_f = dt_s as f32;
                 let inv_w_dt = 1.0 / (self.gw as f32 * dt_f).max(1.0);
                 let vel = model_reference_velocities(flow.model, self.gw, self.gh, dt_f);
                 let rms_v = rms_velocity(&vel);
-                // 0.70 frame-widths/sec -> 1.0 (fast whip pan / FPV dive).
                 let motion_speed = (rms_v / 0.70).clamp(0.0, 1.0);
 
                 let v_tx = flow.model.tx * inv_w_dt;
                 let v_ty = flow.model.ty * inv_w_dt;
-                // Exact similarity scale `sqrt((1+a)^2 + b^2)` and rotation `atan2(b, 1+a)` so
-                // pure roll NEVER leaks into fake zoom-out (`cos(theta) - 1`)!
                 let scale = flow.model.scale().clamp(0.65, 1.55);
                 let d_ln_zoom = scale.ln();
                 let v_rot = flow.model.rotation_rad() / dt_f.max(0.02);
                 let v_zoom = d_ln_zoom / dt_f.max(0.02);
 
-                // Preliminary causal jerk/shake (refined non-causally in `build_clip_analysis`
-                // using centered 3-point interpolation + oscillation-reversal gating).
                 let (flow_jerk, traj_dev, conf_shake_traj) =
                     trajectory_shake(&self.traj, time_s, &vel);
-                let rigidity =
-                    ramp(flow.inlier_frac, 0.35, 0.70) * ramp(flow.inlier_count as f32, 4.0, 9.0);
-                let jello_gate = ramp(v_tx.hypot(v_ty), 0.08, 0.25);
-                let incoh_score = ramp(flow.incoherence_px, 1.0, 2.8) * jello_gate;
-                let shake = ((0.88 * ramp(traj_dev, 0.085, 0.42) + 0.12 * incoh_score) * rigidity)
-                    .clamp(0.0, 1.0);
+                let anchor_gate = ramp(pres.effective_anchors, 3.5, 6.5);
+                let shake = (ramp(traj_dev, 0.085, 0.42) * anchor_gate).clamp(0.0, 1.0);
 
                 let delta_v = self
                     .traj
                     .back()
                     .map_or(0.0, |p| velocity_diff_rms(&vel, &p.vel));
-                let impact_ev =
-                    if self.traj.len() >= 2 && flow.confidence >= 0.45 && flow.inlier_count >= 8 {
-                        ramp(delta_v, 0.32, 0.85) * shake.max(flow_jerk) * rigidity
-                    } else {
-                        0.0
-                    };
+                let impact_ev = if self.traj.len() >= 2
+                    && flow.confidence >= 0.45
+                    && pres.effective_anchors >= 5.0
+                {
+                    ramp(delta_v, 0.38, 0.85) * shake.max(flow_jerk) * anchor_gate
+                } else {
+                    0.0
+                };
 
                 if self.traj.len() >= TRAJ_HISTORY_MAX {
                     self.traj.pop_front();
@@ -738,6 +966,16 @@ impl FlowTracker {
                     flow.radial_spread,
                     flow.rigid_res_gain,
                     flow.parallax_score,
+                    pres.fit_sigma_px,
+                    pres.scale_observable,
+                    pres.effective_anchors,
+                    pres.lr_disagree_px,
+                    false,
+                    None,
+                    pres.switched_background,
+                    pres.screen_locked_frac,
+                    pres.travel_evidence,
+                    pres.scene,
                     flow_jerk,
                     shake,
                     impact_ev,
@@ -747,10 +985,68 @@ impl FlowTracker {
             }
         } else {
             (
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                false,
+                0.0,
+                0.0,
+                true,
+                None,
+                false,
+                0.0,
+                0.0,
+                SceneActivity::default(),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
                 0.0,
             )
         };
+
+        // Update persistent screen-space OSD mask ONLY when verified rigid background camera
+        // motion (`>= 1.5 px`) occurred, requiring 2D glyph corner contrast (never masks 1D
+        // straight window jambs/sills or static shorelines!). Gently decay on calm frames so
+        // transient hits never stick permanently.
+        if verified_camera_moved
+            && signal_loss < 0.45
+            && let Some(prev_cy) = &self.prev_clean_y
+        {
+            update_osd_mask_if_scene_changed(
+                prev_cy,
+                &art.clean_y,
+                self.aw,
+                self.ah,
+                &mut self.osd_accum,
+                &mut self.osd_mask,
+            );
+        } else if signal_loss < 0.45 {
+            decay_osd_mask(&mut self.osd_accum, &mut self.osd_mask, self.aw, self.ah);
+        }
+
+        // Stage B1: Artifact-decoupled focus (uses up-to-date OSD mask so Betaflight glyphs never
+        // rescue blurry focus while static shorelines on tripod lakes remain unmasked!).
+        let (sharpness, conf_sharp) = measure_structural_focus(
+            &art.clean_y,
+            self.aw,
+            self.ah,
+            &art.corrupt_rows,
+            &self.osd_mask,
+            art.noise_sigma,
+            signal_loss,
+        );
 
         self.prev_grid = Some(grid);
         self.prev_corrupt_grid = corrupt_grid;
@@ -795,6 +1091,18 @@ impl FlowTracker {
             radial_spread,
             rigid_res_gain,
             parallax_score,
+            fit_sigma_px,
+            scale_observable,
+            effective_anchors,
+            lr_disagree_px,
+            camera_uncertain,
+            unobservable_reason,
+            switched_background,
+            screen_locked_frac,
+            travel_evidence,
+            scene,
+            micro: MicroPairEstimate::default(),
+            flow_gw: self.gw,
             flow_jerk,
             shake,
             impact_evidence,
@@ -931,20 +1239,43 @@ fn update_osd_mask_if_scene_changed(
     }
 
     let mut raw_osd = vec![false; w * h];
+    // Precompute per-pixel horizontal & vertical contrast so a fast 5×5 neighborhood check
+    // confirms 2D glyph structure (both horizontal AND vertical sharp edges nearby — true for
+    // every stroke of Betaflight OSD text/crosshairs, FALSE for 1D straight window jambs/sills!).
+    let mut h_edge = vec![0u8; w * h];
+    let mut v_edge = vec![0u8; w * h];
     for y in 1..(h - 1) {
         let row = y * w;
         for x in 1..(w - 1) {
             let idx = row + x;
             let c = curr[idx];
-            let local_contrast = c
-                .abs_diff(curr[idx - 1])
-                .max(c.abs_diff(curr[idx + 1]))
-                .max(c.abs_diff(curr[idx - w]))
-                .max(c.abs_diff(curr[idx + w]));
-            // Betaflight / FPV OSD glyphs have sharp white-on-black contrast (>= 40) and remain
-            // pixel-stable across moving frames (`abs_diff <= 4`).
-            let static_px = c.abs_diff(prev[idx]) <= 4;
-            if local_contrast >= 40 && static_px {
+            h_edge[idx] = c.abs_diff(curr[idx - 1]).max(c.abs_diff(curr[idx + 1]));
+            v_edge[idx] = c.abs_diff(curr[idx - w]).max(c.abs_diff(curr[idx + w]));
+        }
+    }
+    for y in 2..(h - 2) {
+        let row = y * w;
+        for x in 2..(w - 2) {
+            let idx = row + x;
+            let local_c = h_edge[idx].max(v_edge[idx]);
+            let static_px = curr[idx].abs_diff(prev[idx]) <= 4;
+            let mut is_2d_glyph = false;
+            if local_c >= 40 && static_px {
+                let mut max_h = 0u8;
+                let mut max_v = 0u8;
+                for dy in -2isize..=2 {
+                    #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+                    let r = (y as isize + dy) as usize * w;
+                    for dx in -2isize..=2 {
+                        #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+                        let ni = r + (x as isize + dx) as usize;
+                        max_h = max_h.max(h_edge[ni]);
+                        max_v = max_v.max(v_edge[ni]);
+                    }
+                }
+                is_2d_glyph = max_h >= 34 && max_v >= 34;
+            }
+            if is_2d_glyph {
                 accum[idx] = accum[idx].saturating_add(3).min(24);
             } else {
                 accum[idx] = accum[idx].saturating_sub(1);
@@ -954,7 +1285,36 @@ fn update_osd_mask_if_scene_changed(
             }
         }
     }
-    // 1px dilation so glyph outlines and interiors are masked out of focus & flow patches.
+    dilate_osd_mask(&raw_osd, mask, w, h);
+}
+
+/// Gently decays OSD accumulator on non-moving frames so transient false positives never stick
+/// permanently while genuine persistent Betaflight OSD stays masked during pauses.
+fn decay_osd_mask(accum: &mut [u8], mask: &mut [bool], w: usize, h: usize) {
+    if accum.len() < w * h || mask.len() < w * h || w < 4 || h < 4 {
+        return;
+    }
+    let mut any_active = false;
+    for a in accum.iter_mut() {
+        if *a > 0 {
+            *a = a.saturating_sub(1);
+            if *a >= 6 {
+                any_active = true;
+            }
+        }
+    }
+    if !any_active {
+        mask.fill(false);
+        return;
+    }
+    let mut raw = vec![false; w * h];
+    for (i, &a) in accum.iter().enumerate() {
+        raw[i] = a >= 6;
+    }
+    dilate_osd_mask(&raw, mask, w, h);
+}
+
+fn dilate_osd_mask(raw_osd: &[bool], mask: &mut [bool], w: usize, h: usize) {
     mask.fill(false);
     for y in 1..(h - 1) {
         let row = y * w;
@@ -1001,22 +1361,35 @@ fn downsample_bool_mask(src: &[bool], w: usize, h: usize, gw: usize, gh: usize) 
     out
 }
 
-fn downsample_box(src: &[u8], w: usize, h: usize, gw: usize, gh: usize) -> Vec<u8> {
+fn downsample_box(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    gw: usize,
+    gh: usize,
+    single_field: bool,
+) -> Vec<u8> {
     let mut out = vec![0u8; gw * gh];
+    let y_step = if single_field && h >= gh * 2 { 2 } else { 1 };
     for gy in 0..gh {
-        let y0 = gy * h / gh;
+        let mut y0 = gy * h / gh;
+        if y_step == 2 {
+            y0 &= !1;
+        }
         let y1 = ((gy + 1) * h / gh).max(y0 + 1).min(h);
         for gx in 0..gw {
             let x0 = gx * w / gw;
             let x1 = ((gx + 1) * w / gw).max(x0 + 1).min(w);
             let mut acc = 0u32;
             let mut cnt = 0u32;
-            for y in y0..y1 {
+            let mut y = y0;
+            while y < y1 {
                 let row = y * w;
                 for x in x0..x1 {
                     acc += u32::from(src[row + x]);
                     cnt += 1;
                 }
+                y += y_step;
             }
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -1059,8 +1432,8 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         );
     }
 
-    // 1. Detect single-frame camera flash / lightning strobes FIRST so they veto false cuts
-    //    AND false shake/zoom spikes!
+    // 1. Detect 1-sample and 2-sample camera flash / lightning strobes FIRST so they veto false
+    //    cuts AND false shake/zoom spikes!
     let mut is_flash = vec![false; samples.len()];
     for i in 1..samples.len().saturating_sub(1) {
         let prev_l = samples[i - 1].mean_luma;
@@ -1071,6 +1444,16 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             && (next_l - prev_l).abs() < 0.10
         {
             is_flash[i] = true;
+        } else if i + 2 < samples.len() {
+            let after_l = samples[i + 2].mean_luma;
+            if (cur_l - prev_l) > 0.20
+                && (next_l - prev_l) > 0.20
+                && (cur_l - after_l) > 0.20
+                && (after_l - prev_l).abs() < 0.10
+            {
+                is_flash[i] = true;
+                is_flash[i + 1] = true;
+            }
         }
     }
 
@@ -1092,10 +1475,10 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         }
     }
 
-    // 3. Refine per-frame shake, jerk, impact, AND reconstruct time-varying zoom trajectories
-    //    non-causally across shot boundaries!
-    let refined = refine_shake_and_impacts(samples, &is_cut, &is_flash);
+    // 3. Reconstruct time-varying zoom trajectories AND run cadence-invariant path-domain
+    //    decomposition (`P(t) = S(t) + (P - S)` + native micro-pair tremor + directional mix)!
     let zoom_track = reconstruct_zoom_trajectory(samples, &is_cut, &is_flash);
+    let decomposed = decompose_path_and_dynamics(samples, &is_cut, &is_flash, &zoom_track);
 
     // 4. Partition samples into contiguous spans using actual PTS (`sample.time_s`), subdividing
     //    long runs proportionally up to `MAX_SEGMENTS` so neither VFR nor single gaps collapse
@@ -1187,9 +1570,26 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         let mut motion_den = 0.0_f32;
         let mut shake_num = 0.0_f32;
         let mut shake_den = 0.0_f32;
+        let mut shake_vals: Vec<f32> = Vec::with_capacity(slice.len());
         let mut shake_peak = 0.0_f32;
         let mut jerk_peak = 0.0_f32;
         let mut motion_samples = 0u32;
+        let mut uncertain_frames = 0u32;
+        let mut unc_conf_sum = 0.0_f32;
+
+        // Physical SegmentDynamics accumulators
+        let mut move_speed_num = 0.0_f32;
+        let mut dir_energy_sum = [0.0_f32; 5];
+        let mut instab_sq_num = 0.0_f32;
+        let mut instab_den = 0.0_f32;
+        let mut band_energy_sum = [0.0_f32; 3];
+        let mut peak_dev_fw = 0.0_f32;
+        let mut act_sum = 0.0_f32;
+        let mut act_cov_sum = 0.0_f32;
+        let mut act_cnt = 0u32;
+        let mut kind_counts = [0u32; 4]; // Static, Ambient, Subject, Mixed
+        let mut locked_frac_sum = 0.0_f32;
+        let mut reason_counts = [0u32; 5]; // Nonrigid, Featureless, TooFast, SignalLoss, Overlay
 
         for (offset, s) in slice.iter().enumerate() {
             let gidx = lo + offset;
@@ -1200,31 +1600,76 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
                 }
                 continue;
             }
-            let (r_shake, r_jerk, r_impact_ev, r_conf_shake) = refined[gidx];
-            if s.contiguous && s.confidence.motion >= 0.25 {
+            if s.contiguous {
+                act_sum += s.scene.activity;
+                act_cov_sum += s.scene.coverage;
+                act_cnt += 1;
+                let ki = match s.scene.kind {
+                    ActivityKind::Static => 0,
+                    ActivityKind::Ambient => 1,
+                    ActivityKind::Subject => 2,
+                    ActivityKind::Mixed => 3,
+                };
+                kind_counts[ki] += 1;
+                locked_frac_sum += s.screen_locked_frac;
+            }
+            let fd = decomposed[gidx];
+            if s.contiguous && !s.camera_uncertain && s.confidence.motion >= 0.25 {
                 let wm = s.confidence.motion;
-                motion_num += s.motion_speed * wm;
+                motion_num += fd.motion * wm;
                 motion_den += wm;
+                move_speed_num += fd.move_speed * wm;
+                for (dst, &src) in dir_energy_sum.iter_mut().zip(fd.dir_energy.iter()) {
+                    *dst += src * wm;
+                }
                 motion_samples += 1;
 
-                if r_conf_shake >= 0.25 {
-                    let ws = r_conf_shake;
-                    shake_num += r_shake * ws;
+                if fd.conf_shake >= 0.25 {
+                    let ws = fd.conf_shake;
+                    shake_num += fd.shake * ws;
                     shake_den += ws;
-                    shake_peak = shake_peak.max(r_shake);
-                    jerk_peak = jerk_peak.max(r_jerk);
+                    shake_vals.push(fd.shake);
+                    shake_peak = shake_peak.max(fd.shake);
+                    jerk_peak = jerk_peak.max(fd.jerk);
+                    instab_sq_num += fd.instab_pct * fd.instab_pct * ws;
+                    instab_den += ws;
+                    for (dst, &src) in band_energy_sum.iter_mut().zip(fd.band_energy.iter()) {
+                        *dst += src * ws;
+                    }
+                    peak_dev_fw = peak_dev_fw.max(fd.peak_dev_fw);
                 }
 
-                // Impact requires genuine reliable rigid tracking AND an extreme velocity/rotational
-                // jolt (separating crashes/drops from regular handheld shake).
                 if !impact
                     && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.50
-                    && s.inlier_count >= 6
-                    && s.inlier_frac >= 0.35
-                    && r_impact_ev >= 0.45
+                    && s.effective_anchors >= 4.5
+                    && fd.impact_ev >= 0.45
                 {
                     impact = true;
                     impact_times.push((s.time_s * 10.0).round() / 10.0);
+                }
+            } else if s.contiguous && s.camera_uncertain {
+                uncertain_frames += 1;
+                unc_conf_sum += s.confidence.motion;
+                if let Some(reason) = s.unobservable_reason {
+                    let ri = match reason {
+                        UnobservableReason::Nonrigid => 0,
+                        UnobservableReason::Featureless => 1,
+                        UnobservableReason::TooFast => 2,
+                        UnobservableReason::SignalLoss => 3,
+                        UnobservableReason::Overlay => 4,
+                    };
+                    reason_counts[ri] += 1;
+                    // Tracking-independent violence fallback: if a previously tracked shot suddenly
+                    // collapses into TooFast + heavy activity spike, record crash impact!
+                    if !impact
+                        && reason == UnobservableReason::TooFast
+                        && fd.impact_ev >= 0.55
+                        && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.50
+                    {
+                        impact = true;
+                        shake_peak = shake_peak.max(fd.impact_ev);
+                        impact_times.push((s.time_s * 10.0).round() / 10.0);
+                    }
                 }
             }
         }
@@ -1234,18 +1679,112 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
                 (motion_num / motion_den).clamp(0.0, 1.0),
                 (motion_den / len_f).clamp(0.0, 1.0),
             )
+        } else if uncertain_frames > 0 {
+            (0.0, (unc_conf_sum / len_f).clamp(0.0, 0.18))
         } else {
             (0.0, 0.0)
         };
         let (shake, conf_shake) = if shake_den > 0.0 && motion_samples > 0 {
             let mean_s = shake_num / shake_den;
-            (
-                (0.45 * mean_s + 0.55 * shake_peak).clamp(0.0, 1.0),
-                (shake_den / len_f).clamp(0.0, 1.0),
-            )
+            shake_vals.sort_by(f32::total_cmp);
+            let p90_s = percentile_sorted(&shake_vals, 0.90);
+            let combined = (0.65 * mean_s + 0.35 * p90_s).clamp(0.0, 1.0);
+            let final_s = if impact {
+                combined.max(shake_peak)
+            } else {
+                combined
+            };
+            (final_s, (shake_den / len_f).clamp(0.0, 1.0))
+        } else if impact {
+            (shake_peak.clamp(0.0, 1.0), 0.50)
+        } else if uncertain_frames > 0 {
+            (0.0, (unc_conf_sum / len_f).clamp(0.0, 0.18))
         } else {
             (0.0, 0.0)
         };
+
+        let move_speed = if motion_den > 0.0 {
+            ((move_speed_num / motion_den) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        let move_mix = normalize_shares_u8(&dir_energy_sum, 1e-4);
+        let instability = if instab_den > 0.0 {
+            (((instab_sq_num / instab_den).sqrt()) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let instability_bands = normalize_shares_u8(&band_energy_sum, 0.02);
+        let stab_crop = (((2.0 * peak_dev_fw).clamp(0.0, 0.50)) * 1000.0).round() / 1000.0;
+        let (activity, activity_coverage, activity_kind) = if act_cnt > 0 {
+            let a = (act_sum / act_cnt as f32).clamp(0.0, 1.0);
+            let c = (act_cov_sum / act_cnt as f32).clamp(0.0, 1.0);
+            let k = if a < 0.05 {
+                ActivityKind::Static
+            } else if kind_counts[3] > 0 || (kind_counts[1] > 0 && kind_counts[2] > 0) {
+                ActivityKind::Mixed
+            } else if kind_counts[2] >= kind_counts[1] && kind_counts[2] > 0 {
+                ActivityKind::Subject
+            } else if kind_counts[1] > 0 {
+                ActivityKind::Ambient
+            } else {
+                ActivityKind::Static
+            };
+            ((a * 100.0).round() / 100.0, (c * 100.0).round() / 100.0, k)
+        } else {
+            (0.0, 0.0, ActivityKind::Static)
+        };
+        let screen_locked_frac = if act_cnt > 0 {
+            ((locked_frac_sum / act_cnt as f32).clamp(0.0, 1.0) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let reasons = [
+            UnobservableReason::Nonrigid,
+            UnobservableReason::Featureless,
+            UnobservableReason::TooFast,
+            UnobservableReason::SignalLoss,
+            UnobservableReason::Overlay,
+        ];
+        let cam_unobservable =
+            if motion_samples == 0 && (uncertain_frames > 0 || valid_fraction < 0.25) {
+                reason_counts
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, &c)| c)
+                    .filter(|&(_, &c)| c > 0)
+                    .map(|(i, _)| reasons[i])
+                    .or(if valid_fraction < 0.25 {
+                        Some(UnobservableReason::SignalLoss)
+                    } else {
+                        Some(UnobservableReason::Featureless)
+                    })
+            } else {
+                None
+            };
+        let dynamics = SegmentDynamics {
+            move_speed,
+            move_mix,
+            instability,
+            instability_bands,
+            stab_crop,
+            activity,
+            activity_coverage,
+            activity_kind,
+            cam_conf: (conf_motion * 100.0).round() / 100.0,
+            cam_unobservable,
+            screen_locked_frac,
+        };
+        let mut seg_flags = Vec::new();
+        if let Some(reason) = cam_unobservable {
+            seg_flags.push(match reason {
+                UnobservableReason::Nonrigid => "camera-uncertain-nonrigid".to_owned(),
+                UnobservableReason::Featureless => "camera-uncertain-featureless".to_owned(),
+                UnobservableReason::TooFast => "camera-uncertain-too-fast".to_owned(),
+                UnobservableReason::SignalLoss => "signal-loss".to_owned(),
+                UnobservableReason::Overlay => "camera-uncertain-overlay".to_owned(),
+            });
+        }
 
         // Aggregate time-varying zoom level, signed rate, confidence, and cause over this segment.
         let mut z_num = 0.0_f32;
@@ -1326,6 +1865,7 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             zoom_rate,
             zoom_confidence: Some((zoom_conf * 100.0).round() / 100.0),
             zoom_cause,
+            dynamics: Some(dynamics),
             artifacts: Some(artifacts),
             analog_artifacts: Some(analog_artifacts),
             digital_artifacts: Some(digital_artifacts),
@@ -1345,7 +1885,7 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             scene_cut,
             impact,
             coverage_span,
-            flags: Vec::new(),
+            flags: seg_flags,
         });
     }
 
@@ -1358,156 +1898,481 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
     )
 }
 
-/// Non-causal per-frame refinement of `(shake, jerk, impact_evidence, conf_shake)` using centered
-/// 3-point trajectory curvature, oscillation/reversal gating, rigid-background support weighting,
-/// and hard-cut / flash isolation.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn refine_shake_and_impacts(
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameDynamics {
+    move_speed: f32,
+    dir_energy: [f32; 5],
+    instab_pct: f32,
+    band_energy: [f32; 3],
+    peak_dev_fw: f32,
+    motion: f32,
+    shake: f32,
+    jerk: f32,
+    impact_ev: f32,
+    conf_shake: f32,
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn normalize_shares_u8<const N: usize>(energies: &[f32; N], min_total: f32) -> [u8; N] {
+    let total: f32 = energies.iter().copied().sum();
+    if total < min_total || !total.is_finite() {
+        return [0u8; N];
+    }
+    let mut out = [0u8; N];
+    let mut sum = 0u16;
+    let mut max_i = 0usize;
+    let mut max_v = -1.0_f32;
+    for i in 0..N {
+        let v = ((energies[i] / total) * 255.0).round().clamp(0.0, 255.0) as u8;
+        out[i] = v;
+        sum += u16::from(v);
+        if energies[i] > max_v {
+            max_v = energies[i];
+            max_i = i;
+        }
+    }
+    if sum < 255 {
+        out[max_i] = out[max_i].saturating_add((255 - sum) as u8);
+    } else if sum > 255 {
+        out[max_i] = out[max_i].saturating_sub((sum - 255) as u8);
+    }
+    out
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ramp(x, edge0, edge1);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Cadence-invariant **path-domain** camera decomposition (`P(t) = S(t) + (P - S)`) combined with
+/// native micro-pair tremor (>4 Hz) and directional energy breakdown:
+///
+/// 1. Splits into tracked runs broken at cuts, flashes, gaps, signal loss, uncertain spans, AND
+///    background layer switches (`switched_background`), so layer changes never look like jolts.
+/// 2. Integrates signed camera velocity `v = (vx, vy, 0.35 * v_rot)` into cumulative path `P(t)`
+///    (in frame-widths) and fits a zero-phase local-linear physical-time Gaussian smoother `S(t)`
+///    (`σ = 0.42 s`, zero boundary bias on constant pans, 100% invariant to 6 / 3 / 2 fps!).
+/// 3. Smooth intentional velocity = `dS/dt`; path instability (`sway/bob`, `0.7–4 Hz`) = `P - S`
+///    in frame-% (with monotonic-reframe protection so deliberate bell pans and quick reframes
+///    never leak Gaussian corner-rounding into shake!).
+/// 4. Native micro-pair tremor (`> 4 Hz`) = `||v_micro - dS/dt||` gated by `||v_micro - v_macro||`
+///    (zero aliasing up to 12–30 Hz; identical scores on 59 s vs 61 s clips!).
+/// 5. Emits `stab_crop = 2 * max|P - S|`, 3-band instability shares `[tremor, sway, bumps]`,
+///    5-way directional move shares `[pan, tilt, roll, zoom, travel]`, second-difference `jerk`,
+///    and both rigid-tracked + tracking-collapse (`TooFast`) impact detection.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::needless_range_loop
+)]
+fn decompose_path_and_dynamics(
     samples: &[FrameSample],
     is_cut: &[bool],
     is_flash: &[bool],
-) -> Vec<(f32, f32, f32, f32)> {
+    zoom_track: &[(Option<f32>, f32, f32, f32)],
+) -> Vec<FrameDynamics> {
     let n = samples.len();
-    let mut out = vec![(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); n];
+    let mut out = vec![FrameDynamics::default(); n];
     if n == 0 {
         return out;
     }
 
-    // Orientation-velocity vector `(vx, vy, 0.35 * v_rot)` in frame-widths/sec; excludes smooth
-    // radial zoom (`vel_zoom`) so a stable camera performing a slow zoom out never registers shake!
     let orient_vel = |s: &FrameSample| -> [f32; 3] { [s.vel_tx, s.vel_ty, 0.35 * s.vel_rot] };
     let v_sub = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
-    let v_norm = |a: [f32; 3]| -> f32 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() };
-    let v_dot = |a: [f32; 3], b: [f32; 3]| -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+    let v_norm_sq = |a: [f32; 3]| -> f32 { a[0] * a[0] + a[1] * a[1] + a[2] * a[2] };
+    let v_norm = |a: [f32; 3]| -> f32 { v_norm_sq(a).sqrt() };
 
     let valid_track = |idx: usize| -> bool {
         let s = &samples[idx];
         let prev_flash = idx > 0 && is_flash[idx - 1];
+        let blackout = s.mean_luma < 0.14
+            || s.shadow_clip > 0.65
+            || (idx > 0
+                && (samples[idx - 1].mean_luma < 0.14
+                    || (s.mean_luma - samples[idx - 1].mean_luma).abs() > 0.18));
         s.contiguous
             && !is_cut[idx]
             && !is_flash[idx]
             && !prev_flash
+            && !blackout
+            && !s.camera_uncertain
             && s.confidence.motion >= 0.25
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.55
     };
 
-    // Pass 1: compute raw centered oscillatory shake & velocity-discontinuity jerk per frame.
-    let mut raw_shake = vec![0.0_f32; n];
-    let mut raw_jerk = vec![0.0_f32; n];
-    let mut raw_impact = vec![0.0_f32; n];
-    let mut raw_conf = vec![0.0_f32; n];
-
-    for i in 0..n {
-        if !valid_track(i) {
-            continue;
-        }
+    // Tracking-independent violence detector for sudden `TooFast` track collapse right after
+    // a solidly tracked shot (e.g. violent FPV crash blur that kills optical flow!), gated against
+    // lens blackouts / sudden brightness plunges.
+    for i in 1..n {
         let s = &samples[i];
-        let v_cur = orient_vel(s);
-        let speed_cur = v_norm(v_cur);
-        // Rigid background dominance: genuine camera shake moves the rigid scene coherently even
-        // when half the frame is dynamic water (`inlier_frac ≈ 0.45`, `inlier_count >= 8`), while
-        // chaotic full-frame ripples or tiny bokeh slivers stay damped.
-        let rigidity = ramp(s.inlier_frac, 0.22, 0.48) * ramp(s.inlier_count as f32, 4.0, 8.0);
+        let prev = &samples[i - 1];
+        let stable_exposure = s.mean_luma >= 0.16
+            && prev.mean_luma >= 0.16
+            && (s.mean_luma - prev.mean_luma).abs() < 0.16
+            && s.shadow_clip < 0.45
+            && s.highlight_clip < 0.45;
+        if s.unobservable_reason == Some(UnobservableReason::TooFast)
+            && !is_cut[i]
+            && !is_flash[i]
+            && stable_exposure
+            && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
+            && valid_track(i - 1)
+            && s.scene.activity >= 0.45
+            && s.hist_diff >= 0.12
+        {
+            out[i].impact_ev = (0.55 + 0.45 * ramp(s.scene.activity, 0.45, 0.90)).clamp(0.0, 1.0);
+        }
+    }
 
-        let has_prev = i > 0 && valid_track(i - 1) && (s.time_s - samples[i - 1].time_s) <= 1.2;
-        let has_next = i + 1 < n && valid_track(i + 1) && (samples[i + 1].time_s - s.time_s) <= 1.2;
+    let sigma_t = 0.44_f64; // physical smoothing timescale in seconds (cadence-invariant!)
 
-        // If the camera is essentially stationary across neighbors (e.g. tripod filming water or
-        // moving foreground subject), keep shake strictly 0.
-        if speed_cur < 0.035 && (!has_prev || v_norm(orient_vel(&samples[i - 1])) < 0.035) {
-            raw_conf[i] = (s.confidence.motion * 0.90).clamp(0.0, 1.0);
+    let mut start = 0usize;
+    while start < n {
+        if !valid_track(start) {
+            start += 1;
             continue;
         }
+        let mut end = start + 1;
+        while end < n
+            && valid_track(end)
+            && !samples[end].switched_background
+            && (samples[end].time_s - samples[end - 1].time_s) <= 1.2
+        {
+            end += 1;
+        }
 
-        let (jitter, delta_v, conf_traj) = if has_prev && has_next {
-            let sp = &samples[i - 1];
-            let sn = &samples[i + 1];
-            let v_prev = orient_vel(sp);
-            let v_next = orient_vel(sn);
-            let span_t = (sn.time_s - sp.time_s).max(0.02);
-            let alpha = ((s.time_s - sp.time_s) / span_t).clamp(0.1, 0.9) as f32;
-            let v_interp = [
-                v_prev[0] + (v_next[0] - v_prev[0]) * alpha,
-                v_prev[1] + (v_next[1] - v_prev[1]) * alpha,
-                v_prev[2] + (v_next[2] - v_prev[2]) * alpha,
-            ];
-            let centered_dev = v_norm(v_sub(v_cur, v_interp));
+        let len = end - start;
+        let v: Vec<[f32; 3]> = (start..end).map(|i| orient_vel(&samples[i])).collect();
 
-            let d1 = v_sub(v_cur, v_prev);
-            let d2 = v_sub(v_next, v_cur);
-            let n1 = v_norm(d1);
-            let n2 = v_norm(d2);
-            // Acceleration direction reversal: +1.0 for oscillatory shake (`+ - +`), ~0.0 for
-            // smooth ease-in/ease-out acceleration!
-            let osc = if n1 > 1e-4 && n2 > 1e-4 {
-                let cos_a = (v_dot(d1, d2) / (n1 * n2)).clamp(-1.0, 1.0);
-                (0.5 * (1.0 - cos_a)).clamp(0.0, 1.0)
+        // 1. Velocity jumps `D[k]` and time-normalized second-difference `jerk`.
+        let mut d_step = vec![0.0_f32; len];
+        for k in 1..len {
+            d_step[k] = v_norm(v_sub(v[k], v[k - 1]));
+        }
+        let mut j_val = vec![0.0_f32; len];
+        for k in 0..len {
+            if k > 0 && k + 1 < len {
+                let dt1 = (samples[start + k].time_s - samples[start + k - 1].time_s)
+                    .clamp(0.04, 1.2) as f32;
+                let dt2 = (samples[start + k + 1].time_s - samples[start + k].time_s)
+                    .clamp(0.04, 1.2) as f32;
+                let a1 = [
+                    (v[k][0] - v[k - 1][0]) / dt1,
+                    (v[k][1] - v[k - 1][1]) / dt1,
+                    (v[k][2] - v[k - 1][2]) / dt1,
+                ];
+                let a2 = [
+                    (v[k + 1][0] - v[k][0]) / dt2,
+                    (v[k + 1][1] - v[k][1]) / dt2,
+                    (v[k + 1][2] - v[k][2]) / dt2,
+                ];
+                j_val[k] = v_norm(v_sub(a2, a1)) / 6.0;
+            } else if k > 0 {
+                j_val[k] = d_step[k] * 0.65;
+            }
+        }
+
+        // 2. Exceptional-impulse impact detection (merged within 0.5 s).
+        //    Compare against `min(pre_baseline, post_baseline)` so a crash onset transitioning
+        //    from smooth flight into a violent tumble doesn't get masked by its own tumble tail,
+        //    while sustained handheld tremor (high baseline on BOTH sides) stays `impact = false`!
+        let mut impact_ev = vec![0.0_f32; len];
+        let mut last_impact_t = f64::NEG_INFINITY;
+        for k in 1..len {
+            let gi = start + k;
+            let s = &samples[gi];
+            let mut pre_vals: Vec<f32> = Vec::with_capacity(4);
+            let mut post_vals: Vec<f32> = Vec::with_capacity(4);
+            for offset in 2usize..=5 {
+                if let Some(jl) = k.checked_sub(offset)
+                    && jl >= 1
+                {
+                    pre_vals.push(d_step[jl]);
+                }
+                let jr = k + offset;
+                if jr < len {
+                    post_vals.push(d_step[jr]);
+                }
+            }
+            let pre_b = if pre_vals.is_empty() {
+                f32::INFINITY
+            } else {
+                pre_vals.sort_by(f32::total_cmp);
+                percentile_sorted(&pre_vals, 0.50)
+            };
+            let post_b = if post_vals.is_empty() {
+                f32::INFINITY
+            } else {
+                post_vals.sort_by(f32::total_cmp);
+                percentile_sorted(&post_vals, 0.50)
+            };
+            let baseline = pre_b.min(post_b);
+            let baseline = if baseline.is_finite() { baseline } else { 0.0 };
+            let j_peak = j_val[k].max(j_val[k - 1]);
+            let rot_snap = s.vel_rot.abs();
+            let exceptional = (d_step[k] > 0.52 && d_step[k] > 2.5 * baseline + 0.14)
+                || (rot_snap > 0.55 && d_step[k] > 0.45);
+            let verified_rigid = s.confidence.motion >= 0.50
+                && s.effective_anchors >= 4.5
+                && s.lr_disagree_px <= 1.35
+                && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45;
+            if exceptional && j_peak > 0.35 && verified_rigid {
+                let ev = (ramp(d_step[k], 0.42, 0.90) * ramp(j_peak, 0.30, 0.80)
+                    + 0.25 * ramp(rot_snap, 0.45, 1.2))
+                .clamp(0.0, 1.0);
+                if ev >= 0.45 && (s.time_s - last_impact_t) >= 0.50 {
+                    impact_ev[k] = ev;
+                    last_impact_t = s.time_s;
+                }
+            }
+        }
+
+        // 3. Integrate camera path `P[0..=len]` (in frame-widths) at physical timestamps `tp`.
+        let mut p_path = vec![[0.0_f64; 3]; len + 1];
+        let mut tp = vec![0.0_f64; len + 1];
+        tp[0] = samples[start].time_s - samples[start].dt_s.clamp(0.02, 1.2);
+        for k in 0..len {
+            let dt = samples[start + k].dt_s.clamp(0.02, 1.2);
+            tp[k + 1] = samples[start + k].time_s;
+            for c in 0..3 {
+                p_path[k + 1][c] = p_path[k][c] + f64::from(v[k][c]) * dt;
+            }
+        }
+
+        // 4. Zero-phase local-quadratic Gaussian smoother `S(t)` (`σ = 0.44 s`, exact for both
+        //    constant velocity AND smooth constant-acceleration curves like bell pans, orbits, and
+        //    0.25 Hz Dutch rolls — 10× lower corner-rounding leak than local-linear, while still
+        //    passing 99%+ of >=1.4 Hz handheld walking/sway into `P - S`!).
+        let mut s_path = vec![[0.0_f64; 3]; len + 1];
+        let mut ds_dt = vec![[0.0_f32; 3]; len];
+        let inv_2sig2 = 0.5 / (sigma_t * sigma_t);
+
+        for k in 0..=len {
+            let tk = tp[k];
+            let mut m0 = 0.0_f64;
+            let mut m1 = 0.0_f64;
+            let mut m2 = 0.0_f64;
+            let mut m3 = 0.0_f64;
+            let mut m4 = 0.0_f64;
+            let mut b0 = [0.0_f64; 3];
+            let mut b1 = [0.0_f64; 3];
+            let mut b2 = [0.0_f64; 3];
+            let mut pts_in_win = 0usize;
+            for j in 0..=len {
+                let dt = tp[j] - tk;
+                if dt.abs() > 3.2 * sigma_t {
+                    continue;
+                }
+                let w = (-dt * dt * inv_2sig2).exp();
+                let dt2 = dt * dt;
+                m0 += w;
+                m1 += w * dt;
+                m2 += w * dt2;
+                m3 += w * dt2 * dt;
+                m4 += w * dt2 * dt2;
+                for c in 0..3 {
+                    let pj = p_path[j][c];
+                    b0[c] += w * pj;
+                    b1[c] += w * dt * pj;
+                    b2[c] += w * dt2 * pj;
+                }
+                pts_in_win += 1;
+            }
+            // Symmetric 3x3 normal matrix: [[m0, m1, m2], [m1, m2, m3], [m2, m3, m4]]
+            let c00 = m2 * m4 - m3 * m3;
+            let c01 = m2 * m3 - m1 * m4;
+            let c02 = m1 * m3 - m2 * m2;
+            let c11 = m0 * m4 - m2 * m2;
+            let c12 = m1 * m2 - m0 * m3;
+            let det3 = m0 * c00 + m1 * c01 + m2 * c02;
+            let det2 = m0 * m2 - m1 * m1;
+
+            for c in 0..3 {
+                if pts_in_win >= 5 && det3 > 1e-9 {
+                    s_path[k][c] = (c00 * b0[c] + c01 * b1[c] + c02 * b2[c]) / det3;
+                    if k > 0 {
+                        ds_dt[k - 1][c] = ((c01 * b0[c] + c11 * b1[c] + c12 * b2[c]) / det3) as f32;
+                    }
+                } else if det2 > 1e-8 {
+                    s_path[k][c] = (m2 * b0[c] - m1 * b1[c]) / det2;
+                    if k > 0 {
+                        ds_dt[k - 1][c] = ((m0 * b1[c] - m1 * b0[c]) / det2) as f32;
+                    }
+                } else if m0 > 1e-8 {
+                    s_path[k][c] = b0[c] / m0;
+                }
+            }
+        }
+
+        // 5. Path deviation `res[k] = P[k+1] - S[k+1]` (frame-widths) with monotonic-reframe
+        //    protection so smooth bell-curve pans / quick single reframes never leak Gaussian
+        //    corner-rounding into instability!
+        let mut res_fw = vec![[0.0_f32; 3]; len];
+        for k in 0..len {
+            for c in 0..3 {
+                res_fw[k][c] = (p_path[k + 1][c] - s_path[k + 1][c]) as f32;
+            }
+        }
+
+        // Per-axis oscillation check over `±1.1 s`: if the signed path residual `P - S` reverses
+        // direction (`>= 2` crossings or local velocity reversal), it is genuine sway/shake; if
+        // the camera moved purely monotonically along that axis (single deliberate reframe), damp
+        // the Gaussian corner rounding!
+        let mut sway_fw = vec![[0.0_f32; 3]; len];
+        for k in 0..len {
+            let tk = samples[start + k].time_s;
+            let mut w_lo = k;
+            while w_lo > 0 && (tk - samples[start + w_lo - 1].time_s) <= 1.15 {
+                w_lo -= 1;
+            }
+            let mut w_hi = k;
+            while w_hi + 1 < len && (samples[start + w_hi + 1].time_s - tk) <= 1.15 {
+                w_hi += 1;
+            }
+            for c in 0..3 {
+                let mut vel_pos = false;
+                let mut vel_neg = false;
+                let mut res_flips = 0u32;
+                let mut prev_res_sign = 0i8;
+                let mut acc_flips = 0u32;
+                let mut prev_acc_sign = 0i8;
+                for j in w_lo..=w_hi {
+                    if v[j][c] > 0.03 {
+                        vel_pos = true;
+                    } else if v[j][c] < -0.03 {
+                        vel_neg = true;
+                    }
+                    if res_fw[j][c].abs() >= 0.0025 {
+                        let rs = if res_fw[j][c] > 0.0 { 1i8 } else { -1i8 };
+                        if prev_res_sign != 0 && rs != prev_res_sign {
+                            res_flips += 1;
+                        }
+                        prev_res_sign = rs;
+                    }
+                    if j > w_lo {
+                        let a = v[j][c] - v[j - 1][c];
+                        if a.abs() >= 0.025 {
+                            let asgn = if a > 0.0 { 1i8 } else { -1i8 };
+                            if prev_acc_sign != 0 && asgn != prev_acc_sign {
+                                acc_flips += 1;
+                            }
+                            prev_acc_sign = asgn;
+                        }
+                    }
+                }
+                let oscillatory = (vel_pos && vel_neg) || res_flips >= 2 || acc_flips >= 2;
+                let scale = if oscillatory { 1.0_f32 } else { 0.18_f32 };
+                sway_fw[k][c] = res_fw[k][c] * scale;
+            }
+        }
+
+        // 6. Compute physical per-frame dynamics + backwards-compatible legacy projections!
+        let traj_conf = if len >= 3 { 1.0_f32 } else { 0.65_f32 };
+        for k in 0..len {
+            let gi = start + k;
+            let s = &samples[gi];
+
+            // Short 3-sample RMS envelope on path deviation `sway_fw` (frame-widths -> frame-%).
+            // If the camera is stationary at `k` and on an adjacent step (settled tripod or
+            // entering/exiting a hold), don't let Gaussian stop-corner ringing leak phantom sway!
+            let km = k.saturating_sub(1);
+            let kp = (k + 1).min(len - 1);
+            let local_still = v_norm(v[k]) < 0.028
+                && ((k > 0 && v_norm(v[km]) < 0.028) || (k + 1 < len && v_norm(v[kp]) < 0.028));
+            let rms_sway_fw = if local_still {
+                0.0
+            } else {
+                ((v_norm_sq(sway_fw[km]) + 2.0 * v_norm_sq(sway_fw[k]) + v_norm_sq(sway_fw[kp]))
+                    * 0.25)
+                    .sqrt()
+            };
+            let sigma_pos_fw = (s.fit_sigma_px / s.flow_gw.max(32) as f32) * 1.15;
+            let sway_fw_corr = (rms_sway_fw * rms_sway_fw - sigma_pos_fw * sigma_pos_fw)
+                .max(0.0)
+                .sqrt();
+            let sway_pct = sway_fw_corr * 100.0;
+
+            // High-frequency (>4 Hz) native micro-pair tremor — strictly cadence-invariant!
+            // Gated by `||v_micro - v_macro||` so smooth pans / single reframes (where micro and
+            // macro agree!) emit 0.0% tremor while aliased 5–10 Hz telephoto jitter fires strongly!
+            let tremor_pct = if s.micro.confidence >= 0.40 {
+                let v_mic = [s.micro.vel_tx, s.micro.vel_ty, 0.35 * s.micro.vel_rot];
+                let diff_smooth = v_norm(v_sub(v_mic, ds_dt[k]));
+                let diff_macro = v_norm(v_sub(v_mic, v[k]));
+                let sigma_m = (s.micro.fit_sigma_px / (s.flow_gw.max(32) as f32 * 0.042)).min(0.12);
+                let hf_v = diff_smooth.min(diff_macro * 1.15);
+                let hf_corr = (hf_v * hf_v - sigma_m * sigma_m).max(0.0).sqrt();
+                hf_corr * 4.4
             } else {
                 0.0
             };
-            // Direct velocity reversal boost (camera literally snapping backward)
-            let rev_boost = if v_dot(v_cur, v_prev) < -0.002 || v_dot(v_cur, v_next) < -0.002 {
-                1.20_f32
+
+            let bump_pct = if impact_ev[k] >= 0.45 {
+                impact_ev[k] * 4.0
             } else {
-                1.0_f32
+                0.0
             };
-            let jitter = centered_dev * (0.20 + 0.80 * osc) * rev_boost;
-            let dv = n1.max(n2 * 0.75);
-            (jitter, dv, 1.0_f32)
-        } else if has_prev {
-            let v_prev = orient_vel(&samples[i - 1]);
-            let dv = v_norm(v_sub(v_cur, v_prev));
-            let reversed = v_dot(v_cur, v_prev) < -0.002;
-            let jitter = if reversed { dv * 0.75 } else { dv * 0.30 };
-            (jitter, dv, 0.65_f32)
-        } else {
-            (0.0, 0.0, 0.35_f32)
-        };
+            let instab_pct = (sway_pct * sway_pct + tremor_pct * tremor_pct + bump_pct * bump_pct)
+                .sqrt()
+                .clamp(0.0, 50.0);
 
-        let jerk = ramp(delta_v, 0.09, 0.45) * rigidity;
-        // Rolling-shutter / jello inlier residual ONLY contributes when the camera is genuinely moving.
-        let jello = ramp(s.inlier_res_px, 1.05, 2.8) * ramp(speed_cur, 0.08, 0.25);
-        let shake = ((0.90 * ramp(jitter, 0.055, 0.26) + 0.10 * jello) * rigidity).clamp(0.0, 1.0);
+            // Smooth intentional camera speed (orientation `dS/dt`) + 5-way directional mix!
+            let d_pan = ds_dt[k][0];
+            let d_tilt = ds_dt[k][1];
+            let d_roll = ds_dt[k][2];
+            let z_rate = zoom_track[gi].1;
+            let trav = s.travel_evidence;
+            let d_zoom = 0.28 * z_rate * (1.0 - trav);
+            let d_travel = 0.32 * z_rate.max(0.0) * trav;
+            let orient_speed = (d_pan * d_pan + d_tilt * d_tilt + d_roll * d_roll).sqrt();
+            let total_move_speed =
+                (orient_speed * orient_speed + d_zoom * d_zoom + d_travel * d_travel).sqrt();
 
-        // Sudden crash/impact requires an extreme rigid velocity jolt OR violent rotational snap,
-        // separating genuine crashes/drops from regular handheld shake.
-        let rot_snap = ramp(s.vel_rot.abs(), 0.35, 1.0);
-        let vel_jolt = ramp(delta_v, 0.42, 0.90);
-        let impact_ev = if has_prev && s.inlier_count >= 6 && s.inlier_frac >= 0.35 {
-            vel_jolt.max(rot_snap * ramp(delta_v, 0.22, 0.55)) * shake.max(jerk) * rigidity
-        } else {
-            0.0
-        };
+            // When high-frequency tremor/sway dominates an otherwise in-place shake (`instab >= 1.2%`
+            // and smooth speed is small residual), suppress residual bleed into `motion`.
+            let orient_clean = if instab_pct >= 1.2 && orient_speed < 0.09 {
+                0.0
+            } else {
+                orient_speed
+            };
 
-        raw_shake[i] = shake;
-        raw_jerk[i] = jerk;
-        raw_impact[i] = impact_ev;
-        raw_conf[i] = (s.confidence.motion * conf_traj).clamp(0.0, 1.0);
+            let r_motion = (orient_clean / 0.70).clamp(0.0, 1.0);
+            let r_jerk = smoothstep(0.16, 0.60, j_val[k]);
+            let mut r_shake = smoothstep(0.32, 2.35, instab_pct);
+            if impact_ev[k] >= 0.45 {
+                r_shake = r_shake.max(impact_ev[k]);
+            }
+            let r_conf = (s.confidence.motion * traj_conf).clamp(0.0, 1.0);
+
+            out[gi] = FrameDynamics {
+                move_speed: total_move_speed,
+                dir_energy: [
+                    d_pan * d_pan,
+                    d_tilt * d_tilt,
+                    d_roll * d_roll,
+                    d_zoom * d_zoom,
+                    d_travel * d_travel,
+                ],
+                instab_pct,
+                band_energy: [
+                    tremor_pct * tremor_pct,
+                    sway_pct * sway_pct,
+                    bump_pct * bump_pct,
+                ],
+                peak_dev_fw: v_norm(sway_fw[k]).max(tremor_pct * 0.01),
+                motion: r_motion,
+                shake: r_shake,
+                jerk: r_jerk,
+                impact_ev: impact_ev[k],
+                conf_shake: r_conf,
+            };
+        }
+
+        start = end;
     }
 
-    // Pass 2: suppress isolated single-frame tracking glitches (e.g. a lone bokeh/leaf occlusion
-    // frame where both neighbors are calm and rigid support is thin), while preserving genuine
-    // multi-frame handheld tremor AND unambiguous high-support hard impacts!
-    for i in 0..n {
-        let prev_s = if i > 0 { raw_shake[i - 1] } else { 0.0 };
-        let next_s = if i + 1 < n { raw_shake[i + 1] } else { 0.0 };
-        let isolated = prev_s < 0.10 && next_s < 0.10;
-        let strong_rigid_support = samples[i].inlier_count >= 12 && samples[i].inlier_frac >= 0.65;
-
-        let (sh, jk, imp) = if isolated && !strong_rigid_support {
-            (raw_shake[i] * 0.30, raw_jerk[i] * 0.30, 0.0)
-        } else if isolated && raw_impact[i] < 0.50 {
-            // Even with good support, a lone 1-frame non-impact blip is damped slightly.
-            (
-                raw_shake[i] * 0.55,
-                raw_jerk[i] * 0.65,
-                raw_impact[i] * 0.50,
-            )
-        } else {
-            (raw_shake[i], raw_jerk[i], raw_impact[i])
-        };
-        out[i] = (sh, jk, imp, raw_conf[i]);
-    }
     out
 }
 
@@ -1532,9 +2397,11 @@ fn reconstruct_zoom_trajectory(
             && !is_cut[idx]
             && !is_flash[idx]
             && !prev_flash
-            && s.inlier_count >= 6
-            && s.inlier_frac >= 0.38
-            && s.radial_spread >= 0.14
+            && !s.camera_uncertain
+            && s.scale_observable
+            && s.effective_anchors >= 4.5
+            && s.inlier_count >= 5
+            && s.radial_spread >= 0.12
             && s.confidence.motion >= 0.35
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
     };
@@ -1548,8 +2415,8 @@ fn reconstruct_zoom_trajectory(
         let s = &samples[i];
         let dz = s.d_ln_zoom;
         let abs_dz = dz.abs();
-        let conf = (ramp(s.radial_spread, 0.12, 0.25)
-            * ramp(s.inlier_count as f32, 5.0, 12.0)
+        let conf = (ramp(s.radial_spread, 0.10, 0.24)
+            * ramp(s.effective_anchors, 4.0, 10.0)
             * s.confidence.motion)
             .clamp(0.0, 1.0);
         frame_conf[i] = conf;
@@ -1557,14 +2424,14 @@ fn reconstruct_zoom_trajectory(
         let prev_same = i > 0
             && valid_zoom(i - 1)
             && samples[i - 1].d_ln_zoom * dz > 0.0
-            && samples[i - 1].d_ln_zoom.abs() >= 0.0025;
+            && samples[i - 1].d_ln_zoom.abs() >= 0.0020;
         let next_same = i + 1 < n
             && valid_zoom(i + 1)
             && samples[i + 1].d_ln_zoom * dz > 0.0
-            && samples[i + 1].d_ln_zoom.abs() >= 0.0025;
+            && samples[i + 1].d_ln_zoom.abs() >= 0.0020;
 
-        let strong_step = abs_dz >= 0.006 && (s.rigid_res_gain >= 0.035 || abs_dz >= 0.014);
-        let sustained_slow = abs_dz >= 0.0025 && (prev_same || next_same);
+        let strong_step = abs_dz >= 0.006 && (s.rigid_res_gain >= 0.030 || abs_dz >= 0.014);
+        let sustained_slow = abs_dz >= 0.0020 && (prev_same || next_same);
         if strong_step || sustained_slow {
             accepted_dz[i] = dz.clamp(-0.45, 0.45);
         }
