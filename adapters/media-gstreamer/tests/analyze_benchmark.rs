@@ -1096,3 +1096,576 @@ fn all_categories_16_chapter_benchmark_reel() {
         chapter_stats[15]
     );
 }
+
+/// Generates a real heavily-compressed low-bitrate H.264 clip (`CRF 44`) and decodes its raw
+/// YUV420p frames back so we test our digital artifact detectors against genuine x264 compression!
+fn render_real_crf44_frames(landscape: &WorldCanvas, n_frames: usize) -> Vec<Vec<u8>> {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let crf_path = tmp_dir.path().join("crf44.mp4");
+    let mut enc = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            &format!("{W}x{H}"),
+            "-r",
+            &FPS.to_string(),
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "44",
+            "-pix_fmt",
+            "yuv420p",
+            crf_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("ffmpeg encode crf44");
+    {
+        let mut stdin = enc.stdin.take().unwrap();
+        let mut buf = FrameBuf::new();
+        for f in 0..n_frames {
+            let t = f as f32 / FPS as f32;
+            render_canvas(&mut buf, landscape, (t - 1.75) * 18.0, 0.0, 1.0, 0.0);
+            buf.write_yuv420p(&mut stdin).unwrap();
+        }
+    }
+    assert!(enc.wait().unwrap().success());
+
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            crf_path.to_str().unwrap(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "pipe:1",
+        ])
+        .output()
+        .expect("ffmpeg decode crf44");
+    assert!(out.status.success());
+    let frame_bytes = W * H + (W / 2) * (H / 2) * 2;
+    out.stdout
+        .chunks_exact(frame_bytes)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Round-3 Adversarial 19-Chapter Torture Benchmark Reel (66.5s):
+/// Deliberately tries to break every detector with real-world hard camera & scene phenomena:
+///   01. Fast smooth S-curve whip pan (high motion, zero shake/impact)
+///   02. Gimbal parallax orbit + simultaneous slow zoom-in (foreground depth parallax + zoom)
+///   03. Tripod rack focus: sharp -> deep blur -> sharp (zero motion/shake/cut)
+///   04. Tripod auto-exposure iris ramp from dark shade to bright sun (zero motion/shake/cut)
+///   05. Windy swaying trees/foliage oscillating at 3.5Hz on locked tripod (zero shake, zero tear!)
+///   06. Handheld walking bounce (rhythmic vertical footsteps + slight roll, zero impact)
+///   07. Telephoto 200mm micro-jitter (high-freq small-amplitude tremor, zero impact)
+///   08. Real x264 CRF-44 heavy compression (must score high digital artifacts, low analog)
+///   09. Interlaced 1080i odd/even field combing during smooth pan (high analog combing)
+///   10. Analog FPV smooth turn + Betaflight OSD + RF snow + rolling static band
+///   11. Camera flash / lightning 2-frame strobe on locked tripod (no false scene cut/impact)
+///   12. Optical zoom-in -> telephoto hold -> zoom-out (`1.0x -> 2.1x -> 1.0x`, zero shake)
+///   13. Falling rain / snow streaks on locked tripod (no false shake, motion, or RF impulse)
+///   14. Smooth pan past periodic 8px/16px brick wall / vertical slats (no false DCT blockiness!)
+///   15. 2.39:1 CinemaScope black letterbox bars during smooth pan (no false underexposure/clip!)
+///   16. VFR / DVR dropped & duplicated frames during smooth pan (no false shake or impact!)
+///   17. Hand-over-lens dark blackout mid-pan (not RF signal_loss, not crash impact!)
+///   18. Smooth vertical tilt + intentional smooth Dutch-angle roll (motion, zero shake!)
+///   19. Fast intentional snap/crash-zoom `1.0x -> 2.2x` on locked tripod (zero shake/impact!)
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn hard_adversarial_19_chapter_benchmark_reel() {
+    tapelib_media_gstreamer::init().unwrap();
+    let (_tmp, dir) = output_dir();
+    let mp4 = dir.join("hard_adversarial_edge_cases.mp4");
+    let json = dir.join("hard_adversarial_edge_cases.json");
+
+    let ch_dur_s = 3.5_f64;
+    let ch_frames = (ch_dur_s * FPS as f64).round() as usize;
+    let chapters = [
+        "01_whip_pan_smooth",
+        "02_parallax_orbit_zoom",
+        "03_rack_focus_tripod",
+        "04_auto_exposure_ramp",
+        "05_windy_swaying_trees",
+        "06_handheld_walking",
+        "07_telephoto_jitter",
+        "08_real_crf44_h264",
+        "09_interlaced_combing",
+        "10_analog_fpv_osd_band",
+        "11_camera_flash_strobe",
+        "12_zoom_in_hold_out",
+        "13_rain_snow_tripod",
+        "14_brick_slats_pan",
+        "15_letterbox_239_pan",
+        "16_vfr_dup_frames_pan",
+        "17_lens_blackout_pan",
+        "18_smooth_roll_tilt",
+        "19_fast_crash_zoom",
+    ];
+    let total_frames = chapters.len() * ch_frames;
+
+    let landscape = WorldCanvas::landscape();
+    let crf44_yuv = render_real_crf44_frames(&landscape, ch_frames);
+    let mut sharp_tripod = FrameBuf::new();
+    render_canvas(&mut sharp_tripod, &landscape, 0.0, 0.0, 1.0, 0.0);
+    let mut blur_tripod = FrameBuf::new();
+    blur_tripod.y.copy_from_slice(&sharp_tripod.y);
+    blur_tripod.u.copy_from_slice(&sharp_tripod.u);
+    blur_tripod.v.copy_from_slice(&sharp_tripod.v);
+    blur_luma(&mut blur_tripod.y, W, H, 6);
+    let mut prev_pan_buf = FrameBuf::new();
+
+    encode_mp4(&mp4, total_frames, |f, buf| {
+        let ch = f / ch_frames;
+        let lf = f % ch_frames;
+        let lt = lf as f32 / FPS as f32;
+        let frac = lt / ch_dur_s as f32;
+
+        match ch {
+            // 01: Fast smooth S-curve whip pan (240px across 2.4s)
+            0 => {
+                let s = ((lt - 0.35) / 2.6).clamp(0.0, 1.0);
+                let ease = s * s * (3.0 - 2.0 * s);
+                let tx = -120.0 + 240.0 * ease;
+                render_canvas(buf, &landscape, tx, 0.0, 1.05, 0.0);
+            }
+            // 02: Gimbal parallax orbit + simultaneous slow zoom-in + foreground vertical pole
+            1 => {
+                let ease = frac * frac * (3.0 - 2.0 * frac);
+                let tx = -55.0 + 110.0 * ease;
+                let zoom = 1.0 + 0.50 * ease;
+                render_canvas(buf, &landscape, tx, -6.0 * ease, zoom, 0.0);
+                let pole_x = (W as f32 * 0.72 - 190.0 * ease) as i32;
+                for py in 0..H {
+                    let row = py * W;
+                    for dx in -14..=14 {
+                        let px = pole_x + dx;
+                        if px >= 0 && (px as usize) < W {
+                            buf.y[row + px as usize] = if dx.abs() < 6 { 58u8 } else { 36u8 };
+                        }
+                    }
+                }
+            }
+            // 03: Tripod rack focus (sharp -> heavy blur -> sharp)
+            2 => {
+                let blur_amt = if lt < 0.8 {
+                    0.0
+                } else if lt < 1.3 {
+                    (lt - 0.8) / 0.5
+                } else if lt < 2.2 {
+                    1.0
+                } else if lt < 2.7 {
+                    1.0 - (lt - 2.2) / 0.5
+                } else {
+                    0.0
+                };
+                buf.u.copy_from_slice(&sharp_tripod.u);
+                buf.v.copy_from_slice(&sharp_tripod.v);
+                for i in 0..(W * H) {
+                    buf.y[i] = (f32::from(sharp_tripod.y[i]) * (1.0 - blur_amt)
+                        + f32::from(blur_tripod.y[i]) * blur_amt)
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+            // 04: Auto-exposure iris ramp on locked tripod (dark shade -> bright sun)
+            3 => {
+                render_canvas(buf, &landscape, 0.0, 0.0, 1.0, 0.0);
+                let gain = 0.42 + 0.95 * frac;
+                let bias = -22.0 + 48.0 * frac;
+                for p in &mut buf.y {
+                    *p = (f32::from(*p) * gain + bias).clamp(16.0, 240.0) as u8;
+                }
+            }
+            // 05: Windy swaying foliage on locked tripod (top-half canopy oscillates at 3.5Hz!)
+            4 => {
+                render_canvas(buf, &landscape, 0.0, 0.0, 1.0, 0.0);
+                let sway_x = (lt * 22.0).sin() * 9.0 + (lt * 13.0).cos() * 4.0;
+                let canopy_h = (H as f32 * 0.52) as usize;
+                for py in 0..canopy_h {
+                    let row = py * W;
+                    let bend = sway_x * (1.0 - py as f32 / canopy_h as f32).max(0.25);
+                    for px in 0..W {
+                        let sx = px as f32 + bend;
+                        let sy = py as f32;
+                        let crown = ((sx * 0.035).sin() + (sy * 0.045).cos()) > -0.35;
+                        if crown {
+                            let leaf = f32::midpoint(
+                                (sx * 0.27).sin() * (sy * 0.31).cos(),
+                                0.5 * (sx * 0.61 + sy * 0.43).sin(),
+                            );
+                            buf.y[row + px] = (72.0 + 48.0 * leaf).clamp(24.0, 145.0) as u8;
+                        }
+                    }
+                }
+            }
+            // 06: Handheld walking bounce (slow push + 2.2Hz rhythmic footsteps + subtle roll)
+            5 => {
+                let tx = (lt - 1.75) * 14.0 + 5.5 * (lt * 9.5).sin();
+                let ty = 9.0 * (lt * 13.8).sin() + 4.5 * (lt * 27.6).cos();
+                let roll = 0.028 * (lt * 13.8).cos();
+                let zoom = 1.0 + 0.08 * frac;
+                render_canvas(buf, &landscape, tx, ty, zoom, roll);
+            }
+            // 07: Telephoto 200mm handheld micro-jitter (high-freq small-amplitude tremor)
+            6 => {
+                let tx = 6.0 * (lt * 37.0).sin() + 4.0 * (lt * 23.0).cos();
+                let ty = 5.5 * (lt * 43.0).cos() + 3.5 * (lt * 29.0).sin();
+                let roll = 0.015 * (lt * 31.0).sin();
+                render_canvas(buf, &landscape, tx, ty, 1.5, roll);
+            }
+            // 08: Real x264 CRF-44 decoded YUV420p frames directly copied into FrameBuf
+            7 => {
+                let yuv = &crf44_yuv[lf.min(crf44_yuv.len().saturating_sub(1))];
+                let y_len = W * H;
+                let uv_len = (W / 2) * (H / 2);
+                buf.y.copy_from_slice(&yuv[..y_len]);
+                buf.u.copy_from_slice(&yuv[y_len..y_len + uv_len]);
+                buf.v
+                    .copy_from_slice(&yuv[y_len + uv_len..y_len + 2 * uv_len]);
+            }
+            // 09: Interlaced 1080i combing (odd rows from t, even rows from t - 1/60s during pan)
+            8 => {
+                let tx_cur = -80.0 + 160.0 * frac;
+                let tx_prev = tx_cur - 6.0;
+                render_canvas(&mut prev_pan_buf, &landscape, tx_prev, 0.0, 1.0, 0.0);
+                render_canvas(buf, &landscape, tx_cur, 0.0, 1.0, 0.0);
+                for py in (1..H).step_by(2) {
+                    let row = py * W;
+                    buf.y[row..row + W].copy_from_slice(&prev_pan_buf.y[row..row + W]);
+                }
+            }
+            // 10: Analog FPV smooth banked turn + Betaflight OSD + mild RF snow + rolling static band
+            9 => {
+                let tx = -75.0 + 150.0 * frac;
+                let ty = 12.0 * (frac * std::f32::consts::PI).sin();
+                let roll = 0.14 * (frac * std::f32::consts::PI).sin();
+                render_canvas(buf, &landscape, tx, ty, 1.12, roll);
+                let mut rng = (f as u64 + 91).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let band_y = ((lt * 140.0) as usize) % (H - 22);
+                for py in 0..H {
+                    let in_band = py >= band_y && py < band_y + 20;
+                    let row = py * W;
+                    for px in 0..W {
+                        let idx = row + px;
+                        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let n = ((rng >> 40) as f32 / 16_777_216.0) - 0.5;
+                        let amp = if in_band { 160.0 } else { 32.0 };
+                        buf.y[idx] = (f32::from(buf.y[idx]) + n * amp).clamp(0.0, 255.0) as u8;
+                    }
+                }
+                draw_betaflight_osd(buf);
+            }
+            // 11: Camera flash / lightning 2-frame strobe on locked tripod
+            10 => {
+                render_canvas(buf, &landscape, 0.0, 0.0, 1.0, 0.0);
+                if lf == 42 || lf == 43 {
+                    for p in &mut buf.y {
+                        *p = p.saturating_add(175);
+                    }
+                }
+            }
+            // 12: Smooth optical zoom-in (1.0x -> 2.1x) -> telephoto hold -> smooth zoom-out (2.1x -> 1.0x)
+            11 => {
+                let zoom = if lt < 1.2 {
+                    let s = lt / 1.2;
+                    let e = s * s * (3.0 - 2.0 * s);
+                    1.0 + 1.1 * e
+                } else if lt < 2.2 {
+                    2.1
+                } else {
+                    let s = ((lt - 2.2) / 1.3).clamp(0.0, 1.0);
+                    let e = s * s * (3.0 - 2.0 * s);
+                    2.1 - 1.1 * e
+                };
+                render_canvas(buf, &landscape, 0.0, 0.0, zoom, 0.0);
+            }
+            // 13: Falling rain / snowflakes across whole frame on locked tripod
+            12 => {
+                render_canvas(buf, &landscape, 0.0, 0.0, 1.0, 0.0);
+                for i in 0..140usize {
+                    let seed = (i as u32).wrapping_mul(2_654_435_761);
+                    let base_x = (seed % W as u32) as f32;
+                    let base_y = ((seed >> 11) % H as u32) as f32;
+                    let speed = 130.0 + ((seed >> 20) % 90) as f32;
+                    let x0 = ((base_x + lt * 35.0) % W as f32) as usize;
+                    let y0 = ((base_y + lt * speed) % H as f32) as usize;
+                    // Diagonal 7px rain streak (2px wide)
+                    for step in 0..7usize {
+                        let px = (x0 + step / 3).min(W - 1);
+                        let py = (y0 + step).min(H - 1);
+                        buf.y[py * W + px] = buf.y[py * W + px].saturating_add(85).min(235);
+                        if px + 1 < W {
+                            buf.y[py * W + px + 1] =
+                                buf.y[py * W + px + 1].saturating_add(45).min(230);
+                        }
+                    }
+                }
+            }
+            // 14: Smooth pan past periodic architectural brick wall / 8px-16px slats (anti-blockiness test!)
+            13 => {
+                let pan_x = (lt * 42.0) as i32;
+                buf.u.fill(118);
+                buf.v.fill(142);
+                for py in 0..H {
+                    let row = py * W;
+                    let brick_row = py / 12;
+                    let in_h_mortar = (py % 12) == 0;
+                    let offset = if (brick_row & 1) == 0 { 0 } else { 12 };
+                    for px in 0..W {
+                        let wx = px as i32 + pan_x + offset;
+                        let in_v_mortar = wx.rem_euclid(24) == 0;
+                        let tex = value_noise(wx as f32 * 0.25, py as f32 * 0.25) * 18.0;
+                        let val = if in_h_mortar || in_v_mortar {
+                            168.0
+                        } else {
+                            92.0 + tex + ((brick_row % 3) as f32) * 8.0
+                        };
+                        buf.y[row + px] = val.clamp(24.0, 224.0) as u8;
+                    }
+                }
+            }
+            // 15: 2.39:1 CinemaScope black letterbox bars baked into 16:9 frame during smooth pan
+            14 => {
+                let tx = -70.0 + 140.0 * frac;
+                render_canvas(buf, &landscape, tx, 0.0, 1.0, 0.0);
+                let bar_h = 48usize; // ~27% total frame height is pure black letterbox bars!
+                for py in 0..bar_h {
+                    buf.y[py * W..(py + 1) * W].fill(16);
+                    buf.y[(H - 1 - py) * W..(H - py) * W].fill(16);
+                }
+                for py in 0..(bar_h / 2) {
+                    let r_top = py * (W / 2);
+                    let r_bot = (H / 2 - 1 - py) * (W / 2);
+                    buf.u[r_top..r_top + W / 2].fill(128);
+                    buf.v[r_top..r_top + W / 2].fill(128);
+                    buf.u[r_bot..r_bot + W / 2].fill(128);
+                    buf.v[r_bot..r_bot + W / 2].fill(128);
+                }
+            }
+            // 16: VFR / DVR dropped & duplicated frames during smooth pan (cadence glitches!)
+            15 => {
+                // Every 4th frame holds the previous frame (classic 18fps-in-24fps / DVR drop!)
+                let eff_lf = if lf % 4 == 3 { lf - 1 } else { lf };
+                let eff_frac = eff_lf as f32 / ch_frames as f32;
+                let tx = -85.0 + 170.0 * eff_frac;
+                render_canvas(buf, &landscape, tx, 0.0, 1.0, 0.0);
+            }
+            // 17: Hand-over-lens dark blackout mid-pan (0.7s occlusion then resumes pan)
+            16 => {
+                let tx = -75.0 + 150.0 * frac;
+                render_canvas(buf, &landscape, tx, 0.0, 1.0, 0.0);
+                if (1.3..=2.0).contains(&lt) {
+                    let env = if lt < 1.45 {
+                        (lt - 1.3) / 0.15
+                    } else if lt > 1.85 {
+                        (2.0 - lt) / 0.15
+                    } else {
+                        1.0
+                    };
+                    let keep = 1.0 - 0.94 * env;
+                    for p in &mut buf.y {
+                        *p = (18.0 + f32::from(*p) * keep).clamp(16.0, 235.0) as u8;
+                    }
+                }
+            }
+            // 18: Smooth vertical tilt + intentional smooth Dutch-angle roll (0° -> +16° -> 0°)
+            17 => {
+                let ty = -42.0 + 84.0 * frac;
+                let roll = 0.28 * (frac * std::f32::consts::PI).sin();
+                render_canvas(buf, &landscape, 0.0, ty, 1.15, roll);
+            }
+            // 19: Fast intentional snap/crash-zoom (1.0x -> 2.2x in 0.6s) on locked tripod!
+            _ => {
+                let s = ((lt - 1.1) / 0.65).clamp(0.0, 1.0);
+                let e = s * s * (3.0 - 2.0 * s);
+                let zoom = 1.0 + 1.2 * e;
+                render_canvas(buf, &landscape, 0.0, 0.0, zoom, 0.0);
+            }
+        }
+    });
+
+    let doc = analyze_clip(&mp4, &json).expect("analyze adversarial 19-chapter reel");
+
+    println!("\n=== ADVERSARIAL 19-CHAPTER TORTURE SCORECARD (66.5s) ===");
+    println!(
+        "{:<24} | {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} ({:>4}/{:>4}/{:>4}/{:>4}) {:>4} {:>3} {:>3}",
+        "chapter",
+        "sharp",
+        "exp",
+        "mot",
+        "shkM",
+        "shkX",
+        "jerk",
+        "art",
+        "anlg",
+        "dig",
+        "blk",
+        "mbc",
+        "rng",
+        "bnd",
+        "shC",
+        "imp",
+        "cut"
+    );
+    let mut stats = Vec::new();
+    for (idx, name) in chapters.iter().enumerate() {
+        let t0 = idx as f64 * ch_dur_s + 0.35;
+        let t1 = (idx + 1) as f64 * ch_dur_s - 0.35;
+        let st = stats_in_window(&doc, t0, t1);
+        println!(
+            "{name:<24} | {:>5.2} {:>5.2} {:>5.2} {:>5.2} {:>5.2} {:>5.2} {:>5.2} {:>5.2} {:>5.2} ({:>4.2}/{:>4.2}/{:>4.2}/{:>4.2}) {:>4.2} {:>3} {:>3}",
+            st.mean_sharp,
+            st.mean_exp,
+            st.mean_motion,
+            st.mean_shake,
+            st.max_shake,
+            st.max_jerk,
+            st.mean_art,
+            st.mean_analog,
+            st.mean_digital,
+            st.mean_blk,
+            st.mean_mbc,
+            st.mean_rng,
+            st.mean_bnd,
+            st.mean_sh_clip,
+            st.impacts,
+            st.cuts
+        );
+        stats.push(st);
+    }
+
+    // Assertions for Round-3 adversarial 19-chapter torture suite:
+    // 01: Whip pan -> strong smooth motion, low shake, no false impact or cut
+    assert!(
+        stats[0].mean_motion >= 0.16 && stats[0].max_shake < 0.20 && stats[0].impacts == 0,
+        "Adv01 whip pan failed: {:?}",
+        stats[0]
+    );
+    // 02: Parallax orbit + zoom -> smooth motion, zero/low shake
+    assert!(
+        stats[1].mean_motion >= 0.10 && stats[1].max_shake < 0.20 && stats[1].impacts == 0,
+        "Adv02 parallax+zoom failed: {:?}",
+        stats[1]
+    );
+    // 03: Rack focus -> zero shake, zero false scene cut, sharpness dips cleanly in middle
+    let rack_mid = stats_in_window(&doc, 2.0 * ch_dur_s + 1.3, 2.0 * ch_dur_s + 2.1);
+    assert!(
+        stats[2].max_shake < 0.12 && stats[2].cuts == 0 && rack_mid.mean_sharp < 0.35,
+        "Adv03 rack focus failed: full={:?}, mid={rack_mid:?}",
+        stats[2]
+    );
+    // 04: Auto-exposure ramp -> zero motion/shake/cut
+    assert!(
+        stats[3].max_shake < 0.12 && stats[3].mean_motion < 0.10 && stats[3].cuts == 0,
+        "Adv04 auto-exposure ramp failed: {:?}",
+        stats[3]
+    );
+    // 05: Windy swaying foliage on tripod -> zero/minimal shake AND zero false line_tear!
+    assert!(
+        stats[4].max_shake < 0.18 && stats[4].mean_analog < 0.20 && stats[4].impacts == 0,
+        "Adv05 swaying trees false shake or tear: {:?}",
+        stats[4]
+    );
+    // 06: Handheld walking bounce -> genuine shake, zero false impact
+    assert!(
+        stats[5].max_shake >= 0.18 && stats[5].impacts == 0,
+        "Adv06 handheld walking missed or false impact: {:?}",
+        stats[5]
+    );
+    // 07: Telephoto micro-jitter -> genuine shake detected, zero false impact
+    assert!(
+        stats[6].max_shake >= 0.22 && stats[6].impacts == 0,
+        "Adv07 telephoto jitter missed or false impact: {:?}",
+        stats[6]
+    );
+    // 08: Real x264 CRF-44 heavy compression -> high digital artifacts, low analog
+    assert!(
+        stats[7].mean_digital >= 0.35 && stats[7].mean_digital > stats[7].mean_analog + 0.15,
+        "Adv08 real CRF-44 compression missed: {:?}",
+        stats[7]
+    );
+    // 09: Interlaced combing -> high analog artifacts, low shake
+    assert!(
+        stats[8].mean_analog >= 0.35 && stats[8].max_shake < 0.20,
+        "Adv09 interlaced combing failed: {:?}",
+        stats[8]
+    );
+    // 10: Analog FPV + OSD + rolling band -> high analog, real motion, low shake, no false impact
+    assert!(
+        stats[9].mean_analog >= 0.35
+            && stats[9].mean_motion >= 0.10
+            && stats[9].max_shake < 0.25
+            && stats[9].impacts == 0,
+        "Adv10 analog FPV+OSD+band failed: {:?}",
+        stats[9]
+    );
+    // 11: 2-frame camera flash strobe -> zero false scene cut or impact
+    assert!(
+        stats[10].cuts == 0 && stats[10].impacts == 0 && stats[10].max_shake < 0.18,
+        "Adv11 camera flash strobe false alarm: {:?}",
+        stats[10]
+    );
+    // 12: Optical zoom-in -> hold -> zoom-out -> zero shake
+    assert!(
+        stats[11].max_shake < 0.15 && stats[11].impacts == 0,
+        "Adv12 zoom in/hold/out false shake: {:?}",
+        stats[11]
+    );
+    // 13: Rain/snow on tripod -> low shake, low motion, low analog impulse
+    assert!(
+        stats[12].max_shake < 0.15 && stats[12].mean_motion < 0.10 && stats[12].mean_analog < 0.25,
+        "Adv13 rain/snow false shake/artifacts: {:?}",
+        stats[12]
+    );
+    // 14: Periodic brick wall / slats pan -> low digital blockiness, zero shake
+    assert!(
+        stats[13].mean_digital < 0.22 && stats[13].max_shake < 0.15,
+        "Adv14 brick wall false blockiness/shake: {:?}",
+        stats[13]
+    );
+    // 15: 2.39:1 letterbox black bars -> no false underexposure, no false shake/ringing
+    assert!(
+        stats[14].mean_exp >= 0.65 && stats[14].max_shake < 0.15 && stats[14].mean_art < 0.20,
+        "Adv15 letterbox 2.39:1 failed: {:?}",
+        stats[14]
+    );
+    // 16: VFR / DVR duplicated frames during smooth pan -> no false shake or impact!
+    assert!(
+        stats[15].max_shake < 0.22 && stats[15].impacts == 0,
+        "Adv16 VFR dup frames false shake: {:?}",
+        stats[15]
+    );
+    // 17: Hand-over-lens dark blackout -> not RF signal_loss, not impact
+    assert!(
+        stats[16].mean_analog < 0.20 && stats[16].impacts == 0,
+        "Adv17 lens blackout false RF/impact: {:?}",
+        stats[16]
+    );
+    // 18: Smooth vertical tilt + intentional smooth Dutch roll -> real motion, zero shake, no impact
+    assert!(
+        stats[17].mean_motion >= 0.06 && stats[17].max_shake < 0.18 && stats[17].impacts == 0,
+        "Adv18 smooth roll+tilt failed: {:?}",
+        stats[17]
+    );
+    // 19: Fast crash/snap zoom on locked tripod -> zero shake/impact!
+    assert!(
+        stats[18].max_shake < 0.18 && stats[18].impacts == 0,
+        "Adv19 fast crash-zoom false shake/impact: {:?}",
+        stats[18]
+    );
+}

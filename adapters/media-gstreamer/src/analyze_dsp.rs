@@ -140,11 +140,14 @@ pub fn analyze_artifacts(
     //    keeping exact coded coordinates `(x0, y0)` so `x % 8` matches true DCT block boundaries!
     let patches = native_patch_rects(w, h, 64, 4, 4);
 
-    // 2. Native-resolution digital detectors (blockiness, macroblock collapse, ringing, banding)
-    //    and native-resolution combing & line-tear detectors.
+    // 2. Native-resolution noise floor first (so ringing can separate real Gibbs lobes from RF snow),
+    //    then native digital detectors (blockiness, macroblock collapse, ringing, banding),
+    //    combing, and line-tear.
+    let (sigma_native, snow_native, struct_frac_native) =
+        measure_haar_noise_native(frame, &patches);
     let blockiness = measure_native_blockiness(frame, &patches);
     let macroblock_collapse = measure_macroblock_collapse(frame, &patches);
-    let ringing = measure_ringing(frame, &patches);
+    let ringing = measure_ringing(frame, &patches, sigma_native);
     let banding = measure_banding(frame, &patches);
     let combing = measure_native_combing(frame, &patches);
     let (line_tear, torn_rows_native) = measure_line_tear(frame);
@@ -158,8 +161,6 @@ pub fn analyze_artifacts(
 
     // 5. Broadband RF snow & noise floor via diagonal Haar MAD + low-freq structure & coherence
     //    discriminators (evaluated on both native patches and `aw × ah` to resist scaling blur).
-    let (sigma_native, snow_native, struct_frac_native) =
-        measure_haar_noise_native(frame, &patches);
     let (sigma_ana, snow_ana, struct_frac_ana, row_noise_ana) =
         measure_haar_noise_grid(&raw_y, aw, ah);
     // Use the higher reliable sigma for snow detection; use analysis-grid sigma for downstream
@@ -600,12 +601,15 @@ fn measure_line_tear(frame: &NativeFrame<'_>) -> (f32, Vec<bool>) {
 
     let mut sample_rows: Vec<(usize, isize, f32, bool)> = Vec::new();
     let mut y = 2;
+    let mut costs = Vec::with_capacity((2 * max_d + 1) as usize);
     while y < h {
+        costs.clear();
         let mut best_d = 0isize;
         let mut best_cost = f32::MAX;
         let mut zero_cost = 0.0_f32;
         for d in -max_d..=max_d {
             let cost = row_shift_cost(frame, y, y - 2, x_lo, x_hi, step_x, d);
+            costs.push((d, cost));
             if d == 0 {
                 zero_cost = cost;
             }
@@ -614,7 +618,20 @@ fn measure_line_tear(frame: &NativeFrame<'_>) -> (f32, Vec<bool>) {
                 best_d = d;
             }
         }
-        let gain = if zero_cost > 3.5 && best_cost < 12.0 && best_cost < zero_cost * 0.68 {
+        // Uniqueness check: genuine HSYNC tears shift a non-periodic scene so `best_d` is a sharp
+        // unique global minimum, whereas periodic textures (swaying leaves, blinds, brick, waves)
+        // have multiple nearly-equal minima separated by the texture period!
+        let second_best_cost = costs
+            .iter()
+            .filter(|&&(d, _)| (d - best_d).abs() >= 3)
+            .map(|&(_, c)| c)
+            .fold(f32::MAX, f32::min);
+        let unique_minimum = second_best_cost > best_cost * 1.18 + 1.5;
+        let gain = if unique_minimum
+            && zero_cost > 3.5
+            && best_cost < 12.0
+            && best_cost < zero_cost * 0.68
+        {
             ((zero_cost - best_cost) / (zero_cost + 1.0)).clamp(0.0, 1.0)
         } else {
             0.0
@@ -707,13 +724,16 @@ fn detect_static_bands(row_noise: &[f32], row_imp: &[f32], corrupt_rows: &mut [b
     let mad = (1.4826 * median_in_place(&mut devs)).max(1.5);
 
     let mut band_rows = 0usize;
+    let mut band_peak_noise = 0.0_f32;
     let mut cur_run = 0usize;
+    let mut cur_peak = 0.0_f32;
     let mut max_run = 0usize;
     for y in 0..h {
         let z = (row_noise[y] - med) / mad;
         let is_band = (z > 3.8 && row_noise[y] > 11.0) || row_imp[y] > 0.05;
         if is_band {
             cur_run += 1;
+            cur_peak = cur_peak.max(row_noise[y]);
         } else {
             if cur_run >= 3 {
                 let start = y - cur_run;
@@ -721,9 +741,11 @@ fn detect_static_bands(row_noise: &[f32], row_imp: &[f32], corrupt_rows: &mut [b
                     *slot = true;
                 }
                 band_rows += cur_run;
+                band_peak_noise = band_peak_noise.max(cur_peak);
                 max_run = max_run.max(cur_run);
             }
             cur_run = 0;
+            cur_peak = 0.0;
         }
     }
     if cur_run >= 3 {
@@ -732,6 +754,7 @@ fn detect_static_bands(row_noise: &[f32], row_imp: &[f32], corrupt_rows: &mut [b
             *slot = true;
         }
         band_rows += cur_run;
+        band_peak_noise = band_peak_noise.max(cur_peak);
         max_run = max_run.max(cur_run);
     }
 
@@ -739,7 +762,11 @@ fn detect_static_bands(row_noise: &[f32], row_imp: &[f32], corrupt_rows: &mut [b
         return 0.0;
     }
     let frac = band_rows as f32 / h as f32;
-    ramp(frac, 0.03, 0.35)
+    // Combine spatial coverage and peak interference energy so even a narrow (~5% height)
+    // high-contrast rolling RF static bar registers clearly as an analog artifact.
+    let height_score = ramp(frac, 0.03, 0.25);
+    let intense_bar = ramp(frac, 0.02, 0.07) * ramp(band_peak_noise, 11.0, 26.0) * 0.85;
+    height_score.max(intense_bar).clamp(0.0, 1.0)
 }
 
 /// Native-resolution interlacing combing detector (requires alternating vertical persistence).
@@ -961,10 +988,16 @@ fn measure_macroblock_collapse(
 }
 
 /// Lightweight ringing overshoot detector around strong edges bordering smooth flanks in native
-/// patches (requiring flat far flanks so dense natural textures like foliage/ripples never falsely
-/// score as Gibbs compression ringing!).
+/// patches (requiring flat far flanks, decaying lobe amplitude bounded below 42% of the step so
+/// thin natural stripes/trunks never trigger false ringing, and subtracting the native noise floor
+/// so analog RF snow never bleeds into digital ringing).
 #[allow(clippy::cast_precision_loss)]
-fn measure_ringing(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usize)]) -> f32 {
+fn measure_ringing(
+    frame: &NativeFrame<'_>,
+    patches: &[(usize, usize, usize, usize)],
+    sigma_native: f32,
+) -> f32 {
+    let noise_floor = (sigma_native * 2.5).max(2.0);
     let mut ring_sum = 0.0_f32;
     let mut edge_cnt = 0usize;
     for &(x0, y0, pw, ph) in patches {
@@ -978,7 +1011,8 @@ fn measure_ringing(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
                 let left = frame.y_at(x - 1, y);
                 let right = frame.y_at(x + 1, y);
                 let step = right - left;
-                if step.abs() > 38.0 {
+                let step_abs = step.abs();
+                if step_abs > 38.0 {
                     let l4 = frame.y_at(x - 4, y);
                     let l5 = frame.y_at(x - 5, y);
                     let l6 = frame.y_at(x - 6, y);
@@ -987,27 +1021,46 @@ fn measure_ringing(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
                     let r6 = frame.y_at(x + 6, y);
                     // Require at least one smooth/flat far flank so Gibbs overshoot is measured
                     // against a uniform region rather than periodic natural textures (trees/waves).
-                    let left_flat = (l4 - l5).abs() <= 4.5 && (l5 - l6).abs() <= 4.5;
-                    let right_flat = (r4 - r5).abs() <= 4.5 && (r5 - r6).abs() <= 4.5;
+                    let left_flat = (l4 - l5).abs() <= 4.0 && (l5 - l6).abs() <= 4.0;
+                    let right_flat = (r4 - r5).abs() <= 4.0 && (r5 - r6).abs() <= 4.0;
                     if left_flat || right_flat {
                         let l_far = 0.5 * (l4 + l5);
                         let r_far = 0.5 * (r4 + r5);
                         let l_near = frame.y_at(x - 2, y);
+                        let l3 = frame.y_at(x - 3, y);
                         let r_near = frame.y_at(x + 2, y);
+                        let r3 = frame.y_at(x + 3, y);
                         let sign = step.signum();
+
                         let under = if left_flat {
-                            ((l_far - l_near) * sign).max(0.0)
+                            let u_raw = ((l_far - l_near) * sign).max(0.0);
+                            let u3 = ((l_far - l3) * sign).max(0.0);
+                            // True Gibbs undershoot is bounded (< 42% of step) and decays outward
+                            // from ±2 to ±3; larger values are thin dark/bright objects, not ringing.
+                            if u_raw <= 0.42 * step_abs && u3 <= u_raw + 1.5 {
+                                (u_raw - noise_floor).max(0.0)
+                            } else {
+                                0.0
+                            }
                         } else {
                             0.0
                         };
                         let over = if right_flat {
-                            ((r_near - r_far) * sign).max(0.0)
+                            let o_raw = ((r_near - r_far) * sign).max(0.0);
+                            let o3 = ((r3 - r_far) * sign).max(0.0);
+                            if o_raw <= 0.42 * step_abs && o3 <= o_raw + 1.5 {
+                                (o_raw - noise_floor).max(0.0)
+                            } else {
+                                0.0
+                            }
                         } else {
                             0.0
                         };
                         let denom = if left_flat && right_flat { 1.0 } else { 0.5 };
-                        let lobe = (under + over) / ((step.abs() + 4.0) * denom);
-                        ring_sum += ramp(lobe, 0.16, 0.55);
+                        let lobe = (under + over) / ((step_abs + 4.0) * denom);
+                        if under.max(over) >= 3.5 {
+                            ring_sum += ramp(lobe, 0.12, 0.36);
+                        }
                         edge_cnt += 1;
                         x += 4;
                     }
@@ -1026,9 +1079,10 @@ fn measure_ringing(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
 /// Lightweight shallow-gradient quantization banding detector on low-texture native patches.
 ///
 /// Evaluates raw 8-bit integer luma steps so broadcast/limited-range rescaling (`255/219`) never
-/// misclassifies clean 1-LSB smooth gradients (sky, bokeh, Log) as banding. True quantization
-/// banding exhibits wide flat plateaus (`d == 0`) broken by multi-LSB stair steps (`3..=12`)
-/// rather than smooth single-LSB (`d == 1`) transitions.
+/// misclassifies clean 1-LSB smooth gradients (sky, bokeh, Log) as banding. Skips clipped shadow /
+/// highlight pixels (`<= 18` or `>= 233`) so blown skies don't mimic banding plateaus. True
+/// quantization banding exhibits wide midtone flat plateaus (`d == 0`) broken by multi-LSB stair
+/// steps (`3..=14`) dominating over smooth single-LSB (`d == 1`) transitions.
 #[allow(clippy::cast_precision_loss)]
 fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usize)]) -> f32 {
     let mut band_patches = 0usize;
@@ -1046,7 +1100,13 @@ fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
         while y < y0 + ph - 1 {
             let row = y * frame.y_stride;
             for x in (x0 + 1)..(x0 + pw - 1) {
-                let d_raw = frame.y[row + x].abs_diff(frame.y[row + x - 1]);
+                let p_cur = frame.y[row + x];
+                let p_prev = frame.y[row + x - 1];
+                // Exclude clipped highlights / crushed shadows (limited range 16..235).
+                if p_cur <= 18 || p_cur >= 233 || p_prev <= 18 || p_prev >= 233 {
+                    continue;
+                }
+                let d_raw = p_cur.abs_diff(p_prev);
                 total += 1;
                 if d_raw == 0 {
                     flat_steps += 1;
@@ -1060,7 +1120,7 @@ fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
             }
             y += 2;
         }
-        if total == 0 {
+        if total < 64 {
             continue;
         }
         let flat_f = flat_steps as f32 / total as f32;

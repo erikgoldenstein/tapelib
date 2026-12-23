@@ -1158,12 +1158,13 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
                     jerk_peak = jerk_peak.max(r_jerk);
                 }
 
-                // Impact requires genuine reliable rigid tracking AND strong sudden trajectory reversal.
+                // Impact requires genuine reliable rigid tracking AND an extreme velocity/rotational
+                // jolt (separating crashes/drops from regular handheld shake).
                 if !impact
                     && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.50
-                    && s.inlier_count >= 8
-                    && s.inlier_frac >= 0.50
-                    && (r_impact_ev >= 0.42 || (r_shake >= 0.68 && r_jerk >= 0.55))
+                    && s.inlier_count >= 6
+                    && s.inlier_frac >= 0.35
+                    && r_impact_ev >= 0.45
                 {
                     impact = true;
                     impact_times.push((s.time_s * 10.0).round() / 10.0);
@@ -1250,10 +1251,29 @@ fn refine_shake_and_impacts(samples: &[FrameSample], is_cut: &[bool]) -> Vec<(f3
     let v_norm = |a: [f32; 3]| -> f32 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() };
     let v_dot = |a: [f32; 3], b: [f32; 3]| -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
 
+    // Detect single-frame camera flash / lightning strobes (`mean_luma` jumps >0.20 on 1 frame
+    // while bracketing neighbors have matching brightness) so blown strobe frames never corrupt
+    // velocity curvature or jerk!
+    let mut is_flash = vec![false; n];
+    for i in 1..n.saturating_sub(1) {
+        let prev_l = samples[i - 1].mean_luma;
+        let cur_l = samples[i].mean_luma;
+        let next_l = samples[i + 1].mean_luma;
+        if (cur_l - prev_l).abs() > 0.20
+            && (cur_l - next_l).abs() > 0.20
+            && (next_l - prev_l).abs() < 0.10
+        {
+            is_flash[i] = true;
+        }
+    }
+
     let valid_track = |idx: usize| -> bool {
         let s = &samples[idx];
+        let prev_flash = idx > 0 && is_flash[idx - 1];
         s.contiguous
             && !is_cut[idx]
+            && !is_flash[idx]
+            && !prev_flash
             && s.confidence.motion >= 0.25
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.55
     };
@@ -1336,9 +1356,12 @@ fn refine_shake_and_impacts(samples: &[FrameSample], is_cut: &[bool]) -> Vec<(f3
         let jello = ramp(s.inlier_res_px, 1.05, 2.8) * ramp(speed_cur, 0.08, 0.25);
         let shake = ((0.90 * ramp(jitter, 0.055, 0.26) + 0.10 * jello) * rigidity).clamp(0.0, 1.0);
 
-        // Sudden crash/impact requires strong rigid velocity discontinuity + high shake/jerk.
-        let impact_ev = if has_prev && s.inlier_count >= 8 && s.inlier_frac >= 0.45 {
-            ramp(delta_v, 0.34, 0.85) * shake.max(jerk) * rigidity
+        // Sudden crash/impact requires an extreme rigid velocity jolt OR violent rotational snap,
+        // separating genuine crashes/drops from regular handheld shake.
+        let rot_snap = ramp(s.vel_rot.abs(), 0.35, 1.0);
+        let vel_jolt = ramp(delta_v, 0.42, 0.90);
+        let impact_ev = if has_prev && s.inlier_count >= 6 && s.inlier_frac >= 0.35 {
+            vel_jolt.max(rot_snap * ramp(delta_v, 0.22, 0.55)) * shake.max(jerk) * rigidity
         } else {
             0.0
         };
