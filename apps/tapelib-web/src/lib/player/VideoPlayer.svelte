@@ -86,10 +86,25 @@
 		activeLens === 'custom' ? 'Custom' : lensPreset(activeLens).label
 	);
 
-	function segPosStyle(seg: SegmentObservation): string {
+	function segPosStyle(seg: SegmentObservation, idx: number): string {
 		const dur = Math.max(analysis?.duration_s ?? 0, 0.01);
-		const left = Math.max(0, Math.min(100, (seg.start_s / dur) * 100));
-		const width = Math.max(0.6, Math.min(100 - left, ((seg.end_s - seg.start_s) / dur) * 100));
+		const segs = analysis?.segments ?? [];
+		const prevEnd = idx > 0 ? segs[idx - 1].end_s : 0;
+		const nextStart = idx + 1 < segs.length ? segs[idx + 1].start_s : dur;
+		const rawDur = Math.max(0.01, seg.end_s - seg.start_s);
+		// Sparse long-clip bursts leave large unanalyzed gaps between narrow 0.8s islands;
+		// visually expand each burst to its representative bin so long clips have uniform,
+		// legible bar widths just like short continuous clips.
+		const isSparse =
+			nextStart - seg.end_s > rawDur * 0.75 || seg.start_s - prevEnd > rawDur * 0.75;
+		const visStart = isSparse ? (idx === 0 ? 0 : (prevEnd + seg.start_s) * 0.5) : seg.start_s;
+		const visEnd = isSparse
+			? idx + 1 === segs.length
+				? dur
+				: (seg.end_s + nextStart) * 0.5
+			: seg.end_s;
+		const left = Math.max(0, Math.min(100, (visStart / dur) * 100));
+		const width = Math.max(0.6, Math.min(100 - left, ((visEnd - visStart) / dur) * 100));
 		return `left:${left.toFixed(3)}%;width:${width.toFixed(3)}%`;
 	}
 
@@ -466,7 +481,7 @@
 									class:hit
 									class:impact-mark={Boolean(seg.impact)}
 									class:cut-mark={seg.scene_cut}
-									style={segPosStyle(seg)}
+									style={segPosStyle(seg, i)}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -486,7 +501,7 @@
 									type="button"
 									class="bar-cell"
 									class:low-conf={lowConf}
-									style={segPosStyle(seg)}
+									style={segPosStyle(seg, i)}
 									title={lowConf ? 'Low confidence — insufficient clear structure or heavy RF noise to reliably measure focus' : undefined}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -510,7 +525,7 @@
 									type="button"
 									class="bar-cell"
 									class:low-conf={lowConf}
-									style={segPosStyle(seg)}
+									style={segPosStyle(seg, i)}
 									title={lowConf ? 'Low confidence — frame obscured or signal loss prevents reliable exposure measurement' : undefined}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -546,7 +561,7 @@
 									type="button"
 									class="bar-cell"
 									class:low-conf={lowConf}
-									style={segPosStyle(seg)}
+									style={segPosStyle(seg, i)}
 									title={tip}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -577,7 +592,7 @@
 									type="button"
 									class="bar-cell"
 									class:low-conf={lowConf}
-									style={segPosStyle(seg)}
+									style={segPosStyle(seg, i)}
 									title={tip}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
@@ -605,7 +620,7 @@
 									<button
 										type="button"
 										class="bar-cell"
-										style={segPosStyle(seg)}
+										style={segPosStyle(seg, i)}
 										title={`Scene activity ${Math.round(act * 100)}% (${kind})`}
 										onpointerenter={() => (hoveredSeg = seg)}
 										onpointerleave={() => (hoveredSeg = null)}
@@ -636,7 +651,7 @@
 									<button
 										type="button"
 										class="bar-cell"
-										style={segPosStyle(seg)}
+										style={segPosStyle(seg, i)}
 										onpointerenter={() => (hoveredSeg = seg)}
 										onpointerleave={() => (hoveredSeg = null)}
 										onclick={() => ctrl.seekTo(seg.start_s)}
@@ -667,7 +682,7 @@
 										type="button"
 										class="bar-cell"
 										class:low-conf={lowConf}
-										style={segPosStyle(seg)}
+										style={segPosStyle(seg, i)}
 										title={lowConf ? 'Low confidence (striped) — insufficient wide-baseline anchors to measure zoom change' : undefined}
 										onpointerenter={() => (hoveredSeg = seg)}
 										onpointerleave={() => (hoveredSeg = null)}
