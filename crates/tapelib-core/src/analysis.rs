@@ -31,7 +31,14 @@ pub const CLIP_QUALITY_ANALYZER: &str = "clip-quality";
 /// protection, background identity locking, centroid-centered IRLS + analytical lever-arm
 /// uncertainty, and explicit full-frame non-rigid water uncertainty), fixes OSD masking so static
 /// shorelines above moving water are never erased, and widens analog FPV tracking resilience.
-pub const CLIP_QUALITY_VERSION: u32 = 6;
+/// Version 7 adds zero-copy active viewport cropping (eliminating 4:3 pillarbox & 2.39:1
+/// letterbox matte bars before flow/artifact analysis), continuous sequential coverage up to
+/// 6 minutes (`<= 60s` 6 fps, `<= 270s` 3 fps, `<= 360s` 2 fps), native micro-pair continuity
+/// bridging & overlay-hijack override (tracking thin window frames and fast 3D indoor FPV
+/// flight without `Nonrigid` gaps or Betaflight OSD `(0,0)` snaps), 2×2 coarse Haar upscaled
+/// CVBS RF snow / `SignalLoss` detection, NTSC/PAL colorburst dropout & horizontal rainbow
+/// chroma-band detectors, and tightened 4K optical-sharpening ringing guards.
+pub const CLIP_QUALITY_VERSION: u32 = 7;
 /// Derivative recipe name stored under `derived/analysis/<cid>/clip-quality-v1.json`.
 /// Keeping the canonical recipe key while bumping [`CLIP_QUALITY_VERSION`] ensures workers and
 /// hosts automatically upgrade v1 results in place without duplicating derivative entries.
