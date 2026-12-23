@@ -24,7 +24,14 @@ pub const CLIP_QUALITY_ANALYZER: &str = "clip-quality";
 /// `zoom_cause`, `zoom_strip`), exact analytical Sobel×Gaussian focus noise-energy subtraction,
 /// orientation-independent banding, uniqueness-guarded line-tear, flash veto before cuts, and
 /// actual-PTS segmentation.
-pub const CLIP_QUALITY_VERSION: u32 = 5;
+/// Version 6 separates intentional low-frequency camera motion from high-frequency oscillatory
+/// shake via gated signed-velocity decomposition (9-tap binomial low-pass + per-axis repeated
+/// alternating acceleration gating), replaces stateless fixed-grid RANSAC with 8×8 adaptive corner
+/// multi-frame persistent-anchor tracking (template NCC, 3-step cycle consistency, shoreline band
+/// protection, background identity locking, centroid-centered IRLS + analytical lever-arm
+/// uncertainty, and explicit full-frame non-rigid water uncertainty), fixes OSD masking so static
+/// shorelines above moving water are never erased, and widens analog FPV tracking resilience.
+pub const CLIP_QUALITY_VERSION: u32 = 6;
 /// Derivative recipe name stored under `derived/analysis/<cid>/clip-quality-v1.json`.
 /// Keeping the canonical recipe key while bumping [`CLIP_QUALITY_VERSION`] ensures workers and
 /// hosts automatically upgrade v1 results in place without duplicating derivative entries.
@@ -93,6 +100,142 @@ pub struct ArtifactBreakdown {
     pub chroma_noise: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_dropout: Option<f32>,
+}
+
+/// Scene activity character orthogonal to camera motion (`dynamics.activity_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ActivityKind {
+    #[default]
+    Static,
+    /// Stochastic / spatially distributed world motion (water ripples, swaying leaves, rain).
+    Ambient,
+    /// Localized coherent moving subject(s) with a trajectory (car, person, bird).
+    Subject,
+    /// Both ambient background texture motion and localized moving subject(s).
+    Mixed,
+}
+
+/// Explicit cause when rigid camera ego-motion is unobservable (`dynamics.cam_unobservable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum UnobservableReason {
+    /// Non-rigid / deforming texture dominates frame (e.g. full-frame choppy water, foliage).
+    Nonrigid,
+    /// Insufficient visual structure / contrast (fog, blank wall, clear sky, blackout).
+    Featureless,
+    /// Extreme motion / blur exceeded trackable displacement (fast whip, FPV crash blur).
+    TooFast,
+    /// RF static snow / analog signal loss obscures scene.
+    SignalLoss,
+    /// Conflicting rigid layers / glass reflections / periodic screen overlay.
+    Overlay,
+}
+
+/// Editorial camera-mode classification derived at display/query time from physical [`SegmentDynamics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraMode {
+    Locked,
+    Hold,
+    Move,
+    ShakyMove,
+    Chaotic,
+    Unknown,
+}
+
+/// Dominant intentional camera movement direction derived from `dynamics.move_mix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum MoveDirection {
+    Pan,
+    Tilt,
+    Roll,
+    Zoom,
+    Travel,
+}
+
+/// Physical, cadence-invariant camera & scene dynamics for one timeline segment.
+///
+/// Stores real physical quantities rather than threshold-baked 0..1 ramps so editorial modes,
+/// stabilization crop limits, and zero-reanalysis lenses can evolve without re-decoding media.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SegmentDynamics {
+    /// Smooth intentional camera path speed `||dS/dt||` in frame-widths/sec (`0.25` = crosses frame in 4 s).
+    pub move_speed: f32,
+    /// Directional energy shares `[pan, tilt, roll, zoom, travel]` (`u8`, summing to ~255 when moving).
+    pub move_mix: [u8; 5],
+    /// RMS camera path deviation `||P - S||` (plus micro-pair high-freq tremor) in frame-percent (`1.0` = 1% of frame width).
+    pub instability: f32,
+    /// Instability energy shares `[tremor (>4Hz), sway/bob (0.7–4Hz), bumps (transient)]` (`u8`, summing to ~255 when unstable).
+    pub instability_bands: [u8; 3],
+    /// Estimated crop fraction (`0.0..=0.5`) a software stabilizer would need (`max|P - S|`).
+    pub stab_crop: f32,
+    /// Motion-compensated scene/subject activity in `0.0..=1.0` (falls back to raw temporal diff when camera is unobservable).
+    pub activity: f32,
+    /// Fraction of the frame (`0.0..=1.0`) exhibiting active scene motion.
+    pub activity_coverage: f32,
+    /// Character of scene activity (`static`, `ambient`, `subject`, `mixed`).
+    pub activity_kind: ActivityKind,
+    /// Camera ego-motion observability confidence (`0.0..=1.0`).
+    pub cam_conf: f32,
+    /// Explicit cause whenever `cam_conf` is low / camera ego-motion is unobservable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cam_unobservable: Option<UnobservableReason>,
+    /// Share of frame (`0.0..=1.0`) occupied by screen-locked layers (OSD, window frame, letterbox).
+    #[serde(default)]
+    pub screen_locked_frac: f32,
+}
+
+impl SegmentDynamics {
+    /// Derives the editorial [`CameraMode`] from physical measurements at display/query time.
+    #[must_use]
+    pub fn camera_mode(&self, impact: bool) -> CameraMode {
+        if impact {
+            return CameraMode::Chaotic;
+        }
+        if self.cam_unobservable == Some(UnobservableReason::TooFast) {
+            return CameraMode::Chaotic;
+        }
+        if self.cam_conf < 0.25 || self.cam_unobservable.is_some() {
+            return CameraMode::Unknown;
+        }
+        if self.instability >= 2.8 {
+            return CameraMode::Chaotic;
+        }
+        let moving = self.move_speed >= 0.045;
+        let shaky = self.instability >= 0.95;
+        match (moving, shaky) {
+            (false, false) if self.instability < 0.25 => CameraMode::Locked,
+            (false, false) => CameraMode::Hold,
+            (false, true) => CameraMode::Chaotic,
+            (true, false) => CameraMode::Move,
+            (true, true) => CameraMode::ShakyMove,
+        }
+    }
+
+    /// Returns the dominant intentional camera direction when moving (`move_speed >= 0.03`).
+    #[must_use]
+    pub fn dominant_direction(&self) -> Option<MoveDirection> {
+        let total: u32 = self.move_mix.iter().map(|&v| u32::from(v)).sum();
+        if total == 0 || self.move_speed < 0.03 {
+            return None;
+        }
+        let dirs = [
+            MoveDirection::Pan,
+            MoveDirection::Tilt,
+            MoveDirection::Roll,
+            MoveDirection::Zoom,
+            MoveDirection::Travel,
+        ];
+        let (idx, &peak) = self.move_mix.iter().enumerate().max_by_key(|&(_, v)| v)?;
+        if peak >= 40 { Some(dirs[idx]) } else { None }
+    }
 }
 
 /// Per-axis measurement confidence in `0.0..=1.0`.
@@ -173,6 +316,10 @@ pub struct SegmentObservation {
     /// `mixed`, `unknown`), keeping apparent magnification distinct from optical-vs-dolly attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom_cause: Option<String>,
+    /// Physical cadence-invariant camera path, instability bands, scene activity & observability.
+    /// `None` for legacy v1–v5 analysis documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamics: Option<SegmentDynamics>,
     /// Orthogonal visual degradation severity in `0.0..=1.0` (`max(analog, digital)`). `None` for legacy v1/v2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<f32>,
@@ -364,6 +511,18 @@ pub struct ClipAnalysisSummary {
     /// Maximum relative zoom factor observed in the clip (`>= 1.0`, e.g. `2.1` for a 2.1× zoom).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_zoom: Option<f32>,
+    /// Mean motion-compensated scene/subject activity (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_activity: Option<f32>,
+    /// Dominant derived camera mode across the clip (`locked`, `hold`, `move`, `shaky-move`, `chaotic`, `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_mode: Option<CameraMode>,
+    /// Dominant intentional camera direction when moving (`pan`, `tilt`, `roll`, `zoom`, `travel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dominant_move: Option<MoveDirection>,
+    /// Estimated stabilization crop fraction (`0.0..=0.5`, p90 across measurable segments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_stab_crop: Option<f32>,
     /// Compact per-segment quality bands (downsampled to at most 24 buckets).
     #[serde(default)]
     pub strip: Vec<QualityBand>,
@@ -398,6 +557,9 @@ pub struct ClipAnalysisSummary {
     /// `0 = 1.0×`, `50 = 2.0×`, `100 = 4.0×`). Empty for legacy v1–v4 summaries.
     #[serde(default)]
     pub zoom_strip: Vec<u8>,
+    /// Quantized `0..=100` per-bucket motion-compensated scene activity strip (≤24 buckets).
+    #[serde(default)]
+    pub activity_strip: Vec<u8>,
     /// Optional per-bucket scene-measurability mask (`false` when RF signal loss obscures scene).
     #[serde(default)]
     pub valid_mask: Vec<bool>,
@@ -500,6 +662,88 @@ impl ClipAnalysis {
         } else {
             Vec::new()
         };
+        let has_dynamics = self.segments.iter().any(|s| s.dynamics.is_some());
+        let activity_strip = if has_dynamics {
+            downsample_metric_temporal(
+                &self.segments,
+                self.duration_s,
+                buckets,
+                |s| s.dynamics.as_ref().map_or(0.0, |d| d.activity),
+                false,
+            )
+        } else {
+            Vec::new()
+        };
+        let (mean_activity, camera_mode, dominant_move, mean_stab_crop) = if has_dynamics {
+            let dyn_segs: Vec<(&SegmentDynamics, bool)> = self
+                .segments
+                .iter()
+                .filter_map(|s| s.dynamics.as_ref().map(|d| (d, s.impact)))
+                .collect();
+            #[allow(clippy::cast_precision_loss)]
+            let act_mean = (dyn_segs.iter().map(|(d, _)| d.activity).sum::<f32>()
+                / dyn_segs.len().max(1) as f32)
+                .clamp(0.0, 1.0);
+            let mut mode_counts = [0usize; 6];
+            let mut dir_sums = [0u32; 5];
+            let mut crops: Vec<f32> = Vec::new();
+            for &(d, imp) in &dyn_segs {
+                let m = d.camera_mode(imp);
+                let mi = match m {
+                    CameraMode::Locked => 0,
+                    CameraMode::Hold => 1,
+                    CameraMode::Move => 2,
+                    CameraMode::ShakyMove => 3,
+                    CameraMode::Chaotic => 4,
+                    CameraMode::Unknown => 5,
+                };
+                mode_counts[mi] += 1;
+                if d.move_speed >= 0.03 {
+                    for (k, &v) in d.move_mix.iter().enumerate() {
+                        dir_sums[k] = dir_sums[k].saturating_add(u32::from(v));
+                    }
+                }
+                if d.cam_conf >= 0.25 {
+                    crops.push(d.stab_crop);
+                }
+            }
+            let modes = [
+                CameraMode::Locked,
+                CameraMode::Hold,
+                CameraMode::Move,
+                CameraMode::ShakyMove,
+                CameraMode::Chaotic,
+                CameraMode::Unknown,
+            ];
+            let best_mode = mode_counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &c)| c)
+                .map(|(i, _)| modes[i]);
+            let dirs = [
+                MoveDirection::Pan,
+                MoveDirection::Tilt,
+                MoveDirection::Roll,
+                MoveDirection::Zoom,
+                MoveDirection::Travel,
+            ];
+            let best_dir = dir_sums
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &s)| s)
+                .filter(|&(_, &s)| s >= 80)
+                .map(|(i, _)| dirs[i]);
+            let stab_crop = if crops.is_empty() {
+                None
+            } else {
+                crops.sort_by(f32::total_cmp);
+                let idx = ((crops.len() - 1) * 9 + 5) / 10;
+                Some(crops[idx.min(crops.len() - 1)])
+            };
+            (Some(act_mean), best_mode, best_dir, stab_crop)
+        } else {
+            (None, None, None, None)
+        };
         let valid_mask = compute_valid_mask(&self.segments, self.duration_s, strip.len());
         let coverage_mask = compute_coverage_mask(&self.segments, self.duration_s, strip.len());
         ClipAnalysisSummary {
@@ -527,6 +771,10 @@ impl ClipAnalysis {
             mean_analog_artifacts: self.mean_analog_artifacts,
             mean_digital_artifacts: self.mean_digital_artifacts,
             max_zoom: self.zoom_max,
+            mean_activity,
+            camera_mode,
+            dominant_move,
+            mean_stab_crop,
             strip,
             focus_strip,
             exposure_strip,
@@ -538,6 +786,7 @@ impl ClipAnalysis {
             analog_strip,
             digital_strip,
             zoom_strip,
+            activity_strip,
             valid_mask,
             coverage_mask,
         }
@@ -1209,6 +1458,7 @@ mod tests {
             zoom_rate: None,
             zoom_confidence: None,
             zoom_cause: None,
+            dynamics: None,
             artifacts: None,
             analog_artifacts: None,
             digital_artifacts: None,

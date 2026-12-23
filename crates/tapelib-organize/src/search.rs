@@ -1053,6 +1053,10 @@ mod tests {
             mean_analog_artifacts: None,
             mean_digital_artifacts: None,
             max_zoom: None,
+            mean_activity: None,
+            camera_mode: None,
+            dominant_move: None,
+            mean_stab_crop: None,
             strip: vec![QualityBand::Fair; focus.len()],
             focus_strip: focus,
             exposure_strip: exposure,
@@ -1064,6 +1068,7 @@ mod tests {
             analog_strip: Vec::new(),
             digital_strip: Vec::new(),
             zoom_strip: Vec::new(),
+            activity_strip: Vec::new(),
             valid_mask: Vec::new(),
             coverage_mask: Vec::new(),
         }

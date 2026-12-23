@@ -8,8 +8,8 @@ use crate::observation::{
 };
 use crate::quality::{
     ArtifactBreakdown, ClipAnalysis, ClipAnalysisSummary, LegacyQualityProposal,
-    QUALITY_ANALYZER_ID, QualityBand, SegmentConfidence, SegmentObservation, SelectLens,
-    TimeWindow,
+    QUALITY_ANALYZER_ID, QualityBand, SegmentConfidence, SegmentDynamics, SegmentObservation,
+    SelectLens, TimeWindow,
 };
 
 /// Encodes a [`ClipAnalysis`] (its segments, impacts, and scene cuts) into generic
@@ -75,6 +75,11 @@ pub fn clip_analysis_to_observations(analysis: &ClipAnalysis) -> Vec<Observation
                 }
                 if let Some(ref cause) = seg.zoom_cause {
                     map.insert("zoom_cause".into(), serde_json::json!(cause));
+                }
+                if let Some(ref dyn_obs) = seg.dynamics
+                    && let Ok(v) = serde_json::to_value(dyn_obs)
+                {
+                    map.insert("dynamics".into(), v);
                 }
             }
             obj
@@ -514,6 +519,9 @@ fn segment_from_envelope(obs: &ObservationEnvelope) -> Option<SegmentObservation
         .get("zoom_cause")
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned);
+    let dynamics = obj
+        .get("dynamics")
+        .and_then(|v| serde_json::from_value::<SegmentDynamics>(v.clone()).ok());
     let artifacts = opt_f("artifacts");
     let analog_artifacts = opt_f("analog_artifacts");
     let digital_artifacts = opt_f("digital_artifacts");
@@ -572,6 +580,7 @@ fn segment_from_envelope(obs: &ObservationEnvelope) -> Option<SegmentObservation
         zoom_rate,
         zoom_confidence,
         zoom_cause,
+        dynamics,
         artifacts,
         analog_artifacts,
         digital_artifacts,
@@ -814,6 +823,7 @@ mod tests {
                     zoom_rate: Some(0.18),
                     zoom_confidence: Some(0.85),
                     zoom_cause: Some("consistent-with-optical".into()),
+                    dynamics: None,
                     artifacts: Some(0.12),
                     analog_artifacts: Some(0.12),
                     digital_artifacts: Some(0.05),
@@ -854,6 +864,7 @@ mod tests {
                     zoom_rate: Some(0.0),
                     zoom_confidence: Some(0.80),
                     zoom_cause: Some("constant".into()),
+                    dynamics: None,
                     artifacts: Some(0.58),
                     analog_artifacts: Some(0.58),
                     digital_artifacts: Some(0.10),

@@ -7,10 +7,11 @@ pub mod interpreter;
 pub mod projection;
 
 pub use tapelib_core::analysis::{
-    ApplyPolicy, ArtifactBreakdown, CLIP_QUALITY_ANALYZER, CLIP_QUALITY_RECIPE,
-    CLIP_QUALITY_VERSION, ClipAnalysis, ClipAnalysisSummary, MetricRange,
-    Proposal as LegacyQualityProposal, QualityBand, SegmentConfidence, SegmentObservation,
-    SelectFilter, SelectLens, SelectMoment, TimeWindow,
+    ActivityKind, ApplyPolicy, ArtifactBreakdown, CLIP_QUALITY_ANALYZER, CLIP_QUALITY_RECIPE,
+    CLIP_QUALITY_VERSION, CameraMode, ClipAnalysis, ClipAnalysisSummary, MetricRange,
+    MoveDirection, Proposal as LegacyQualityProposal, QualityBand, SegmentConfidence,
+    SegmentDynamics, SegmentObservation, SelectFilter, SelectLens, SelectMoment, TimeWindow,
+    UnobservableReason,
 };
 
 pub const QUALITY_ANALYZER_ID: &str = CLIP_QUALITY_ANALYZER;
