@@ -357,7 +357,7 @@ test('hovering a video clip for >1s scrubs via sprite sheet and clip analysis re
 		mimeType: 'text/plain',
 		buffer: Buffer.from(cubeBody)
 	});
-	await page.getByRole('button', { name: 'Upload .cube LUT' }).click();
+	await page.getByRole('button', { name: 'Upload .cube LUT', exact: true }).click();
 	await expect(page.getByTestId('lut-item').first()).toContainText('V-Log Test');
 	await page.getByLabel('LUT rule project').fill('2026/trip');
 	await page.getByLabel('LUT rule camera').fill('Panasonic Lumix S9');
