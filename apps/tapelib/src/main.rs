@@ -231,11 +231,23 @@ enum Cmd {
         /// Output JPEG path.
         #[arg(long)]
         out: PathBuf,
-        /// Tile width in pixels (default 220).
-        #[arg(long, default_value_t = 220)]
+        /// Tile width in pixels (default 240).
+        #[arg(long, default_value_t = 240)]
         width: u32,
-        /// Maximum number of frames in the contact sheet (default 16).
-        #[arg(long, default_value_t = 16)]
+        /// Maximum number of frames in the contact sheet (default 20 -> every 5%).
+        #[arg(long, default_value_t = 20)]
+        frames: u32,
+    },
+    /// Stream individual 5%-spaced scrub preview JPEG frames as NDJSON lines on stdout
+    /// (progressive 25% -> 10% -> 5% order for long indexed clips, single-pass sequential stream
+    /// for short clips and MPEG-TS streams).
+    ScrubStream {
+        path: PathBuf,
+        /// Tile width in pixels (default 240).
+        #[arg(long, default_value_t = 240)]
+        width: u32,
+        /// Number of frames across the clip (default 20 -> every 5%).
+        #[arg(long, default_value_t = 20)]
         frames: u32,
     },
     /// Analyze a video clip for focus sharpness, exposure, stability, and scene cuts; writes
@@ -699,6 +711,32 @@ fn run(cli: Cli) -> R {
             tapelib_media_gstreamer::init()?;
             let meta = tapelib_media_gstreamer::derive::preview_sprite(&path, width, frames, &out)?;
             println!("{}", serde_json::to_string(&meta)?);
+        }
+        Cmd::ScrubStream {
+            path,
+            width,
+            frames,
+        } => {
+            use std::io::Write as _;
+            tapelib_media_gstreamer::init()?;
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            tapelib_media_gstreamer::derive::stream_scrub_frames(&path, width, frames, |frame| {
+                let line = serde_json::json!({
+                    "index": frame.index,
+                    "total": frame.total,
+                    "pct": frame.pct,
+                    "time_s": frame.time_s,
+                    "width": frame.width,
+                    "height": frame.height,
+                    "mode": frame.mode,
+                    "jpeg_b64": encode_base64(&frame.jpeg),
+                });
+                if let Ok(s) = serde_json::to_string(&line) {
+                    let _ = writeln!(lock, "{s}");
+                    let _ = lock.flush();
+                }
+            })?;
         }
         Cmd::Analyze { path, out, format } => {
             tapelib_media_gstreamer::init()?;
@@ -1210,4 +1248,29 @@ fn immich_dates(root: &Path, cfg: &Path) -> R {
     }
     print(&counts);
     Ok(())
+}
+
+/// Minimal RFC 4648 standard base64 encoder (avoids extra crate dependency in the CLI binary).
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

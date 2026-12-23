@@ -257,8 +257,12 @@ export const posterUrl = (content: string, at?: number, width = 480) => {
 };
 
 /** Hover-scrub JPEG contact sheet URL (prebuilt worker sprite or cached on-demand strip). */
-export const spriteUrl = (content: string, width = 220, frames = 16) =>
-	`/v1/contents/${content}/sprite?width=${width}&frames=${frames}&v=3`;
+export const spriteUrl = (content: string, width = 240, frames = 20) =>
+	`/v1/contents/${content}/sprite?width=${width}&frames=${frames}&v=4`;
+
+/** Progressive NDJSON stream of 5%-spaced (default 20) individual hover-scrub JPEG frames. */
+export const scrubStreamUrl = (content: string, width = 240, frames = 20) =>
+	`/v1/contents/${content}/scrub-stream?width=${width}&frames=${frames}&v=4`;
 
 /** Raw .cube 3D LUT download URL. */
 export const lutUrl = (id: string) => `/v1/luts/${id}`;

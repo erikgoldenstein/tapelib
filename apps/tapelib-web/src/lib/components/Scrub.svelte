@@ -1,68 +1,138 @@
 <script module lang="ts">
-	interface SpriteSheetInfo {
-		url: string;
-		cols: number;
-		rows: number;
-		count: number;
+	interface ScrubSet {
+		total: number;
+		loaded: number;
+		done: boolean;
+		frames: (string | null)[];
 	}
 
-	const MAX_CACHED_SPRITES = 48;
-	const spriteCache = new Map<string, SpriteSheetInfo | null>();
-	const inFlight = new Map<string, Promise<SpriteSheetInfo | null>>();
+	interface StreamFrameMsg {
+		index: number;
+		total: number;
+		jpeg_b64: string;
+	}
 
-	function cachePut(key: string, val: SpriteSheetInfo | null) {
-		if (spriteCache.has(key)) spriteCache.delete(key);
-		spriteCache.set(key, val);
-		while (spriteCache.size > MAX_CACHED_SPRITES) {
-			const oldest = spriteCache.keys().next().value;
-			if (!oldest) break;
-			const entry = spriteCache.get(oldest);
-			if (entry?.url) URL.revokeObjectURL(entry.url);
-			spriteCache.delete(oldest);
+	const SCRUB_FRAMES = 20;
+	const MAX_CACHED_SETS = 48;
+	const scrubCache = new Map<string, ScrubSet>();
+	const listeners = new Map<string, Set<(set: ScrubSet) => void>>();
+	const inFlight = new Set<string>();
+
+	function notify(content: string, set: ScrubSet) {
+		const subs = listeners.get(content);
+		if (!subs) return;
+		for (const fn of subs) fn(set);
+	}
+
+	function subscribe(content: string, fn: (set: ScrubSet) => void): () => void {
+		let subs = listeners.get(content);
+		if (!subs) {
+			subs = new Set();
+			listeners.set(content, subs);
+		}
+		subs.add(fn);
+		const existing = scrubCache.get(content);
+		if (existing) fn(existing);
+		return () => {
+			subs?.delete(fn);
+			if (subs?.size === 0) listeners.delete(content);
+		};
+	}
+
+	function cacheTouch(content: string, set: ScrubSet) {
+		if (scrubCache.has(content)) scrubCache.delete(content);
+		scrubCache.set(content, set);
+		while (scrubCache.size > MAX_CACHED_SETS) {
+			const oldest = scrubCache.keys().next().value;
+			if (!oldest || inFlight.has(oldest)) break;
+			scrubCache.delete(oldest);
 		}
 	}
 
-	async function loadSprite(content: string, url: string): Promise<SpriteSheetInfo | null> {
-		if (spriteCache.has(content)) return spriteCache.get(content) ?? null;
-		const existing = inFlight.get(content);
-		if (existing) return existing;
+	function nearestFrameUrl(set: ScrubSet, ratio: number): string | null {
+		if (set.loaded === 0 || set.frames.length === 0) return null;
+		const total = set.frames.length;
+		const target = Math.min(total - 1, Math.floor(Math.min(0.999999, Math.max(0, ratio)) * total));
+		if (set.frames[target]) return set.frames[target];
+		for (let d = 1; d < total; d++) {
+			if (target - d >= 0 && set.frames[target - d]) return set.frames[target - d];
+			if (target + d < total && set.frames[target + d]) return set.frames[target + d];
+		}
+		return null;
+	}
 
-		const p = (async () => {
-			try {
-				const res = await fetch(url);
-				if (!res.ok) {
-					cachePut(content, null);
-					return null;
-				}
-				const cols = Math.max(1, Number(res.headers.get('x-sprite-cols') ?? 4) || 4);
-				const rows = Math.max(1, Number(res.headers.get('x-sprite-rows') ?? 4) || 4);
-				const count = Math.max(1, Math.min(cols * rows, Number(res.headers.get('x-sprite-count') ?? cols * rows) || cols * rows));
-				const blob = await res.blob();
-				if (!blob.size) {
-					cachePut(content, null);
-					return null;
-				}
-				const info: SpriteSheetInfo = { url: URL.createObjectURL(blob), cols, rows, count };
-				cachePut(content, info);
-				return info;
-			} catch {
-				return null;
-			} finally {
-				inFlight.delete(content);
+	async function startScrubStream(content: string, url: string): Promise<void> {
+		const existing = scrubCache.get(content);
+		if (existing?.done || inFlight.has(content)) return;
+		inFlight.add(content);
+
+		const set: ScrubSet = existing ?? {
+			total: SCRUB_FRAMES,
+			loaded: 0,
+			done: false,
+			frames: Array(SCRUB_FRAMES).fill(null)
+		};
+		cacheTouch(content, set);
+
+		try {
+			const res = await fetch(url);
+			if (!res.ok || !res.body) {
+				set.done = true;
+				notify(content, { ...set });
+				return;
 			}
-		})();
-
-		inFlight.set(content, p);
-		return p;
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder();
+			let buf = '';
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				buf += decoder.decode(value, { stream: true });
+				let nl: number;
+				while ((nl = buf.indexOf('\n')) >= 0) {
+					const line = buf.slice(0, nl).trim();
+					buf = buf.slice(nl + 1);
+					if (!line) continue;
+					try {
+						const msg = JSON.parse(line) as StreamFrameMsg;
+						if (typeof msg.index !== 'number' || !msg.jpeg_b64) continue;
+						const total = Math.max(1, msg.total || SCRUB_FRAMES);
+						if (set.frames.length !== total) {
+							const resized: (string | null)[] = Array(total).fill(null);
+							for (let i = 0; i < Math.min(set.frames.length, total); i++) {
+								resized[i] = set.frames[i];
+							}
+							set.frames = resized;
+							set.total = total;
+						}
+						if (msg.index >= 0 && msg.index < set.frames.length) {
+							if (set.frames[msg.index] === null) set.loaded += 1;
+							set.frames[msg.index] = `data:image/jpeg;base64,${msg.jpeg_b64}`;
+							notify(content, { ...set });
+						}
+					} catch {
+						// Ignore malformed line
+					}
+				}
+			}
+			set.done = true;
+			notify(content, { ...set });
+		} catch {
+			set.done = true;
+			notify(content, { ...set });
+		} finally {
+			inFlight.delete(content);
+		}
 	}
 </script>
 
 <script lang="ts">
-	// Clip preview card matching tapelib-desktop: lightweight cached JPEG poster at rest,
-	// then after hovering >= 1s fetches one compact sprite contact sheet and scrubs smoothly
-	// at 60fps in pure CSS with zero extra requests.
+	// Progressive 5% (20-frame) hover-scrub preview matching tapelib-desktop:
+	// shows a lightweight cached JPEG poster at rest, then after hovering >= 1s streams
+	// individual 5%-spaced frames one by one (25% -> 10% -> 5% on indexed long clips,
+	// single-pass sequential on short/MPEG-TS clips) and refines live under the cursor!
 	import { onDestroy } from 'svelte';
-	import { posterUrl, spriteUrl } from '#lib/api.ts';
+	import { posterUrl, scrubStreamUrl } from '#lib/api.ts';
 	import { fmtDuration } from '#lib/format.ts';
 
 	const HOVER_DELAY_MS = 1000;
@@ -84,9 +154,9 @@
 	let posterFailed = $state(false);
 	let hoverRatio = $state(0);
 	let scrubActive = $state(false);
-	let loadingSprite = $state(false);
-	let sprite = $state<SpriteSheetInfo | null>(null);
+	let scrubSet = $state<ScrubSet | null>(null);
 	let dwellTimer: ReturnType<typeof setTimeout> | null = null;
+	let unsub: (() => void) | null = null;
 	let hovered = false;
 
 	function clearTimer() {
@@ -96,7 +166,11 @@
 		}
 	}
 
-	onDestroy(clearTimer);
+	onDestroy(() => {
+		clearTimer();
+		unsub?.();
+		unsub = null;
+	});
 
 	function ratioFromEvent(e: PointerEvent): number {
 		const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -112,13 +186,12 @@
 			dwellTimer = null;
 			if (!hovered) return;
 			scrubActive = true;
-			if (!sprite) {
-				loadingSprite = true;
-				void loadSprite(content, spriteUrl(content, 220, 16)).then((loaded) => {
-					loadingSprite = false;
-					if (hovered) sprite = loaded;
+			if (!unsub) {
+				unsub = subscribe(content, (next) => {
+					scrubSet = next;
 				});
 			}
+			void startScrubStream(content, scrubStreamUrl(content, 240, SCRUB_FRAMES));
 		}, HOVER_DELAY_MS);
 	}
 
@@ -130,25 +203,21 @@
 		hovered = false;
 		clearTimer();
 		scrubActive = false;
-		loadingSprite = false;
 	}
 
-	const tileStyle = $derived.by(() => {
-		if (!scrubActive || !sprite) return null;
-		const { cols, rows, count, url } = sprite;
-		const idx = Math.min(count - 1, Math.floor(Math.min(0.999999, Math.max(0, hoverRatio)) * count));
-		const col = idx % cols;
-		const row = Math.floor(idx / cols);
-		const posX = cols > 1 ? (col / (cols - 1)) * 100 : 0;
-		const posY = rows > 1 ? (row / (rows - 1)) * 100 : 0;
-		return `background-image:url("${url}");background-size:${cols * 100}% ${rows * 100}%;background-position:${posX}% ${posY}%`;
-	});
+	const activeFrameUrl = $derived(
+		scrubActive && scrubSet ? nearestFrameUrl(scrubSet, hoverRatio) : null
+	);
 
 	const pct = $derived(Math.round(hoverRatio * 100));
 	const badgeText = $derived.by(() => {
-		if (loadingSprite && !sprite) return 'Loading preview…';
-		if (durationS && durationS > 0) return `${fmtDuration(hoverRatio * durationS)} · ${pct}%`;
-		return `${pct}%`;
+		const loaded = scrubSet?.loaded ?? 0;
+		const total = scrubSet?.total ?? SCRUB_FRAMES;
+		const streaming = !scrubSet?.done;
+		if (streaming && loaded === 0) return 'Loading preview…';
+		const timePart =
+			durationS && durationS > 0 ? `${fmtDuration(hoverRatio * durationS)} · ${pct}%` : `${pct}%`;
+		return streaming && loaded < total ? `${timePart} (${loaded}/${total})` : timePart;
 	});
 </script>
 
@@ -162,8 +231,13 @@
 	onpointerleave={onLeave}
 	aria-label={`Preview of ${label}`}
 >
-	{#if tileStyle}
-		<div class="sprite-frame" data-testid="scrub-sprite" style={tileStyle}></div>
+	{#if activeFrameUrl}
+		<img
+			class="sprite-frame"
+			data-testid="scrub-sprite"
+			src={activeFrameUrl}
+			alt={`Scrub preview of ${label}`}
+		/>
 	{:else if !posterFailed}
 		<img
 			src={posterUrl(content, undefined, fullBleed ? 360 : 280)}
@@ -223,12 +297,7 @@
 		width: 100%;
 		height: 100%;
 		display: block;
-	}
-	img {
 		object-fit: cover;
-	}
-	.sprite-frame {
-		background-repeat: no-repeat;
 	}
 	.scrub-badge {
 		position: absolute;

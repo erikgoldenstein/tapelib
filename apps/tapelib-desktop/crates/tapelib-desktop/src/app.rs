@@ -106,6 +106,7 @@ pub enum BgEvent {
     TagsUpdated(Result<(TagIndex, String), String>),
     Cards(Result<Vec<CardInfo>, String>),
     Thumb(ContentId, Option<Arc<RenderImage>>),
+    ScrubFrame(ContentId, usize, usize, Arc<RenderImage>),
     Sprite(ContentId, Option<ScrubSprite>),
     ClipAnalysis(ContentId, Result<ClipAnalysis, String>),
     ClipExtras(ContentId, Option<ClipFields>, Vec<Proposal>),
@@ -513,9 +514,24 @@ impl TapelibApp {
                 self.thumbs_in_flight.remove(&cid);
                 self.thumbs.insert(cid, img);
             }
+            BgEvent::ScrubFrame(cid, idx, total, frame_img) => {
+                let entry = self
+                    .sprites
+                    .entry(cid)
+                    .or_insert_with(|| Some(ScrubSprite::with_total(total, "stream")));
+                if let Some(sprite) = entry.as_mut() {
+                    sprite.insert_frame(idx, total, frame_img);
+                } else {
+                    let mut s = ScrubSprite::with_total(total, "stream");
+                    s.insert_frame(idx, total, frame_img);
+                    *entry = Some(s);
+                }
+            }
             BgEvent::Sprite(cid, sprite) => {
                 self.sprites_in_flight.remove(&cid);
-                self.sprites.insert(cid, sprite);
+                if sprite.is_some() || !self.sprites.contains_key(&cid) {
+                    self.sprites.insert(cid, sprite);
+                }
                 self.sprite_lru.retain(|id| *id != cid);
                 self.sprite_lru.push_back(cid);
                 while self.sprite_lru.len() > MAX_CACHED_SPRITES {
@@ -851,9 +867,26 @@ impl TapelibApp {
         let cfg = self.current_cfg();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let sprite = Session::connect(cfg)
+            let Ok(session) = Session::connect(cfg) else {
+                let _ = tx.send(BgEvent::Sprite(cid, None));
+                return;
+            };
+            let mut got_any = false;
+            let tx_stream = tx.clone();
+            let stream_res = session.stream_scrub_frames(cid, 240, 20, |idx, total, jpeg| {
+                if let Some(img) = decode_gpui_image(&jpeg) {
+                    got_any = true;
+                    let _ = tx_stream.send(BgEvent::ScrubFrame(cid, idx, total, img));
+                }
+            });
+            if stream_res.is_ok() && got_any {
+                let _ = tx.send(BgEvent::Sprite(cid, None));
+                return;
+            }
+            // Fallback to single contact sheet if streaming endpoint is unavailable on an older server.
+            let sprite = session
+                .fetch_sprite(cid, 240, 20)
                 .ok()
-                .and_then(|s| s.fetch_sprite(cid, 220, 16).ok())
                 .and_then(|sheet| decode_sprite_sheet(&sheet));
             let _ = tx.send(BgEvent::Sprite(cid, sprite));
         });

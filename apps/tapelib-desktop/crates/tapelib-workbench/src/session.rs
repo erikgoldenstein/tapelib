@@ -507,6 +507,41 @@ impl Session {
         })
     }
 
+    /// Streams individual 5%-spaced (default 20) hover-scrub JPEG frames from
+    /// `GET /v1/contents/{cid}/scrub-stream` one by one as decoded.
+    pub fn stream_scrub_frames(
+        &self,
+        content: ContentId,
+        width: u32,
+        frames: u32,
+        mut on_frame: impl FnMut(usize, usize, Vec<u8>),
+    ) -> Result<()> {
+        use std::io::{BufRead as _, BufReader};
+
+        #[derive(serde::Deserialize)]
+        struct Msg {
+            index: usize,
+            total: usize,
+            jpeg_b64: String,
+        }
+
+        let path = format!("/v1/contents/{content}/scrub-stream?width={width}&frames={frames}&v=4");
+        let reader = BufReader::new(self.client.open_stream(&path)?);
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(msg) = serde_json::from_str::<Msg>(trimmed)
+                && let Some(jpeg) = decode_base64(&msg.jpeg_b64)
+            {
+                on_frame(msg.index, msg.total.max(1), jpeg);
+            }
+        }
+        Ok(())
+    }
+
     /// Opens an authenticated live fragmented-MP4 preview stream (`quality`: `480p`, `720p`,
     /// `auto`, etc.) starting at `start_s` seconds.
     pub fn open_preview_stream(
@@ -722,4 +757,37 @@ pub fn parse_metrics(text: &str) -> Metrics {
     }
     m.locations = locs.into_values().collect();
     m
+}
+
+/// Minimal RFC 4648 standard base64 decoder for streamed scrub-preview JPEG frames.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
 }

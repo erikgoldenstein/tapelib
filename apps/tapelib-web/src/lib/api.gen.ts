@@ -336,6 +336,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/contents/{cid}/scrub-stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["content_scrub_stream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/contents/{cid}/sprite": {
         parameters: {
             query?: never;
@@ -4040,6 +4056,51 @@ export interface operations {
                 };
                 content: {
                     "image/jpeg": number[];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    content_scrub_stream: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Tile width in pixels (default 220, clamped to 80..=320). Ignored when serving a prebuilt
+                 *     worker sprite sheet.
+                 */
+                width?: number;
+                /**
+                 * @description Maximum number of frames in the contact sheet (default 16, clamped to 4..=32). Ignored
+                 *     when serving a prebuilt worker sprite sheet.
+                 */
+                frames?: number;
+                /** @description Optional cache-busting sprite schema version (e.g. `v=3`). */
+                v?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Progressive NDJSON stream of 5%-spaced hover-scrub JPEG frames (25% -> 10% -> 5% on indexed clips, single-pass sequential stream on short/TS clips) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
                 };
             };
             /** @description Error */

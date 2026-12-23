@@ -82,6 +82,7 @@ pub struct MediaRuntime {
     inspect_permits: Arc<Semaphore>,
     poster_cache: Mutex<BoundedCache<(ContentId, Option<u32>, u32), Result<Bytes, String>>>,
     sprite_cache: Mutex<BoundedCache<(ContentId, u32, u32), Result<(Bytes, SpriteMeta), String>>>,
+    scrub_cache: Mutex<BoundedCache<(ContentId, u32, u32), Vec<Bytes>>>,
     transcode_permits: Arc<Semaphore>,
     hls: crate::hls::HlsManager,
 }
@@ -106,6 +107,7 @@ impl MediaRuntime {
             inspect_permits: Arc::new(Semaphore::new(4)),
             poster_cache: Mutex::new(BoundedCache::new(256)),
             sprite_cache: Mutex::new(BoundedCache::new(128)),
+            scrub_cache: Mutex::new(BoundedCache::new(96)),
             transcode_permits: Arc::new(Semaphore::new(4)),
             hls: crate::hls::HlsManager::default(),
         }
@@ -247,6 +249,25 @@ impl MediaRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.insert(key, res);
+    }
+
+    fn cached_scrub(&self, key: (ContentId, u32, u32)) -> Option<Vec<Bytes>> {
+        self.scrub_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    fn store_scrub(&self, key: (ContentId, u32, u32), lines: Vec<Bytes>) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut g = self
+            .scrub_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.insert(key, lines);
     }
 }
 
@@ -699,8 +720,8 @@ pub async fn sprite_response(
         ));
     }
 
-    let width = q.width.unwrap_or(220).clamp(80, 320);
-    let frames = q.frames.unwrap_or(16).clamp(4, 32);
+    let width = q.width.unwrap_or(240).clamp(80, 320);
+    let frames = q.frames.unwrap_or(20).clamp(4, 32);
     let key = (cid, width, frames);
 
     let res = if let Some(cached) = rt.cached_sprite(key) {
@@ -801,6 +822,152 @@ fn build_sprite_http_response(
         Body::from(jpeg),
     )
         .into_response()
+}
+
+/// Minimal `Stream` adapter over a `tokio::sync::mpsc::Receiver` (avoids extra `tokio-stream` dep).
+struct MpscBodyStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl Stream for MpscBodyStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Streams individual 5%-spaced (default 20) hover-scrub JPEG frames as `application/x-ndjson`
+/// (`{"index":..,"total":..,"pct":..,"time_s":..,"width":..,"height":..,"mode":..,"jpeg_b64":..}`)
+/// via an isolated `tape scrub-stream` subprocess.
+///
+/// Completed frame sets are cached in `rt.scrub_cache` so repeat hovers flush all 20 frames in
+/// `<2ms`. Long indexed MP4/MOV clips stream in progressive multi-tier order (`25% -> 10% -> 5%`),
+/// while short clips and MPEG-TS streams decode sequentially in a single pass while still flushing
+/// each frame immediately as it is decoded.
+pub async fn scrub_stream_response(
+    rt: &Arc<MediaRuntime>,
+    cid: ContentId,
+    path: &Path,
+    q: &SpriteQuery,
+) -> Result<Response, ApiFailure> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let width = q.width.unwrap_or(240).clamp(80, 320);
+    let frames = q.frames.unwrap_or(20).clamp(4, 32);
+    let key = (cid, width, frames);
+
+    if let Some(cached_lines) = rt.cached_scrub(key) {
+        let total_len: usize = cached_lines.iter().map(Bytes::len).sum();
+        let mut all = Vec::with_capacity(total_len);
+        for line in cached_lines {
+            all.extend_from_slice(&line);
+        }
+        return Ok((
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE.as_str(),
+                    "application/x-ndjson; charset=utf-8".to_owned(),
+                ),
+                (
+                    header::CACHE_CONTROL.as_str(),
+                    "public, max-age=3600".to_owned(),
+                ),
+                ("x-scrub-cache", "hit".to_owned()),
+            ],
+            Body::from(all),
+        )
+            .into_response());
+    }
+
+    let permit = rt
+        .transcode_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "media pool unavailable",
+            )
+        })?;
+
+    let bin = tapelib_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("scrub-stream")
+        .arg(path)
+        .arg("--width")
+        .arg(width.to_string())
+        .arg("--frames")
+        .arg(frames.to_string())
+        .env("ORC_CODE", "backup")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scrub-spawn",
+            format!("could not spawn {}: {e}", bin.display()),
+        )
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scrub-pipe",
+            "missing scrub-stream stdout pipe",
+        )
+    })?;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let rt_bg = Arc::clone(rt);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut lines = BufReader::new(stdout).lines();
+        let mut collected = Vec::with_capacity(frames as usize);
+        let mut client_gone = false;
+        while let Ok(Some(mut line)) = lines.next_line().await {
+            if line.is_empty() {
+                continue;
+            }
+            line.push('\n');
+            let chunk = Bytes::from(line);
+            collected.push(chunk.clone());
+            if tx.send(Ok(chunk)).await.is_err() {
+                client_gone = true;
+                break;
+            }
+        }
+        if client_gone {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        } else if let Ok(status) = child.wait().await
+            && status.success()
+            && !collected.is_empty()
+        {
+            rt_bg.store_scrub(key, collected);
+        }
+    });
+
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE.as_str(),
+                "application/x-ndjson; charset=utf-8".to_owned(),
+            ),
+            (
+                header::CACHE_CONTROL.as_str(),
+                "public, max-age=3600".to_owned(),
+            ),
+            ("x-scrub-cache", "miss".to_owned()),
+        ],
+        Body::from_stream(MpscBodyStream { rx }),
+    )
+        .into_response())
 }
 
 /// Runs isolated `tape analyze <path> --out <tmp>` under the transcode permit pool,

@@ -15,34 +15,75 @@ use tapelib_core::id::ContentId;
 use tapelib_workbench::player::VideoFrame;
 use tapelib_workbench::session::SpriteSheet;
 
-/// Decoded hover-scrub sprite sheet: one small BGRA [`RenderImage`] per time slice.
+/// Decoded hover-scrub frame set: sparse slots (default 20 = every 5%) filled incrementally as
+/// frames stream in from `/v1/contents/{cid}/scrub-stream`.
 #[derive(Clone)]
 pub struct ScrubSprite {
-    pub frames: Vec<Arc<RenderImage>>,
+    pub frames: Vec<Option<Arc<RenderImage>>>,
+    pub loaded: usize,
     pub source: String,
 }
 
 impl std::fmt::Debug for ScrubSprite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScrubSprite")
-            .field("frames", &self.frames.len())
+            .field("loaded", &self.loaded)
+            .field("total", &self.frames.len())
             .field("source", &self.source)
             .finish()
     }
 }
 
 impl ScrubSprite {
-    /// Returns the frame corresponding to normalized horizontal position `frac` in `0.0..=1.0`.
+    /// Creates an empty sparse scrub slot array for `total` frames.
+    #[must_use]
+    pub fn with_total(total: usize, source: impl Into<String>) -> Self {
+        Self {
+            frames: vec![None; total.max(1)],
+            loaded: 0,
+            source: source.into(),
+        }
+    }
+
+    /// Inserts one streamed frame at `index`, resizing slots if `total` changed.
+    pub fn insert_frame(&mut self, index: usize, total: usize, img: Arc<RenderImage>) {
+        let target_len = total.max(index + 1);
+        if self.frames.len() < target_len {
+            self.frames.resize(target_len, None);
+        }
+        if self.frames[index].is_none() {
+            self.loaded += 1;
+        }
+        self.frames[index] = Some(img);
+    }
+
+    /// Returns the nearest loaded frame for normalized horizontal position `frac` in `0.0..=1.0`,
+    /// smoothly refining from 25% -> 10% -> 5% as frames stream in.
     #[must_use]
     pub fn frame_at(&self, frac: f32) -> Option<Arc<RenderImage>> {
-        if self.frames.is_empty() {
+        if self.frames.is_empty() || self.loaded == 0 {
             return None;
         }
+        let n = self.frames.len();
         let clamped = frac.clamp(0.0, 0.999_999);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let idx =
-            ((clamped * self.frames.len() as f32).floor() as usize).min(self.frames.len() - 1);
-        self.frames.get(idx).cloned()
+        let target = ((clamped * n as f32).floor() as usize).min(n - 1);
+        if let Some(img) = &self.frames[target] {
+            return Some(Arc::clone(img));
+        }
+        for d in 1..n {
+            if target >= d
+                && let Some(img) = &self.frames[target - d]
+            {
+                return Some(Arc::clone(img));
+            }
+            if target + d < n
+                && let Some(img) = &self.frames[target + d]
+            {
+                return Some(Arc::clone(img));
+            }
+        }
+        None
     }
 }
 
@@ -70,13 +111,17 @@ pub fn decode_sprite_sheet(sheet: &SpriteSheet) -> Option<ScrubSprite> {
         }
         let tile = bgra.view(x, y, tw, th).to_image();
         let frame = image::Frame::new(tile);
-        frames.push(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))));
+        frames.push(Some(Arc::new(RenderImage::new(SmallVec::from_elem(
+            frame, 1,
+        )))));
     }
-    if frames.is_empty() {
+    let loaded = frames.len();
+    if loaded == 0 {
         return None;
     }
     Some(ScrubSprite {
         frames,
+        loaded,
         source: sheet.source.clone(),
     })
 }

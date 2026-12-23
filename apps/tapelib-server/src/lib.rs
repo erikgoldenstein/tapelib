@@ -487,6 +487,7 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(content_hls_segment))
         .routes(routes!(content_poster))
         .routes(routes!(content_sprite))
+        .routes(routes!(content_scrub_stream))
         .routes(routes!(content_analysis))
         .routes(routes!(content_analyze_now))
         .routes(routes!(analysis_overview))
@@ -1593,6 +1594,27 @@ async fn content_sprite(
     })
     .await?;
     media::sprite_response(&st.media, c, &path, prebuilt, &q).await
+}
+
+#[utoipa::path(get, path = "/v1/contents/{cid}/scrub-stream", tag = "contents", params(("cid" = String, Path, description = "Content ID"), media::SpriteQuery), responses((status = 200, description = "Progressive NDJSON stream of 5%-spaced hover-scrub JPEG frames (25% -> 10% -> 5% on indexed clips, single-pass sequential stream on short/TS clips)", content_type = "application/x-ndjson", body = String), (status = "default", description = "Error", body = ApiError)))]
+async fn content_scrub_stream(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<media::SpriteQuery>,
+) -> Result<Response, ApiFailure> {
+    let c = content_id(&cid)?;
+    let root = st.cfg.root.clone();
+    let path = with_reader(&st, move |cat| {
+        tapelib_store::fixity::content_path_from_catalog(&root, cat, c)?.ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("content {c} is not stored here"),
+            )
+        })
+    })
+    .await?;
+    media::scrub_stream_response(&st.media, c, &path, &q).await
 }
 
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]

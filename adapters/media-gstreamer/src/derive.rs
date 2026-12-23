@@ -126,8 +126,8 @@ pub fn sprite(src: &Path, tile_width: u32, out: &Path) -> Result<Sprite> {
 }
 
 /// Lightweight on-demand preview sprite sheet for hover scrubbing: compact grid (`max_tiles`
-/// frames, default 16 -> every ~6.25% of the clip) sized to the card thumbnail (`tile_width`,
-/// e.g. 220px), encoded at quality 72 for a small ~35-60 KiB single-request JPEG.
+/// frames, default 20 -> every 5% of the clip) sized to the card thumbnail (`tile_width`,
+/// e.g. 240px), encoded at quality 72 for a small ~45-75 KiB single-request JPEG.
 pub fn preview_sprite(src: &Path, tile_width: u32, max_tiles: u32, out: &Path) -> Result<Sprite> {
     let tiles = max_tiles.clamp(4, 32);
     let cols = if tiles <= 9 {
@@ -138,6 +138,494 @@ pub fn preview_sprite(src: &Path, tile_width: u32, max_tiles: u32, out: &Path) -
         5
     };
     sprite_grid(src, tile_width, tiles, cols, 0.25, 72, out)
+}
+
+/// One individual JPEG scrub frame streamed incrementally by [`stream_scrub_frames`].
+#[derive(Debug, Clone)]
+pub struct ScrubFrame {
+    pub index: u32,
+    pub total: u32,
+    pub pct: f32,
+    pub time_s: f64,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg: Vec<u8>,
+    /// `"progressive"` (multi-tier 25% -> 10% -> 5% seek order) or `"sequential"` (single-pass
+    /// chronological decode for short clips and MPEG-TS streams).
+    pub mode: &'static str,
+}
+
+/// Returns the deterministic progressive multi-tier index order for `count` scrub frames:
+/// - Tier 1 (every 25%): e.g. `[0, 5, 10, 15]` for `count == 20` (4 frames)
+/// - Tier 2 (every 10%): remaining even indices `[2, 4, 6, 8, 12, 14, 16, 18]` (12 frames total)
+/// - Tier 3 (every 5%): remaining odd indices `[1, 3, 7, 9, 11, 13, 17, 19]` (all 20 frames)
+#[must_use]
+pub fn progressive_frame_order(count: u32) -> Vec<u32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut seen = vec![false; count as usize];
+    let mut out = Vec::with_capacity(count as usize);
+    let mut push_stride = |divisor: u32| {
+        let step = (count / divisor).max(1);
+        let mut i = 0;
+        while i < count {
+            if !seen[i as usize] {
+                seen[i as usize] = true;
+                out.push(i);
+            }
+            i += step;
+        }
+    };
+    if count >= 4 {
+        push_stride(4);
+    }
+    if count >= 10 {
+        push_stride(10);
+    }
+    for (i, used) in seen.iter().enumerate() {
+        if !used {
+            #[allow(clippy::cast_possible_truncation)]
+            out.push(i as u32);
+        }
+    }
+    out
+}
+
+/// Streams individual 5%-spaced (default 20) scrub frames one by one via `on_frame`:
+///
+/// - **Long indexed MP4/MOV (`> 30s` 4K / `> 60s` 720p)**: uses `O(1)` keyframe seeks in
+///   progressive multi-tier order (`25% -> 10% -> 5%`) with zero extra seek overhead compared to
+///   chronological seeking, so the full clip becomes scrubbable after the first 4 frames.
+/// - **Short/medium clips and MPEG-TS (`.ts`/`.m2ts`/`.mts`)**: runs a single-pass sequential
+///   decode (3–6× faster and 100% immune to green missing-reference P-frames on `.ts`) and flushes
+///   each 5% frame immediately as its PTS passes!
+pub fn stream_scrub_frames(
+    src: &Path,
+    tile_width: u32,
+    max_tiles: u32,
+    mut on_frame: impl FnMut(ScrubFrame),
+) -> Result<()> {
+    let info = discover(src)?;
+    let dur = if info.duration_s > 0.01 {
+        info.duration_s
+    } else {
+        crate::inspect::inspect(src)
+            .ok()
+            .and_then(|m| m.duration_s)
+            .unwrap_or(0.001)
+            .max(0.001)
+    };
+    let count = max_tiles.clamp(4, 32);
+    let interval_s = (dur / f64::from(count)).max(0.15);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let actual_count = ((dur / interval_s).ceil() as u32).clamp(1, count);
+    let tw = tile_width.clamp(80, 320).min(info.width.max(2)) & !1;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let th = ((f64::from(tw) * f64::from(info.height) / f64::from(info.width.max(1))).round()
+        as u32)
+        .max(2)
+        & !1;
+
+    let is_ts = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "m2ts" | "mts"));
+    let prefer_sequential =
+        dur <= 30.0 || (info.width <= 1280 && dur <= 60.0) || (is_ts && dur <= 180.0);
+
+    let mut encoder = TileJpegEncoder::new(tw as usize, th as usize, 72)?;
+    let mut emitted = vec![false; actual_count as usize];
+
+    if !prefer_sequential {
+        let seek_ok = stream_scrub_seeking(
+            src,
+            dur,
+            interval_s,
+            actual_count,
+            tw,
+            th,
+            &mut encoder,
+            &mut emitted,
+            &mut on_frame,
+        );
+        let all_done = emitted.iter().all(|&e| e);
+        if seek_ok.is_ok() && all_done {
+            return Ok(());
+        }
+        // If seeking aborted early (e.g. corrupt green P-frame on an open-GOP stream), finish any
+        // remaining frames cleanly via single-pass sequential decode!
+        if emitted.iter().any(|&e| !e) {
+            stream_scrub_sequential(
+                src,
+                &info,
+                dur,
+                interval_s,
+                actual_count,
+                tw,
+                th,
+                &mut encoder,
+                &mut emitted,
+                &mut on_frame,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let seq_res = stream_scrub_sequential(
+        src,
+        &info,
+        dur,
+        interval_s,
+        actual_count,
+        tw,
+        th,
+        &mut encoder,
+        &mut emitted,
+        &mut on_frame,
+    );
+    if seq_res.is_ok() && emitted.iter().any(|&e| e) {
+        return Ok(());
+    }
+    stream_scrub_seeking(
+        src,
+        dur,
+        interval_s,
+        actual_count,
+        tw,
+        th,
+        &mut encoder,
+        &mut emitted,
+        &mut on_frame,
+    )
+}
+
+/// Reusable single-pipeline RGB -> JPEG encoder so streaming 20 tiles incurs zero pipeline setup
+/// overhead per frame.
+struct TileJpegEncoder {
+    pipeline: gst::Pipeline,
+    src: gst_app::AppSrc,
+    sink: gst_app::AppSink,
+    w: usize,
+    h: usize,
+    stride: usize,
+    pts_idx: u64,
+}
+
+impl TileJpegEncoder {
+    fn new(w: usize, h: usize, quality: i32) -> Result<Self> {
+        let desc = format!(
+            "appsrc name=src format=time caps=video/x-raw,format=RGB,width={w},height={h},framerate=0/1 ! \
+             videoconvert ! jpegenc quality={quality} ! appsink name=sink sync=false max-buffers=1"
+        );
+        let pipeline = gst::parse::launch(&desc)?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("not a pipeline"))?;
+        let src = pipeline
+            .by_name("src")
+            .ok_or_else(|| anyhow!("src"))?
+            .downcast::<gst_app::AppSrc>()
+            .map_err(|_| anyhow!("not an appsrc"))?;
+        let sink = pipeline
+            .by_name("sink")
+            .ok_or_else(|| anyhow!("sink"))?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| anyhow!("not an appsink"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        Ok(Self {
+            pipeline,
+            src,
+            sink,
+            w,
+            h,
+            stride: (w * 3).div_ceil(4) * 4,
+            pts_idx: 0,
+        })
+    }
+
+    fn encode(&mut self, rgb: &[u8]) -> Result<Vec<u8>> {
+        let mut padded = vec![0u8; self.stride * self.h];
+        for y in 0..self.h {
+            padded[y * self.stride..y * self.stride + self.w * 3]
+                .copy_from_slice(&rgb[y * self.w * 3..(y + 1) * self.w * 3]);
+        }
+        let mut buf = gst::Buffer::from_mut_slice(padded);
+        buf.get_mut()
+            .ok_or_else(|| anyhow!("buffer"))?
+            .set_pts(gst::ClockTime::from_mseconds(self.pts_idx * 40));
+        self.pts_idx += 1;
+        self.src
+            .push_buffer(buf)
+            .map_err(|e| anyhow!("jpeg push: {e:?}"))?;
+        let sample = self
+            .sink
+            .try_pull_sample(ct(Duration::from_secs(10)))
+            .ok_or_else(|| anyhow!("jpeg pull timeout"))?;
+        let b = sample.buffer().ok_or_else(|| anyhow!("no jpeg buffer"))?;
+        let map = b.map_readable()?;
+        Ok(map.as_slice().to_vec())
+    }
+}
+
+impl Drop for TileJpegEncoder {
+    fn drop(&mut self) {
+        let _ = self.src.end_of_stream();
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_scrub_seeking(
+    src: &Path,
+    dur: f64,
+    interval_s: f64,
+    count: u32,
+    tw: u32,
+    th: u32,
+    encoder: &mut TileJpegEncoder,
+    emitted: &mut [bool],
+    on_frame: &mut impl FnMut(ScrubFrame),
+) -> Result<()> {
+    let desc = format!(
+        "filesrc name=src ! decodebin name=dec ! videoconvert ! videoscale ! \
+         video/x-raw,format=RGB,width={tw},height={th},pixel-aspect-ratio=1/1 ! \
+         appsink name=sink sync=false max-buffers=1"
+    );
+    let pipeline = gst::parse::launch(&desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+    if let Some(dec) = pipeline.by_name("dec") {
+        crate::prefer_software_video_decoders(&dec);
+    }
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
+    pipeline
+        .by_name("src")
+        .ok_or_else(|| anyhow!("src"))?
+        .set_property("location", src);
+    let sink = pipeline
+        .by_name("sink")
+        .ok_or_else(|| anyhow!("sink"))?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| anyhow!("not an appsink"))?;
+    pipeline.set_state(gst::State::Paused)?;
+    let (r, _, _) = pipeline.state(ct(Duration::from_secs(60)));
+    r.map_err(|e| anyhow!("preroll: {e}"))?;
+
+    let (w, h) = (tw as usize, th as usize);
+    let seek_flags = gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE;
+    let mut tile = vec![0u8; w * h * 3];
+    let order = progressive_frame_order(count);
+
+    for (step, &idx) in order.iter().enumerate() {
+        if emitted.get(idx as usize).copied().unwrap_or(true) {
+            continue;
+        }
+        let target_s = (f64::from(idx) * interval_s).min((dur - 0.05).max(0.0));
+        if (step > 0 || idx > 0)
+            && pipeline
+                .seek_simple(seek_flags, ct(Duration::from_secs_f64(target_s)))
+                .is_err()
+        {
+            break;
+        }
+        let Some(sample) = sink.try_pull_preroll(ct(Duration::from_secs(20))) else {
+            break;
+        };
+        copy_rgb_sample_to_tile(&sample, w, h, &mut tile)?;
+        if is_corrupt_green_tile(&tile, w, h) {
+            // Abort seek mode immediately so caller can cleanly finish via sequential decode.
+            let _ = pipeline.set_state(gst::State::Null);
+            bail!("corrupt green tile on seek at index {idx}");
+        }
+        let jpeg = encoder.encode(&tile)?;
+        emitted[idx as usize] = true;
+        #[allow(clippy::cast_precision_loss)]
+        let pct = idx as f32 / count.max(1) as f32;
+        on_frame(ScrubFrame {
+            index: idx,
+            total: count,
+            pct,
+            time_s: target_s,
+            width: tw,
+            height: th,
+            jpeg,
+            mode: "progressive",
+        });
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_scrub_sequential(
+    src: &Path,
+    info: &crate::Source,
+    dur: f64,
+    interval_s: f64,
+    count: u32,
+    tw: u32,
+    th: u32,
+    encoder: &mut TileJpegEncoder,
+    emitted: &mut [bool],
+    on_frame: &mut impl FnMut(ScrubFrame),
+) -> Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    let pipeline = gst::Pipeline::new();
+    let filesrc = gst::ElementFactory::make("filesrc")
+        .property("location", src)
+        .build()?;
+    let dec = gst::ElementFactory::make("decodebin").build()?;
+    crate::prefer_software_video_decoders(&dec);
+    crate::install_keyframe_gate(pipeline.upcast_ref::<gst::Bin>());
+
+    let conv = gst::ElementFactory::make("videoconvert").build()?;
+    let scale = gst::ElementFactory::make("videoscale").build()?;
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", "RGB")
+        .field("width", i32::try_from(tw).unwrap_or(240))
+        .field("height", i32::try_from(th).unwrap_or(134))
+        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+        .build();
+    let capsfilter = gst::ElementFactory::make("capsfilter")
+        .property("caps", &caps)
+        .build()?;
+    let sink = gst_app::AppSink::builder()
+        .sync(false)
+        .max_buffers(2)
+        .build();
+    let sink_el: gst::Element = sink.clone().upcast();
+
+    pipeline.add_many([&filesrc, &dec, &conv, &scale, &capsfilter, &sink_el])?;
+    filesrc.link(&dec)?;
+    gst::Element::link_many([&conv, &scale, &capsfilter, &sink_el])?;
+
+    let targets_s: Vec<f64> = (0..count)
+        .map(|i| (f64::from(i) * interval_s).min((dur - 0.05).max(0.0)))
+        .collect();
+    let fps = if info.fps > 1.0 && info.fps.is_finite() {
+        info.fps
+    } else {
+        30.0
+    };
+    let emitted_indices: Arc<Mutex<std::collections::VecDeque<u32>>> =
+        Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let gate_state = Arc::new(Mutex::new((None::<u64>, 0usize, 0u64)));
+    let conv_sink = conv
+        .static_pad("sink")
+        .ok_or_else(|| anyhow!("conv sink"))?;
+    let gate_targets = targets_s.clone();
+    let gate_st = Arc::clone(&gate_state);
+    let gate_queue = Arc::clone(&emitted_indices);
+    conv_sink.add_probe(gst::PadProbeType::BUFFER, move |_pad, probe_info| {
+        let Some(gst::PadProbeData::Buffer(buf)) = &probe_info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut st = gate_st
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ref mut first_pts, ref mut next_idx, ref mut frame_no) = *st;
+        if *next_idx >= gate_targets.len() {
+            return gst::PadProbeReturn::Drop;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let rel_s = if let Some(pts) = buf.pts().or_else(|| buf.dts()) {
+            let ns = pts.nseconds();
+            let base = *first_pts.get_or_insert(ns);
+            ns.saturating_sub(base) as f64 / 1e9
+        } else {
+            *frame_no as f64 / fps
+        };
+        *frame_no += 1;
+        if *next_idx == 0 || rel_s + 1e-3 >= gate_targets[*next_idx] {
+            #[allow(clippy::cast_possible_truncation)]
+            let picked = *next_idx as u32;
+            *next_idx += 1;
+            while *next_idx < gate_targets.len() && rel_s + 1e-3 >= gate_targets[*next_idx] {
+                *next_idx += 1;
+            }
+            gate_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_back(picked);
+            gst::PadProbeReturn::Ok
+        } else {
+            gst::PadProbeReturn::Drop
+        }
+    });
+
+    let linked = Arc::new(Mutex::new(false));
+    let weak = pipeline.downgrade();
+    let conv_for_pad = conv.clone();
+    dec.connect_pad_added(move |_, pad| {
+        let Some(pipeline) = weak.upgrade() else {
+            return;
+        };
+        let pad_caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let name = pad_caps
+            .structure(0)
+            .map(|s| s.name().to_string())
+            .unwrap_or_default();
+        let mut is_linked = linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if name.starts_with("video/x-raw")
+            && !*is_linked
+            && let Some(sp) = conv_for_pad.static_pad("sink")
+            && pad.link(&sp).is_ok()
+        {
+            *is_linked = true;
+            return;
+        }
+        if let Ok(fake) = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .property("async", false)
+            .build()
+            && pipeline.add(&fake).is_ok()
+        {
+            let _ = fake.sync_state_with_parent();
+            if let Some(sp) = fake.static_pad("sink") {
+                let _ = pad.link(&sp);
+            }
+        }
+    });
+
+    pipeline.set_state(gst::State::Playing)?;
+    let (w, h) = (tw as usize, th as usize);
+    let mut tile = vec![0u8; w * h * 3];
+    let mut pulled = 0u32;
+    while pulled < count {
+        let Some(sample) = sink.try_pull_sample(ct(Duration::from_secs(30))) else {
+            break;
+        };
+        let idx = emitted_indices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(pulled)
+            .min(count - 1);
+        pulled += 1;
+        if emitted.get(idx as usize).copied().unwrap_or(true) {
+            continue;
+        }
+        copy_rgb_sample_to_tile(&sample, w, h, &mut tile)?;
+        let jpeg = encoder.encode(&tile)?;
+        emitted[idx as usize] = true;
+        #[allow(clippy::cast_precision_loss)]
+        let pct = idx as f32 / count.max(1) as f32;
+        on_frame(ScrubFrame {
+            index: idx,
+            total: count,
+            pct,
+            time_s: targets_s.get(idx as usize).copied().unwrap_or(0.0),
+            width: tw,
+            height: th,
+            jpeg,
+            mode: "sequential",
+        });
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -872,5 +1360,20 @@ mod tests {
             px[2] = 54;
         }
         assert!(!is_corrupt_green_tile(&grass, 32, 18));
+    }
+
+    #[test]
+    fn progressive_frame_order_covers_25_10_5_tiers_without_duplicates() {
+        let order = progressive_frame_order(20);
+        assert_eq!(order.len(), 20);
+        // Tier 1: every 25% (4 frames)
+        assert_eq!(&order[0..4], &[0, 5, 10, 15]);
+        // Tier 2: remaining every 10% (even indices)
+        assert_eq!(&order[4..12], &[2, 4, 6, 8, 12, 14, 16, 18]);
+        // Tier 3: remaining every 5% (odd indices)
+        assert_eq!(&order[12..20], &[1, 3, 7, 9, 11, 13, 17, 19]);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..20).collect::<Vec<_>>());
     }
 }

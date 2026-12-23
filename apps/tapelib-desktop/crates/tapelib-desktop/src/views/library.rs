@@ -1094,13 +1094,22 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
 
         if let Some(hover) = active_hover {
             let pct = (hover.frac * 100.0).round() as u32;
-            let badge_text = if sprite_loading && sprite.is_none() {
+            let loaded_n = sprite.map_or(0, |s| s.loaded);
+            let total_n = sprite.map_or(20, |s| s.frames.len());
+            let badge_text = if sprite_loading && loaded_n == 0 {
                 "Loading preview…".to_owned()
-            } else if let Some(dur) = hover.duration_s {
-                let at = f64::from(hover.frac) * dur;
-                format!("{} · {pct}%", fmt_duration(Some(at)))
             } else {
-                format!("{pct}%")
+                let time_part = if let Some(dur) = hover.duration_s {
+                    let at = f64::from(hover.frac) * dur;
+                    format!("{} · {pct}%", fmt_duration(Some(at)))
+                } else {
+                    format!("{pct}%")
+                };
+                if sprite_loading && loaded_n < total_n {
+                    format!("{time_part} ({loaded_n}/{total_n})")
+                } else {
+                    time_part
+                }
             };
             thumb_box = thumb_box
                 .child(
@@ -1411,7 +1420,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             let pct = (f * 100.0).round() as u32;
             Some(format!("Scrub · {pct}%"))
         } else {
-            insp_sprite.map(|s| format!("Hover to scrub ({}f)", s.frames.len()))
+            insp_sprite.map(|s| format!("Hover to scrub ({}/{}f)", s.loaded, s.frames.len()))
         };
 
         let mut preview_viewport = div()
