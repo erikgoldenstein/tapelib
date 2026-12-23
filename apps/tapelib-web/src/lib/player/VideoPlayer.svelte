@@ -69,6 +69,10 @@
 	const hasArtifacts = $derived(
 		Boolean(analysis && analysis.segments.some((s) => s.artifacts != null))
 	);
+	const hasZoom = $derived(
+		Boolean(analysis && analysis.segments.some((s) => s.zoom_level != null))
+	);
+	const zoomScaleMax = $derived(Math.max(2.0, analysis?.zoom_max ?? 2.0));
 	const matchedMoments = $derived(analysis ? extractMoments(analysis, filter) : []);
 	const activeLensLabel = $derived(
 		activeLens === 'custom' ? 'Custom' : lensPreset(activeLens).label
@@ -592,6 +596,35 @@
 							</div>
 						</div>
 					{/if}
+
+					<!-- 7. Time-varying Zoom Level lane (relative magnification over time) -->
+					{#if hasZoom}
+						<div class="lane-row" data-testid="zoom-lane">
+							<span class="lane-label lane-zoom-txt">Zoom</span>
+							<div class="lane-track">
+								{#each analysis.segments as seg, i (i)}
+									{@const zl = seg.zoom_level ?? 1.0}
+									{@const lowConf = seg.zoom_level == null || (seg.zoom_confidence ?? 1) < 0.25}
+									{@const normZ = Math.min(1, Math.max(0, Math.log2(Math.max(1, zl)) / Math.log2(zoomScaleMax)))}
+									<button
+										type="button"
+										class="bar-cell"
+										class:low-conf={lowConf}
+										style={segPosStyle(seg)}
+										onpointerenter={() => (hoveredSeg = seg)}
+										onpointerleave={() => (hoveredSeg = null)}
+										onclick={() => ctrl.seekTo(seg.start_s)}
+										aria-label={`Zoom ${zl.toFixed(2)}× at ${fmtDuration(seg.start_s)}`}
+									>
+										<span
+											class="bar-fill lane-zoom-bg"
+											style={`height:${Math.max(14, Math.round(14 + normZ * 86))}%`}
+										></span>
+									</button>
+								{/each}
+							</div>
+						</div>
+					{/if}
 				</div>
 
 				<!-- Transparent hover readout + matched moment jump chips -->
@@ -611,6 +644,9 @@
 								{/if}
 								· <span class="lane-motion-txt">Motion {Math.round(segMotion(hoveredSeg) * 100)}%</span>
 								· <span class="lane-shake-txt">Shake {Math.round(segShake(hoveredSeg) * 100)}%</span>
+								{#if hoveredSeg.zoom_level != null}
+									· <span class="lane-zoom-txt">Zoom {hoveredSeg.zoom_level.toFixed(2)}×{#if hoveredSeg.zoom_rate != null && Math.abs(hoveredSeg.zoom_rate) >= 0.04} ({hoveredSeg.zoom_rate > 0 ? '+' : ''}{hoveredSeg.zoom_rate.toFixed(2)}/s){/if}</span>
+								{/if}
 							{/if}
 							{#if hoveredSeg.artifacts != null}
 								· <span class="lane-art-txt">Artifacts {Math.round(hoveredSeg.artifacts * 100)}%</span>
@@ -1387,6 +1423,8 @@
 	.lane-art-txt { color: #e879c2; }
 	.lane-art-bg { background: #d962b0; }
 	.lane-dig-bg { background: #e89744; }
+	.lane-zoom-txt { color: #5cd4c0; }
+	.lane-zoom-bg { background: #3ab8a5; }
 	.bar-cell.low-conf {
 		background: repeating-linear-gradient(
 			-45deg,

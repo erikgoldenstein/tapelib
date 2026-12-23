@@ -19,7 +19,12 @@ pub const CLIP_QUALITY_ANALYZER: &str = "clip-quality";
 /// gating, zoom-vs-orientation decomposition (eliminating false shake on rippling water, moving
 /// foreground subjects, slow zooms, and smooth pan ease-in/out), raw-LSB stair-step banding
 /// detection, architectural edge guards on blockiness/ringing, and RF-gated color dropout.
-pub const CLIP_QUALITY_VERSION: u32 = 4;
+/// Version 5 adds exact similarity scale/rotation extraction (`sqrt((1+a)^2+b^2)` / `atan2(b,1+a)`),
+/// time-varying zoom level tracking per segment (`zoom_level`, `zoom_rate`, `zoom_confidence`,
+/// `zoom_cause`, `zoom_strip`), exact analytical Sobel×Gaussian focus noise-energy subtraction,
+/// orientation-independent banding, uniqueness-guarded line-tear, flash veto before cuts, and
+/// actual-PTS segmentation.
+pub const CLIP_QUALITY_VERSION: u32 = 5;
 /// Derivative recipe name stored under `derived/analysis/<cid>/clip-quality-v1.json`.
 /// Keeping the canonical recipe key while bumping [`CLIP_QUALITY_VERSION`] ensures workers and
 /// hosts automatically upgrade v1 results in place without duplicating derivative entries.
@@ -153,6 +158,21 @@ pub struct SegmentObservation {
     /// Peak frame-to-frame motion acceleration / direction-reversal spike in `0.0..=1.0`.
     #[serde(default)]
     pub jerk: f32,
+    /// Relative magnification factor within the current contiguous shot (`1.0` = widest framing
+    /// observed in the shot; e.g. `2.1` = 2.1× zoomed in). `None` when unobservable or legacy v1–v4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_level: Option<f32>,
+    /// Signed logarithmic zoom rate `d(ln s)/dt` in `s⁻¹` (`+0.35` ≈ 2× zoom-in over 2 s,
+    /// `-0.35` ≈ 2× zoom-out over 2 s, `0.0` = steady focal length).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_rate: Option<f32>,
+    /// Radial zoom observability confidence in `0.0..=1.0` (depends on radial track spread & rigid support).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_confidence: Option<f32>,
+    /// Inferred cause of observed scale change (`constant`, `consistent-with-optical`, `parallax`,
+    /// `mixed`, `unknown`), keeping apparent magnification distinct from optical-vs-dolly attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_cause: Option<String>,
     /// Orthogonal visual degradation severity in `0.0..=1.0` (`max(analog, digital)`). `None` for legacy v1/v2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<f32>,
@@ -283,6 +303,15 @@ pub struct ClipAnalysis {
     pub mean_analog_artifacts: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_digital_artifacts: Option<f32>,
+    /// Minimum relative zoom factor observed across the clip (typically `1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_min: Option<f32>,
+    /// Maximum relative zoom factor observed across the clip (e.g. `2.1` for a 2.1× zoom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_max: Option<f32>,
+    /// Total observed magnification span (`zoom_max / zoom_min`, `>= 1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_change: Option<f32>,
     /// Ordered time windows across the clip (rendered as multi-lane graphs under the player).
     pub segments: Vec<SegmentObservation>,
     /// Interpreter proposals derived from these observations.
@@ -332,6 +361,9 @@ pub struct ClipAnalysisSummary {
     pub mean_analog_artifacts: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_digital_artifacts: Option<f32>,
+    /// Maximum relative zoom factor observed in the clip (`>= 1.0`, e.g. `2.1` for a 2.1× zoom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_zoom: Option<f32>,
     /// Compact per-segment quality bands (downsampled to at most 24 buckets).
     #[serde(default)]
     pub strip: Vec<QualityBand>,
@@ -362,6 +394,10 @@ pub struct ClipAnalysisSummary {
     /// Quantized `0..=100` per-bucket digital artifact severity strip (≤24 buckets, peak-preserving).
     #[serde(default)]
     pub digital_strip: Vec<u8>,
+    /// Quantized `0..=100` per-bucket relative zoom trajectory strip (≤24 buckets, logarithmic:
+    /// `0 = 1.0×`, `50 = 2.0×`, `100 = 4.0×`). Empty for legacy v1–v4 summaries.
+    #[serde(default)]
+    pub zoom_strip: Vec<u8>,
     /// Optional per-bucket scene-measurability mask (`false` when RF signal loss obscures scene).
     #[serde(default)]
     pub valid_mask: Vec<bool>,
@@ -449,6 +485,21 @@ impl ClipAnalysis {
         } else {
             Vec::new()
         };
+        let has_zoom = self.segments.iter().any(|s| s.zoom_level.is_some());
+        let zoom_strip = if has_zoom {
+            downsample_metric_temporal(
+                &self.segments,
+                self.duration_s,
+                buckets,
+                |s| {
+                    let z = s.zoom_level.unwrap_or(1.0).max(1.0);
+                    (z.log2() / 2.0).clamp(0.0, 1.0)
+                },
+                false,
+            )
+        } else {
+            Vec::new()
+        };
         let valid_mask = compute_valid_mask(&self.segments, self.duration_s, strip.len());
         let coverage_mask = compute_coverage_mask(&self.segments, self.duration_s, strip.len());
         ClipAnalysisSummary {
@@ -475,6 +526,7 @@ impl ClipAnalysis {
             max_artifacts: self.max_artifacts,
             mean_analog_artifacts: self.mean_analog_artifacts,
             mean_digital_artifacts: self.mean_digital_artifacts,
+            max_zoom: self.zoom_max,
             strip,
             focus_strip,
             exposure_strip,
@@ -485,6 +537,7 @@ impl ClipAnalysis {
             artifact_strip,
             analog_strip,
             digital_strip,
+            zoom_strip,
             valid_mask,
             coverage_mask,
         }
@@ -1152,6 +1205,10 @@ mod tests {
             motion,
             shake,
             jerk: shake,
+            zoom_level: None,
+            zoom_rate: None,
+            zoom_confidence: None,
+            zoom_cause: None,
             artifacts: None,
             analog_artifacts: None,
             digital_artifacts: None,
@@ -1200,6 +1257,9 @@ mod tests {
             max_artifacts: None,
             mean_analog_artifacts: None,
             mean_digital_artifacts: None,
+            zoom_min: None,
+            zoom_max: None,
+            zoom_change: None,
             segments: vec![s1, s2],
             proposals: Vec::new(),
         };
@@ -1252,6 +1312,9 @@ mod tests {
             max_artifacts: None,
             mean_analog_artifacts: None,
             mean_digital_artifacts: None,
+            zoom_min: None,
+            zoom_max: None,
+            zoom_change: None,
             segments: segs,
             proposals: Vec::new(),
         };

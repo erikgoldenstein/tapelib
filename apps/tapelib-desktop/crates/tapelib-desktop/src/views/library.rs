@@ -1514,6 +1514,15 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .items_end()
                 .gap(px(1.0))
                 .bg(c(0x1b1b19));
+            let has_zoom = analysis.segments.iter().any(|s| s.zoom_level.is_some());
+            let zoom_scale_max = analysis.zoom_max.unwrap_or(2.0).max(2.0);
+            let mut zoom_lane = div()
+                .w_full()
+                .h(px(14.0))
+                .flex()
+                .items_end()
+                .gap(px(1.0))
+                .bg(c(0x1b1b19));
 
             for (sidx, seg) in analysis.segments.iter().enumerate() {
                 let start_s = seg.start_s;
@@ -1651,6 +1660,32 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             .child(div().w_full().h(px(a_h)).bg(c(a_col))),
                     );
                 }
+
+                if has_zoom {
+                    let zl = seg.zoom_level.unwrap_or(1.0).max(1.0);
+                    let norm_z = (zl.log2() / zoom_scale_max.log2()).clamp(0.0, 1.0);
+                    let z_h = (2.0 + norm_z * 12.0).round();
+                    let z_col = if seg.zoom_level.is_none()
+                        || seg.zoom_confidence.unwrap_or(1.0) < 0.25
+                    {
+                        0x264440
+                    } else {
+                        0x3ab8a5
+                    };
+                    zoom_lane = zoom_lane.child(
+                        div()
+                            .id(("insp-zseg", sidx))
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_end()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                            }))
+                            .child(div().w_full().h(px(z_h)).bg(c(z_col))),
+                    );
+                }
             }
 
             let lane_row = |lbl: &'static str, col: u32, lane: gpui::Div| {
@@ -1708,6 +1743,11 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     }
                 })
                 .unwrap_or_default();
+            let zoom_summary = analysis
+                .zoom_change
+                .filter(|&zc| zc >= 1.15)
+                .map(|zc| format!(" · Zoom {zc:.1}×"))
+                .unwrap_or_default();
 
             div()
                 .flex()
@@ -1736,8 +1776,10 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             d.child(
                                 chip_button(
                                     "insp-reanalyze",
-                                    if analysis.version < tapelib_core::analysis::CLIP_QUALITY_VERSION {
-                                        "Upgrade v3"
+                                    if analysis.version
+                                        < tapelib_core::analysis::CLIP_QUALITY_VERSION
+                                    {
+                                        "Upgrade v5"
                                     } else {
                                         "Re-analyze"
                                     },
@@ -1757,12 +1799,13 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .when(has_artifacts, |d| {
                     d.child(lane_row("ARTIFACTS", 0xe879c2, art_lane))
                 })
+                .when(has_zoom, |d| d.child(lane_row("ZOOM", 0x5cd4c0, zoom_lane)))
                 .child(
                     div()
                         .text_size(px(10.0))
                         .text_color(c(INK_SECONDARY))
                         .child(format!(
-                            "Focus {sharp_pct}% · Exp {exp_pct}% · Motion {mot_pct}% · Peak Shake {sh_pct}%{art_summary}"
+                            "Focus {sharp_pct}% · Exp {exp_pct}% · Motion {mot_pct}% · Peak Shake {sh_pct}%{art_summary}{zoom_summary}"
                         )),
                 )
                 .when(!moments.is_empty(), |d| d.child(moment_row))

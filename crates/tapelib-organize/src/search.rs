@@ -1052,6 +1052,7 @@ mod tests {
             max_artifacts: None,
             mean_analog_artifacts: None,
             mean_digital_artifacts: None,
+            max_zoom: None,
             strip: vec![QualityBand::Fair; focus.len()],
             focus_strip: focus,
             exposure_strip: exposure,
@@ -1062,6 +1063,7 @@ mod tests {
             artifact_strip: Vec::new(),
             analog_strip: Vec::new(),
             digital_strip: Vec::new(),
+            zoom_strip: Vec::new(),
             valid_mask: Vec::new(),
             coverage_mask: Vec::new(),
         }

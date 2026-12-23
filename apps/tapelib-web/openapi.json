@@ -5268,6 +5268,30 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "zoom_change": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Total observed magnification span (`zoom_max / zoom_min`, `>= 1.0`)."
+          },
+          "zoom_max": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Maximum relative zoom factor observed across the clip (e.g. `2.1` for a 2.1× zoom)."
+          },
+          "zoom_min": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Minimum relative zoom factor observed across the clip (typically `1.0`)."
           }
         }
       },
@@ -5391,6 +5415,14 @@
             "type": "number",
             "format": "float"
           },
+          "max_zoom": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Maximum relative zoom factor observed in the clip (`>= 1.0`, e.g. `2.1` for a 2.1× zoom)."
+          },
           "mean_analog_artifacts": {
             "type": [
               "number",
@@ -5500,6 +5532,15 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "zoom_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket relative zoom trajectory strip (≤24 buckets, logarithmic:\n`0 = 1.0×`, `50 = 2.0×`, `100 = 4.0×`). Empty for legacy v1–v4 summaries."
           }
         }
       },
@@ -8752,6 +8793,37 @@
             ],
             "format": "float",
             "description": "Fraction of frame pixels valid/unmasked for scene measurements (`0.0..=1.0`)."
+          },
+          "zoom_cause": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Inferred cause of observed scale change (`constant`, `consistent-with-optical`, `parallax`,\n`mixed`, `unknown`), keeping apparent magnification distinct from optical-vs-dolly attribution."
+          },
+          "zoom_confidence": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Radial zoom observability confidence in `0.0..=1.0` (depends on radial track spread & rigid support)."
+          },
+          "zoom_level": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Relative magnification factor within the current contiguous shot (`1.0` = widest framing\nobserved in the shot; e.g. `2.1` = 2.1× zoomed in). `None` when unobservable or legacy v1–v4."
+          },
+          "zoom_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Signed logarithmic zoom rate `d(ln s)/dt` in `s⁻¹` (`+0.35` ≈ 2× zoom-in over 2 s,\n`-0.35` ≈ 2× zoom-out over 2 s, `0.0` = steady focal length)."
           }
         }
       },

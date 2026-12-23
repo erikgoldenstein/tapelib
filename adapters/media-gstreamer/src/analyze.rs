@@ -80,10 +80,15 @@ pub struct FrameSample {
     pub vel_ty: f32,
     pub vel_rot: f32,
     pub vel_zoom: f32,
-    /// RANSAC rigid background support for this frame's motion estimate.
+    /// Exact frame-to-frame logarithmic scale step `ln(sqrt((1+a)^2 + b^2))` for zoom trajectory.
+    pub d_ln_zoom: f32,
+    /// RANSAC rigid background support and radial observability metrics for this frame.
     pub inlier_frac: f32,
     pub inlier_count: usize,
     pub inlier_res_px: f32,
+    pub radial_spread: f32,
+    pub rigid_res_gain: f32,
+    pub parallax_score: f32,
     pub flow_jerk: f32,
     pub shake: f32,
     pub impact_evidence: f32,
@@ -605,9 +610,13 @@ impl FlowTracker {
             vel_ty,
             vel_rot,
             vel_zoom,
+            d_ln_zoom,
             inlier_frac,
             inlier_count,
             inlier_res_px,
+            radial_spread,
+            rigid_res_gain,
+            parallax_score,
             flow_jerk,
             shake,
             impact_evidence,
@@ -630,7 +639,8 @@ impl FlowTracker {
                 self.gh,
             );
             (
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0,
             )
         } else if let (Some(prev_g), Some(prev_h)) = (&self.prev_grid, &self.prev_hist) {
             let hist_diff: f32 = hist
@@ -665,7 +675,8 @@ impl FlowTracker {
                 // Insufficient trackable support (e.g. featureless wall or total occlusion).
                 self.traj.clear();
                 (
-                    hist_diff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    hist_diff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0,
                 )
             } else {
                 let dt_f = dt_s as f32;
@@ -677,8 +688,12 @@ impl FlowTracker {
 
                 let v_tx = flow.model.tx * inv_w_dt;
                 let v_ty = flow.model.ty * inv_w_dt;
-                let v_rot = flow.model.b / dt_f.max(0.02);
-                let v_zoom = flow.model.a / dt_f.max(0.02);
+                // Exact similarity scale `sqrt((1+a)^2 + b^2)` and rotation `atan2(b, 1+a)` so
+                // pure roll NEVER leaks into fake zoom-out (`cos(theta) - 1`)!
+                let scale = flow.model.scale().clamp(0.65, 1.55);
+                let d_ln_zoom = scale.ln();
+                let v_rot = flow.model.rotation_rad() / dt_f.max(0.02);
+                let v_zoom = d_ln_zoom / dt_f.max(0.02);
 
                 // Preliminary causal jerk/shake (refined non-causally in `build_clip_analysis`
                 // using centered 3-point interpolation + oscillation-reversal gating).
@@ -716,9 +731,13 @@ impl FlowTracker {
                     v_ty,
                     v_rot,
                     v_zoom,
+                    d_ln_zoom,
                     flow.inlier_frac,
                     flow.inlier_count,
                     flow.incoherence_px,
+                    flow.radial_spread,
+                    flow.rigid_res_gain,
+                    flow.parallax_score,
                     flow_jerk,
                     shake,
                     impact_ev,
@@ -728,7 +747,8 @@ impl FlowTracker {
             }
         } else {
             (
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0,
             )
         };
 
@@ -768,9 +788,13 @@ impl FlowTracker {
             vel_ty,
             vel_rot,
             vel_zoom,
+            d_ln_zoom,
             inlier_frac,
             inlier_count,
             inlier_res_px,
+            radial_spread,
+            rigid_res_gain,
+            parallax_score,
             flow_jerk,
             shake,
             impact_evidence,
@@ -1035,14 +1059,27 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         );
     }
 
-    // Identify true hard scene cuts FIRST:
-    // Requires reliable frames on both sides (`signal_loss < 0.45`), large histogram jump,
-    // and calm surrounding frames (NOT sustained crash chaos or RF snow dropouts!).
+    // 1. Detect single-frame camera flash / lightning strobes FIRST so they veto false cuts
+    //    AND false shake/zoom spikes!
+    let mut is_flash = vec![false; samples.len()];
+    for i in 1..samples.len().saturating_sub(1) {
+        let prev_l = samples[i - 1].mean_luma;
+        let cur_l = samples[i].mean_luma;
+        let next_l = samples[i + 1].mean_luma;
+        if (cur_l - prev_l).abs() > 0.20
+            && (cur_l - next_l).abs() > 0.20
+            && (next_l - prev_l).abs() < 0.10
+        {
+            is_flash[i] = true;
+        }
+    }
+
+    // 2. Identify true hard scene cuts (never triggered by single-frame flashes or RF dropouts!).
     let mut is_cut = vec![false; samples.len()];
     for i in 1..samples.len() {
         let s = &samples[i];
         let prev = &samples[i - 1];
-        if !s.contiguous {
+        if !s.contiguous || is_flash[i] || is_flash[i - 1] {
             continue;
         }
         let clean_sides = s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
@@ -1055,16 +1092,14 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         }
     }
 
-    // Refine per-frame shake, jerk, and impact non-causally over the full sample sequence:
-    // 1. Centered 3-point interpolation (`s_i - lerp(s_{i-1}, s_{i+1})`) has ZERO overshoot on
-    //    smooth pan/zoom ease-in & ease-out, while doubling sensitivity to oscillatory jitter!
-    // 2. Separates camera orientation (translation + roll) from smooth radial zoom (`vel_zoom`)
-    //    so a steady camera doing a slow zoom out never registers as shake!
-    // 3. Respects hard scene cuts (`is_cut`) and rigid-background inlier dominance so rippling
-    //    water, passing foreground objects, and single-frame bokeh hiccups cannot fabricate shake.
-    let refined = refine_shake_and_impacts(samples, &is_cut);
+    // 3. Refine per-frame shake, jerk, impact, AND reconstruct time-varying zoom trajectories
+    //    non-causally across shot boundaries!
+    let refined = refine_shake_and_impacts(samples, &is_cut, &is_flash);
+    let zoom_track = reconstruct_zoom_trajectory(samples, &is_cut, &is_flash);
 
-    // Partition samples into contiguous spans so sparse seek bursts NEVER bridge gaps.
+    // 4. Partition samples into contiguous spans using actual PTS (`sample.time_s`), subdividing
+    //    long runs proportionally up to `MAX_SEGMENTS` so neither VFR nor single gaps collapse
+    //    temporal resolution!
     let mut runs: Vec<(usize, usize, u32)> = Vec::new();
     let mut run_start = 0usize;
     let mut span_idx = 0u32;
@@ -1077,24 +1112,46 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
     }
     runs.push((run_start, samples.len(), span_idx));
 
-    let is_multi_span = runs.len() > 1;
+    let total_samples = samples.len().max(1);
     let mut chunks: Vec<(usize, usize, u32, f64, f64)> = Vec::new();
-    if is_multi_span {
-        for (r_lo, r_hi, sp) in runs {
-            let slice = &samples[r_lo..r_hi];
-            let s0 = slice[0].time_s.clamp(0.0, duration_s);
-            let last = &slice[slice.len() - 1];
-            let s1 = (last.time_s + last.dt_s.max(0.15)).clamp(s0 + 0.05, duration_s);
-            chunks.push((r_lo, r_hi, sp, s0, s1));
-        }
-    } else {
-        let seg_count = samples.len().clamp(1, MAX_SEGMENTS);
-        for i in 0..seg_count {
-            let lo = i * samples.len() / seg_count;
-            let hi = ((i + 1) * samples.len() / seg_count).max(lo + 1);
-            let start_s = (i as f64 / seg_count as f64) * duration_s;
-            let end_s = ((i + 1) as f64 / seg_count as f64) * duration_s;
-            chunks.push((lo, hi, 0, start_s, end_s));
+    for (r_lo, r_hi, sp) in &runs {
+        let r_len = r_hi - r_lo;
+        let seg_count = if runs.len() == 1 {
+            r_len.clamp(1, MAX_SEGMENTS)
+        } else {
+            ((r_len * MAX_SEGMENTS) / total_samples).clamp(1, r_len)
+        };
+        let run_start_t = samples[*r_lo].time_s.clamp(0.0, duration_s);
+        let run_last = &samples[*r_hi - 1];
+        let run_end_t = if runs.len() == 1 && (duration_s - run_last.time_s) <= 1.5 {
+            duration_s
+        } else {
+            (run_last.time_s + run_last.dt_s.max(0.15))
+                .min(duration_s)
+                .max(run_start_t + 0.05)
+        };
+        let run_span = (run_end_t - run_start_t).max(0.05);
+
+        if seg_count == 1 {
+            chunks.push((*r_lo, *r_hi, *sp, run_start_t, run_end_t));
+        } else {
+            let mut cur_lo = *r_lo;
+            for b in 0..seg_count {
+                let b_start = run_start_t + (b as f64 / seg_count as f64) * run_span;
+                let b_end = run_start_t + ((b + 1) as f64 / seg_count as f64) * run_span;
+                let mut cur_hi = cur_lo;
+                if b + 1 == seg_count {
+                    cur_hi = *r_hi;
+                } else {
+                    while cur_hi < *r_hi && samples[cur_hi].time_s < b_end {
+                        cur_hi += 1;
+                    }
+                }
+                if cur_hi > cur_lo {
+                    chunks.push((cur_lo, cur_hi, *sp, b_start, b_end));
+                    cur_lo = cur_hi;
+                }
+            }
         }
     }
 
@@ -1190,6 +1247,70 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             (0.0, 0.0)
         };
 
+        // Aggregate time-varying zoom level, signed rate, confidence, and cause over this segment.
+        let mut z_num = 0.0_f32;
+        let mut z_den = 0.0_f32;
+        let mut z_min_seg = f32::INFINITY;
+        let mut z_max_seg = 0.0_f32;
+        let mut z_rate_peak = 0.0_f32;
+        let mut z_conf_sum = 0.0_f32;
+        let mut z_par_num = 0.0_f32;
+        let mut z_par_den = 0.0_f32;
+        for offset in 0..slice.len() {
+            let (zl, zr, zc, zp) = zoom_track[lo + offset];
+            z_conf_sum += zc;
+            if let Some(level) = zl {
+                let w = zc.max(0.10);
+                z_num += level * w;
+                z_den += w;
+                z_min_seg = z_min_seg.min(level);
+                z_max_seg = z_max_seg.max(level);
+            }
+            if zr.abs() > z_rate_peak.abs() {
+                z_rate_peak = zr;
+            }
+            if zr.abs() >= 0.03 {
+                z_par_num += zp * zc.max(0.10);
+                z_par_den += zc.max(0.10);
+            }
+        }
+        let zoom_conf = (z_conf_sum / len_f).clamp(0.0, 1.0);
+        let zoom_level = if z_den > 0.0 && zoom_conf >= 0.15 {
+            Some(((z_num / z_den) * 100.0).round() / 100.0)
+        } else {
+            None
+        };
+        let zoom_rate = if zoom_level.is_some() {
+            Some((z_rate_peak * 100.0).round() / 100.0)
+        } else {
+            None
+        };
+        let zoom_cause = if zoom_level.is_none() || zoom_conf < 0.25 {
+            Some("unknown".to_owned())
+        } else {
+            let span = if z_min_seg.is_finite() && z_min_seg > 0.0 {
+                z_max_seg / z_min_seg
+            } else {
+                1.0
+            };
+            if z_rate_peak.abs() < 0.035 && span < 1.04 {
+                Some("constant".to_owned())
+            } else {
+                let mean_par = if z_par_den > 0.0 {
+                    z_par_num / z_par_den
+                } else {
+                    0.0
+                };
+                if mean_par >= 0.50 {
+                    Some("parallax".to_owned())
+                } else if mean_par >= 0.25 {
+                    Some("mixed".to_owned())
+                } else {
+                    Some("consistent-with-optical".to_owned())
+                }
+            }
+        };
+
         segments.push(SegmentObservation {
             start_s,
             end_s,
@@ -1201,6 +1322,10 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             motion,
             shake,
             jerk: jerk_peak,
+            zoom_level,
+            zoom_rate,
+            zoom_confidence: Some((zoom_conf * 100.0).round() / 100.0),
+            zoom_cause,
             artifacts: Some(artifacts),
             analog_artifacts: Some(analog_artifacts),
             digital_artifacts: Some(digital_artifacts),
@@ -1235,9 +1360,13 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
 
 /// Non-causal per-frame refinement of `(shake, jerk, impact_evidence, conf_shake)` using centered
 /// 3-point trajectory curvature, oscillation/reversal gating, rigid-background support weighting,
-/// and hard-cut isolation.
+/// and hard-cut / flash isolation.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn refine_shake_and_impacts(samples: &[FrameSample], is_cut: &[bool]) -> Vec<(f32, f32, f32, f32)> {
+fn refine_shake_and_impacts(
+    samples: &[FrameSample],
+    is_cut: &[bool],
+    is_flash: &[bool],
+) -> Vec<(f32, f32, f32, f32)> {
     let n = samples.len();
     let mut out = vec![(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); n];
     if n == 0 {
@@ -1250,22 +1379,6 @@ fn refine_shake_and_impacts(samples: &[FrameSample], is_cut: &[bool]) -> Vec<(f3
     let v_sub = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
     let v_norm = |a: [f32; 3]| -> f32 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() };
     let v_dot = |a: [f32; 3], b: [f32; 3]| -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
-
-    // Detect single-frame camera flash / lightning strobes (`mean_luma` jumps >0.20 on 1 frame
-    // while bracketing neighbors have matching brightness) so blown strobe frames never corrupt
-    // velocity curvature or jerk!
-    let mut is_flash = vec![false; n];
-    for i in 1..n.saturating_sub(1) {
-        let prev_l = samples[i - 1].mean_luma;
-        let cur_l = samples[i].mean_luma;
-        let next_l = samples[i + 1].mean_luma;
-        if (cur_l - prev_l).abs() > 0.20
-            && (cur_l - next_l).abs() > 0.20
-            && (next_l - prev_l).abs() < 0.10
-        {
-            is_flash[i] = true;
-        }
-    }
 
     let valid_track = |idx: usize| -> bool {
         let s = &samples[idx];
@@ -1395,6 +1508,115 @@ fn refine_shake_and_impacts(samples: &[FrameSample], is_cut: &[bool]) -> Vec<(f3
         };
         out[i] = (sh, jk, imp, raw_conf[i]);
     }
+    out
+}
+
+/// Reconstructs a zero-drift, shot-aware time-varying zoom trajectory `(zoom_level, zoom_rate,
+/// zoom_confidence, parallax_score)` per frame using exact log-scale steps `ln(sqrt((1+a)^2+b^2))`.
+#[allow(clippy::cast_precision_loss)]
+fn reconstruct_zoom_trajectory(
+    samples: &[FrameSample],
+    is_cut: &[bool],
+    is_flash: &[bool],
+) -> Vec<(Option<f32>, f32, f32, f32)> {
+    let n = samples.len();
+    let mut out = vec![(None, 0.0_f32, 0.0_f32, 0.0_f32); n];
+    if n == 0 {
+        return out;
+    }
+
+    let valid_zoom = |idx: usize| -> bool {
+        let s = &samples[idx];
+        let prev_flash = idx > 0 && is_flash[idx - 1];
+        s.contiguous
+            && !is_cut[idx]
+            && !is_flash[idx]
+            && !prev_flash
+            && s.inlier_count >= 6
+            && s.inlier_frac >= 0.38
+            && s.radial_spread >= 0.14
+            && s.confidence.motion >= 0.35
+            && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
+    };
+
+    let mut accepted_dz = vec![0.0_f32; n];
+    let mut frame_conf = vec![0.0_f32; n];
+    for i in 0..n {
+        if !valid_zoom(i) {
+            continue;
+        }
+        let s = &samples[i];
+        let dz = s.d_ln_zoom;
+        let abs_dz = dz.abs();
+        let conf = (ramp(s.radial_spread, 0.12, 0.25)
+            * ramp(s.inlier_count as f32, 5.0, 12.0)
+            * s.confidence.motion)
+            .clamp(0.0, 1.0);
+        frame_conf[i] = conf;
+
+        let prev_same = i > 0
+            && valid_zoom(i - 1)
+            && samples[i - 1].d_ln_zoom * dz > 0.0
+            && samples[i - 1].d_ln_zoom.abs() >= 0.0025;
+        let next_same = i + 1 < n
+            && valid_zoom(i + 1)
+            && samples[i + 1].d_ln_zoom * dz > 0.0
+            && samples[i + 1].d_ln_zoom.abs() >= 0.0025;
+
+        let strong_step = abs_dz >= 0.006 && (s.rigid_res_gain >= 0.035 || abs_dz >= 0.014);
+        let sustained_slow = abs_dz >= 0.0025 && (prev_same || next_same);
+        if strong_step || sustained_slow {
+            accepted_dz[i] = dz.clamp(-0.45, 0.45);
+        }
+    }
+
+    let mut shot_start = 0usize;
+    while shot_start < n {
+        let mut shot_end = shot_start + 1;
+        while shot_end < n && samples[shot_end].contiguous && !is_cut[shot_end] {
+            shot_end += 1;
+        }
+
+        let len = shot_end - shot_start;
+        let mut z = vec![0.0_f32; len];
+        let mut z_min = 0.0_f32;
+        let mut obs_count = 0usize;
+        for k in 0..len {
+            let gi = shot_start + k;
+            if k > 0 {
+                z[k] = (z[k - 1] + accepted_dz[gi]).clamp(-2.5, 2.5);
+            }
+            if frame_conf[gi] >= 0.20 {
+                obs_count += 1;
+                z_min = z_min.min(z[k]);
+            }
+        }
+
+        for (k, &zk) in z.iter().enumerate() {
+            let gi = shot_start + k;
+            let level = if obs_count > 0 {
+                Some((zk - z_min).exp().clamp(1.0, 12.0))
+            } else {
+                None
+            };
+            let rate = if accepted_dz[gi] == 0.0 {
+                0.0
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let dt = (samples[gi].dt_s as f32).max(0.02);
+                (accepted_dz[gi] / dt).clamp(-6.0, 6.0)
+            };
+            let conf = if k == 0 && len > 1 && frame_conf[gi] == 0.0 {
+                frame_conf[gi + 1]
+            } else {
+                frame_conf[gi]
+            };
+            out[gi] = (level, rate, conf, samples[gi].parallax_score);
+        }
+
+        shot_start = shot_end;
+    }
+
     out
 }
 

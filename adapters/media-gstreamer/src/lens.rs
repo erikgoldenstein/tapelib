@@ -54,10 +54,12 @@ impl LensVisualAccumulator {
             return;
         }
 
-        // 1. Primary cue: quadratic pan/tilt perspective flow fit
+        // 1. Primary cue: quadratic pan/tilt perspective flow fit (skip active zoom frames so
+        //    linear radial expansion `c * x` does not bias the quadratic focal fit!)
         if let Some(fl) = flow
             && fl.confidence >= 0.50
             && fl.incoherence_px <= 1.8
+            && fl.model.scale().ln().abs() < 0.015
             && fl.matches.len() >= 10
             && let Some(f_mm) = fit_pan_tilt_focal_mm_ff(&fl.matches, gw, gh)
         {

@@ -1612,6 +1612,21 @@ export interface components {
             summary: string;
             /** Format: int32 */
             version: number;
+            /**
+             * Format: float
+             * @description Total observed magnification span (`zoom_max / zoom_min`, `>= 1.0`).
+             */
+            zoom_change?: number | null;
+            /**
+             * Format: float
+             * @description Maximum relative zoom factor observed across the clip (e.g. `2.1` for a 2.1× zoom).
+             */
+            zoom_max?: number | null;
+            /**
+             * Format: float
+             * @description Minimum relative zoom factor observed across the clip (typically `1.0`).
+             */
+            zoom_min?: number | null;
         };
         /**
          * @description Compact summary embedded in the catalog's `derivatives.made` JSON so the library overview can
@@ -1649,6 +1664,11 @@ export interface components {
             max_motion?: number;
             /** Format: float */
             max_shake?: number;
+            /**
+             * Format: float
+             * @description Maximum relative zoom factor observed in the clip (`>= 1.0`, e.g. `2.1` for a 2.1× zoom).
+             */
+            max_zoom?: number | null;
             /** Format: float */
             mean_analog_artifacts?: number | null;
             /** Format: float */
@@ -1687,6 +1707,11 @@ export interface components {
             valid_mask?: boolean[];
             /** Format: int32 */
             version: number;
+            /**
+             * @description Quantized `0..=100` per-bucket relative zoom trajectory strip (≤24 buckets, logarithmic:
+             *     `0 = 1.0×`, `50 = 2.0×`, `100 = 4.0×`). Empty for legacy v1–v4 summaries.
+             */
+            zoom_strip?: number[];
         };
         /**
          * @description Complete resolved field view for one clip (served by `GET /v1/contents/{cid}/fields` and
@@ -2846,6 +2871,28 @@ export interface components {
              * @description Fraction of frame pixels valid/unmasked for scene measurements (`0.0..=1.0`).
              */
             valid_fraction?: number | null;
+            /**
+             * @description Inferred cause of observed scale change (`constant`, `consistent-with-optical`, `parallax`,
+             *     `mixed`, `unknown`), keeping apparent magnification distinct from optical-vs-dolly attribution.
+             */
+            zoom_cause?: string | null;
+            /**
+             * Format: float
+             * @description Radial zoom observability confidence in `0.0..=1.0` (depends on radial track spread & rigid support).
+             */
+            zoom_confidence?: number | null;
+            /**
+             * Format: float
+             * @description Relative magnification factor within the current contiguous shot (`1.0` = widest framing
+             *     observed in the shot; e.g. `2.1` = 2.1× zoomed in). `None` when unobservable or legacy v1–v4.
+             */
+            zoom_level?: number | null;
+            /**
+             * Format: float
+             * @description Signed logarithmic zoom rate `d(ln s)/dt` in `s⁻¹` (`+0.35` ≈ 2× zoom-in over 2 s,
+             *     `-0.35` ≈ 2× zoom-out over 2 s, `0.0` = steady focal length).
+             */
+            zoom_rate?: number | null;
         };
         /** @description Which temporal portion of the asset an analyzer inspects. */
         SelectionSpec: {

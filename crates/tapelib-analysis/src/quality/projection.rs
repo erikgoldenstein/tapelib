@@ -64,6 +64,18 @@ pub fn clip_analysis_to_observations(analysis: &ClipAnalysis) -> Vec<Observation
                 if let Some(vf) = seg.valid_fraction {
                     map.insert("valid_fraction".into(), serde_json::json!(vf));
                 }
+                if let Some(zl) = seg.zoom_level {
+                    map.insert("zoom_level".into(), serde_json::json!(zl));
+                }
+                if let Some(zr) = seg.zoom_rate {
+                    map.insert("zoom_rate".into(), serde_json::json!(zr));
+                }
+                if let Some(zc) = seg.zoom_confidence {
+                    map.insert("zoom_confidence".into(), serde_json::json!(zc));
+                }
+                if let Some(ref cause) = seg.zoom_cause {
+                    map.insert("zoom_cause".into(), serde_json::json!(cause));
+                }
             }
             obj
         } else {
@@ -205,6 +217,9 @@ pub fn finalize_clip_analysis(
             max_artifacts: None,
             mean_analog_artifacts: None,
             mean_digital_artifacts: None,
+            zoom_min: None,
+            zoom_max: None,
+            zoom_change: None,
             segments,
             proposals: Vec::new(),
         };
@@ -294,6 +309,21 @@ pub fn finalize_clip_analysis(
             (None, None, None, None)
         };
 
+    let zoom_vals: Vec<f32> = segments
+        .iter()
+        .filter(|s| s.zoom_confidence.unwrap_or(1.0) >= 0.25)
+        .filter_map(|s| s.zoom_level)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .collect();
+    let (zoom_min, zoom_max, zoom_change) = if zoom_vals.is_empty() {
+        (None, None, None)
+    } else {
+        let zmin = zoom_vals.iter().copied().fold(f32::INFINITY, f32::min);
+        let zmax = zoom_vals.iter().copied().fold(0.0_f32, f32::max);
+        let zchg = (zmax / zmin.max(0.01)).clamp(1.0, 12.0);
+        (Some(zmin), Some(zmax), Some(zchg))
+    };
+
     let rating = QualityBand::from_score(overall_score);
 
     let mut flags = Vec::new();
@@ -341,12 +371,16 @@ pub fn finalize_clip_analysis(
     if !scene_cuts.is_empty() {
         flags.push("scene-cut".into());
     }
+    if zoom_change.is_some_and(|zc| zc >= 1.18) {
+        flags.push("zoom".into());
+    }
 
     let summary = build_summary_line(
         mean_sharpness,
         mean_motion,
         mean_shake,
         mean_artifacts,
+        zoom_change,
         impact_times.len(),
         scene_cuts.len(),
     );
@@ -376,6 +410,9 @@ pub fn finalize_clip_analysis(
         max_artifacts,
         mean_analog_artifacts,
         mean_digital_artifacts,
+        zoom_min,
+        zoom_max,
+        zoom_change,
         segments,
         proposals: Vec::new(),
     };
@@ -459,11 +496,24 @@ fn segment_from_envelope(obs: &ObservationEnvelope) -> Option<SegmentObservation
             .and_then(serde_json::Value::as_f64)
             .map(|v| (v as f32).clamp(0.0, 1.0))
     };
+    let opt_raw_f = |k: &str| -> Option<f32> {
+        #[allow(clippy::cast_possible_truncation)]
+        obj.get(k)
+            .and_then(serde_json::Value::as_f64)
+            .map(|v| v as f32)
+    };
     let sharpness = f("sharpness").clamp(0.0, 1.0);
     let exposure = f("exposure").clamp(0.0, 1.0);
     let motion = f("motion").clamp(0.0, 1.0);
     let shake = f("shake").clamp(0.0, 1.0);
     let jerk = f("jerk").clamp(0.0, 1.0);
+    let zoom_level = opt_raw_f("zoom_level").map(|v| v.clamp(0.25, 12.0));
+    let zoom_rate = opt_raw_f("zoom_rate").map(|v| v.clamp(-6.0, 6.0));
+    let zoom_confidence = opt_f("zoom_confidence");
+    let zoom_cause = obj
+        .get("zoom_cause")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
     let artifacts = opt_f("artifacts");
     let analog_artifacts = opt_f("analog_artifacts");
     let digital_artifacts = opt_f("digital_artifacts");
@@ -518,6 +568,10 @@ fn segment_from_envelope(obs: &ObservationEnvelope) -> Option<SegmentObservation
         motion,
         shake,
         jerk,
+        zoom_level,
+        zoom_rate,
+        zoom_confidence,
+        zoom_cause,
         artifacts,
         analog_artifacts,
         digital_artifacts,
@@ -606,6 +660,15 @@ pub fn build_segment_flags(seg: &SegmentObservation) -> Vec<String> {
     if seg.scene_cut {
         flags.push("scene-cut".into());
     }
+    if seg.zoom_confidence.unwrap_or(0.0) >= 0.35
+        && let Some(zr) = seg.zoom_rate
+    {
+        if zr >= 0.08 {
+            flags.push("zoom-in".into());
+        } else if zr <= -0.08 {
+            flags.push("zoom-out".into());
+        }
+    }
     flags
 }
 
@@ -614,6 +677,7 @@ fn build_summary_line(
     motion: f32,
     shake: f32,
     artifacts: Option<f32>,
+    zoom_change: Option<f32>,
     impacts: usize,
     cuts: usize,
 ) -> String {
@@ -624,6 +688,11 @@ fn build_summary_line(
         parts.push("Smooth motion".into());
     } else {
         parts.push("Static".into());
+    }
+    if let Some(zc) = zoom_change
+        && zc >= 1.18
+    {
+        parts.push(format!("Zoom {zc:.1}×"));
     }
     if let Some(a) = artifacts {
         if a >= 0.45 {
@@ -741,6 +810,10 @@ mod tests {
                     motion: 0.45,
                     shake: 0.10,
                     jerk: 0.08,
+                    zoom_level: Some(1.0),
+                    zoom_rate: Some(0.18),
+                    zoom_confidence: Some(0.85),
+                    zoom_cause: Some("consistent-with-optical".into()),
                     artifacts: Some(0.12),
                     analog_artifacts: Some(0.12),
                     digital_artifacts: Some(0.05),
@@ -777,6 +850,10 @@ mod tests {
                     motion: 0.50,
                     shake: 0.85,
                     jerk: 0.90,
+                    zoom_level: Some(1.65),
+                    zoom_rate: Some(0.0),
+                    zoom_confidence: Some(0.80),
+                    zoom_cause: Some("constant".into()),
                     artifacts: Some(0.58),
                     analog_artifacts: Some(0.58),
                     digital_artifacts: Some(0.10),
@@ -833,6 +910,13 @@ mod tests {
         assert!((rebuilt.segments[0].sharpness - 0.85).abs() < 1e-5);
         assert_eq!(rebuilt.segments[0].artifacts, Some(0.12));
         assert_eq!(rebuilt.segments[1].analog_artifacts, Some(0.58));
+        assert_eq!(rebuilt.segments[0].zoom_level, Some(1.0));
+        assert_eq!(rebuilt.segments[1].zoom_level, Some(1.65));
+        assert_eq!(
+            rebuilt.segments[0].zoom_cause.as_deref(),
+            Some("consistent-with-optical")
+        );
+        assert!(rebuilt.zoom_max.unwrap_or(0.0) >= 1.64);
         assert!(rebuilt.best_window.is_some());
     }
 }

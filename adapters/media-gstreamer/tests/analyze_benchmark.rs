@@ -555,6 +555,12 @@ struct WindowStats {
     impacts: usize,
     cuts: usize,
     shaky_segs: usize,
+    zoom_min: f32,
+    zoom_max: f32,
+    zoom_rate_min: f32,
+    zoom_rate_max: f32,
+    mean_conf_sharp: f32,
+    mean_conf_motion: f32,
 }
 
 fn stats_in_window(doc: &ClipAnalysis, t0: f64, t1: f64) -> WindowStats {
@@ -612,6 +618,24 @@ fn stats_in_window(doc: &ClipAnalysis, t0: f64, t1: f64) -> WindowStats {
         impacts: segs.iter().filter(|s| s.impact).count(),
         cuts: segs.iter().filter(|s| s.scene_cut).count(),
         shaky_segs: segs.iter().filter(|s| s.shake >= 0.40).count(),
+        zoom_min: segs
+            .iter()
+            .filter_map(|s| s.zoom_level)
+            .fold(f32::INFINITY, f32::min),
+        zoom_max: segs
+            .iter()
+            .filter_map(|s| s.zoom_level)
+            .fold(0.0_f32, f32::max),
+        zoom_rate_min: segs
+            .iter()
+            .filter_map(|s| s.zoom_rate)
+            .fold(0.0_f32, f32::min),
+        zoom_rate_max: segs
+            .iter()
+            .filter_map(|s| s.zoom_rate)
+            .fold(0.0_f32, f32::max),
+        mean_conf_sharp: avg(|s| s.confidence.map_or(1.0, |c| c.sharpness)),
+        mean_conf_motion: avg(|s| s.confidence.map_or(1.0, |c| c.motion)),
     }
 }
 
@@ -680,7 +704,7 @@ fn lake_clip_only_genuine_shake_is_detected() {
         ("13.0-14.7s settled_after", &s_after),
     ] {
         eprintln!(
-            "{name} | sharp={:.2} exp={:.2} mot={:.2} shake_mean={:.2} shake_max={:.2} jerk={:.2} art={:.2} shaky_segs={} imp={}",
+            "{name} | sharp={:.2} exp={:.2} mot={:.2} shake_mean={:.2} shake_max={:.2} jerk={:.2} art={:.2} zoom={:.2}..{:.2}x (rate {:.2}..{:.2}) shaky_segs={} imp={}",
             st.mean_sharp,
             st.mean_exp,
             st.mean_motion,
@@ -688,6 +712,14 @@ fn lake_clip_only_genuine_shake_is_detected() {
             st.max_shake,
             st.max_jerk,
             st.mean_art,
+            if st.zoom_min.is_finite() {
+                st.zoom_min
+            } else {
+                1.0
+            },
+            st.zoom_max,
+            st.zoom_rate_min,
+            st.zoom_rate_max,
             st.shaky_segs,
             st.impacts
         );
@@ -712,6 +744,14 @@ fn lake_clip_only_genuine_shake_is_detected() {
     assert!(
         s_after.max_shake < 0.20,
         "settled lake after shake must return to calm: {s_after:?}"
+    );
+    assert!(
+        s_zoom.zoom_rate_min <= -0.05 && s_zoom.zoom_max >= 1.25,
+        "slow zoom-out must be tracked in zoom_level/zoom_rate: {s_zoom:?}"
+    );
+    assert!(
+        s_calm.zoom_rate_max.abs() < 0.06 && s_calm.zoom_rate_min.abs() < 0.06,
+        "calm water fabricated spurious zoom rate: {s_calm:?}"
     );
 }
 
@@ -1667,5 +1707,150 @@ fn hard_adversarial_19_chapter_benchmark_reel() {
         stats[18].max_shake < 0.18 && stats[18].impacts == 0,
         "Adv19 fast crash-zoom false shake/impact: {:?}",
         stats[18]
+    );
+}
+
+/// Round-4 Zoom Trajectory & Astra-Identified Edge-Case Suite (20s @ 24fps):
+///   01 (0–5s):     Optical zoom-in (1.0x -> 2.1x) -> telephoto hold -> zoom-out (2.1x -> 1.0x)
+///   02 (5–9s):     Zoom-in (1.0x -> 1.95x) WITH simultaneous handheld tremor (decoupled zoom + shake!)
+///   03 (9–13s):    Pure ±18° smooth Dutch roll at constant 1.0x focal length (must NOT drift zoom!)
+///   04 (13–16.5s): Vertical sunset gradient with 7-LSB horizontal contour banding (orientation-independent!)
+///   05 (16.5–20s): Featureless blank sky / white fog (low confidence, ZERO fabricated RF loss/shake!)
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn zoom_trajectory_and_astra_edge_cases() {
+    tapelib_media_gstreamer::init().unwrap();
+    let (_tmp, dir) = output_dir();
+    let mp4 = dir.join("zoom_and_astra_edge_cases.mp4");
+    let json = dir.join("zoom_and_astra_edge_cases.json");
+
+    let total_s = 20.0_f64;
+    let total_frames = (total_s * FPS as f64).round() as usize;
+    let landscape = WorldCanvas::landscape();
+
+    encode_mp4(&mp4, total_frames, |f, buf| {
+        let t = f as f32 / FPS as f32;
+        if t < 5.0 {
+            let zoom = if t < 1.6 {
+                let s = smoothstep(t / 1.6);
+                1.0 + 1.1 * s
+            } else if t < 3.2 {
+                2.1
+            } else {
+                let s = smoothstep((t - 3.2) / 1.6);
+                2.1 - 1.1 * s
+            };
+            render_canvas(buf, &landscape, 0.0, 0.0, zoom, 0.0);
+        } else if t < 9.0 {
+            let lt = t - 5.0;
+            let zoom = 1.0 + 0.95 * smoothstep(lt / 3.5);
+            let tx = 14.0 * (lt * 19.0).sin() + 7.0 * (lt * 31.0).cos();
+            let ty = 10.0 * (lt * 23.0).cos();
+            let roll = 0.03 * (lt * 17.0).sin();
+            render_canvas(buf, &landscape, tx, ty, zoom, roll);
+        } else if t < 13.0 {
+            let lt = t - 9.0;
+            let roll = 0.31 * (lt * std::f32::consts::PI / 2.0).sin();
+            render_canvas(buf, &landscape, 0.0, 0.0, 1.15, roll);
+        } else if t < 16.5 {
+            buf.u.fill(118);
+            buf.v.fill(152);
+            for py in 0..H {
+                let raw = 58.0 + (py as f32 / H as f32) * 148.0;
+                let banded = ((raw / 7.0).floor() * 7.0).clamp(24.0, 224.0) as u8;
+                buf.y[py * W..(py + 1) * W].fill(banded);
+            }
+        } else {
+            buf.u.fill(144);
+            buf.v.fill(118);
+            for py in 0..H {
+                let val = (165.0 + (py as f32 / H as f32) * 18.0).clamp(150.0, 200.0) as u8;
+                buf.y[py * W..(py + 1) * W].fill(val);
+            }
+        }
+    });
+
+    let doc = analyze_clip(&mp4, &json).expect("analyze zoom & astra edge cases");
+
+    let z_start = stats_in_window(&doc, 0.1, 0.45);
+    let z_hold = stats_in_window(&doc, 1.8, 3.0);
+    let z_end = stats_in_window(&doc, 4.5, 4.9);
+    let z_shake = stats_in_window(&doc, 5.4, 8.6);
+    let pure_roll = stats_in_window(&doc, 9.4, 12.6);
+    let v_band = stats_in_window(&doc, 13.4, 16.1);
+    let fog = stats_in_window(&doc, 16.9, 19.6);
+
+    println!("\n=== ZOOM TRAJECTORY & ASTRA EDGE-CASE SCORECARD (20s) ===");
+    println!(
+        "01_zoom_start(0.1-0.45)  | z={:.2}..{:.2}x rate={:.2}..{:.2} shkX={:.2}",
+        z_start.zoom_min,
+        z_start.zoom_max,
+        z_start.zoom_rate_min,
+        z_start.zoom_rate_max,
+        z_start.max_shake
+    );
+    println!(
+        "01_zoom_hold (1.8-3.0)   | z={:.2}..{:.2}x rate={:.2}..{:.2} shkX={:.2}",
+        z_hold.zoom_min,
+        z_hold.zoom_max,
+        z_hold.zoom_rate_min,
+        z_hold.zoom_rate_max,
+        z_hold.max_shake
+    );
+    println!(
+        "01_zoom_end  (4.5-4.9)   | z={:.2}..{:.2}x rate={:.2}..{:.2} shkX={:.2}",
+        z_end.zoom_min, z_end.zoom_max, z_end.zoom_rate_min, z_end.zoom_rate_max, z_end.max_shake
+    );
+    println!(
+        "02_zoom+shake(5.4-8.6)   | z={:.2}..{:.2}x rate={:.2}..{:.2} shkX={:.2}",
+        z_shake.zoom_min,
+        z_shake.zoom_max,
+        z_shake.zoom_rate_min,
+        z_shake.zoom_rate_max,
+        z_shake.max_shake
+    );
+    println!(
+        "03_pure_roll (9.4-12.6)  | z={:.2}..{:.2}x rate={:.2}..{:.2} shkX={:.2}",
+        pure_roll.zoom_min,
+        pure_roll.zoom_max,
+        pure_roll.zoom_rate_min,
+        pure_roll.zoom_rate_max,
+        pure_roll.max_shake
+    );
+    println!(
+        "04_vert_band (13.4-16.1) | dig={:.2} bnd={:.2} anlg={:.2}",
+        v_band.mean_digital, v_band.mean_bnd, v_band.mean_analog
+    );
+    println!(
+        "05_fog_sky   (16.9-19.6) | confSharp={:.2} confMot={:.2} anlg={:.2} shkX={:.2}",
+        fog.mean_conf_sharp, fog.mean_conf_motion, fog.mean_analog, fog.max_shake
+    );
+
+    assert!(
+        z_hold.zoom_max >= 1.65
+            && z_start.zoom_min <= 1.25
+            && z_end.zoom_min <= 1.30
+            && z_hold.max_shake < 0.12,
+        "01 zoom-in/hold/out tracking failed: start={z_start:?}, hold={z_hold:?}, end={z_end:?}"
+    );
+    assert!(
+        z_shake.zoom_max / z_shake.zoom_min.max(0.5) >= 1.40 && z_shake.max_shake >= 0.40,
+        "02 zoom+shake decoupling failed: {z_shake:?}"
+    );
+    let roll_span = pure_roll.zoom_max / pure_roll.zoom_min.max(0.5);
+    assert!(
+        roll_span <= 1.12 && pure_roll.max_shake < 0.15,
+        "03 pure roll invented fake zoom drift (span={roll_span:.2}): {pure_roll:?}"
+    );
+    assert!(
+        v_band.mean_bnd >= 0.40 && v_band.mean_digital >= 0.30,
+        "04 vertical sunset banding missed: {v_band:?}"
+    );
+    assert!(
+        fog.mean_conf_sharp < 0.25
+            && fog.mean_conf_motion < 0.25
+            && fog.mean_analog < 0.15
+            && fog.max_shake < 0.10,
+        "05 featureless fog/sky fabricated confidence or artifacts: {fog:?}"
     );
 }

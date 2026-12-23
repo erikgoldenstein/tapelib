@@ -163,10 +163,11 @@ pub fn analyze_artifacts(
     //    discriminators (evaluated on both native patches and `aw × ah` to resist scaling blur).
     let (sigma_ana, snow_ana, struct_frac_ana, row_noise_ana) =
         measure_haar_noise_grid(&raw_y, aw, ah);
-    // Use the higher reliable sigma for snow detection; use analysis-grid sigma for downstream
-    // noise subtraction on the analysis-resolution focus estimator!
+    // Use the higher reliable sigma for snow detection; use analysis-grid sigma (`sigma_ana`)
+    // directly for downstream noise subtraction at analysis resolution (`aw × ah`) so native 4K
+    // independent noise doesn't over-subtract fine detail after box downsampling!
     let snow = snow_native.max(snow_ana);
-    let noise_sigma = sigma_ana.max(sigma_native * 0.65);
+    let noise_sigma = sigma_ana;
     let struct_frac = struct_frac_native.max(struct_frac_ana);
 
     // 6. Rolling static bands (per-row noise/impulse outliers + absolute floor) + torn rows.
@@ -1076,61 +1077,90 @@ fn measure_ringing(
     (ring_sum / edge_cnt as f32).clamp(0.0, 1.0)
 }
 
-/// Lightweight shallow-gradient quantization banding detector on low-texture native patches.
+/// Orientation-independent shallow-gradient quantization banding detector on low-texture native
+/// patches (checks BOTH horizontal and vertical raw 8-bit integer luma steps so vertical sunset
+/// gradients with horizontal contour bands and horizontal sky gradients are caught equally well).
 ///
-/// Evaluates raw 8-bit integer luma steps so broadcast/limited-range rescaling (`255/219`) never
-/// misclassifies clean 1-LSB smooth gradients (sky, bokeh, Log) as banding. Skips clipped shadow /
-/// highlight pixels (`<= 18` or `>= 233`) so blown skies don't mimic banding plateaus. True
-/// quantization banding exhibits wide midtone flat plateaus (`d == 0`) broken by multi-LSB stair
-/// steps (`3..=14`) dominating over smooth single-LSB (`d == 1`) transitions.
+/// Skips clipped shadow / highlight pixels (`<= 18` or `>= 233`) so blown skies don't mimic
+/// banding plateaus. True quantization banding exhibits wide midtone flat plateaus (`d == 0`)
+/// broken by multi-LSB stair steps (`2..=14`) dominating over smooth single-LSB (`d == 1`) steps.
 #[allow(clippy::cast_precision_loss)]
 fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usize)]) -> f32 {
+    let check_axis =
+        |flat: usize, smooth1: usize, coarse: usize, large: usize, total: usize| -> (bool, bool) {
+            if total < 48 {
+                return (false, false);
+            }
+            let flat_f = flat as f32 / total as f32;
+            let coarse_f = coarse as f32 / total as f32;
+            let large_f = large as f32 / total as f32;
+            let elig = large_f < 0.03 && flat_f > 0.55 && flat_f < 0.99;
+            let banded = elig && flat_f > 0.72 && coarse_f >= 0.022 && coarse > smooth1 * 2;
+            (elig, banded)
+        };
+
     let mut band_patches = 0usize;
     let mut eligible = 0usize;
     for &(x0, y0, pw, ph) in patches {
         if pw < 16 || ph < 16 {
             continue;
         }
-        let mut flat_steps = 0usize;
-        let mut smooth_1_steps = 0usize;
-        let mut coarse_steps = 0usize;
-        let mut large_steps = 0usize;
-        let mut total = 0usize;
+        // Horizontal pass (catches vertical contour bands across horizontal gradients).
+        let (mut h_flat, mut h_s1, mut h_coarse, mut h_large, mut h_tot) = (0, 0, 0, 0, 0);
         let mut y = y0 + 1;
         while y < y0 + ph - 1 {
             let row = y * frame.y_stride;
             for x in (x0 + 1)..(x0 + pw - 1) {
                 let p_cur = frame.y[row + x];
                 let p_prev = frame.y[row + x - 1];
-                // Exclude clipped highlights / crushed shadows (limited range 16..235).
                 if p_cur <= 18 || p_cur >= 233 || p_prev <= 18 || p_prev >= 233 {
                     continue;
                 }
                 let d_raw = p_cur.abs_diff(p_prev);
-                total += 1;
+                h_tot += 1;
                 if d_raw == 0 {
-                    flat_steps += 1;
+                    h_flat += 1;
                 } else if d_raw == 1 {
-                    smooth_1_steps += 1;
+                    h_s1 += 1;
                 } else if (3..=14).contains(&d_raw) {
-                    coarse_steps += 1;
+                    h_coarse += 1;
                 } else if d_raw > 14 {
-                    large_steps += 1;
+                    h_large += 1;
                 }
             }
             y += 2;
         }
-        if total < 64 {
-            continue;
+
+        // Vertical pass (catches horizontal contour bands across vertical sunset/sky gradients).
+        let (mut v_flat, mut v_s1, mut v_coarse, mut v_large, mut v_tot) = (0, 0, 0, 0, 0);
+        let mut x = x0 + 1;
+        while x < x0 + pw - 1 {
+            for yy in (y0 + 1)..(y0 + ph - 1) {
+                let p_cur = frame.y[yy * frame.y_stride + x];
+                let p_prev = frame.y[(yy - 1) * frame.y_stride + x];
+                if p_cur <= 18 || p_cur >= 233 || p_prev <= 18 || p_prev >= 233 {
+                    continue;
+                }
+                let d_raw = p_cur.abs_diff(p_prev);
+                v_tot += 1;
+                if d_raw == 0 {
+                    v_flat += 1;
+                } else if d_raw == 1 {
+                    v_s1 += 1;
+                } else if (3..=14).contains(&d_raw) {
+                    v_coarse += 1;
+                } else if d_raw > 14 {
+                    v_large += 1;
+                }
+            }
+            x += 2;
         }
-        let flat_f = flat_steps as f32 / total as f32;
-        let coarse_f = coarse_steps as f32 / total as f32;
-        let large_f = large_steps as f32 / total as f32;
-        // Shallow-gradient low-texture patch (not completely constant, not heavily textured).
-        if large_f < 0.03 && flat_f > 0.55 && flat_f < 0.99 {
+
+        let (h_el, h_bn) = check_axis(h_flat, h_s1, h_coarse, h_large, h_tot);
+        let (v_el, v_bn) = check_axis(v_flat, v_s1, v_coarse, v_large, v_tot);
+        if h_el || v_el {
             eligible += 1;
-            // Require genuine multi-LSB stair steps dominating over smooth 1-LSB transitions.
-            if flat_f > 0.72 && coarse_f >= 0.025 && coarse_steps > smooth_1_steps * 2 {
+            if h_bn || v_bn {
                 band_patches += 1;
             }
         }
@@ -1259,12 +1289,11 @@ pub fn measure_structural_focus(
     let g2_half = blur_separable_5(clean_y, w, h);
     let g2 = blur_separable_5_f32(&g2_half, w, h);
 
-    // Exact analytical 2D squared norms of `Sobel/4 * G1` and `Sobel/4 * G2` with a 1.35× safety
-    // factor for correlated/resampled noise residuals:
-    // - `||Sobel/4 * G1||₂² ≈ 0.08545`
-    // - `||Sobel/4 * G2||₂² ≈ 0.0168`
-    let k1_norm_sq: f32 = 0.08545 * 1.35;
-    let k2_norm_sq: f32 = 0.0168 * 1.35;
+    // Exact analytical 2D combined squared norms `||Sx/4 * G||_2^2 + ||Sy/4 * G||_2^2`
+    // (1400/4096 = 0.341797 for G1; 0.052287 for G2) with a modest 1.15× margin for residual
+    // resampling correlation:
+    let k1_norm_sq: f32 = 0.341_797 * 1.15;
+    let k2_norm_sq: f32 = 0.052_287 * 1.15;
     let sigma_sq = noise_sigma * noise_sigma;
     let noise_e1 = sigma_sq * k1_norm_sq;
     let noise_e2 = sigma_sq * k2_norm_sq;
@@ -1505,6 +1534,21 @@ impl SimilarityModel {
             self.ty + self.b * cx + self.a * cy,
         )
     }
+
+    /// Exact similarity scale factor `s = sqrt((1 + a)^2 + b^2)`.
+    /// Unlike first-order `1 + a`, pure rotation has exact unit scale (`s == 1.0`).
+    #[inline]
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        (1.0 + self.a).hypot(self.b)
+    }
+
+    /// Exact in-plane rotation angle `theta = atan2(b, 1 + a)` in radians.
+    #[inline]
+    #[must_use]
+    pub fn rotation_rad(&self) -> f32 {
+        self.b.atan2(1.0 + self.a)
+    }
 }
 
 /// Output of robust patch optical flow + similarity RANSAC between two consecutive grids.
@@ -1519,6 +1563,13 @@ pub struct FlowEstimate {
     pub inlier_frac: f32,
     /// Count of RANSAC inlier patches supporting `model`.
     pub inlier_count: usize,
+    /// RMS normalized radial distance of inliers from frame center (`0..=0.6`), gating scale observability.
+    pub radial_spread: f32,
+    /// Mean reprojection error reduction (grid px) of 4-DOF similarity vs pure 3-DOF constant-scale
+    /// rigid rotation+translation; prevents random-walk zoom drift on static/panning shots.
+    pub rigid_res_gain: f32,
+    /// Multi-depth parallax evidence (`0..=1`) measuring non-uniform radial expansion across tracks.
+    pub parallax_score: f32,
     /// Overall tracking confidence (`0..=1`).
     pub confidence: f32,
     /// Normalized high-confidence non-OSD patch matches `(nx, ny, du_px, dv_px)` where
@@ -1553,6 +1604,9 @@ pub fn estimate_similarity_flow(
         incoherence_px: 0.0,
         inlier_frac: 0.0,
         inlier_count: 0,
+        radial_spread: 0.0,
+        rigid_res_gain: 0.0,
+        parallax_score: 0.0,
         confidence: 0.0,
         matches: Vec::new(),
     };
@@ -1713,6 +1767,80 @@ pub fn estimate_similarity_flow(
     let incoherence_px = inlier_err_sum / best_inliers.len().max(1) as f32;
     let inlier_count = best_inliers.len();
     let inlier_frac = inlier_count as f32 / fit_pool.len().max(1) as f32;
+
+    // Radial observability spread: scale precision scales with sum(||p_i - p_bar||^2).
+    let (mut mean_x, mut mean_y) = (0.0_f32, 0.0_f32);
+    for &idx in &best_inliers {
+        mean_x += fit_pool[idx].0 / gw as f32;
+        mean_y += fit_pool[idx].1 / gh as f32;
+    }
+    mean_x /= inlier_count.max(1) as f32;
+    mean_y /= inlier_count.max(1) as f32;
+    let rad_sq_sum: f32 = best_inliers
+        .iter()
+        .map(|&idx| {
+            let dx = fit_pool[idx].0 / gw as f32 - mean_x;
+            let dy = fit_pool[idx].1 / gh as f32 - mean_y;
+            dx * dx + dy * dy
+        })
+        .sum();
+    let radial_spread = (rad_sq_sum / inlier_count.max(1) as f32).sqrt();
+
+    // 3-DOF constant-scale rigid null hypothesis (`scale == 1.0`, same rotation `theta`, optimal
+    // centroid translation): measures how much the 4th DOF (scale) actually reduces reprojection
+    // error over pure rigid camera motion!
+    let theta = refined.rotation_rad();
+    let (st, ct) = theta.sin_cos();
+    let a_rigid = ct - 1.0;
+    let b_rigid = st;
+    let (mut r_tx, mut r_ty) = (0.0_f32, 0.0_f32);
+    for &idx in &best_inliers {
+        let (cx, cy, u, v) = fit_pool[idx];
+        r_tx += u - (a_rigid * cx - b_rigid * cy);
+        r_ty += v - (b_rigid * cx + a_rigid * cy);
+    }
+    r_tx /= inlier_count.max(1) as f32;
+    r_ty /= inlier_count.max(1) as f32;
+    let rigid_model = SimilarityModel {
+        tx: r_tx,
+        ty: r_ty,
+        a: a_rigid,
+        b: b_rigid,
+    };
+    let rigid_err_sum: f32 = best_inliers
+        .iter()
+        .map(|&idx| {
+            let (cx, cy, u, v) = fit_pool[idx];
+            let (pu, pv) = rigid_model.predict(cx, cy);
+            (u - pu).hypot(v - pv)
+        })
+        .sum();
+    let rigid_res_px = rigid_err_sum / inlier_count.max(1) as f32;
+    let rigid_res_gain = (rigid_res_px - incoherence_px).max(0.0);
+
+    // Multi-depth parallax evidence: when apparent scale changes, check whether outlier patches
+    // exhibit strong non-uniform radial expansion (close objects expanding faster than background).
+    let outlier_frac = (1.0 - inlier_frac).clamp(0.0, 1.0);
+    let parallax_score = if refined.scale().ln().abs() >= 0.008 && matches.len() >= 8 {
+        let mut rad_out = 0usize;
+        for &(cx, cy, u, v) in &matches {
+            let (pu, pv) = refined.predict(cx, cy);
+            let err = (u - pu).hypot(v - pv);
+            let r = cx.hypot(cy);
+            if err > 2.2 && r > 6.0 {
+                // Radial component of residual vector
+                let dot = ((u - pu) * cx + (v - pv) * cy).abs() / r;
+                if dot > 1.5 {
+                    rad_out += 1;
+                }
+            }
+        }
+        let rad_out_frac = rad_out as f32 / matches.len().max(1) as f32;
+        ramp(rad_out_frac.max(outlier_frac * 0.5), 0.14, 0.45)
+    } else {
+        0.0
+    };
+
     let support_frac = (inlier_count as f32 / 10.0).clamp(0.0, 1.0);
     let confidence = (support_frac * (0.45 + 0.55 * inlier_frac)).clamp(0.0, 1.0);
 
@@ -1729,6 +1857,9 @@ pub fn estimate_similarity_flow(
         incoherence_px,
         inlier_frac,
         inlier_count,
+        radial_spread,
+        rigid_res_gain,
+        parallax_score,
         confidence,
         matches: norm_matches,
     }
