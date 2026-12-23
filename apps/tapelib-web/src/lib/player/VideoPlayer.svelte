@@ -12,7 +12,11 @@
 	import {
 		LENS_PRESETS,
 		buildSelectsOtio,
+		cameraModeLabel,
 		cloneFilter,
+		deriveCameraMode,
+		dominantInstabilityBand,
+		dominantMoveDirection,
 		extractMoments,
 		lensPreset,
 		matchesSegment,
@@ -20,6 +24,7 @@
 		segArtifacts,
 		segMotion,
 		segShake,
+		unobservableReasonLabel,
 		type SelectFilter,
 		type SelectLensId
 	} from '#lib/analysis.ts';
@@ -68,6 +73,9 @@
 	);
 	const hasArtifacts = $derived(
 		Boolean(analysis && analysis.segments.some((s) => s.artifacts != null))
+	);
+	const hasDynamics = $derived(
+		Boolean(analysis && analysis.segments.some((s) => s.dynamics != null))
 	);
 	const hasZoom = $derived(
 		Boolean(analysis && analysis.segments.some((s) => s.zoom_level != null))
@@ -380,10 +388,10 @@
 								type="button"
 								class="text-btn"
 								disabled={analyzing}
-								title={analysis.version < 3 ? 'Upgrade to v3 orthogonal analog/digital artifact & OSD-aware analysis' : 'Re-run granular clip analysis'}
+								title={analysis.version < 6 ? 'Upgrade to v6 physical camera/scene dynamics & micro-pair analysis' : 'Re-run granular clip analysis'}
 								onclick={() => onAnalyzeNow?.(true)}
 							>
-								{analyzing ? 'Analyzing…' : analysis.version < 3 ? 'Upgrade to v3' : 'Re-analyze'}
+								{analyzing ? 'Analyzing…' : analysis.version < 6 ? 'Upgrade to v6' : 'Re-analyze'}
 							</button>
 						{/if}
 					</div>
@@ -479,6 +487,7 @@
 									class="bar-cell"
 									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
+									title={lowConf ? 'Low confidence — insufficient clear structure or heavy RF noise to reliably measure focus' : undefined}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -502,6 +511,7 @@
 									class="bar-cell"
 									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
+									title={lowConf ? 'Low confidence — frame obscured or signal loss prevents reliable exposure measurement' : undefined}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -524,12 +534,20 @@
 						<div class="lane-track">
 							{#each analysis.segments as seg, i (i)}
 								{@const m = segMotion(seg)}
-								{@const lowConf = (seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.motion ?? 1) < 0.2}
+								{@const dyn = seg.dynamics}
+								{@const lowConf = (seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.motion ?? 1) < 0.2 || dyn?.cam_unobservable != null}
+								{@const dir = dyn ? dominantMoveDirection(dyn) : null}
+								{@const tip = lowConf
+									? `Camera uncertain (striped) — ${dyn?.cam_unobservable ? unobservableReasonLabel(dyn.cam_unobservable) : 'rigid camera motion unobservable'}`
+									: dyn
+										? `${cameraModeLabel(deriveCameraMode(dyn, seg.impact), dir)}${dyn.move_speed >= 0.04 ? ` · ${dyn.move_speed.toFixed(2)} fw/s` : ''}`
+										: undefined}
 								<button
 									type="button"
 									class="bar-cell"
 									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
+									title={tip}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -547,12 +565,20 @@
 						<div class="lane-track">
 							{#each analysis.segments as seg, i (i)}
 								{@const s = segShake(seg)}
-								{@const lowConf = !seg.impact && ((seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.shake ?? 1) < 0.2)}
+								{@const dyn = seg.dynamics}
+								{@const lowConf = !seg.impact && ((seg.valid_fraction ?? 1) < 0.2 || (seg.confidence?.shake ?? 1) < 0.2 || dyn?.cam_unobservable != null)}
+								{@const band = dyn ? dominantInstabilityBand(dyn) : null}
+								{@const tip = lowConf
+									? `Instability uncertain (striped) — ${dyn?.cam_unobservable ? unobservableReasonLabel(dyn.cam_unobservable) : 'rigid camera tracking unavailable'}`
+									: dyn && dyn.instability >= 0.25
+										? `Instability ${dyn.instability.toFixed(1)}% · crop ~${Math.round(dyn.stab_crop * 100)}%${band ? ` (${band})` : ''}`
+										: undefined}
 								<button
 									type="button"
 									class="bar-cell"
 									class:low-conf={lowConf}
 									style={segPosStyle(seg)}
+									title={tip}
 									onpointerenter={() => (hoveredSeg = seg)}
 									onpointerleave={() => (hoveredSeg = null)}
 									onclick={() => ctrl.seekTo(seg.start_s)}
@@ -567,6 +593,37 @@
 							{/each}
 						</div>
 					</div>
+
+					<!-- 5b. Orthogonal Scene Activity lane (world motion independent of camera!) -->
+					{#if hasDynamics}
+						<div class="lane-row" data-testid="scene-lane">
+							<span class="lane-label lane-scene-txt">Scene</span>
+							<div class="lane-track">
+								{#each analysis.segments as seg, i (i)}
+									{@const act = seg.dynamics?.activity ?? 0}
+									{@const kind = seg.dynamics?.activity_kind ?? 'static'}
+									<button
+										type="button"
+										class="bar-cell"
+										style={segPosStyle(seg)}
+										title={`Scene activity ${Math.round(act * 100)}% (${kind})`}
+										onpointerenter={() => (hoveredSeg = seg)}
+										onpointerleave={() => (hoveredSeg = null)}
+										onclick={() => ctrl.seekTo(seg.start_s)}
+										aria-label={`Scene activity ${Math.round(act * 100)}% (${kind}) at ${fmtDuration(seg.start_s)}`}
+									>
+										<span
+											class="bar-fill"
+											class:lane-scene-ambient={kind === 'ambient' || kind === 'static'}
+											class:lane-scene-subject={kind === 'subject'}
+											class:lane-scene-mixed={kind === 'mixed'}
+											style={`height:${Math.max(5, Math.round(act * 100))}%`}
+										></span>
+									</button>
+								{/each}
+							</div>
+						</div>
+					{/if}
 
 					<!-- 6. Orthogonal Artifacts lane (analog RF snow/tear/combing vs digital blockiness/banding) -->
 					{#if hasArtifacts}
@@ -611,6 +668,7 @@
 										class="bar-cell"
 										class:low-conf={lowConf}
 										style={segPosStyle(seg)}
+										title={lowConf ? 'Low confidence (striped) — insufficient wide-baseline anchors to measure zoom change' : undefined}
 										onpointerenter={() => (hoveredSeg = seg)}
 										onpointerleave={() => (hoveredSeg = null)}
 										onclick={() => ctrl.seekTo(seg.start_s)}
@@ -637,15 +695,29 @@
 							{#if unmeasurable}
 								· <span class="art-pill">SIGNAL LOSS / UNMEASURABLE</span>
 							{:else}
-								· <span class="lane-focus-txt">Focus {Math.round(hoveredSeg.sharpness * 100)}%</span>
+								· <span class="lane-focus-txt">Focus {Math.round(hoveredSeg.sharpness * 100)}%</span>{#if (hoveredSeg.confidence?.sharpness ?? 1) < 0.2}<span class="muted"> (low conf)</span>{/if}
 								· <span class="lane-exp-txt">Exp {Math.round(hoveredSeg.exposure * 100)}%</span>
 								{#if (hoveredSeg.highlight_clip ?? 0) > 0.05 || (hoveredSeg.shadow_clip ?? 0) > 0.1}
 									<span class="muted">(clip {Math.round(Math.max(hoveredSeg.highlight_clip ?? 0, hoveredSeg.shadow_clip ?? 0) * 100)}%)</span>
 								{/if}
-								· <span class="lane-motion-txt">Motion {Math.round(segMotion(hoveredSeg) * 100)}%</span>
-								· <span class="lane-shake-txt">Shake {Math.round(segShake(hoveredSeg) * 100)}%</span>
+								{#if hoveredSeg.dynamics}
+									{@const dyn = hoveredSeg.dynamics}
+									{@const mode = deriveCameraMode(dyn, hoveredSeg.impact)}
+									{@const dir = dominantMoveDirection(dyn)}
+									{@const band = dominantInstabilityBand(dyn)}
+									· <span class="lane-motion-txt">Camera {cameraModeLabel(mode, dir)}</span>{#if dyn.cam_unobservable}<span class="muted"> ({unobservableReasonLabel(dyn.cam_unobservable)})</span>{:else if dyn.move_speed >= 0.05}<span class="muted"> ({dyn.move_speed.toFixed(2)} fw/s)</span>{/if}
+									{#if !dyn.cam_unobservable}
+										· <span class="lane-shake-txt">Instab {dyn.instability.toFixed(1)}%</span>{#if dyn.instability >= 0.35}<span class="muted"> (crop {Math.round(dyn.stab_crop * 100)}%{#if band}, {band}{/if})</span>{/if}
+									{/if}
+									{#if dyn.activity >= 0.08}
+										· <span class="lane-scene-txt">Scene {Math.round(dyn.activity * 100)}% {dyn.activity_kind}</span>
+									{/if}
+								{:else}
+									· <span class="lane-motion-txt">Motion {Math.round(segMotion(hoveredSeg) * 100)}%</span>{#if (hoveredSeg.confidence?.motion ?? 1) < 0.2}<span class="muted"> (uncertain)</span>{/if}
+									· <span class="lane-shake-txt">Shake {Math.round(segShake(hoveredSeg) * 100)}%</span>{#if !hoveredSeg.impact && (hoveredSeg.confidence?.shake ?? 1) < 0.2}<span class="muted"> (uncertain)</span>{/if}
+								{/if}
 								{#if hoveredSeg.zoom_level != null}
-									· <span class="lane-zoom-txt">Zoom {hoveredSeg.zoom_level.toFixed(2)}×{#if hoveredSeg.zoom_rate != null && Math.abs(hoveredSeg.zoom_rate) >= 0.04} ({hoveredSeg.zoom_rate > 0 ? '+' : ''}{hoveredSeg.zoom_rate.toFixed(2)}/s){/if}</span>
+									· <span class="lane-zoom-txt">Zoom {hoveredSeg.zoom_level.toFixed(2)}×{#if hoveredSeg.zoom_rate != null && Math.abs(hoveredSeg.zoom_rate) >= 0.04} ({hoveredSeg.zoom_rate > 0 ? '+' : ''}{hoveredSeg.zoom_rate.toFixed(2)}/s){/if}</span>{#if (hoveredSeg.zoom_confidence ?? 1) < 0.25}<span class="muted"> (low conf)</span>{/if}
 								{/if}
 							{/if}
 							{#if hoveredSeg.artifacts != null}
@@ -1425,6 +1497,10 @@
 	.lane-dig-bg { background: #e89744; }
 	.lane-zoom-txt { color: #5cd4c0; }
 	.lane-zoom-bg { background: #3ab8a5; }
+	.lane-scene-txt { color: #6ad3b3; }
+	.lane-scene-ambient { background: #37a794; }
+	.lane-scene-subject { background: #e6a23c; }
+	.lane-scene-mixed { background: #6ec49c; }
 	.bar-cell.low-conf {
 		background: repeating-linear-gradient(
 			-45deg,

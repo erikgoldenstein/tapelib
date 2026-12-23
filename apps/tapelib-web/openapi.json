@@ -3961,6 +3961,16 @@
   },
   "components": {
     "schemas": {
+      "ActivityKind": {
+        "type": "string",
+        "description": "Scene activity character orthogonal to camera motion (`dynamics.activity_kind`).",
+        "enum": [
+          "static",
+          "ambient",
+          "subject",
+          "mixed"
+        ]
+      },
       "AgentClock": {
         "type": "object",
         "description": "The agent's view of its clock at detection (T13).",
@@ -4619,6 +4629,18 @@
             "type": "string"
           }
         }
+      },
+      "CameraMode": {
+        "type": "string",
+        "description": "Editorial camera-mode classification derived at display/query time from physical [`SegmentDynamics`].",
+        "enum": [
+          "locked",
+          "hold",
+          "move",
+          "shaky-move",
+          "chaotic",
+          "unknown"
+        ]
       },
       "CardIngestStep": {
         "type": "object",
@@ -5385,6 +5407,15 @@
           "mean_stability"
         ],
         "properties": {
+          "activity_strip": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Quantized `0..=100` per-bucket motion-compensated scene activity strip (≤24 buckets)."
+          },
           "analog_strip": {
             "type": "array",
             "items": {
@@ -5416,6 +5447,17 @@
               }
             ]
           },
+          "camera_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CameraMode",
+                "description": "Dominant derived camera mode across the clip (`locked`, `hold`, `move`, `shaky-move`, `chaotic`, `unknown`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "coverage_mask": {
             "type": "array",
             "items": {
@@ -5431,6 +5473,17 @@
               "minimum": 0
             },
             "description": "Quantized `0..=100` per-bucket digital artifact severity strip (≤24 buckets, peak-preserving)."
+          },
+          "dominant_move": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MoveDirection",
+                "description": "Dominant intentional camera direction when moving (`pan`, `tilt`, `roll`, `zoom`, `travel`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "duration_s": {
             "type": "number",
@@ -5497,6 +5550,14 @@
             "format": "float",
             "description": "Maximum relative zoom factor observed in the clip (`>= 1.0`, e.g. `2.1` for a 2.1× zoom)."
           },
+          "mean_activity": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Mean motion-compensated scene/subject activity (`0.0..=1.0`)."
+          },
           "mean_analog_artifacts": {
             "type": [
               "number",
@@ -5541,6 +5602,14 @@
           "mean_sharpness": {
             "type": "number",
             "format": "float"
+          },
+          "mean_stab_crop": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Estimated stabilization crop fraction (`0.0..=0.5`, p90 across measurable segments)."
           },
           "mean_stability": {
             "type": "number",
@@ -7671,6 +7740,17 @@
           "clones"
         ]
       },
+      "MoveDirection": {
+        "type": "string",
+        "description": "Dominant intentional camera movement direction derived from `dynamics.move_mix`.",
+        "enum": [
+          "pan",
+          "tilt",
+          "roll",
+          "zoom",
+          "travel"
+        ]
+      },
       "ObservationEnvelope": {
         "type": "object",
         "description": "One validated observation line in `observations.jsonl`.\n\nTime semantics (normalized original-relative microseconds):\n- `start_us: None, end_us: None` → whole-asset observation\n- `start_us: Some(t), end_us: Some(t)` → point event at `t`\n- `start_us: Some(a), end_us: Some(b)` with `a < b` → half-open interval `[a, b)`",
@@ -8714,6 +8794,91 @@
           }
         }
       },
+      "SegmentDynamics": {
+        "type": "object",
+        "description": "Physical, cadence-invariant camera & scene dynamics for one timeline segment.\n\nStores real physical quantities rather than threshold-baked 0..1 ramps so editorial modes,\nstabilization crop limits, and zero-reanalysis lenses can evolve without re-decoding media.",
+        "required": [
+          "move_speed",
+          "move_mix",
+          "instability",
+          "instability_bands",
+          "stab_crop",
+          "activity",
+          "activity_coverage",
+          "activity_kind",
+          "cam_conf"
+        ],
+        "properties": {
+          "activity": {
+            "type": "number",
+            "format": "float",
+            "description": "Motion-compensated scene/subject activity in `0.0..=1.0` (falls back to raw temporal diff when camera is unobservable)."
+          },
+          "activity_coverage": {
+            "type": "number",
+            "format": "float",
+            "description": "Fraction of the frame (`0.0..=1.0`) exhibiting active scene motion."
+          },
+          "activity_kind": {
+            "$ref": "#/components/schemas/ActivityKind",
+            "description": "Character of scene activity (`static`, `ambient`, `subject`, `mixed`)."
+          },
+          "cam_conf": {
+            "type": "number",
+            "format": "float",
+            "description": "Camera ego-motion observability confidence (`0.0..=1.0`)."
+          },
+          "cam_unobservable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UnobservableReason",
+                "description": "Explicit cause whenever `cam_conf` is low / camera ego-motion is unobservable."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instability": {
+            "type": "number",
+            "format": "float",
+            "description": "RMS camera path deviation `||P - S||` (plus micro-pair high-freq tremor) in frame-percent (`1.0` = 1% of frame width)."
+          },
+          "instability_bands": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Instability energy shares `[tremor (>4Hz), sway/bob (0.7–4Hz), bumps (transient)]` (`u8`, summing to ~255 when unstable)."
+          },
+          "move_mix": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Directional energy shares `[pan, tilt, roll, zoom, travel]` (`u8`, summing to ~255 when moving)."
+          },
+          "move_speed": {
+            "type": "number",
+            "format": "float",
+            "description": "Smooth intentional camera path speed `||dS/dt||` in frame-widths/sec (`0.25` = crosses frame in 4 s)."
+          },
+          "screen_locked_frac": {
+            "type": "number",
+            "format": "float",
+            "description": "Share of frame (`0.0..=1.0`) occupied by screen-locked layers (OSD, window frame, letterbox)."
+          },
+          "stab_crop": {
+            "type": "number",
+            "format": "float",
+            "description": "Estimated crop fraction (`0.0..=0.5`) a software stabilizer would need (`max|P - S|`)."
+          }
+        }
+      },
       "SegmentObservation": {
         "type": "object",
         "description": "One analyzed time window of a video clip (`docs/content-analysis.md` Observation).\n\nEvery metric is an objective, deterministic measurement in `0.0..=1.0` so editors can\ndynamically filter, invert, and extract moments for any creative intent without re-analyzing.",
@@ -8783,6 +8948,17 @@
             ],
             "format": "float",
             "description": "Digital compression artifact family severity (`0.0..=1.0`: DCT blockiness, collapse, ringing, banding)."
+          },
+          "dynamics": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SegmentDynamics",
+                "description": "Physical cadence-invariant camera path, instability bands, scene activity & observability.\n`None` for legacy v1–v5 analysis documents."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "end_s": {
             "type": "number",
@@ -9598,6 +9774,17 @@
             "format": "double"
           }
         }
+      },
+      "UnobservableReason": {
+        "type": "string",
+        "description": "Explicit cause when rigid camera ego-motion is unobservable (`dynamics.cam_unobservable`).",
+        "enum": [
+          "nonrigid",
+          "featureless",
+          "too-fast",
+          "signal-loss",
+          "overlay"
+        ]
       },
       "UploadCardInference": {
         "type": "object",

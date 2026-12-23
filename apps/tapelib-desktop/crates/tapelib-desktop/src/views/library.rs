@@ -1212,12 +1212,15 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         let art = s.artifact_strip.get(bi).copied().unwrap_or(0);
                         let dig = s.digital_strip.get(bi).copied().unwrap_or(0);
                         let an = s.analog_strip.get(bi).copied().unwrap_or(0);
+                        let act = s.activity_strip.get(bi).copied().unwrap_or(0);
                         let col = if sh >= 42 {
                             0xe05252
                         } else if art >= 35 {
                             if dig > an { 0xf29f4b } else { 0xe879c2 }
                         } else if mo >= 14 {
                             0x9364e8
+                        } else if act >= 22 {
+                            0x37a794
                         } else {
                             0x1c1c1a
                         };
@@ -1273,6 +1276,12 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                             let m_pct = (s.mean_motion * 100.0).round() as u32;
                             let sh_pct =
                                 (s.max_shake.max(1.0 - s.mean_stability) * 100.0).round() as u32;
+                            let sc_part = s
+                                .mean_activity
+                                .map(|a| (a * 100.0).round() as u32)
+                                .filter(|&a| a >= 22)
+                                .map(|a| format!(" · Sc{a}"))
+                                .unwrap_or_default();
                             let z_part = s
                                 .max_zoom
                                 .filter(|&z| z >= 1.18)
@@ -1284,7 +1293,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                                 .filter(|&a| a >= 15)
                                 .map(|a| format!(" · A{a}"))
                                 .unwrap_or_default();
-                            format!("F{f_pct} · E{e_pct} · M{m_pct} · S{sh_pct}{z_part}{art_part}")
+                            format!("F{f_pct} · E{e_pct} · M{m_pct} · S{sh_pct}{sc_part}{z_part}{art_part}")
                         });
                         d.child(
                             div()
@@ -1577,6 +1586,14 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .items_end()
                 .gap(px(1.0))
                 .bg(c(0x1b1b19));
+            let has_dynamics = analysis.segments.iter().any(|s| s.dynamics.is_some());
+            let mut scene_lane = div()
+                .w_full()
+                .h(px(14.0))
+                .flex()
+                .items_end()
+                .gap(px(1.0))
+                .bg(c(0x1b1b19));
             let has_artifacts = analysis.segments.iter().any(|s| s.artifacts.is_some());
             let mut art_lane = div()
                 .w_full()
@@ -1707,6 +1724,35 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .child(div().w_full().h(px(sh_h)).bg(c(sh_col))),
                 );
 
+                if has_dynamics {
+                    let act_val = seg.dynamics.as_ref().map_or(0.0, |d| d.activity);
+                    let act_h = (act_val.clamp(0.06, 1.0) * 14.0).round();
+                    let act_col = match seg
+                        .dynamics
+                        .as_ref()
+                        .map_or(tapelib_core::analysis::ActivityKind::Static, |d| {
+                            d.activity_kind
+                        }) {
+                        tapelib_core::analysis::ActivityKind::Subject => 0xe6a23c,
+                        tapelib_core::analysis::ActivityKind::Mixed => 0x6ec49c,
+                        tapelib_core::analysis::ActivityKind::Ambient
+                        | tapelib_core::analysis::ActivityKind::Static => 0x37a794,
+                    };
+                    scene_lane = scene_lane.child(
+                        div()
+                            .id(("insp-scseg", sidx))
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_end()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_preview_to_time(cid, start_s, insp_dur, cx);
+                            }))
+                            .child(div().w_full().h(px(act_h)).bg(c(act_col))),
+                    );
+                }
+
                 if has_artifacts {
                     let a_val = seg.artifacts.unwrap_or(0.0);
                     let a_h = (a_val.clamp(0.06, 1.0) * 14.0).round();
@@ -1814,6 +1860,24 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     }
                 })
                 .unwrap_or_default();
+            let scene_summary = if has_dynamics {
+                let mut act_sum = 0.0_f32;
+                let mut act_n = 0u32;
+                for s in &analysis.segments {
+                    if let Some(d) = s.dynamics.as_ref() {
+                        act_sum += d.activity;
+                        act_n += 1;
+                    }
+                }
+                if act_n > 0 {
+                    let pct = ((act_sum / act_n as f32) * 100.0).round() as u32;
+                    format!(" · Scene {pct}%")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             let zoom_summary = analysis
                 .zoom_change
                 .filter(|&zc| zc >= 1.15)
@@ -1850,7 +1914,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                                     if analysis.version
                                         < tapelib_core::analysis::CLIP_QUALITY_VERSION
                                     {
-                                        "Upgrade v5"
+                                        "Upgrade v6"
                                     } else {
                                         "Re-analyze"
                                     },
@@ -1867,6 +1931,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                 .child(lane_row("EXPOS", 0xeab55a, exp_lane))
                 .child(lane_row("MOTION", 0xb58ef5, motion_lane))
                 .child(lane_row("SHAKE", 0xf07b75, shake_lane))
+                .when(has_dynamics, |d| d.child(lane_row("SCENE", 0x6ad3b3, scene_lane)))
                 .when(has_artifacts, |d| {
                     d.child(lane_row("ARTIFACTS", 0xe879c2, art_lane))
                 })
@@ -1876,7 +1941,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                         .text_size(px(10.0))
                         .text_color(c(INK_SECONDARY))
                         .child(format!(
-                            "Focus {sharp_pct}% · Exp {exp_pct}% · Motion {mot_pct}% · Peak Shake {sh_pct}%{art_summary}{zoom_summary}"
+                            "Focus {sharp_pct}% · Exp {exp_pct}% · Motion {mot_pct}% · Peak Shake {sh_pct}%{scene_summary}{art_summary}{zoom_summary}"
                         )),
                 )
                 .when(!moments.is_empty(), |d| d.child(moment_row))

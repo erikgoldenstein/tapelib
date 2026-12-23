@@ -796,9 +796,10 @@
 										{@const art = qa.artifact_strip?.[bi] ?? 0}
 										{@const dig = qa.digital_strip?.[bi] ?? 0}
 										{@const an = qa.analog_strip?.[bi] ?? 0}
+										{@const act = qa.activity_strip?.[bi] ?? 0}
 										<span
 											class="ribbon-seg"
-											style={`background:${sh >= 42 ? '#e05252' : art >= 35 ? (dig > an ? '#e89744' : '#d962b0') : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.06)'};opacity:${Math.max(0.28, Math.max(sh, mo, art) / 100)}`}
+											style={`background:${sh >= 42 ? '#e05252' : art >= 35 ? (dig > an ? '#e89744' : '#d962b0') : mo >= 14 ? '#9364e8' : act >= 22 ? '#37a794' : 'rgba(255,255,255,0.06)'};opacity:${Math.max(0.28, Math.max(sh, mo, art, act) / 100)}`}
 										></span>
 									{/each}
 								</div>
@@ -813,8 +814,9 @@
 						{#if qa || ctags.length}
 							<div class="card-row2">
 								{#if qa}
+									{@const actPct = qa.mean_activity != null ? Math.round(qa.mean_activity * 100) : 0}
 									<span class="card-metrics tabular" title={qa.summary}>
-										F{Math.round(qa.mean_sharpness * 100)} · E{Math.round(qa.mean_exposure * 100)} · M{Math.round((qa.mean_motion ?? 0) * 100)} · S{Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}{#if maxZoom >= 1.18} · <span class="m-zoom">Z{maxZoom.toFixed(1)}×</span>{/if}{#if artPct >= 15} · <span class="m-art">A{artPct}</span>{/if}
+										F{Math.round(qa.mean_sharpness * 100)} · E{Math.round(qa.mean_exposure * 100)} · M{Math.round((qa.mean_motion ?? 0) * 100)} · S{Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}{#if actPct >= 22} · <span class="m-zoom">Sc{actPct}</span>{/if}{#if maxZoom >= 1.18} · <span class="m-zoom">Z{maxZoom.toFixed(1)}×</span>{/if}{#if artPct >= 15} · <span class="m-art">A{artPct}</span>{/if}
 									</span>
 								{/if}
 								{#if ctags.length}

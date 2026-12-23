@@ -1220,6 +1220,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description Scene activity character orthogonal to camera motion (`dynamics.activity_kind`).
+         * @enum {string}
+         */
+        ActivityKind: "static" | "ambient" | "subject" | "mixed";
         /** @description The agent's view of its clock at detection (T13). */
         AgentClock: {
             agent: string;
@@ -1422,6 +1427,11 @@ export interface components {
             model?: string | null;
             name: string;
         };
+        /**
+         * @description Editorial camera-mode classification derived at display/query time from physical [`SegmentDynamics`].
+         * @enum {string}
+         */
+        CameraMode: "locked" | "hold" | "move" | "shaky-move" | "chaotic" | "unknown";
         /** @description One read (ingest) belonging to an inferred card session. */
         CardIngestStep: {
             carrier_label?: string | null;
@@ -1650,12 +1660,15 @@ export interface components {
          *     under any creative intent lens without extra requests.
          */
         ClipAnalysisSummary: {
+            /** @description Quantized `0..=100` per-bucket motion-compensated scene activity strip (≤24 buckets). */
+            activity_strip?: number[];
             /** @description Quantized `0..=100` per-bucket analog artifact severity strip (≤24 buckets, peak-preserving). */
             analog_strip?: number[];
             analyzer: string;
             /** @description Quantized `0..=100` per-bucket overall artifact severity strip (≤24 buckets, peak-preserving). Empty for legacy v1/v2. */
             artifact_strip?: number[];
             best_window?: components["schemas"]["TimeWindow"] | null;
+            camera_mode?: components["schemas"]["CameraMode"] | null;
             /**
              * @description Optional per-bucket coverage mask (`true` = observed, `false` = uncovered temporal gap).
              *     Empty means legacy dense summary (all buckets treated as observed).
@@ -1663,6 +1676,7 @@ export interface components {
             coverage_mask?: boolean[];
             /** @description Quantized `0..=100` per-bucket digital artifact severity strip (≤24 buckets, peak-preserving). */
             digital_strip?: number[];
+            dominant_move?: components["schemas"]["MoveDirection"] | null;
             /** Format: double */
             duration_s: number;
             /** @description Quantized `0..=100` per-bucket exposure strip (≤24 buckets). */
@@ -1685,6 +1699,11 @@ export interface components {
              * @description Maximum relative zoom factor observed in the clip (`>= 1.0`, e.g. `2.1` for a 2.1× zoom).
              */
             max_zoom?: number | null;
+            /**
+             * Format: float
+             * @description Mean motion-compensated scene/subject activity (`0.0..=1.0`).
+             */
+            mean_activity?: number | null;
             /** Format: float */
             mean_analog_artifacts?: number | null;
             /** Format: float */
@@ -1703,6 +1722,11 @@ export interface components {
             mean_shake?: number;
             /** Format: float */
             mean_sharpness: number;
+            /**
+             * Format: float
+             * @description Estimated stabilization crop fraction (`0.0..=0.5`, p90 across measurable segments).
+             */
+            mean_stab_crop?: number | null;
             /** Format: float */
             mean_stability: number;
             /** @description Quantized `0..=100` per-bucket motion speed strip (≤24 buckets). */
@@ -2432,6 +2456,11 @@ export interface components {
         /** @enum {string} */
         Mode: "links" | "clones";
         /**
+         * @description Dominant intentional camera movement direction derived from `dynamics.move_mix`.
+         * @enum {string}
+         */
+        MoveDirection: "pan" | "tilt" | "roll" | "zoom" | "travel";
+        /**
          * @description One validated observation line in `observations.jsonl`.
          *
          *     Time semantics (normalized original-relative microseconds):
@@ -2783,6 +2812,56 @@ export interface components {
             sharpness?: number;
         };
         /**
+         * @description Physical, cadence-invariant camera & scene dynamics for one timeline segment.
+         *
+         *     Stores real physical quantities rather than threshold-baked 0..1 ramps so editorial modes,
+         *     stabilization crop limits, and zero-reanalysis lenses can evolve without re-decoding media.
+         */
+        SegmentDynamics: {
+            /**
+             * Format: float
+             * @description Motion-compensated scene/subject activity in `0.0..=1.0` (falls back to raw temporal diff when camera is unobservable).
+             */
+            activity: number;
+            /**
+             * Format: float
+             * @description Fraction of the frame (`0.0..=1.0`) exhibiting active scene motion.
+             */
+            activity_coverage: number;
+            /** @description Character of scene activity (`static`, `ambient`, `subject`, `mixed`). */
+            activity_kind: components["schemas"]["ActivityKind"];
+            /**
+             * Format: float
+             * @description Camera ego-motion observability confidence (`0.0..=1.0`).
+             */
+            cam_conf: number;
+            cam_unobservable?: components["schemas"]["UnobservableReason"] | null;
+            /**
+             * Format: float
+             * @description RMS camera path deviation `||P - S||` (plus micro-pair high-freq tremor) in frame-percent (`1.0` = 1% of frame width).
+             */
+            instability: number;
+            /** @description Instability energy shares `[tremor (>4Hz), sway/bob (0.7–4Hz), bumps (transient)]` (`u8`, summing to ~255 when unstable). */
+            instability_bands: number[];
+            /** @description Directional energy shares `[pan, tilt, roll, zoom, travel]` (`u8`, summing to ~255 when moving). */
+            move_mix: number[];
+            /**
+             * Format: float
+             * @description Smooth intentional camera path speed `||dS/dt||` in frame-widths/sec (`0.25` = crosses frame in 4 s).
+             */
+            move_speed: number;
+            /**
+             * Format: float
+             * @description Share of frame (`0.0..=1.0`) occupied by screen-locked layers (OSD, window frame, letterbox).
+             */
+            screen_locked_frac?: number;
+            /**
+             * Format: float
+             * @description Estimated crop fraction (`0.0..=0.5`) a software stabilizer would need (`max|P - S|`).
+             */
+            stab_crop: number;
+        };
+        /**
          * @description One analyzed time window of a video clip (`docs/content-analysis.md` Observation).
          *
          *     Every metric is an objective, deterministic measurement in `0.0..=1.0` so editors can
@@ -2817,6 +2896,7 @@ export interface components {
              * @description Digital compression artifact family severity (`0.0..=1.0`: DCT blockiness, collapse, ringing, banding).
              */
             digital_artifacts?: number | null;
+            dynamics?: components["schemas"]["SegmentDynamics"] | null;
             /** Format: double */
             end_s: number;
             /**
@@ -3094,6 +3174,11 @@ export interface components {
             /** Format: double */
             time_s: number;
         };
+        /**
+         * @description Explicit cause when rigid camera ego-motion is unobservable (`dynamics.cam_unobservable`).
+         * @enum {string}
+         */
+        UnobservableReason: "nonrigid" | "featureless" | "too-fast" | "signal-loss" | "overlay";
         /** @description Live inference result for a pending upload (before or after hashing). */
         UploadCardInference: {
             camera?: components["schemas"]["CameraInference"] | null;

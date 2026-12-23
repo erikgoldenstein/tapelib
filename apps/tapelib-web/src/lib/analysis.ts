@@ -3,7 +3,15 @@
 // (Focus, Exposure, Clipping, Motion Speed, Camera Shake/Jerk, Impacts, Scene Cuts) with zero
 // re-analysis required.
 
-import type { ClipAnalysis, ClipAnalysisSummary, SegmentObservation } from './api.ts';
+import type {
+	CameraMode,
+	ClipAnalysis,
+	ClipAnalysisSummary,
+	MoveDirection,
+	SegmentDynamics,
+	SegmentObservation,
+	UnobservableReason
+} from './api.ts';
 
 export type SelectLensId =
 	| 'cinematic-smooth'
@@ -261,6 +269,87 @@ export function segMotion(seg: SegmentObservation): number {
 
 export function segArtifacts(seg: SegmentObservation): number | null {
 	return seg.artifacts ?? null;
+}
+
+export function deriveCameraMode(d: SegmentDynamics, impact = false): CameraMode {
+	if (impact) return 'chaotic';
+	if (d.cam_unobservable === 'too-fast') return 'chaotic';
+	if (d.cam_conf < 0.25 || d.cam_unobservable != null) return 'unknown';
+	if (d.instability >= 2.8) return 'chaotic';
+	const moving = d.move_speed >= 0.045;
+	const shaky = d.instability >= 0.95;
+	if (!moving && !shaky) return d.instability < 0.25 ? 'locked' : 'hold';
+	if (!moving && shaky) return 'chaotic';
+	if (moving && !shaky) return 'move';
+	return 'shaky-move';
+}
+
+export function dominantMoveDirection(d: SegmentDynamics): MoveDirection | null {
+	const total = d.move_mix.reduce((a, b) => a + b, 0);
+	if (total === 0 || d.move_speed < 0.03) return null;
+	const dirs: MoveDirection[] = ['pan', 'tilt', 'roll', 'zoom', 'travel'];
+	let bestIdx = 0;
+	let bestVal = -1;
+	for (let i = 0; i < 5; i++) {
+		const v = d.move_mix[i] ?? 0;
+		if (v > bestVal) {
+			bestVal = v;
+			bestIdx = i;
+		}
+	}
+	return bestVal >= 40 ? dirs[bestIdx] : null;
+}
+
+export function dominantInstabilityBand(d: SegmentDynamics): 'tremor' | 'sway' | 'bumps' | null {
+	if (d.instability < 0.35) return null;
+	const bands: ('tremor' | 'sway' | 'bumps')[] = ['tremor', 'sway', 'bumps'];
+	let bestIdx = 0;
+	let bestVal = -1;
+	for (let i = 0; i < 3; i++) {
+		const v = d.instability_bands[i] ?? 0;
+		if (v > bestVal) {
+			bestVal = v;
+			bestIdx = i;
+		}
+	}
+	return bestVal >= 40 ? bands[bestIdx] : null;
+}
+
+export function unobservableReasonLabel(reason: UnobservableReason): string {
+	switch (reason) {
+		case 'nonrigid':
+			return 'non-rigid texture (e.g. water/foliage)';
+		case 'featureless':
+			return 'featureless frame';
+		case 'too-fast':
+			return 'too fast / motion blur';
+		case 'signal-loss':
+			return 'signal loss';
+		case 'overlay':
+			return 'screen-locked overlay';
+	}
+}
+
+export function cameraModeLabel(mode: CameraMode, dir?: MoveDirection | null): string {
+	switch (mode) {
+		case 'locked':
+			return 'Locked';
+		case 'hold':
+			return 'Hold';
+		case 'move':
+			if (dir === 'pan') return 'Pan';
+			if (dir === 'tilt') return 'Tilt';
+			if (dir === 'roll') return 'Roll';
+			if (dir === 'zoom') return 'Zoom';
+			if (dir === 'travel') return 'Travel';
+			return 'Move';
+		case 'shaky-move':
+			return dir ? `Shaky ${dir}` : 'Shaky move';
+		case 'chaotic':
+			return 'Shaky';
+		case 'unknown':
+			return 'Uncertain';
+	}
 }
 
 /** Top active analog/digital breakdown tags for hover readout. */
