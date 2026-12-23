@@ -25,7 +25,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use tapelib_core::analysis::{ClipAnalysis, SegmentObservation};
+use tapelib_core::analysis::{ClipAnalysis, SegmentObservation, UnobservableReason};
 use tapelib_media_gstreamer::analyze::analyze_clip;
 
 const W: usize = 640;
@@ -561,6 +561,8 @@ struct WindowStats {
     zoom_rate_max: f32,
     mean_conf_sharp: f32,
     mean_conf_motion: f32,
+    mean_activity: f32,
+    nonrigid_segs: usize,
 }
 
 fn stats_in_window(doc: &ClipAnalysis, t0: f64, t1: f64) -> WindowStats {
@@ -636,6 +638,14 @@ fn stats_in_window(doc: &ClipAnalysis, t0: f64, t1: f64) -> WindowStats {
             .fold(0.0_f32, f32::max),
         mean_conf_sharp: avg(|s| s.confidence.map_or(1.0, |c| c.sharpness)),
         mean_conf_motion: avg(|s| s.confidence.map_or(1.0, |c| c.motion)),
+        mean_activity: avg(|s| s.dynamics.as_ref().map_or(0.0, |d| d.activity)),
+        nonrigid_segs: segs
+            .iter()
+            .filter(|s| {
+                s.dynamics.as_ref().and_then(|d| d.cam_unobservable)
+                    == Some(UnobservableReason::Nonrigid)
+            })
+            .count(),
     }
 }
 
@@ -1852,5 +1862,431 @@ fn zoom_trajectory_and_astra_edge_cases() {
             && fog.mean_analog < 0.15
             && fog.max_shake < 0.10,
         "05 featureless fog/sky fabricated confidence or artifacts: {fog:?}"
+    );
+}
+
+/// Renders a perimeter window frame (textured wooden jambs, sill, corner brackets, latch) in
+/// world space around an inner viewport filled with chaotic moving lake water.
+fn render_window_framed_lake(
+    buf: &mut FrameBuf,
+    t: f32,
+    tx: f32,
+    ty: f32,
+    scale: f32,
+    roll: f32,
+    wave_speed: f32,
+    glint_strength: f32,
+) {
+    let half_w = W as f32 * 0.5;
+    let half_h = H as f32 * 0.5;
+    let inv_s = 1.0 / scale.max(0.1);
+    let (sa, ca) = roll.sin_cos();
+    let uv_w = W / 2;
+
+    // Inner glass opening in world coordinates (outer ~18% is the rigid wooden window frame, so
+    // even zoomed in 1.20x the perimeter jambs & sill stay ~11% wide inside the viewport!)
+    let open_x0 = W as f32 * 0.18;
+    let open_x1 = W as f32 * 0.82;
+    let open_y0 = H as f32 * 0.18;
+    let open_y1 = H as f32 * 0.82;
+
+    for py in 0..H {
+        let cy = py as f32 - half_h;
+        let row = py * W;
+        let uv_row = (py / 2) * uv_w;
+        for px in 0..W {
+            let cx = px as f32 - half_w;
+            let wx = (cx * ca - cy * sa) * inv_s + half_w + tx;
+            let wy = (cx * sa + cy * ca) * inv_s + half_h + ty;
+
+            let inside_glass = wx >= open_x0 && wx <= open_x1 && wy >= open_y0 && wy <= open_y1;
+            let (luma, u, v) = if inside_glass {
+                // Multi-directional turbulent lake water + bright moving glints filling the pane
+                let w1 = sample_water_y(wx, wy + H as f32 * 0.35, t, wave_speed, glint_strength);
+                let w2 = sample_water_y(
+                    -wx * 0.85 + 90.0,
+                    wy * 1.15 + H as f32 * 0.42,
+                    t * 1.17 + 0.8,
+                    wave_speed * 0.9,
+                    glint_strength * 0.8,
+                );
+                (
+                    (0.55 * w1 + 0.45 * w2).clamp(22.0, 246.0) as u8,
+                    142u8,
+                    114u8,
+                )
+            } else {
+                // Textured wood window jambs + sill + corner joints + hardware latch (strong 2D corners!)
+                let grain = fbm(wx * 0.11, wy * 0.045);
+                let bevel = ((wx - open_x0).abs() < 6.0
+                    || (wx - open_x1).abs() < 6.0
+                    || (wy - open_y0).abs() < 6.0
+                    || (wy - open_y1).abs() < 6.0) as u8;
+                let corner_screw = ((((wx - open_x0 * 0.5).abs() < 4.5
+                    || (wx - (W as f32 - open_x0 * 0.5)).abs() < 4.5)
+                    && ((wy - open_y0 * 0.5).abs() < 4.5
+                        || (wy - (H as f32 - open_y0 * 0.5)).abs() < 4.5
+                        || (wy - half_h).abs() < 5.0))
+                    || ((wy - (open_y1 + 22.0)).abs() < 5.0 && ((wx as i32).rem_euclid(52) < 9)))
+                    as u8;
+                let base = 42.0
+                    + 34.0 * grain
+                    + if bevel == 1 { 46.0 } else { 0.0 }
+                    + if corner_screw == 1 { 88.0 } else { 0.0 };
+                (base.clamp(18.0, 215.0) as u8, 118u8, 138u8)
+            };
+            buf.y[row + px] = luma;
+            if (px & 1) == 0 && (py & 1) == 0 {
+                buf.u[uv_row + px / 2] = u;
+                buf.v[uv_row + px / 2] = v;
+            }
+        }
+    }
+}
+
+/// Round-5 General OOD & Cadence-Invariance Suite (`clip-quality` v6):
+/// 1. **Window-framed lake (16 s)**:
+///    - `0–4 s`: Locked camera looking out a textured window at gusty moving water (must be
+///      Locked with high orthogonal `activity`, zero false motion/shake!).
+///    - `4–8 s`: Slow zoom-out (`1.28x -> 1.00x`) with moving water inside the window (zero false shake!).
+///    - `8–11 s`: ONE genuine handheld shake (`5.9 Hz + 2.8 Hz` — must be pure Shake, low Motion!).
+///    - `11–16 s`: Settled back on window after shake (window must NOT be erased by OSD mask!).
+/// 2. **OOD Motion & FPV Reel (20 s)**:
+///    - `0–4 s`: Rule-of-thirds lake (30% sky / 12% thin shore / 58% chaotic waves) on tripod.
+///    - `4–8 s`: Smooth human bell-curve pan (`0 -> peak -> 0`) across landscape.
+///    - `8–12 s`: Quick deliberate single reframe (`0.65 s` S-curve shift then hold).
+///    - `12–16.5 s`: Fast noisy analog FPV banked flight + Betaflight OSD + rolling band + combing
+///      (must keep high confidence — NOT falsely striped! — and detect smooth flight).
+///    - `16.5–20 s`: Violent FPV crash impact + tumble (must detect impact + high shake).
+/// 3. **Full-frame chaotic multi-directional water (4 s)**:
+///    - Zero rigid anchors anywhere -> camera must report `Nonrigid` uncertainty (never fake shake!)
+///      while orthogonal scene `activity` stays high!
+/// 4. **59 s vs 61 s Cadence-Invariance Subtest**:
+///    - Identical telephoto-jitter footage at 59 s (6 fps) vs 61 s (3 fps) must produce matching
+///      shake scores within `0.15` (proving native micro-pairs eliminate cadence-cliff drift!).
+#[test]
+#[allow(clippy::similar_names)]
+fn window_water_ood_and_cadence_invariance_suite() {
+    tapelib_media_gstreamer::init().unwrap();
+    let (_tmp, dir) = output_dir();
+    let landscape = WorldCanvas::landscape();
+
+    // ── Part 1: Window-framed lake (16 s) ─────────────────────────────────────────────────────
+    let win_mp4 = dir.join("ood_window_lake.mp4");
+    let win_json = dir.join("ood_window_lake.json");
+    encode_mp4(&win_mp4, 16 * FPS, |f, buf| {
+        let t = f as f32 / FPS as f32;
+        if t < 4.0 {
+            render_window_framed_lake(buf, t, 0.0, 0.0, 1.24, 0.0, 2.0, 1.0);
+        } else if t < 8.0 {
+            let p = smoothstep((t - 4.0) / 4.0);
+            let zoom = 1.24 - 0.24 * p;
+            render_window_framed_lake(buf, t, 0.0, 0.0, zoom, 0.0, 1.7, 0.9);
+        } else if t < 11.0 {
+            let lt = t - 8.0;
+            let env = smoothstep(lt / 0.25) * smoothstep((3.0 - lt) / 0.25);
+            let tx = env * (18.0 * (lt * 23.0).sin() + 11.0 * (lt * 37.0).cos());
+            let ty = env * (14.0 * (lt * 29.0).cos() + 8.0 * (lt * 43.0).sin());
+            let roll = env * 0.045 * (lt * 19.0).sin();
+            render_window_framed_lake(buf, t, tx, ty, 1.0, roll, 1.6, 0.9);
+        } else {
+            render_window_framed_lake(buf, t, 0.0, 0.0, 1.0, 0.0, 1.9, 1.0);
+        }
+    });
+    let win_doc = analyze_clip(&win_mp4, &win_json).expect("analyze window-framed lake");
+    let w_locked = stats_in_window(&win_doc, 0.5, 3.5);
+    let w_zoom = stats_in_window(&win_doc, 4.5, 7.5);
+    let w_shake = stats_in_window(&win_doc, 8.4, 10.6);
+    let w_after = stats_in_window(&win_doc, 11.6, 15.4);
+    println!("\n=== OOD PART 1: WINDOW-FRAMED LAKE (16s) ===");
+    println!(
+        "0.5-3.5  locked_window_water | mot={:.2} shkX={:.2} act={:.2} confM={:.2}",
+        w_locked.mean_motion, w_locked.max_shake, w_locked.mean_activity, w_locked.mean_conf_motion
+    );
+    println!(
+        "4.5-7.5  zoom_out_window     | mot={:.2} shkX={:.2} act={:.2} z={:.2}..{:.2}x",
+        w_zoom.mean_motion,
+        w_zoom.max_shake,
+        w_zoom.mean_activity,
+        w_zoom.zoom_min,
+        w_zoom.zoom_max
+    );
+    println!(
+        "8.4-10.6 genuine_shake       | mot={:.2} shkM={:.2} shkX={:.2} shaky={}",
+        w_shake.mean_motion, w_shake.mean_shake, w_shake.max_shake, w_shake.shaky_segs
+    );
+    println!(
+        "11.6-15.4 settled_after      | mot={:.2} shkX={:.2} act={:.2} confM={:.2}",
+        w_after.mean_motion, w_after.max_shake, w_after.mean_activity, w_after.mean_conf_motion
+    );
+    assert!(
+        w_locked.mean_motion < 0.06
+            && w_locked.max_shake < 0.12
+            && w_locked.mean_activity >= 0.10
+            && w_locked.mean_conf_motion >= 0.50,
+        "Window-framed locked water leaked into camera motion/shake: {w_locked:?}"
+    );
+    assert!(
+        w_zoom.max_shake < 0.14 && w_zoom.mean_motion < 0.10,
+        "Window-framed zoom-out triggered false shake: {w_zoom:?}"
+    );
+    assert!(
+        w_shake.max_shake >= 0.45 && w_shake.mean_motion < 0.16 && w_shake.shaky_segs >= 2,
+        "Window-framed genuine shake missed or bled into smooth motion: {w_shake:?}"
+    );
+    assert!(
+        w_after.mean_motion < 0.06 && w_after.max_shake < 0.12 && w_after.mean_conf_motion >= 0.50,
+        "Window-framed settled_after regressed (window erased by OSD mask?): {w_after:?}"
+    );
+
+    // ── Part 2: Rule-of-thirds lake, bell pan, quick reframe, noisy analog FPV + crash (20 s) ─
+    let ood_mp4 = dir.join("ood_motion_and_fpv.mp4");
+    let ood_json = dir.join("ood_motion_and_fpv.json");
+    let mut prev_fpv_buf = FrameBuf::new();
+    encode_mp4(&ood_mp4, 20 * FPS, |f, buf| {
+        let t = f as f32 / FPS as f32;
+        if t < 4.0 {
+            // Rule-of-thirds lake: 30% sky, 12% thin rocky shore (0.30..0.42), 58% chaotic waves
+            let uv_w = W / 2;
+            for py in 0..H {
+                let ny = py as f32 / H as f32;
+                let row = py * W;
+                let uv_row = (py / 2) * uv_w;
+                for px in 0..W {
+                    let (y, u, v) = if ny < 0.30 {
+                        let sky = 186.0 - ny * 40.0;
+                        (sky as u8, 138u8, 118u8)
+                    } else if ny < 0.42 {
+                        let rock = landscape.sample_y(px as f32, (ny - 0.15) * H as f32);
+                        (rock as u8, 116u8, 136u8)
+                    } else {
+                        let w1 = sample_water_y(px as f32, py as f32, t, 2.0, 1.0);
+                        let w2 = sample_water_y(
+                            -(px as f32) * 0.8 + 70.0,
+                            py as f32 * 1.1,
+                            t * 1.15,
+                            1.8,
+                            0.9,
+                        );
+                        (
+                            (0.55 * w1 + 0.45 * w2).clamp(24.0, 245.0) as u8,
+                            142u8,
+                            114u8,
+                        )
+                    };
+                    buf.y[row + px] = y;
+                    if (px & 1) == 0 && (py & 1) == 0 {
+                        buf.u[uv_row + px / 2] = u;
+                        buf.v[uv_row + px / 2] = v;
+                    }
+                }
+            }
+        } else if t < 8.0 {
+            // Smooth human bell-curve pan (0 -> peak -> 0)
+            let p = ((t - 4.0) / 4.0).clamp(0.0, 1.0);
+            let s = 0.5 - 0.5 * (p * std::f32::consts::PI).cos();
+            let tx = -110.0 + 220.0 * s;
+            render_canvas(buf, &landscape, tx, 0.0, 1.05, 0.0);
+        } else if t < 12.0 {
+            // Quick deliberate single reframe (0.65 s S-curve shift then locked hold)
+            let lt = t - 8.0;
+            let p = smoothstep(((lt - 1.1) / 0.65).clamp(0.0, 1.0));
+            let tx = -55.0 + 110.0 * p;
+            render_canvas(buf, &landscape, tx, 0.0, 1.05, 0.0);
+        } else if t < 16.5 {
+            // Fast noisy analog FPV banked flight + Betaflight OSD + rolling band + field combing
+            let lt = t - 12.0;
+            let frac = (lt / 4.5).clamp(0.0, 1.0);
+            let tx_cur = -115.0 + 230.0 * frac;
+            let ty_cur = 18.0 * (frac * std::f32::consts::PI).sin();
+            let roll_cur = 0.16 * (frac * std::f32::consts::PI).sin();
+            render_canvas(
+                &mut prev_fpv_buf,
+                &landscape,
+                tx_cur - 3.5,
+                ty_cur,
+                1.12,
+                roll_cur,
+            );
+            render_canvas(buf, &landscape, tx_cur, ty_cur, 1.12, roll_cur);
+            for py in (1..H).step_by(2) {
+                let row = py * W;
+                buf.y[row..row + W].copy_from_slice(&prev_fpv_buf.y[row..row + W]);
+            }
+            let mut rng = (f as u64 + 137).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let band_y = ((lt * 150.0) as usize) % (H - 18);
+            for py in 0..H {
+                let in_band = py >= band_y && py < band_y + 16;
+                let row = py * W;
+                for px in 0..W {
+                    let idx = row + px;
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let n = ((rng >> 40) as f32 / 16_777_216.0) - 0.5;
+                    let amp = if in_band { 150.0 } else { 40.0 };
+                    buf.y[idx] = (f32::from(buf.y[idx]) + n * amp).clamp(0.0, 255.0) as u8;
+                }
+            }
+            draw_betaflight_osd(buf);
+        } else {
+            // Violent FPV crash impact + tumble + OSD
+            let lt = t - 16.5;
+            if lt < 0.7 {
+                render_canvas(buf, &landscape, 115.0 + lt * 35.0, 0.0, 1.12, 0.0);
+            } else {
+                let ct = lt - 0.7;
+                let tx = 140.0 + 95.0 * (ct * 19.0).sin();
+                let ty = 65.0 * (ct * 23.0).cos();
+                let roll = ct * 5.2;
+                render_canvas(buf, &landscape, tx, ty, 1.18, roll);
+            }
+            draw_betaflight_osd(buf);
+        }
+    });
+    let ood_doc = analyze_clip(&ood_mp4, &ood_json).expect("analyze OOD motion/FPV reel");
+    let st_thirds = stats_in_window(&ood_doc, 0.4, 3.6);
+    let st_bell = stats_in_window(&ood_doc, 4.5, 7.5);
+    let st_reframe = stats_in_window(&ood_doc, 8.4, 11.6);
+    let st_fpv = stats_in_window(&ood_doc, 12.4, 16.1);
+    let st_crash = stats_in_window(&ood_doc, 16.6, 19.6);
+    println!("\n=== OOD PART 2: THIRDS / BELL PAN / REFRAME / ANALOG FPV + CRASH (20s) ===");
+    println!(
+        "0.4-3.6   rule_of_thirds_lake | mot={:.2} shkX={:.2} act={:.2}",
+        st_thirds.mean_motion, st_thirds.max_shake, st_thirds.mean_activity
+    );
+    println!(
+        "4.5-7.5   bell_curve_pan      | mot={:.2} shkX={:.2}",
+        st_bell.mean_motion, st_bell.max_shake
+    );
+    println!(
+        "8.4-11.6  quick_reframe       | mot={:.2} shkX={:.2} imp={}",
+        st_reframe.mean_motion, st_reframe.max_shake, st_reframe.impacts
+    );
+    println!(
+        "12.4-16.1 analog_fpv_osd      | mot={:.2} shkX={:.2} anlg={:.2} confM={:.2} confS={:.2} imp={}",
+        st_fpv.mean_motion,
+        st_fpv.max_shake,
+        st_fpv.mean_analog,
+        st_fpv.mean_conf_motion,
+        st_fpv.mean_conf_sharp,
+        st_fpv.impacts
+    );
+    println!(
+        "16.6-19.6 fpv_crash_tumble    | shkX={:.2} imp={}",
+        st_crash.max_shake, st_crash.impacts
+    );
+    assert!(
+        st_thirds.mean_motion < 0.06
+            && st_thirds.max_shake < 0.12
+            && st_thirds.mean_activity >= 0.08,
+        "Rule-of-thirds lake leaked water into camera motion/shake: {st_thirds:?}"
+    );
+    assert!(
+        st_bell.mean_motion >= 0.10 && st_bell.max_shake < 0.15,
+        "Smooth human bell-curve pan leaked into shake: {st_bell:?}"
+    );
+    assert!(
+        st_reframe.max_shake < 0.25 && st_reframe.impacts == 0,
+        "Quick deliberate reframe triggered false shake/impact: {st_reframe:?}"
+    );
+    assert!(
+        st_fpv.mean_conf_motion >= 0.45
+            && st_fpv.mean_conf_sharp >= 0.45
+            && st_fpv.mean_analog >= 0.35
+            && st_fpv.mean_motion >= 0.10
+            && st_fpv.max_shake < 0.22
+            && st_fpv.impacts == 0,
+        "Analog FPV flight collapsed confidence (striped!) or mis-scored: {st_fpv:?}"
+    );
+    assert!(
+        st_crash.impacts >= 1 && st_crash.max_shake >= 0.55,
+        "Analog FPV crash failed to trigger impact + high shake: {st_crash:?}"
+    );
+
+    // ── Part 3: Full-frame chaotic multi-directional water (4 s, zero rigid anchors) ──────────
+    let water_mp4 = dir.join("ood_full_frame_chaotic_water.mp4");
+    let water_json = dir.join("ood_full_frame_chaotic_water.json");
+    encode_mp4(&water_mp4, 4 * FPS, |f, buf| {
+        let t = f as f32 / FPS as f32;
+        let uv_w = W / 2;
+        for py in 0..H {
+            let row = py * W;
+            let uv_row = (py / 2) * uv_w;
+            for px in 0..W {
+                // Opposing traveling waves so no single rigid translation explains the frame
+                let w1 = sample_water_y(px as f32, py as f32 + 120.0, t, 2.2, 1.0);
+                let w2 = sample_water_y(-(px as f32) + 210.0, py as f32 + 90.0, t * 1.23, 2.1, 1.0);
+                let w3 = sample_water_y(
+                    py as f32 * 1.4,
+                    -(px as f32) * 0.7 + 140.0,
+                    t * 0.9,
+                    1.8,
+                    0.7,
+                );
+                buf.y[row + px] = (0.40 * w1 + 0.35 * w2 + 0.25 * w3).clamp(22.0, 246.0) as u8;
+                if (px & 1) == 0 && (py & 1) == 0 {
+                    buf.u[uv_row + px / 2] = 144;
+                    buf.v[uv_row + px / 2] = 112;
+                }
+            }
+        }
+    });
+    let water_doc =
+        analyze_clip(&water_mp4, &water_json).expect("analyze full-frame chaotic water");
+    let st_water = stats_in_window(&water_doc, 0.4, 3.6);
+    println!("\n=== OOD PART 3: FULL-FRAME CHAOTIC WATER (4s) ===");
+    println!(
+        "0.4-3.6   chaotic_water       | mot={:.2} shkX={:.2} act={:.2} confM={:.2} nonrigid_segs={}",
+        st_water.mean_motion,
+        st_water.max_shake,
+        st_water.mean_activity,
+        st_water.mean_conf_motion,
+        st_water.nonrigid_segs
+    );
+    assert!(
+        st_water.max_shake < 0.12
+            && st_water.mean_activity >= 0.15
+            && (st_water.nonrigid_segs >= 1 || st_water.mean_conf_motion < 0.30),
+        "Full-frame chaotic water fabricated camera confidence/shake instead of Nonrigid + Activity: {st_water:?}"
+    );
+
+    // ── Part 4: 59 s (6 fps) vs 61 s (3 fps) Cadence-Invariance Subtest ───────────────────────
+    // Identical telephoto-jitter window (`10–18 s`) inside a 59 s clip vs a 61 s clip.
+    let render_cadence = |f: usize, buf: &mut FrameBuf| {
+        let t = f as f32 / FPS as f32;
+        if (10.0..18.0).contains(&t) {
+            let lt = t - 10.0;
+            let tx = 6.0 * (lt * 37.0).sin() + 4.0 * (lt * 23.0).cos();
+            let ty = 5.5 * (lt * 43.0).cos() + 3.5 * (lt * 29.0).sin();
+            let roll = 0.015 * (lt * 31.0).sin();
+            render_canvas(buf, &landscape, tx, ty, 1.5, roll);
+        } else {
+            render_canvas(buf, &landscape, 0.0, 0.0, 1.5, 0.0);
+        }
+    };
+    let c59_mp4 = dir.join("ood_cadence_59s.mp4");
+    let c59_json = dir.join("ood_cadence_59s.json");
+    let c61_mp4 = dir.join("ood_cadence_61s.mp4");
+    let c61_json = dir.join("ood_cadence_61s.json");
+    encode_mp4(&c59_mp4, 59 * FPS, render_cadence);
+    encode_mp4(&c61_mp4, 61 * FPS, render_cadence);
+    let doc59 = analyze_clip(&c59_mp4, &c59_json).expect("analyze 59s cadence clip");
+    let doc61 = analyze_clip(&c61_mp4, &c61_json).expect("analyze 61s cadence clip");
+    let j59 = stats_in_window(&doc59, 11.0, 17.0);
+    let j61 = stats_in_window(&doc61, 11.0, 17.0);
+    println!("\n=== OOD PART 4: 59s (6fps) vs 61s (3fps) CADENCE INVARIANCE ===");
+    println!(
+        "59s (6fps) jitter | shkM={:.2} shkX={:.2} mot={:.2}",
+        j59.mean_shake, j59.max_shake, j59.mean_motion
+    );
+    println!(
+        "61s (3fps) jitter | shkM={:.2} shkX={:.2} mot={:.2}",
+        j61.mean_shake, j61.max_shake, j61.mean_motion
+    );
+    assert!(
+        j59.max_shake >= 0.70
+            && j61.max_shake >= 0.70
+            && (j59.mean_shake - j61.mean_shake).abs() <= 0.15
+            && (j59.max_shake - j61.max_shake).abs() <= 0.15,
+        "59s vs 61s cadence invariance broke across the 60s sampling cliff: 59s={j59:?}, 61s={j61:?}"
     );
 }
