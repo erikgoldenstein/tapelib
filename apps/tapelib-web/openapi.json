@@ -5912,6 +5912,17 @@
               "$ref": "#/components/schemas/IngestMetaSummary"
             }
           },
+          "lens_estimate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LensEstimate",
+                "description": "Full-frame (35mm) equivalent lens focal length & angle estimate (metadata + visual video cues)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "level": {
             "$ref": "#/components/schemas/Level"
           },
@@ -7048,6 +7059,111 @@
             "type": "string"
           }
         }
+      },
+      "LensAngleClass": {
+        "type": "string",
+        "description": "Broad photographic angle-of-view bucket in 35mm full-frame equivalent terms.",
+        "enum": [
+          "ultra-wide",
+          "wide",
+          "standard",
+          "telephoto",
+          "super-telephoto"
+        ]
+      },
+      "LensEstimate": {
+        "type": "object",
+        "description": "Final full-frame equivalent lens angle estimate surfaced to API clients and UI.",
+        "required": [
+          "focal_mm_ff",
+          "focal_min_mm_ff",
+          "focal_max_mm_ff",
+          "horizontal_fov_deg",
+          "angle_class",
+          "source",
+          "crop_factor",
+          "confidence",
+          "evidence"
+        ],
+        "properties": {
+          "angle_class": {
+            "$ref": "#/components/schemas/LensAngleClass",
+            "description": "Standard angle-of-view class (`ultra-wide`, `wide`, `standard`, `telephoto`, `super-telephoto`)."
+          },
+          "confidence": {
+            "type": "number",
+            "format": "float",
+            "description": "Confidence in `[0.0, 1.0]`."
+          },
+          "crop_factor": {
+            "type": "number",
+            "format": "float",
+            "description": "Sensor crop factor used to normalize physical focal lengths to 35mm full frame."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Human-readable explanation of how the estimate was computed."
+          },
+          "focal_max_mm_ff": {
+            "type": "number",
+            "format": "float",
+            "description": "Upper bound of the estimated focal range (35mm FF eq. mm)."
+          },
+          "focal_min_mm_ff": {
+            "type": "number",
+            "format": "float",
+            "description": "Lower bound of the estimated focal range (35mm FF eq. mm)."
+          },
+          "focal_mm_ff": {
+            "type": "number",
+            "format": "float",
+            "description": "Point estimate in 35mm full-frame equivalent millimeters."
+          },
+          "horizontal_fov_deg": {
+            "type": "number",
+            "format": "float",
+            "description": "Estimated horizontal field of view in degrees (36mm full-frame sensor width)."
+          },
+          "lens_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lens model string from metadata when known."
+          },
+          "prior_range_mm_ff": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "number",
+                "format": "float"
+              },
+              {
+                "type": "number",
+                "format": "float"
+              }
+            ],
+            "description": "Metadata zoom range prior in 35mm FF equivalent mm, if available."
+          },
+          "source": {
+            "$ref": "#/components/schemas/LensEstimateSource",
+            "description": "Provenance of the estimate (`metadata-exact`, `visual-with-metadata-prior`, `metadata-range-only`, `visual-only`)."
+          }
+        }
+      },
+      "LensEstimateSource": {
+        "type": "string",
+        "description": "How the final lens angle estimate was derived.",
+        "enum": [
+          "metadata-exact",
+          "visual-with-metadata-prior",
+          "metadata-range-only",
+          "visual-only"
+        ]
       },
       "Level": {
         "type": "string",

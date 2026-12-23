@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::observation::{
-    AUDIO_ENERGY_SCHEMA, MARKER_DETECTED_SCHEMA, QUALITY_IMPACT_SCHEMA, QUALITY_SEGMENT_SCHEMA,
-    QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
+    AUDIO_ENERGY_SCHEMA, LENS_FOCAL_EQUIV_SCHEMA, MARKER_DETECTED_SCHEMA, QUALITY_IMPACT_SCHEMA,
+    QUALITY_SEGMENT_SCHEMA, QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
 };
 
 /// Broad media category used consistently across analysis, derivatives, and views.
@@ -256,6 +256,12 @@ pub fn clip_quality_manifest() -> AnalyzerManifest {
                 required_fields: Vec::new(),
                 allowed_types: BTreeMap::new(),
             },
+            OutputSchemaSpec {
+                kind: LENS_FOCAL_EQUIV_SCHEMA.0.into(),
+                schema: LENS_FOCAL_EQUIV_SCHEMA.1,
+                required_fields: Vec::new(),
+                allowed_types: BTreeMap::new(),
+            },
         ],
         parameters: params,
         model_revision: None,
@@ -275,6 +281,7 @@ pub fn is_builtin_schema(kind: &str, schema: u32) -> bool {
             || (k, s) == SPEECH_SEGMENT_SCHEMA
             || (k, s) == MARKER_DETECTED_SCHEMA
             || (k, s) == AUDIO_ENERGY_SCHEMA
+            || (k, s) == LENS_FOCAL_EQUIV_SCHEMA
     )
 }
 

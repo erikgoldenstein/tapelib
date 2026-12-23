@@ -1859,6 +1859,7 @@ export interface components {
             holder?: components["schemas"]["ContentHolder"] | null;
             id: components["schemas"]["ContentId"];
             ingests: components["schemas"]["IngestMetaSummary"][];
+            lens_estimate?: components["schemas"]["LensEstimate"] | null;
             level: components["schemas"]["Level"];
             media?: components["schemas"]["MediaInspection"] | null;
             media_error?: string | null;
@@ -2214,6 +2215,62 @@ export interface components {
             state: string;
             updated_at: string;
         };
+        /**
+         * @description Broad photographic angle-of-view bucket in 35mm full-frame equivalent terms.
+         * @enum {string}
+         */
+        LensAngleClass: "ultra-wide" | "wide" | "standard" | "telephoto" | "super-telephoto";
+        /** @description Final full-frame equivalent lens angle estimate surfaced to API clients and UI. */
+        LensEstimate: {
+            /** @description Standard angle-of-view class (`ultra-wide`, `wide`, `standard`, `telephoto`, `super-telephoto`). */
+            angle_class: components["schemas"]["LensAngleClass"];
+            /**
+             * Format: float
+             * @description Confidence in `[0.0, 1.0]`.
+             */
+            confidence: number;
+            /**
+             * Format: float
+             * @description Sensor crop factor used to normalize physical focal lengths to 35mm full frame.
+             */
+            crop_factor: number;
+            /** @description Human-readable explanation of how the estimate was computed. */
+            evidence: string;
+            /**
+             * Format: float
+             * @description Upper bound of the estimated focal range (35mm FF eq. mm).
+             */
+            focal_max_mm_ff: number;
+            /**
+             * Format: float
+             * @description Lower bound of the estimated focal range (35mm FF eq. mm).
+             */
+            focal_min_mm_ff: number;
+            /**
+             * Format: float
+             * @description Point estimate in 35mm full-frame equivalent millimeters.
+             */
+            focal_mm_ff: number;
+            /**
+             * Format: float
+             * @description Estimated horizontal field of view in degrees (36mm full-frame sensor width).
+             */
+            horizontal_fov_deg: number;
+            /** @description Lens model string from metadata when known. */
+            lens_label?: string | null;
+            /** @description Metadata zoom range prior in 35mm FF equivalent mm, if available. */
+            prior_range_mm_ff?: [
+                number,
+                number
+            ] | null;
+            /** @description Provenance of the estimate (`metadata-exact`, `visual-with-metadata-prior`, `metadata-range-only`, `visual-only`). */
+            source: components["schemas"]["LensEstimateSource"];
+        };
+        /**
+         * @description How the final lens angle estimate was derived.
+         * @enum {string}
+         */
+        LensEstimateSource: "metadata-exact" | "visual-with-metadata-prior" | "metadata-range-only" | "visual-only";
         /**
          * @description What the user is told. Ordered: a higher level implies every lower one.
          * @enum {string}

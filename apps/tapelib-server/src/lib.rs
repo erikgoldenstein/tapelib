@@ -1296,11 +1296,13 @@ async fn content_metadata(
         st.media.peek_inspect(c).map(Ok)
     };
     let lut_cat = tapelib_store::luts::load_catalog(&st.cfg.root).ok();
+    let visual_lens = st.analysis.latest_lens_signal(c);
     Ok(Json(media::finalize_metadata(
         snap,
         inspect_res,
         lut_cat.as_ref(),
         q.project.as_deref(),
+        visual_lens.as_ref(),
     )))
 }
 

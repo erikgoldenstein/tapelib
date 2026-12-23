@@ -10,6 +10,7 @@ pub mod derive;
 pub mod hw;
 pub mod inputs;
 pub mod inspect;
+pub mod lens;
 pub mod live;
 pub mod player;
 pub mod proxy;

@@ -17,6 +17,7 @@ pub const SCENE_CUT_SCHEMA: (&str, u32) = ("scene.cut", 1);
 pub const SPEECH_SEGMENT_SCHEMA: (&str, u32) = ("speech.segment", 1);
 pub const MARKER_DETECTED_SCHEMA: (&str, u32) = ("marker.detected", 1);
 pub const AUDIO_ENERGY_SCHEMA: (&str, u32) = ("audio.energy", 1);
+pub const LENS_FOCAL_EQUIV_SCHEMA: (&str, u32) = crate::lens::LENS_FOCAL_EQUIV_SCHEMA;
 
 /// One validated observation line in `observations.jsonl`.
 ///

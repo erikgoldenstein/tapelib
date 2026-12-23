@@ -99,14 +99,24 @@ pub fn analyze_clip_jsonl(src: &Path, out_jsonl: &Path) -> Result<AnalyzeJsonlMe
     let (aw, ah) = analysis_dims(info.width, info.height);
 
     let is_sparse = dur > 180.0;
-    let samples = if is_sparse {
+    let (samples, lens_signal) = if is_sparse {
         sample_paired_bursts(src, aw, ah, dur)?
     } else {
         sample_sequential(src, aw, ah, dur)?
     };
     let sampled_frames = samples.len() as u64;
     let analysis = build_clip_analysis(dur, &samples);
-    let observations = clip_analysis_to_observations(&analysis);
+    let mut observations = clip_analysis_to_observations(&analysis);
+    if let Some(sig) = lens_signal {
+        observations.push(tapelib_analysis::observation::ObservationEnvelope {
+            kind: tapelib_analysis::lens::LENS_FOCAL_EQUIV_SCHEMA.0.to_owned(),
+            schema: tapelib_analysis::lens::LENS_FOCAL_EQUIV_SCHEMA.1,
+            start_us: None,
+            end_us: None,
+            confidence: Some(f64::from(sig.confidence)),
+            payload: serde_json::to_value(&sig)?,
+        });
+    }
 
     let mut body = String::new();
     for obs in &observations {
@@ -165,7 +175,7 @@ pub fn analyze_clip(src: &Path, out_json: &Path) -> Result<ClipAnalysis> {
     let dur = info.duration_s.max(0.1);
     let (aw, ah) = analysis_dims(info.width, info.height);
 
-    let samples = if dur <= 180.0 {
+    let (samples, _lens) = if dur <= 180.0 {
         sample_sequential(src, aw, ah, dur)?
     } else {
         sample_paired_bursts(src, aw, ah, dur)?
@@ -186,7 +196,15 @@ fn analysis_dims(src_w: u32, src_h: u32) -> (usize, usize) {
     (tw as usize, th as usize)
 }
 
-fn sample_sequential(src: &Path, aw: usize, ah: usize, dur: f64) -> Result<Vec<FrameSample>> {
+fn sample_sequential(
+    src: &Path,
+    aw: usize,
+    ah: usize,
+    dur: f64,
+) -> Result<(
+    Vec<FrameSample>,
+    Option<tapelib_analysis::lens::VisualLensSignal>,
+)> {
     let (fps_n, fps_d) = if dur <= 60.0 {
         (6, 1)
     } else if dur <= 120.0 {
@@ -242,12 +260,20 @@ fn sample_sequential(src: &Path, aw: usize, ah: usize, dur: f64) -> Result<Vec<F
         samples.push(tracker.push_native_frame(&frame, time_s, true));
     }
     let _ = pipeline.set_state(gst::State::Null);
-    Ok(samples)
+    Ok((samples, tracker.finish_lens_signal()))
 }
 
 /// For long clips (>3 min), seeks to 45 evenly spaced timestamps and decodes a 5-frame burst
 /// (~6 fps, ~0.83s per burst) so smooth-trajectory shake regression has real multi-frame support!
-fn sample_paired_bursts(src: &Path, aw: usize, ah: usize, dur: f64) -> Result<Vec<FrameSample>> {
+fn sample_paired_bursts(
+    src: &Path,
+    aw: usize,
+    ah: usize,
+    dur: f64,
+) -> Result<(
+    Vec<FrameSample>,
+    Option<tapelib_analysis::lens::VisualLensSignal>,
+)> {
     let desc = "filesrc name=src ! decodebin ! videorate drop-only=true ! \
                 video/x-raw,framerate=6/1 ! videoconvert ! \
                 video/x-raw,format=I420 ! appsink name=sink sync=false max-buffers=4";
@@ -315,7 +341,7 @@ fn sample_paired_bursts(src: &Path, aw: usize, ah: usize, dur: f64) -> Result<Ve
         }
     }
     let _ = pipeline.set_state(gst::State::Null);
-    Ok(samples)
+    Ok((samples, tracker.finish_lens_signal()))
 }
 
 /// Parses negotiated `I420` / `GRAY8` buffer layout and limited-vs-full color range from GStreamer caps.
@@ -430,6 +456,8 @@ pub struct FlowTracker {
     chroma_baseline: Option<f32>,
     /// Short sliding window of reliable camera velocity vectors for smooth-trajectory shake.
     traj: VecDeque<TrajPoint>,
+    /// Modular visual lens focal-length estimator reusing decoded luma & patch flow.
+    lens: crate::lens::LensVisualAccumulator,
 }
 
 impl FlowTracker {
@@ -453,7 +481,14 @@ impl FlowTracker {
             osd_mask: vec![false; aw * ah],
             chroma_baseline: None,
             traj: VecDeque::with_capacity(TRAJ_HISTORY_MAX),
+            lens: crate::lens::LensVisualAccumulator::default(),
         }
+    }
+
+    /// Returns the accumulated visual FF-equivalent lens estimate across all observed frames.
+    #[must_use]
+    pub fn finish_lens_signal(&self) -> Option<tapelib_analysis::lens::VisualLensSignal> {
+        self.lens.finish()
     }
 
     pub fn reset_continuity(&mut self) {
@@ -558,6 +593,17 @@ impl FlowTracker {
                 if !contiguous || signal_loss >= 0.65 {
                     self.traj.clear();
                 }
+                self.lens.observe_frame(
+                    &art.clean_y,
+                    self.aw,
+                    self.ah,
+                    &art.corrupt_rows,
+                    &self.osd_mask,
+                    signal_loss,
+                    None,
+                    self.gw,
+                    self.gh,
+                );
                 (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             } else if let (Some(prev_g), Some(prev_h)) = (&self.prev_grid, &self.prev_hist) {
                 let hist_diff: f32 = hist
@@ -575,6 +621,17 @@ impl FlowTracker {
                     &corrupt_grid,
                     &osd_grid,
                     art.noise_sigma,
+                );
+                self.lens.observe_frame(
+                    &art.clean_y,
+                    self.aw,
+                    self.ah,
+                    &art.corrupt_rows,
+                    &self.osd_mask,
+                    signal_loss,
+                    Some(&flow),
+                    self.gw,
+                    self.gh,
                 );
 
                 if flow.confidence < 0.25 {

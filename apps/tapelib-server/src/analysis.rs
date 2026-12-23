@@ -94,6 +94,24 @@ impl AnalysisRuntime {
         })
     }
 
+    /// Reads the latest published `lens.focal_equiv@1` observation for `cid`, if any.
+    #[must_use]
+    pub fn latest_lens_signal(
+        &self,
+        cid: ContentId,
+    ) -> Option<tapelib_analysis::lens::VisualLensSignal> {
+        let store = self.store.lock().ok()?;
+        let run = store.active_run_for(cid, QUALITY_ANALYZER_ID).ok()??;
+        let (_, obs) = store.load_run_observations(&run).ok()?;
+        obs.into_iter().rev().find_map(|o| {
+            if (o.kind.as_str(), o.schema) == tapelib_analysis::lens::LENS_FOCAL_EQUIV_SCHEMA {
+                serde_json::from_value(o.payload).ok()
+            } else {
+                None
+            }
+        })
+    }
+
     /// Intersects worker's advertised analyzers with server-side ACLs and rendition rules.
     /// A worker can NEVER grant itself access by advertising an analyzer it isn't authorized for.
     #[must_use]

@@ -992,6 +992,9 @@ pub struct ContentMetadata {
     /// Default 3D LUT resolved for this clip's camera, color profile, and project context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_lut: Option<tapelib_store::luts::ResolvedLut>,
+    /// Full-frame (35mm) equivalent lens focal length & angle estimate (metadata + visual video cues).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_estimate: Option<tapelib_analysis::lens::LensEstimate>,
     /// Configured clip-analysis executor mode so the clip review page doesn't need to fetch the
     /// full archive's `/v1/analysis` overview just to know whether the host can run analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1505,6 +1508,7 @@ pub fn snapshot_metadata_from_catalog(
         stream_presets: Vec::new(),
         color_profile,
         resolved_lut: None,
+        lens_estimate: None,
         analysis_mode: Some(analysis_mode),
     };
 
@@ -1518,12 +1522,13 @@ pub fn snapshot_metadata_from_catalog(
 }
 
 /// Finalizes `ContentMetadata` with optional GStreamer inspection, camera inference, default LUT
-/// resolution, and stream preset metadata.
+/// resolution, FF-equivalent lens estimation, and stream preset metadata.
 pub fn finalize_metadata(
     mut snap: CatalogMetadataSnapshot,
     inspect_result: Option<Result<MediaInspection, String>>,
     lut_catalog: Option<&tapelib_store::luts::LutCatalog>,
     browsing_project: Option<&str>,
+    visual_lens: Option<&tapelib_analysis::lens::VisualLensSignal>,
 ) -> ContentMetadata {
     if let Some(res) = inspect_result {
         match res {
@@ -1539,6 +1544,14 @@ pub fn finalize_metadata(
         snap.carrier_label.as_deref(),
     )
     .or_else(|| snap.meta.card.as_ref().and_then(|c| c.camera.clone()));
+
+    let lens_prior = tapelib_analysis::lens::extract_lens_prior(
+        snap.meta.probe.as_ref().map(|p| &p.fields),
+        snap.meta.media.as_ref().map(|m| &m.tags),
+        snap.meta.camera.as_ref().map(|c| c.name.as_str()),
+    );
+    snap.meta.lens_estimate =
+        tapelib_analysis::lens::fuse_lens_estimate(lens_prior.as_ref(), visual_lens);
 
     snap.meta.resolved_lut = lut_catalog.and_then(|cat| {
         tapelib_store::luts::resolve_lut(

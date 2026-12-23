@@ -1402,7 +1402,7 @@ impl SimilarityModel {
 }
 
 /// Output of robust patch optical flow + similarity RANSAC between two consecutive grids.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FlowEstimate {
     pub model: SimilarityModel,
     /// Mean displacement disagreement (grid pixels) of reliable matches from the global model
@@ -1410,6 +1410,10 @@ pub struct FlowEstimate {
     pub incoherence_px: f32,
     /// Fraction of reliable patches agreeing with the global similarity model (`0..=1`).
     pub confidence: f32,
+    /// Normalized high-confidence non-OSD patch matches `(nx, ny, du_px, dv_px)` where
+    /// `nx ∈ [-0.5, 0.5]` and `ny ∈ [-0.5, 0.5]` (used by downstream geometry estimators like
+    /// `lens::LensVisualAccumulator` without re-running block matching).
+    pub matches: Vec<(f32, f32, f32, f32)>,
 }
 
 /// Estimates coherent 2D similarity camera motion from `prev` -> `curr` on a `gw × gh` (~112×64)
@@ -1437,6 +1441,7 @@ pub fn estimate_similarity_flow(
         model: SimilarityModel::default(),
         incoherence_px: 0.0,
         confidence: 0.0,
+        matches: Vec::new(),
     };
     if gw < 32 || gh < 24 || prev.len() < gw * gh || curr.len() < gw * gh {
         return empty;
@@ -1577,10 +1582,16 @@ pub fn estimate_similarity_flow(
     let support_frac = (best_inliers.len() as f32 / 10.0).clamp(0.0, 1.0);
     let confidence = (support_frac * (0.5 + 0.5 * inlier_frac)).clamp(0.0, 1.0);
 
+    let norm_matches: Vec<(f32, f32, f32, f32)> = fit_pool
+        .iter()
+        .map(|&(cx, cy, u, v)| (cx / gw as f32, cy / gh as f32, u, v))
+        .collect();
+
     FlowEstimate {
         model: refined,
         incoherence_px,
         confidence,
+        matches: norm_matches,
     }
 }
 

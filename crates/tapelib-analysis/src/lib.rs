@@ -10,6 +10,7 @@
 pub mod candidate;
 pub mod interpreter;
 pub mod key;
+pub mod lens;
 pub mod manifest;
 pub mod marker;
 pub mod observation;

@@ -312,6 +312,17 @@
 					<span class="muted">({meta.resolved_lut.matched_scope})</span>
 				</span>
 			{/if}
+			{#if meta.lens_estimate}
+				{@const lens = meta.lens_estimate}
+				<span
+					class="chip"
+					data-testid="lens-estimate-chip"
+					title={`${lens.evidence} · Horizontal FoV ~${lens.horizontal_fov_deg.toFixed(0)}° · Confidence ${Math.round(lens.confidence * 100)}%`}
+				>
+					<strong>{lens.source === 'metadata-exact' ? '' : '~'}{Math.round(lens.focal_mm_ff)}mm FF eq.</strong>
+					<span class="muted">· {lens.angle_class}</span>
+				</span>
+			{/if}
 			{#if primaryVideo}
 				<span class="chip tabular">{primaryVideo.width}×{primaryVideo.height}{#if primaryVideo.fps > 0} · {primaryVideo.fps.toFixed(primaryVideo.fps % 1 === 0 ? 0 : 2)} fps{/if}</span>
 				<span class="chip">{primaryVideo.codec.replace('video/x-', '').toUpperCase()}</span>
@@ -626,6 +637,26 @@
 					<dd>
 						<strong>{meta.resolved_lut.lut.name}</strong>
 						<span class="muted"> ({meta.resolved_lut.matched_scope})</span>
+					</dd>
+				{/if}
+				{#if meta.lens_estimate}
+					{@const lens = meta.lens_estimate}
+					<dt>Lens angle (35mm FF eq.)</dt>
+					<dd data-testid="lens-estimate-detail">
+						<strong>
+							{lens.source === 'metadata-exact' ? '' : '~'}{lens.focal_mm_ff.toFixed(0)}mm
+						</strong>
+						<span class="muted">
+							({lens.focal_min_mm_ff.toFixed(0)}–{lens.focal_max_mm_ff.toFixed(0)}mm · {lens.angle_class} · ~{lens.horizontal_fov_deg.toFixed(0)}° H-FoV · {Math.round(lens.confidence * 100)}% conf)
+						</span>
+						{#if lens.prior_range_mm_ff}
+							<div class="muted small-note">
+								Prior range: {lens.prior_range_mm_ff[0].toFixed(0)}–{lens.prior_range_mm_ff[1].toFixed(0)}mm FF eq.
+								{#if lens.lens_label}· {lens.lens_label}{/if}
+								(crop {lens.crop_factor.toFixed(2)}×)
+							</div>
+						{/if}
+						<div class="muted small-note">{lens.evidence}</div>
 					</dd>
 				{/if}
 				{#if meta.clip}

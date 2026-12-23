@@ -11,8 +11,9 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use crate::manifest::{AnalyzerManifest, FieldType, OutputSchemaSpec, is_builtin_schema};
 use crate::observation::{
-    AUDIO_ENERGY_SCHEMA, MARKER_DETECTED_SCHEMA, ObservationEnvelope, QUALITY_IMPACT_SCHEMA,
-    QUALITY_SEGMENT_SCHEMA, QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
+    AUDIO_ENERGY_SCHEMA, LENS_FOCAL_EQUIV_SCHEMA, MARKER_DETECTED_SCHEMA, ObservationEnvelope,
+    QUALITY_IMPACT_SCHEMA, QUALITY_SEGMENT_SCHEMA, QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA,
+    SPEECH_SEGMENT_SCHEMA,
 };
 
 /// Operational safety limits enforced while streaming `observations.jsonl`.
@@ -499,6 +500,19 @@ fn validate_builtin_payload(
         (k, s) if (k, s) == AUDIO_ENERGY_SCHEMA => {
             let _ = req_num("rms_db")?;
             let _ = req_num("peak_db")?;
+            Ok(())
+        }
+        (k, s) if (k, s) == LENS_FOCAL_EQUIV_SCHEMA => {
+            let f = req_num("focal_mm_ff")?;
+            if !(6.0..=1500.0).contains(&f) {
+                return Err(format!("focal_mm_ff out of range: {f}"));
+            }
+            let f_min = req_num("focal_min_mm_ff")?;
+            let f_max = req_num("focal_max_mm_ff")?;
+            if f_min <= 0.0 || f_max < f_min {
+                return Err(format!("invalid focal bounds [{f_min}, {f_max}]"));
+            }
+            req_unit_f64("confidence")?;
             Ok(())
         }
         _ => Ok(()),
