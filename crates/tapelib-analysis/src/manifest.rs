@@ -212,13 +212,13 @@ impl AnalyzerManifest {
     }
 }
 
-/// Built-in manifest for `clip-quality` v3 (artifact-decoupled visual analysis).
+/// Built-in manifest for `clip-quality` v4 (artifact-decoupled visual analysis).
 #[must_use]
 pub fn clip_quality_manifest() -> AnalyzerManifest {
     let mut params = BTreeMap::new();
     params.insert(
         "sampling_policy".into(),
-        serde_json::Value::String("artifact-decoupled-v3".into()),
+        serde_json::Value::String("artifact-decoupled-v4".into()),
     );
     params.insert("max_segments".into(), serde_json::json!(64));
     AnalyzerManifest {

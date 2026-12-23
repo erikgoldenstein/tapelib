@@ -74,6 +74,16 @@ pub struct FrameSample {
     pub valid_fraction: f32,
     pub hist_diff: f32,
     pub motion_speed: f32,
+    /// Decomposed camera translation + roll velocity (frame-widths/sec; roll scaled to edge speed)
+    /// used by the non-causal oscillatory shake detector so monotonic slow zooms never trigger shake.
+    pub vel_tx: f32,
+    pub vel_ty: f32,
+    pub vel_rot: f32,
+    pub vel_zoom: f32,
+    /// RANSAC rigid background support for this frame's motion estimate.
+    pub inlier_frac: f32,
+    pub inlier_count: usize,
+    pub inlier_res_px: f32,
     pub flow_jerk: f32,
     pub shake: f32,
     pub impact_evidence: f32,
@@ -508,7 +518,8 @@ impl FlowTracker {
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
-        clippy::too_many_lines
+        clippy::too_many_lines,
+        clippy::similar_names
     )]
     pub fn push_native_frame(
         &mut self,
@@ -587,103 +598,139 @@ impl FlowTracker {
             .is_some_and(|t0| time_s > t0 + 0.005 && time_s - t0 <= 1.2);
         let contiguous = allow_continuity && monotonic_dt && self.prev_grid.is_some();
 
-        let (hist_diff, motion_speed, flow_jerk, shake, impact_evidence, conf_motion, conf_shake) =
-            if !contiguous || signal_loss >= 0.65 || self.prev_signal_loss >= 0.65 {
-                // Reset trajectory on signal loss / gap so recovery never triggers a fake crash!
-                if !contiguous || signal_loss >= 0.65 {
-                    self.traj.clear();
-                }
-                self.lens.observe_frame(
-                    &art.clean_y,
-                    self.aw,
-                    self.ah,
-                    &art.corrupt_rows,
-                    &self.osd_mask,
-                    signal_loss,
-                    None,
-                    self.gw,
-                    self.gh,
-                );
-                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-            } else if let (Some(prev_g), Some(prev_h)) = (&self.prev_grid, &self.prev_hist) {
-                let hist_diff: f32 = hist
-                    .iter()
-                    .zip(prev_h.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .sum();
+        let (
+            hist_diff,
+            motion_speed,
+            vel_tx,
+            vel_ty,
+            vel_rot,
+            vel_zoom,
+            inlier_frac,
+            inlier_count,
+            inlier_res_px,
+            flow_jerk,
+            shake,
+            impact_evidence,
+            conf_motion,
+            conf_shake,
+        ) = if !contiguous || signal_loss >= 0.65 || self.prev_signal_loss >= 0.65 {
+            // Reset trajectory on signal loss / gap so recovery never triggers a fake crash!
+            if !contiguous || signal_loss >= 0.65 {
+                self.traj.clear();
+            }
+            self.lens.observe_frame(
+                &art.clean_y,
+                self.aw,
+                self.ah,
+                &art.corrupt_rows,
+                &self.osd_mask,
+                signal_loss,
+                None,
+                self.gw,
+                self.gh,
+            );
+            (
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            )
+        } else if let (Some(prev_g), Some(prev_h)) = (&self.prev_grid, &self.prev_hist) {
+            let hist_diff: f32 = hist
+                .iter()
+                .zip(prev_h.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum();
 
-                let flow = estimate_similarity_flow(
-                    prev_g,
-                    &grid,
-                    self.gw,
-                    self.gh,
-                    &self.prev_corrupt_grid,
-                    &corrupt_grid,
-                    &osd_grid,
-                    art.noise_sigma,
-                );
-                self.lens.observe_frame(
-                    &art.clean_y,
-                    self.aw,
-                    self.ah,
-                    &art.corrupt_rows,
-                    &self.osd_mask,
-                    signal_loss,
-                    Some(&flow),
-                    self.gw,
-                    self.gh,
-                );
+            let flow = estimate_similarity_flow(
+                prev_g,
+                &grid,
+                self.gw,
+                self.gh,
+                &self.prev_corrupt_grid,
+                &corrupt_grid,
+                &osd_grid,
+                art.noise_sigma,
+            );
+            self.lens.observe_frame(
+                &art.clean_y,
+                self.aw,
+                self.ah,
+                &art.corrupt_rows,
+                &self.osd_mask,
+                signal_loss,
+                Some(&flow),
+                self.gw,
+                self.gh,
+            );
 
-                if flow.confidence < 0.25 {
-                    // Insufficient trackable support (e.g. featureless wall or total occlusion).
-                    self.traj.clear();
-                    (hist_diff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-                } else {
-                    let vel = model_reference_velocities(flow.model, self.gw, self.gh, dt_s as f32);
-                    let rms_v = rms_velocity(&vel);
-                    // 0.70 frame-widths/sec -> 1.0 (fast whip pan / FPV dive).
-                    let motion_speed = (rms_v / 0.70).clamp(0.0, 1.0);
+            if flow.confidence < 0.25 {
+                // Insufficient trackable support (e.g. featureless wall or total occlusion).
+                self.traj.clear();
+                (
+                    hist_diff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                )
+            } else {
+                let dt_f = dt_s as f32;
+                let inv_w_dt = 1.0 / (self.gw as f32 * dt_f).max(1.0);
+                let vel = model_reference_velocities(flow.model, self.gw, self.gh, dt_f);
+                let rms_v = rms_velocity(&vel);
+                // 0.70 frame-widths/sec -> 1.0 (fast whip pan / FPV dive).
+                let motion_speed = (rms_v / 0.70).clamp(0.0, 1.0);
 
-                    // Trajectory deviation (`shake`) & instantaneous acceleration (`flow_jerk`)
-                    // from the local smooth velocity trajectory.
-                    let (flow_jerk, traj_dev, conf_shake_traj) =
-                        trajectory_shake(&self.traj, time_s, &vel);
-                    let incoh_score = ramp(flow.incoherence_px, 0.85, 3.8);
-                    let shake =
-                        (0.72 * ramp(traj_dev, 0.035, 0.30) + 0.28 * incoh_score).clamp(0.0, 1.0);
+                let v_tx = flow.model.tx * inv_w_dt;
+                let v_ty = flow.model.ty * inv_w_dt;
+                let v_rot = flow.model.b / dt_f.max(0.02);
+                let v_zoom = flow.model.a / dt_f.max(0.02);
 
-                    // Independent impact evidence: requires both a sharp reliable velocity change
-                    // AND high trajectory deviation/incoherence (never triggered by snow!).
-                    let delta_v = self
-                        .traj
-                        .back()
-                        .map_or(0.0, |p| velocity_diff_rms(&vel, &p.vel));
-                    let impact_ev = if self.traj.len() >= 2 && flow.confidence >= 0.40 {
-                        ramp(delta_v, 0.24, 0.78) * shake.max(flow_jerk)
+                // Preliminary causal jerk/shake (refined non-causally in `build_clip_analysis`
+                // using centered 3-point interpolation + oscillation-reversal gating).
+                let (flow_jerk, traj_dev, conf_shake_traj) =
+                    trajectory_shake(&self.traj, time_s, &vel);
+                let rigidity =
+                    ramp(flow.inlier_frac, 0.35, 0.70) * ramp(flow.inlier_count as f32, 4.0, 9.0);
+                let jello_gate = ramp(v_tx.hypot(v_ty), 0.08, 0.25);
+                let incoh_score = ramp(flow.incoherence_px, 1.0, 2.8) * jello_gate;
+                let shake = ((0.88 * ramp(traj_dev, 0.085, 0.42) + 0.12 * incoh_score) * rigidity)
+                    .clamp(0.0, 1.0);
+
+                let delta_v = self
+                    .traj
+                    .back()
+                    .map_or(0.0, |p| velocity_diff_rms(&vel, &p.vel));
+                let impact_ev =
+                    if self.traj.len() >= 2 && flow.confidence >= 0.45 && flow.inlier_count >= 8 {
+                        ramp(delta_v, 0.32, 0.85) * shake.max(flow_jerk) * rigidity
                     } else {
                         0.0
                     };
 
-                    if self.traj.len() >= TRAJ_HISTORY_MAX {
-                        self.traj.pop_front();
-                    }
-                    self.traj.push_back(TrajPoint { time_s, vel });
-
-                    let conf_motion = (flow.confidence * (1.0 - signal_loss)).clamp(0.0, 1.0);
-                    let conf_shake = (conf_motion * conf_shake_traj).clamp(0.0, 1.0);
-                    (
-                        hist_diff,
-                        motion_speed,
-                        flow_jerk,
-                        shake,
-                        impact_ev,
-                        conf_motion,
-                        conf_shake,
-                    )
+                if self.traj.len() >= TRAJ_HISTORY_MAX {
+                    self.traj.pop_front();
                 }
-            } else {
-                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-            };
+                self.traj.push_back(TrajPoint { time_s, vel });
+
+                let conf_motion = (flow.confidence * (1.0 - signal_loss)).clamp(0.0, 1.0);
+                let conf_shake = (conf_motion * conf_shake_traj).clamp(0.0, 1.0);
+                (
+                    hist_diff,
+                    motion_speed,
+                    v_tx,
+                    v_ty,
+                    v_rot,
+                    v_zoom,
+                    flow.inlier_frac,
+                    flow.inlier_count,
+                    flow.incoherence_px,
+                    flow_jerk,
+                    shake,
+                    impact_ev,
+                    conf_motion,
+                    conf_shake,
+                )
+            }
+        } else {
+            (
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            )
+        };
 
         self.prev_grid = Some(grid);
         self.prev_corrupt_grid = corrupt_grid;
@@ -717,6 +764,13 @@ impl FlowTracker {
             valid_fraction: art.valid_fraction,
             hist_diff,
             motion_speed,
+            vel_tx,
+            vel_ty,
+            vel_rot,
+            vel_zoom,
+            inlier_frac,
+            inlier_count,
+            inlier_res_px,
             flow_jerk,
             shake,
             impact_evidence,
@@ -1001,6 +1055,15 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         }
     }
 
+    // Refine per-frame shake, jerk, and impact non-causally over the full sample sequence:
+    // 1. Centered 3-point interpolation (`s_i - lerp(s_{i-1}, s_{i+1})`) has ZERO overshoot on
+    //    smooth pan/zoom ease-in & ease-out, while doubling sensitivity to oscillatory jitter!
+    // 2. Separates camera orientation (translation + roll) from smooth radial zoom (`vel_zoom`)
+    //    so a steady camera doing a slow zoom out never registers as shake!
+    // 3. Respects hard scene cuts (`is_cut`) and rigid-background inlier dominance so rippling
+    //    water, passing foreground objects, and single-frame bokeh hiccups cannot fabricate shake.
+    let refined = refine_shake_and_impacts(samples, &is_cut);
+
     // Partition samples into contiguous spans so sparse seek bursts NEVER bridge gaps.
     let mut runs: Vec<(usize, usize, u32)> = Vec::new();
     let mut run_start = 0usize;
@@ -1080,24 +1143,27 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
                 }
                 continue;
             }
+            let (r_shake, r_jerk, r_impact_ev, r_conf_shake) = refined[gidx];
             if s.contiguous && s.confidence.motion >= 0.25 {
                 let wm = s.confidence.motion;
                 motion_num += s.motion_speed * wm;
                 motion_den += wm;
                 motion_samples += 1;
 
-                if s.confidence.shake >= 0.25 {
-                    let ws = s.confidence.shake;
-                    shake_num += s.shake * ws;
+                if r_conf_shake >= 0.25 {
+                    let ws = r_conf_shake;
+                    shake_num += r_shake * ws;
                     shake_den += ws;
-                    shake_peak = shake_peak.max(s.shake);
-                    jerk_peak = jerk_peak.max(s.flow_jerk);
+                    shake_peak = shake_peak.max(r_shake);
+                    jerk_peak = jerk_peak.max(r_jerk);
                 }
 
-                // Impact requires genuine reliable tracking AND strong trajectory-reversal evidence.
+                // Impact requires genuine reliable rigid tracking AND strong sudden trajectory reversal.
                 if !impact
                     && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.50
-                    && (s.impact_evidence >= 0.38 || (s.shake >= 0.62 && s.flow_jerk >= 0.48))
+                    && s.inlier_count >= 8
+                    && s.inlier_frac >= 0.50
+                    && (r_impact_ev >= 0.42 || (r_shake >= 0.68 && r_jerk >= 0.55))
                 {
                     impact = true;
                     impact_times.push((s.time_s * 10.0).round() / 10.0);
@@ -1164,6 +1230,149 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
         scene_cuts,
         impact_times,
     )
+}
+
+/// Non-causal per-frame refinement of `(shake, jerk, impact_evidence, conf_shake)` using centered
+/// 3-point trajectory curvature, oscillation/reversal gating, rigid-background support weighting,
+/// and hard-cut isolation.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn refine_shake_and_impacts(samples: &[FrameSample], is_cut: &[bool]) -> Vec<(f32, f32, f32, f32)> {
+    let n = samples.len();
+    let mut out = vec![(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); n];
+    if n == 0 {
+        return out;
+    }
+
+    // Orientation-velocity vector `(vx, vy, 0.35 * v_rot)` in frame-widths/sec; excludes smooth
+    // radial zoom (`vel_zoom`) so a stable camera performing a slow zoom out never registers shake!
+    let orient_vel = |s: &FrameSample| -> [f32; 3] { [s.vel_tx, s.vel_ty, 0.35 * s.vel_rot] };
+    let v_sub = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
+    let v_norm = |a: [f32; 3]| -> f32 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() };
+    let v_dot = |a: [f32; 3], b: [f32; 3]| -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+
+    let valid_track = |idx: usize| -> bool {
+        let s = &samples[idx];
+        s.contiguous
+            && !is_cut[idx]
+            && s.confidence.motion >= 0.25
+            && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.55
+    };
+
+    // Pass 1: compute raw centered oscillatory shake & velocity-discontinuity jerk per frame.
+    let mut raw_shake = vec![0.0_f32; n];
+    let mut raw_jerk = vec![0.0_f32; n];
+    let mut raw_impact = vec![0.0_f32; n];
+    let mut raw_conf = vec![0.0_f32; n];
+
+    for i in 0..n {
+        if !valid_track(i) {
+            continue;
+        }
+        let s = &samples[i];
+        let v_cur = orient_vel(s);
+        let speed_cur = v_norm(v_cur);
+        // Rigid background dominance: genuine camera shake moves the rigid scene coherently even
+        // when half the frame is dynamic water (`inlier_frac ≈ 0.45`, `inlier_count >= 8`), while
+        // chaotic full-frame ripples or tiny bokeh slivers stay damped.
+        let rigidity = ramp(s.inlier_frac, 0.22, 0.48) * ramp(s.inlier_count as f32, 4.0, 8.0);
+
+        let has_prev = i > 0 && valid_track(i - 1) && (s.time_s - samples[i - 1].time_s) <= 1.2;
+        let has_next = i + 1 < n && valid_track(i + 1) && (samples[i + 1].time_s - s.time_s) <= 1.2;
+
+        // If the camera is essentially stationary across neighbors (e.g. tripod filming water or
+        // moving foreground subject), keep shake strictly 0.
+        if speed_cur < 0.035 && (!has_prev || v_norm(orient_vel(&samples[i - 1])) < 0.035) {
+            raw_conf[i] = (s.confidence.motion * 0.90).clamp(0.0, 1.0);
+            continue;
+        }
+
+        let (jitter, delta_v, conf_traj) = if has_prev && has_next {
+            let sp = &samples[i - 1];
+            let sn = &samples[i + 1];
+            let v_prev = orient_vel(sp);
+            let v_next = orient_vel(sn);
+            let span_t = (sn.time_s - sp.time_s).max(0.02);
+            let alpha = ((s.time_s - sp.time_s) / span_t).clamp(0.1, 0.9) as f32;
+            let v_interp = [
+                v_prev[0] + (v_next[0] - v_prev[0]) * alpha,
+                v_prev[1] + (v_next[1] - v_prev[1]) * alpha,
+                v_prev[2] + (v_next[2] - v_prev[2]) * alpha,
+            ];
+            let centered_dev = v_norm(v_sub(v_cur, v_interp));
+
+            let d1 = v_sub(v_cur, v_prev);
+            let d2 = v_sub(v_next, v_cur);
+            let n1 = v_norm(d1);
+            let n2 = v_norm(d2);
+            // Acceleration direction reversal: +1.0 for oscillatory shake (`+ - +`), ~0.0 for
+            // smooth ease-in/ease-out acceleration!
+            let osc = if n1 > 1e-4 && n2 > 1e-4 {
+                let cos_a = (v_dot(d1, d2) / (n1 * n2)).clamp(-1.0, 1.0);
+                (0.5 * (1.0 - cos_a)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // Direct velocity reversal boost (camera literally snapping backward)
+            let rev_boost = if v_dot(v_cur, v_prev) < -0.002 || v_dot(v_cur, v_next) < -0.002 {
+                1.20_f32
+            } else {
+                1.0_f32
+            };
+            let jitter = centered_dev * (0.20 + 0.80 * osc) * rev_boost;
+            let dv = n1.max(n2 * 0.75);
+            (jitter, dv, 1.0_f32)
+        } else if has_prev {
+            let v_prev = orient_vel(&samples[i - 1]);
+            let dv = v_norm(v_sub(v_cur, v_prev));
+            let reversed = v_dot(v_cur, v_prev) < -0.002;
+            let jitter = if reversed { dv * 0.75 } else { dv * 0.30 };
+            (jitter, dv, 0.65_f32)
+        } else {
+            (0.0, 0.0, 0.35_f32)
+        };
+
+        let jerk = ramp(delta_v, 0.09, 0.45) * rigidity;
+        // Rolling-shutter / jello inlier residual ONLY contributes when the camera is genuinely moving.
+        let jello = ramp(s.inlier_res_px, 1.05, 2.8) * ramp(speed_cur, 0.08, 0.25);
+        let shake = ((0.90 * ramp(jitter, 0.055, 0.26) + 0.10 * jello) * rigidity).clamp(0.0, 1.0);
+
+        // Sudden crash/impact requires strong rigid velocity discontinuity + high shake/jerk.
+        let impact_ev = if has_prev && s.inlier_count >= 8 && s.inlier_frac >= 0.45 {
+            ramp(delta_v, 0.34, 0.85) * shake.max(jerk) * rigidity
+        } else {
+            0.0
+        };
+
+        raw_shake[i] = shake;
+        raw_jerk[i] = jerk;
+        raw_impact[i] = impact_ev;
+        raw_conf[i] = (s.confidence.motion * conf_traj).clamp(0.0, 1.0);
+    }
+
+    // Pass 2: suppress isolated single-frame tracking glitches (e.g. a lone bokeh/leaf occlusion
+    // frame where both neighbors are calm and rigid support is thin), while preserving genuine
+    // multi-frame handheld tremor AND unambiguous high-support hard impacts!
+    for i in 0..n {
+        let prev_s = if i > 0 { raw_shake[i - 1] } else { 0.0 };
+        let next_s = if i + 1 < n { raw_shake[i + 1] } else { 0.0 };
+        let isolated = prev_s < 0.10 && next_s < 0.10;
+        let strong_rigid_support = samples[i].inlier_count >= 12 && samples[i].inlier_frac >= 0.65;
+
+        let (sh, jk, imp) = if isolated && !strong_rigid_support {
+            (raw_shake[i] * 0.30, raw_jerk[i] * 0.30, 0.0)
+        } else if isolated && raw_impact[i] < 0.50 {
+            // Even with good support, a lone 1-frame non-impact blip is damped slightly.
+            (
+                raw_shake[i] * 0.55,
+                raw_jerk[i] * 0.65,
+                raw_impact[i] * 0.50,
+            )
+        } else {
+            (raw_shake[i], raw_jerk[i], raw_impact[i])
+        };
+        out[i] = (sh, jk, imp, raw_conf[i]);
+    }
+    out
 }
 
 #[allow(clippy::cast_precision_loss)]

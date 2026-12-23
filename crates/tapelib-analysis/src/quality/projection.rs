@@ -826,7 +826,7 @@ mod tests {
             completed_at: "2026-12-22T00:00:00Z".into(),
         };
         let rebuilt = project_clip_analysis(&manifest, &obs);
-        assert_eq!(rebuilt.version, 3);
+        assert_eq!(rebuilt.version, QUALITY_ANALYZER_VERSION);
         assert_eq!(rebuilt.segments.len(), 2);
         assert_eq!(rebuilt.scene_cuts, vec![3.0]);
         assert_eq!(rebuilt.impact_times, vec![4.5]);

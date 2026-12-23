@@ -1716,49 +1716,53 @@ mod tests {
                 .unwrap();
         }
 
-        // Now publish a v3 run at generation 1.
-        let m_v3 = clip_quality_manifest();
-        assert_eq!(m_v3.version, 3);
-        let key_v3 = AnalysisKey {
+        // Now publish a current-version run at generation 1.
+        let m_cur = clip_quality_manifest();
+        let cur_ver = m_cur.version;
+        assert!(cur_ver >= 3);
+        let key_cur = AnalysisKey {
             content_id: cid,
-            analyzer_id: m_v3.id.clone(),
-            analyzer_version: 3,
-            params_hash: compute_params_hash(&m_v3, None).unwrap(),
+            analyzer_id: m_cur.id.clone(),
+            analyzer_version: cur_ver,
+            params_hash: compute_params_hash(&m_cur, None).unwrap(),
         };
-        let v3_jsonl = r#"{"kind":"quality.segment","schema":3,"start_us":0,"end_us":2000000,"payload":{"sharpness":0.7,"exposure":0.8,"motion":0.4,"shake":0.1,"jerk":0.1,"artifacts":0.55,"analog_artifacts":0.55,"digital_artifacts":0.1,"mean_luma":0.5,"shadow_clip":0.0,"highlight_clip":0.0,"contrast":0.6}}"#;
-        store.enqueue(&key_v3, 0, false).unwrap();
-        let c3 = store.claim_specific(&key_v3, "w-v3", 60).unwrap().unwrap();
-        assert_eq!(c3.generation, 1);
+        let cur_jsonl = r#"{"kind":"quality.segment","schema":3,"start_us":0,"end_us":2000000,"payload":{"sharpness":0.7,"exposure":0.8,"motion":0.4,"shake":0.1,"jerk":0.1,"artifacts":0.55,"analog_artifacts":0.55,"digital_artifacts":0.1,"mean_luma":0.5,"shadow_clip":0.0,"highlight_clip":0.0,"contrast":0.6}}"#;
+        store.enqueue(&key_cur, 0, false).unwrap();
+        let c_cur = store
+            .claim_specific(&key_cur, "w-cur", 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_cur.generation, 1);
         store
             .stage_result(
-                &c3.storage_key,
-                "w-v3",
-                &c3.lease_token,
-                v3_jsonl.as_bytes(),
+                &c_cur.storage_key,
+                "w-cur",
+                &c_cur.lease_token,
+                cur_jsonl.as_bytes(),
             )
             .unwrap();
-        let pub_v3 = store
+        let pub_cur = store
             .complete(
-                &c3.storage_key,
-                "w-v3",
-                &c3.lease_token,
-                &m_v3,
+                &c_cur.storage_key,
+                "w-cur",
+                &c_cur.lease_token,
+                &m_cur,
                 CompletionMeta {
                     duration_us: Some(2_000_000),
                     ..CompletionMeta::default()
                 },
                 Some(2_000_000),
-                Some(serde_json::json!({"version": 3})),
+                Some(serde_json::json!({"version": cur_ver})),
                 &[],
             )
             .unwrap();
 
-        // Canonical active run MUST be v3 (gen 1), NOT v2 (gen 5)!
-        let active = store.active_run_for(cid, &m_v3.id).unwrap().unwrap();
-        assert_eq!(active.analyzer_version, 3);
-        assert_eq!(active.run_id, pub_v3.run_id);
+        // Canonical active run MUST be current version (gen 1), NOT v2 (gen 5)!
+        let active = store.active_run_for(cid, &m_cur.id).unwrap().unwrap();
+        assert_eq!(active.analyzer_version, cur_ver);
+        assert_eq!(active.run_id, pub_cur.run_id);
 
-        // Even if a late v2 generation 6 arrives, summary MUST NOT downgrade from v3!
+        // Even if a late v2 generation 6 arrives, summary MUST NOT downgrade from current version!
         store.enqueue(&key_v2, 0, true).unwrap();
         let c2_late = store.claim_specific(&key_v2, "w-v2", 60).unwrap().unwrap();
         store
@@ -1784,17 +1788,20 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let sums = store.summaries_for(&m_v3.id).unwrap();
-        assert_eq!(sums.get(&cid.to_string()).unwrap()["version"], 3);
+        let sums = store.summaries_for(&m_cur.id).unwrap();
+        assert_eq!(sums.get(&cid.to_string()).unwrap()["version"], cur_ver);
 
-        // And surviving DB deletion + rebuild_from_disk MUST also pick v3 consistently!
+        // And surviving DB deletion + rebuild_from_disk MUST also pick current version consistently!
         drop(store);
         fs::remove_file(dir.path().join("derived/analysis.db")).unwrap();
         let mut rebuilt = AnalysisStore::open(dir.path()).unwrap();
         rebuilt.rebuild_from_disk().unwrap();
-        let active_after = rebuilt.active_run_for(cid, &m_v3.id).unwrap().unwrap();
-        assert_eq!(active_after.analyzer_version, 3);
-        let sums_after = rebuilt.summaries_for(&m_v3.id).unwrap();
-        assert_eq!(sums_after.get(&cid.to_string()).unwrap()["version"], 3);
+        let active_after = rebuilt.active_run_for(cid, &m_cur.id).unwrap().unwrap();
+        assert_eq!(active_after.analyzer_version, cur_ver);
+        let sums_after = rebuilt.summaries_for(&m_cur.id).unwrap();
+        assert_eq!(
+            sums_after.get(&cid.to_string()).unwrap()["version"],
+            cur_ver
+        );
     }
 }

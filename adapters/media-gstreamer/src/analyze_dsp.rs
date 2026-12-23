@@ -195,9 +195,11 @@ pub fn analyze_artifacts(
         0.0
     };
 
-    // 8. Optional I420 chroma noise & relative color dropout (never penalizes genuine monochrome!).
+    // 8. Optional I420 chroma noise & relative color dropout (never penalizes genuine monochrome
+    //    or clean desaturated Log profiles: color_dropout requires concurrent analog RF evidence!).
+    let rf_evidence = snow.max(line_tear).max(impulse);
     let (chroma_p75, chroma_noise, color_dropout) =
-        measure_chroma_artifacts(frame, chroma_baseline, signal_loss);
+        measure_chroma_artifacts(frame, chroma_baseline, signal_loss, rf_evidence);
 
     let analog = snow
         .max(impulse)
@@ -831,13 +833,18 @@ fn measure_native_blockiness(
                 )
             };
 
-            // Horizontal boundary excess along x
+            // Horizontal boundary excess along x (exclude strong natural scene edges `g0 > 28`
+            // and cap excess at 10 so one architectural wall/window edge never mimics an 8×8 grid!).
             for y in (y0 + 1)..(y0 + ph - 1) {
                 for x in (x0 + 2)..(x0 + pw - 2) {
                     let gm1 = (frame.y_at(x - 1, y) - frame.y_at(x - 2, y)).abs();
                     let g0 = (frame.y_at(x, y) - frame.y_at(x - 1, y)).abs();
                     let gp1 = (frame.y_at(x + 1, y) - frame.y_at(x, y)).abs();
-                    let ex = (g0 - 0.5 * (gm1 + gp1)).clamp(0.0, 32.0);
+                    let ex = if g0 <= 28.0 && gm1 <= 14.0 && gp1 <= 14.0 {
+                        (g0 - 0.5 * (gm1 + gp1)).clamp(0.0, 10.0)
+                    } else {
+                        0.0
+                    };
                     let phase = x % block;
                     h_sum[phase] += f64::from(ex);
                     h_cnt[phase] += 1;
@@ -849,7 +856,11 @@ fn measure_native_blockiness(
                     let gm1 = (frame.y_at(x, y - 1) - frame.y_at(x, y - 2)).abs();
                     let g0 = (frame.y_at(x, y) - frame.y_at(x, y - 1)).abs();
                     let gp1 = (frame.y_at(x, y + 1) - frame.y_at(x, y)).abs();
-                    let ex = (g0 - 0.5 * (gm1 + gp1)).clamp(0.0, 32.0);
+                    let ex = if g0 <= 28.0 && gm1 <= 14.0 && gp1 <= 14.0 {
+                        (g0 - 0.5 * (gm1 + gp1)).clamp(0.0, 10.0)
+                    } else {
+                        0.0
+                    };
                     let phase = y % block;
                     v_sum[phase] += f64::from(ex);
                     v_cnt[phase] += 1;
@@ -949,36 +960,57 @@ fn measure_macroblock_collapse(
     ramp(collapsed as f32 / total_blocks as f32, 0.03, 0.30)
 }
 
-/// Lightweight ringing overshoot detector around strong edges in native patches.
+/// Lightweight ringing overshoot detector around strong edges bordering smooth flanks in native
+/// patches (requiring flat far flanks so dense natural textures like foliage/ripples never falsely
+/// score as Gibbs compression ringing!).
 #[allow(clippy::cast_precision_loss)]
 fn measure_ringing(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usize)]) -> f32 {
     let mut ring_sum = 0.0_f32;
     let mut edge_cnt = 0usize;
     for &(x0, y0, pw, ph) in patches {
-        if pw < 16 || ph < 8 {
+        if pw < 18 || ph < 8 {
             continue;
         }
         let mut y = y0 + 2;
         while y < y0 + ph - 2 {
-            let mut x = x0 + 5;
-            while x < x0 + pw - 5 {
+            let mut x = x0 + 6;
+            while x < x0 + pw - 6 {
                 let left = frame.y_at(x - 1, y);
                 let right = frame.y_at(x + 1, y);
                 let step = right - left;
-                if step.abs() > 36.0 {
-                    // Check low-texture flanks ±3..±4px away for opposite-sign overshoot/undershoot.
-                    let l_far = 0.5 * (frame.y_at(x - 4, y) + frame.y_at(x - 5, y));
-                    let r_far = 0.5 * (frame.y_at(x + 4, y) + frame.y_at(x + 5, y));
-                    let l_near = frame.y_at(x - 2, y);
-                    let r_near = frame.y_at(x + 2, y);
-                    let sign = step.signum();
-                    // Rising edge (`sign > 0`): undershoot on left (`l_near < l_far`), overshoot on right (`r_near > r_far`).
-                    let under = ((l_far - l_near) * sign).max(0.0);
-                    let over = ((r_near - r_far) * sign).max(0.0);
-                    let lobe = (under + over) / (step.abs() + 4.0);
-                    ring_sum += ramp(lobe, 0.14, 0.55);
-                    edge_cnt += 1;
-                    x += 4;
+                if step.abs() > 38.0 {
+                    let l4 = frame.y_at(x - 4, y);
+                    let l5 = frame.y_at(x - 5, y);
+                    let l6 = frame.y_at(x - 6, y);
+                    let r4 = frame.y_at(x + 4, y);
+                    let r5 = frame.y_at(x + 5, y);
+                    let r6 = frame.y_at(x + 6, y);
+                    // Require at least one smooth/flat far flank so Gibbs overshoot is measured
+                    // against a uniform region rather than periodic natural textures (trees/waves).
+                    let left_flat = (l4 - l5).abs() <= 4.5 && (l5 - l6).abs() <= 4.5;
+                    let right_flat = (r4 - r5).abs() <= 4.5 && (r5 - r6).abs() <= 4.5;
+                    if left_flat || right_flat {
+                        let l_far = 0.5 * (l4 + l5);
+                        let r_far = 0.5 * (r4 + r5);
+                        let l_near = frame.y_at(x - 2, y);
+                        let r_near = frame.y_at(x + 2, y);
+                        let sign = step.signum();
+                        let under = if left_flat {
+                            ((l_far - l_near) * sign).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let over = if right_flat {
+                            ((r_near - r_far) * sign).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let denom = if left_flat && right_flat { 1.0 } else { 0.5 };
+                        let lobe = (under + over) / ((step.abs() + 4.0) * denom);
+                        ring_sum += ramp(lobe, 0.16, 0.55);
+                        edge_cnt += 1;
+                        x += 4;
+                    }
                 }
                 x += 2;
             }
@@ -992,6 +1024,11 @@ fn measure_ringing(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
 }
 
 /// Lightweight shallow-gradient quantization banding detector on low-texture native patches.
+///
+/// Evaluates raw 8-bit integer luma steps so broadcast/limited-range rescaling (`255/219`) never
+/// misclassifies clean 1-LSB smooth gradients (sky, bokeh, Log) as banding. True quantization
+/// banding exhibits wide flat plateaus (`d == 0`) broken by multi-LSB stair steps (`3..=12`)
+/// rather than smooth single-LSB (`d == 1`) transitions.
 #[allow(clippy::cast_precision_loss)]
 fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usize)]) -> f32 {
     let mut band_patches = 0usize;
@@ -1000,20 +1037,24 @@ fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
         if pw < 16 || ph < 16 {
             continue;
         }
-        let mut small_steps = 0usize;
         let mut flat_steps = 0usize;
+        let mut smooth_1_steps = 0usize;
+        let mut coarse_steps = 0usize;
         let mut large_steps = 0usize;
         let mut total = 0usize;
         let mut y = y0 + 1;
         while y < y0 + ph - 1 {
+            let row = y * frame.y_stride;
             for x in (x0 + 1)..(x0 + pw - 1) {
-                let d = (frame.y_at(x, y) - frame.y_at(x - 1, y)).abs();
+                let d_raw = frame.y[row + x].abs_diff(frame.y[row + x - 1]);
                 total += 1;
-                if d < 0.5 {
+                if d_raw == 0 {
                     flat_steps += 1;
-                } else if (1.0..=4.0).contains(&d) {
-                    small_steps += 1;
-                } else if d > 8.0 {
+                } else if d_raw == 1 {
+                    smooth_1_steps += 1;
+                } else if (3..=14).contains(&d_raw) {
+                    coarse_steps += 1;
+                } else if d_raw > 14 {
                     large_steps += 1;
                 }
             }
@@ -1023,12 +1064,13 @@ fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
             continue;
         }
         let flat_f = flat_steps as f32 / total as f32;
-        let small_f = small_steps as f32 / total as f32;
+        let coarse_f = coarse_steps as f32 / total as f32;
         let large_f = large_steps as f32 / total as f32;
-        // Shallow-gradient low-texture patch (not constant, not heavily textured).
-        if large_f < 0.03 && flat_f > 0.50 && flat_f < 0.985 {
+        // Shallow-gradient low-texture patch (not completely constant, not heavily textured).
+        if large_f < 0.03 && flat_f > 0.55 && flat_f < 0.99 {
             eligible += 1;
-            if small_f > 0.04 && flat_f > 0.72 {
+            // Require genuine multi-LSB stair steps dominating over smooth 1-LSB transitions.
+            if flat_f > 0.72 && coarse_f >= 0.025 && coarse_steps > smooth_1_steps * 2 {
                 band_patches += 1;
             }
         }
@@ -1045,6 +1087,7 @@ fn measure_chroma_artifacts(
     frame: &NativeFrame<'_>,
     chroma_baseline: Option<f32>,
     signal_loss: f32,
+    rf_evidence: f32,
 ) -> (Option<f32>, Option<f32>, Option<f32>) {
     let (Some(u), Some(v)) = (frame.u, frame.v) else {
         return (None, None, None);
@@ -1106,14 +1149,17 @@ fn measure_chroma_artifacts(
     } else {
         0.0
     };
-    let chroma_noise = Some(ramp(c_sigma, 3.0, 14.0));
+    let c_noise = ramp(c_sigma, 3.0, 14.0);
+    let chroma_noise = Some(c_noise);
 
-    // Relative color dropout: ONLY trigger if the clip previously showed real color (`baseline > 12`)
-    // and luma isn't in complete signal loss (never flags genuine monochrome / B&W clips!).
+    // Relative color dropout: ONLY trigger when the clip previously showed real color (`baseline > 12`)
+    // AND concurrent analog RF interference is present (so clean desaturated Log, fog, snow, or
+    // B&W footage never triggers a false analog color-dropout alarm!).
+    let rf_gate = ramp(rf_evidence.max(c_noise), 0.12, 0.35);
     let color_dropout = chroma_baseline.and_then(|base| {
-        if base > 12.0 && signal_loss < 0.65 {
+        if base > 12.0 && signal_loss < 0.65 && rf_gate > 0.0 {
             let drop_ratio = (1.0 - p75 / (base + 1.0)).clamp(0.0, 1.0);
-            Some(ramp(drop_ratio, 0.55, 0.90))
+            Some((ramp(drop_ratio, 0.55, 0.90) * rf_gate).clamp(0.0, 1.0))
         } else {
             None
         }
@@ -1405,10 +1451,15 @@ impl SimilarityModel {
 #[derive(Debug, Clone)]
 pub struct FlowEstimate {
     pub model: SimilarityModel,
-    /// Mean displacement disagreement (grid pixels) of reliable matches from the global model
-    /// (measures non-rigid jello / chaotic tumble).
+    /// Mean displacement residual (grid pixels) computed strictly over **RANSAC inliers**
+    /// (measures genuine camera jello/rolling-shutter wobble without penalizing moving water
+    /// ripples or passing foreground subjects!).
     pub incoherence_px: f32,
-    /// Fraction of reliable patches agreeing with the global similarity model (`0..=1`).
+    /// Fraction of matched patches agreeing with the winning rigid similarity model (`0..=1`).
+    pub inlier_frac: f32,
+    /// Count of RANSAC inlier patches supporting `model`.
+    pub inlier_count: usize,
+    /// Overall tracking confidence (`0..=1`).
     pub confidence: f32,
     /// Normalized high-confidence non-OSD patch matches `(nx, ny, du_px, dv_px)` where
     /// `nx ∈ [-0.5, 0.5]` and `ny ∈ [-0.5, 0.5]` (used by downstream geometry estimators like
@@ -1440,6 +1491,8 @@ pub fn estimate_similarity_flow(
     let empty = FlowEstimate {
         model: SimilarityModel::default(),
         incoherence_px: 0.0,
+        inlier_frac: 0.0,
+        inlier_count: 0,
         confidence: 0.0,
         matches: Vec::new(),
     };
@@ -1536,8 +1589,10 @@ pub fn estimate_similarity_flow(
     }
 
     // Dual-hypothesis RANSAC: even before the temporal OSD mask warms up (e.g. frames 1–3),
-    // if static OSD creates a zero-motion cluster while the real scene is coherently moving
-    // (>= 5 moving matches forming a consistent similarity model), prefer the moving scene model!
+    // if static Betaflight OSD creates a small zero-motion cluster while the majority of the world
+    // moves coherently across BOTH upper and lower halves of the frame, prefer the moving scene.
+    // Strictly requires moving inliers to outnumber static inliers AND span both halves so a static
+    // shoreline/trees above moving lake water is NEVER overridden by wind-driven ripples!
     let inlier_thresh = 1.75_f32;
     let moving_matches: Vec<(f32, f32, f32, f32)> = matches
         .iter()
@@ -1546,23 +1601,38 @@ pub fn estimate_similarity_flow(
         .collect();
     let static_count = matches.len() - moving_matches.len();
 
-    let (fit_pool, best_model, best_inliers) = if moving_matches.len() >= 5 && static_count > 0 {
-        let (m_mov, inl_mov) = ransac_similarity(&moving_matches, gw, inlier_thresh);
-        let (m_all, inl_all) = ransac_similarity(&matches, gw, inlier_thresh);
-        let all_is_static =
-            m_all.tx.hypot(m_all.ty) < 0.8 && m_all.a.abs() < 0.02 && m_all.b.abs() < 0.02;
-        // If all-patch RANSAC locked onto `(0,0)` ONLY because of static OSD/canopy overlays
-        // while at least 5 coherent non-OSD patches agree on a moving scene model, trust the
-        // coherent moving scene!
-        if all_is_static && inl_mov.len() >= 5 && inl_mov.len() * 10 >= moving_matches.len() * 6 {
-            (&moving_matches[..], m_mov, inl_mov)
+    let (fit_pool, best_model, best_inliers) =
+        if moving_matches.len() >= 6 && moving_matches.len() > static_count && static_count > 0 {
+            let (m_mov, inl_mov) = ransac_similarity(&moving_matches, gw, inlier_thresh);
+            let (m_all, inl_all) = ransac_similarity(&matches, gw, inlier_thresh);
+            let all_is_static =
+                m_all.tx.hypot(m_all.ty) < 0.8 && m_all.a.abs() < 0.02 && m_all.b.abs() < 0.02;
+            let mov_speed_ok =
+                m_mov.tx.hypot(m_mov.ty) >= 2.0 || m_mov.a.abs() >= 0.03 || m_mov.b.abs() >= 0.03;
+            let top_inliers = inl_mov
+                .iter()
+                .filter(|&&idx| moving_matches[idx].1 < -(gh as f32) * 0.05)
+                .count();
+            let bot_inliers = inl_mov
+                .iter()
+                .filter(|&&idx| moving_matches[idx].1 > (gh as f32) * 0.05)
+                .count();
+            let spans_vertical = top_inliers >= 2 && bot_inliers >= 2;
+            if all_is_static
+                && mov_speed_ok
+                && spans_vertical
+                && inl_mov.len() >= 6
+                && inl_mov.len() > inl_all.len()
+                && inl_mov.len() * 10 >= moving_matches.len() * 6
+            {
+                (&moving_matches[..], m_mov, inl_mov)
+            } else {
+                (&matches[..], m_all, inl_all)
+            }
         } else {
+            let (m_all, inl_all) = ransac_similarity(&matches, gw, inlier_thresh);
             (&matches[..], m_all, inl_all)
-        }
-    } else {
-        let (m_all, inl_all) = ransac_similarity(&matches, gw, inlier_thresh);
-        (&matches[..], m_all, inl_all)
-    };
+        };
 
     if best_inliers.len() < 4 {
         return empty;
@@ -1570,26 +1640,35 @@ pub fn estimate_similarity_flow(
 
     // Refine with exact closed-form least-squares over all inliers.
     let refined = fit_similarity_ls(fit_pool, &best_inliers).unwrap_or(best_model);
-    let err_sum: f32 = fit_pool
+    // Compute residual ONLY across RANSAC inliers so local scene motion (rippling water, passing
+    // foreground objects) never fabricates camera-shake incoherence!
+    let inlier_err_sum: f32 = best_inliers
         .iter()
-        .map(|&(cx, cy, u, v)| {
+        .map(|&idx| {
+            let (cx, cy, u, v) = fit_pool[idx];
             let (pu, pv) = refined.predict(cx, cy);
             (u - pu).hypot(v - pv)
         })
         .sum();
-    let incoherence_px = err_sum / fit_pool.len() as f32;
-    let inlier_frac = best_inliers.len() as f32 / fit_pool.len() as f32;
-    let support_frac = (best_inliers.len() as f32 / 10.0).clamp(0.0, 1.0);
-    let confidence = (support_frac * (0.5 + 0.5 * inlier_frac)).clamp(0.0, 1.0);
+    let incoherence_px = inlier_err_sum / best_inliers.len().max(1) as f32;
+    let inlier_count = best_inliers.len();
+    let inlier_frac = inlier_count as f32 / fit_pool.len().max(1) as f32;
+    let support_frac = (inlier_count as f32 / 10.0).clamp(0.0, 1.0);
+    let confidence = (support_frac * (0.45 + 0.55 * inlier_frac)).clamp(0.0, 1.0);
 
-    let norm_matches: Vec<(f32, f32, f32, f32)> = fit_pool
+    let norm_matches: Vec<(f32, f32, f32, f32)> = best_inliers
         .iter()
-        .map(|&(cx, cy, u, v)| (cx / gw as f32, cy / gh as f32, u, v))
+        .map(|&idx| {
+            let (cx, cy, u, v) = fit_pool[idx];
+            (cx / gw as f32, cy / gh as f32, u, v)
+        })
         .collect();
 
     FlowEstimate {
         model: refined,
         incoherence_px,
+        inlier_frac,
+        inlier_count,
         confidence,
         matches: norm_matches,
     }

@@ -14,7 +14,12 @@ pub const CLIP_QUALITY_ANALYZER: &str = "clip-quality";
 /// chroma dropout) and digital compression artifacts (native-resolution blockiness, macroblock
 /// collapse, ringing, banding), plus per-axis measurement confidence so focus, exposure, motion,
 /// shake, and impacts remain independent of visual noise and compression breakup.
-pub const CLIP_QUALITY_VERSION: u32 = 3;
+/// Version 4 refines shake, impact, and digital/analog artifact calibration against the 16-chapter
+/// rendered edge-case suite: centered non-causal trajectory curvature with oscillation-reversal
+/// gating, zoom-vs-orientation decomposition (eliminating false shake on rippling water, moving
+/// foreground subjects, slow zooms, and smooth pan ease-in/out), raw-LSB stair-step banding
+/// detection, architectural edge guards on blockiness/ringing, and RF-gated color dropout.
+pub const CLIP_QUALITY_VERSION: u32 = 4;
 /// Derivative recipe name stored under `derived/analysis/<cid>/clip-quality-v1.json`.
 /// Keeping the canonical recipe key while bumping [`CLIP_QUALITY_VERSION`] ensures workers and
 /// hosts automatically upgrade v1 results in place without duplicating derivative entries.
