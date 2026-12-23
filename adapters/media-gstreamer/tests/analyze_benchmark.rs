@@ -1885,10 +1885,10 @@ fn render_window_framed_lake(
 
     // Inner glass opening in world coordinates (outer ~18% is the rigid wooden window frame, so
     // even zoomed in 1.20x the perimeter jambs & sill stay ~11% wide inside the viewport!)
-    let open_x0 = W as f32 * 0.18;
-    let open_x1 = W as f32 * 0.82;
-    let open_y0 = H as f32 * 0.18;
-    let open_y1 = H as f32 * 0.82;
+    let pane_left = W as f32 * 0.18;
+    let pane_right = W as f32 * 0.82;
+    let pane_top = H as f32 * 0.18;
+    let pane_bot = H as f32 * 0.82;
 
     for py in 0..H {
         let cy = py as f32 - half_h;
@@ -1899,7 +1899,8 @@ fn render_window_framed_lake(
             let wx = (cx * ca - cy * sa) * inv_s + half_w + tx;
             let wy = (cx * sa + cy * ca) * inv_s + half_h + ty;
 
-            let inside_glass = wx >= open_x0 && wx <= open_x1 && wy >= open_y0 && wy <= open_y1;
+            let inside_glass =
+                wx >= pane_left && wx <= pane_right && wy >= pane_top && wy <= pane_bot;
             let (luma, u, v) = if inside_glass {
                 // Multi-directional turbulent lake water + bright moving glints filling the pane
                 let w1 = sample_water_y(wx, wy + H as f32 * 0.35, t, wave_speed, glint_strength);
@@ -1918,21 +1919,20 @@ fn render_window_framed_lake(
             } else {
                 // Textured wood window jambs + sill + corner joints + hardware latch (strong 2D corners!)
                 let grain = fbm(wx * 0.11, wy * 0.045);
-                let bevel = ((wx - open_x0).abs() < 6.0
-                    || (wx - open_x1).abs() < 6.0
-                    || (wy - open_y0).abs() < 6.0
-                    || (wy - open_y1).abs() < 6.0) as u8;
-                let corner_screw = ((((wx - open_x0 * 0.5).abs() < 4.5
-                    || (wx - (W as f32 - open_x0 * 0.5)).abs() < 4.5)
-                    && ((wy - open_y0 * 0.5).abs() < 4.5
-                        || (wy - (H as f32 - open_y0 * 0.5)).abs() < 4.5
+                let bevel = (wx - pane_left).abs() < 6.0
+                    || (wx - pane_right).abs() < 6.0
+                    || (wy - pane_top).abs() < 6.0
+                    || (wy - pane_bot).abs() < 6.0;
+                let corner_screw = (((wx - pane_left * 0.5).abs() < 4.5
+                    || (wx - (W as f32 - pane_left * 0.5)).abs() < 4.5)
+                    && ((wy - pane_top * 0.5).abs() < 4.5
+                        || (wy - (H as f32 - pane_top * 0.5)).abs() < 4.5
                         || (wy - half_h).abs() < 5.0))
-                    || ((wy - (open_y1 + 22.0)).abs() < 5.0 && ((wx as i32).rem_euclid(52) < 9)))
-                    as u8;
+                    || ((wy - (pane_bot + 22.0)).abs() < 5.0 && ((wx as i32).rem_euclid(52) < 9));
                 let base = 42.0
                     + 34.0 * grain
-                    + if bevel == 1 { 46.0 } else { 0.0 }
-                    + if corner_screw == 1 { 88.0 } else { 0.0 };
+                    + if bevel { 46.0 } else { 0.0 }
+                    + if corner_screw { 88.0 } else { 0.0 };
                 (base.clamp(18.0, 215.0) as u8, 118u8, 138u8)
             };
             buf.y[row + px] = luma;
