@@ -70,11 +70,15 @@
 	let {
 		content,
 		label,
-		durationS = null
+		durationS = null,
+		href = null,
+		fullBleed = false
 	}: {
 		content: string;
 		label: string;
 		durationS?: number | null;
+		href?: string | null;
+		fullBleed?: boolean;
 	} = $props();
 
 	let posterFailed = $state(false);
@@ -150,7 +154,8 @@
 
 <a
 	class="scrub"
-	href={`/review/${content}`}
+	class:full-bleed={fullBleed}
+	href={href ?? `/review/${content}`}
 	data-testid="clip-scrub"
 	onpointerenter={onEnter}
 	onpointermove={onMove}
@@ -161,7 +166,7 @@
 		<div class="sprite-frame" data-testid="scrub-sprite" style={tileStyle}></div>
 	{:else if !posterFailed}
 		<img
-			src={posterUrl(content, undefined, 280)}
+			src={posterUrl(content, undefined, fullBleed ? 360 : 280)}
 			alt={`Preview frame of ${label}`}
 			loading="lazy"
 			onerror={() => (posterFailed = true)}
@@ -175,6 +180,8 @@
 		<span class="scrub-track" aria-hidden="true">
 			<span class="scrub-fill" style={`width:${Math.max(2, pct)}%`}></span>
 		</span>
+	{:else if fullBleed && durationS && durationS > 0}
+		<span class="dur-badge tabular">{fmtDuration(durationS)}</span>
 	{/if}
 </a>
 
@@ -191,6 +198,25 @@
 		flex-shrink: 0;
 		text-decoration: none;
 		border: 1px solid var(--line);
+	}
+	.scrub.full-bleed {
+		width: 100%;
+		border: none;
+		border-radius: 0;
+	}
+	.dur-badge {
+		position: absolute;
+		right: 0.35rem;
+		bottom: 0.35rem;
+		font-size: 0.68rem;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+		color: #f3f2ed;
+		background: rgba(12, 12, 11, 0.76);
+		padding: 0.06rem 0.34rem;
+		border-radius: 4px;
+		pointer-events: none;
+		line-height: 1.3;
 	}
 	img,
 	.sprite-frame {

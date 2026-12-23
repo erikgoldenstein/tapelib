@@ -898,11 +898,11 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             let ing_count = ingest_counts.get(&clip.ingest).copied().unwrap_or(1);
             let divider = div()
                 .id(("ingest-div", idx))
-                .w(px(74.0))
-                .min_h(px(210.0))
-                .pl(px(8.0))
-                .pr(px(4.0))
-                .py(px(8.0))
+                .w(px(66.0))
+                .min_h(px(184.0))
+                .pl(px(7.0))
+                .pr(px(3.0))
+                .py(px(6.0))
                 .border_l_2()
                 .border_color(c(BORDER_ACCENT))
                 .flex()
@@ -953,14 +953,15 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         let display_img =
             scrub_frame.or_else(|| app.thumbs.get(&cid).and_then(Option::as_ref).cloned());
 
+        // Frame-first editorial clip card matching Web UI: full-bleed 16:9 frame (~82% of card),
+        // translucent corner scrims for selection/lens/duration, flush metric hairline, 2-line footer.
         let mut thumb_box = div()
             .id(("clip-thumb", idx))
             .relative()
             .w_full()
-            .h(px(110.0))
-            .rounded(px(6.0))
+            .h(px(142.0))
             .overflow_hidden()
-            .bg(c(0x10100f))
+            .bg(c(0x0e0e0d))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.set_clip_hover(cid, *hovered, clip_dur, cx);
             }))
@@ -987,11 +988,109 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
+                    .text_size(px(11.5))
                     .text_color(c(INK_TERTIARY))
                     .child(clip.device.clone().unwrap_or_else(|| "Clip".into())),
             );
         }
+
+        // Top-left selection toggle overlay (compact, unobtrusive)
+        thumb_box = thumb_box.child(
+            div()
+                .id(("clip-chk", idx))
+                .absolute()
+                .top(px(5.0))
+                .left(px(5.0))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(c(if is_checked { ACCENT_FILL } else { 0x10100f }))
+                .opacity(if is_checked { 0.96 } else { 0.72 })
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(if is_checked { WHITE } else { INK_SECONDARY }))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_clip_selected(cid, cx);
+                }))
+                .child(if is_checked { "✓" } else { "○" }),
+        );
+
+        // Top-right high-signal editorial pills (match %, zoom, impact, proxy)
+        thumb_box = thumb_box.child(
+            div()
+                .absolute()
+                .top(px(5.0))
+                .right(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .when_some(clip_summary, |d, s| {
+                    let (_, ratio) = lens_filter.evaluate_summary(s);
+                    let pct = (ratio * 100.0).round() as u32;
+                    let max_z = s.max_zoom.unwrap_or(1.0);
+                    let (bg_hex, fg_hex) = if ratio >= 0.2 {
+                        (0x143425, 0x6ee0a8)
+                    } else {
+                        (0x121210, INK_SECONDARY)
+                    };
+                    d.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(c(bg_hex))
+                            .opacity(0.90)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(fg_hex))
+                            .child(format!("{pct}%")),
+                    )
+                    .when(max_z >= 1.18, |d2| {
+                        d2.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(c(0x10302d))
+                                .opacity(0.90)
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(0x64dcc8))
+                                .child(format!("{max_z:.1}×")),
+                        )
+                    })
+                    .when(s.impact_count > 0, |d2| {
+                        d2.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(c(0x441616))
+                                .opacity(0.92)
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(0xff948e))
+                                .child(format!("{}⚡", s.impact_count)),
+                        )
+                    })
+                })
+                .when(has_local, |d| {
+                    d.child(
+                        div()
+                            .px(px(4.5))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(c(0x141413))
+                            .opacity(0.88)
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(ACCENT_INK))
+                            .child("P"),
+                    )
+                }),
+        );
 
         if let Some(hover) = active_hover {
             let pct = (hover.frac * 100.0).round() as u32;
@@ -1035,11 +1134,36 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
                                 .bg(c(ACCENT_INK)),
                         ),
                 );
+        } else if clip.duration_s.is_some_and(|d| d > 0.0) {
+            thumb_box = thumb_box.child(
+                div()
+                    .absolute()
+                    .right(px(5.0))
+                    .bottom(px(5.0))
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(c(0x10100f))
+                    .opacity(0.84)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(0xf3f2ed))
+                    .child(fmt_duration(clip.duration_s)),
+            );
         }
 
-        let mut tags_row = div().flex().flex_wrap().gap(px(4.0));
-        for t in clip_tags.iter().take(3) {
-            tags_row = tags_row.child(muted_pill(format!("#{t}")));
+        let mut tags_row = div().flex().items_center().gap(px(3.0));
+        for t in clip_tags.iter().take(2) {
+            tags_row = tags_row.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(0.5))
+                    .rounded(px(4.0))
+                    .bg(c(0x1d2936))
+                    .text_size(px(9.0))
+                    .text_color(c(ACCENT_INK))
+                    .child(format!("#{t}")),
+            );
         }
 
         let card = div()
@@ -1047,9 +1171,9 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_clip(cid, cx);
             }))
-            .w(px(222.0))
-            .p(px(10.0))
-            .rounded(px(9.0))
+            .w(px(252.0))
+            .rounded(px(8.0))
+            .overflow_hidden()
             .bg(c(BG_PANEL))
             .border_1()
             .border_color(if is_checked || is_inspected {
@@ -1061,182 +1185,120 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             .cursor_pointer()
             .flex()
             .flex_col()
-            .gap(px(7.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        chip_button(
-                            ("clip-chk", idx),
-                            if is_checked {
-                                "[x] Selected"
-                            } else {
-                                "[ ] Select"
-                            },
-                            is_checked,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_clip_selected(cid, cx);
-                        })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when_some(clip_summary, |d, s| {
-                                let (_, ratio) = lens_filter.evaluate_summary(s);
-                                let pct = (ratio * 100.0).round() as u32;
-                                let (bg_hex, fg_hex) = if ratio >= 0.2 {
-                                    (0x1b3629, 0x7be0ad)
-                                } else {
-                                    (0x262624, INK_TERTIARY)
-                                };
-                                d.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(999.0))
-                                        .bg(c(bg_hex))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c(fg_hex))
-                                        .child(format!("{pct}% {active_lens_label}")),
-                                )
-                                .when(s.impact_count > 0, |d2| {
-                                    d2.child(
-                                        div()
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(c(0x3a1c1c))
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c(0xff8e88))
-                                            .child(format!("{}⚡", s.impact_count)),
-                                    )
-                                })
-                            })
-                            .when(has_local, |d| d.child(muted_pill("Proxy"))),
-                    ),
-            )
             .child(thumb_box)
             .when_some(clip_summary, |d, s| {
                 let (matched, _) = lens_filter.evaluate_summary(s);
-                let mut match_strip = div()
-                    .w_full()
-                    .h(px(4.0))
-                    .rounded(px(2.0))
-                    .overflow_hidden()
-                    .flex()
-                    .gap(px(1.0));
+                let mut match_strip = div().w_full().h(px(3.0)).flex().gap(px(1.0));
                 for hit in matched {
                     match_strip = match_strip.child(div().flex_1().h_full().bg(c(if hit {
                         0x3b9a6d
                     } else {
-                        0x262624
+                        0x222220
                     })));
                 }
-                let mut motion_strip = div()
-                    .w_full()
-                    .h(px(3.0))
-                    .rounded(px(2.0))
-                    .overflow_hidden()
-                    .flex()
-                    .gap(px(1.0));
+                let mut motion_strip = div().w_full().h(px(2.0)).flex().gap(px(1.0));
                 if !s.shake_strip.is_empty() {
                     for (bi, &sh) in s.shake_strip.iter().enumerate() {
                         let mo = s.motion_strip.get(bi).copied().unwrap_or(0);
+                        let art = s.artifact_strip.get(bi).copied().unwrap_or(0);
+                        let dig = s.digital_strip.get(bi).copied().unwrap_or(0);
+                        let an = s.analog_strip.get(bi).copied().unwrap_or(0);
                         let col = if sh >= 42 {
                             0xe05252
+                        } else if art >= 35 {
+                            if dig > an { 0xf29f4b } else { 0xe879c2 }
                         } else if mo >= 14 {
                             0x9364e8
                         } else {
-                            0x232321
+                            0x1c1c1a
                         };
                         motion_strip = motion_strip.child(div().flex_1().h_full().bg(c(col)));
                     }
                 }
-                let mut art_strip = div()
-                    .w_full()
-                    .h(px(3.0))
-                    .rounded(px(2.0))
-                    .overflow_hidden()
-                    .flex()
-                    .gap(px(1.0));
-                if !s.artifact_strip.is_empty() {
-                    for (bi, &art) in s.artifact_strip.iter().enumerate() {
-                        let dig = s.digital_strip.get(bi).copied().unwrap_or(0);
-                        let an = s.analog_strip.get(bi).copied().unwrap_or(0);
-                        let col = if art < 15 {
-                            0x232321
-                        } else if dig > an {
-                            0xf29f4b
-                        } else {
-                            0xe879c2
-                        };
-                        art_strip = art_strip.child(div().flex_1().h_full().bg(c(col)));
-                    }
-                }
-                let f_pct = (s.mean_sharpness * 100.0).round() as u32;
-                let e_pct = (s.mean_exposure * 100.0).round() as u32;
-                let m_pct = (s.mean_motion * 100.0).round() as u32;
-                let sh_pct = (s.max_shake.max(1.0 - s.mean_stability) * 100.0).round() as u32;
-                let art_suffix = s
-                    .mean_artifacts
-                    .map(|a| format!(" · Art {}%", (a * 100.0).round() as u32))
-                    .unwrap_or_default();
                 d.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(1.0))
+                        .bg(c(0x10100f))
                         .child(match_strip)
-                        .when(!s.shake_strip.is_empty(), |d2| d2.child(motion_strip))
-                        .when(!s.artifact_strip.is_empty(), |d2| d2.child(art_strip))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(c(INK_SECONDARY))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(format!(
-                                    "F {f_pct}% · E {e_pct}% · M {m_pct}% · Shake {sh_pct}%{art_suffix}"
-                                )),
-                        ),
+                        .when(!s.shake_strip.is_empty(), |d2| d2.child(motion_strip)),
                 )
             })
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(INK_PRIMARY))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(file_name(&clip.primary).to_owned()),
-            )
-            .child(
-                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.0))
-                    .text_color(c(INK_SECONDARY))
+                    .flex_col()
+                    .gap(px(2.0))
                     .child(
-                        clip.time
-                            .map_or_else(|| "—".into(), |t| t.strftime("%d.%m.%Y").to_string()),
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(INK_PRIMARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(file_name(&clip.primary).to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(c(INK_TERTIARY))
+                                    .whitespace_nowrap()
+                                    .child(clip.device.clone().unwrap_or_default()),
+                            ),
                     )
-                    .child(format!(
-                        "{} · {}",
-                        fmt_duration(clip.duration_s),
-                        fmt_bytes(cid.size)
-                    )),
-            )
-            .when(!clip_tags.is_empty(), |d| d.child(tags_row));
+                    .when(clip_summary.is_some() || !clip_tags.is_empty(), |d| {
+                        let metrics_str = clip_summary.map(|s| {
+                            let f_pct = (s.mean_sharpness * 100.0).round() as u32;
+                            let e_pct = (s.mean_exposure * 100.0).round() as u32;
+                            let m_pct = (s.mean_motion * 100.0).round() as u32;
+                            let sh_pct =
+                                (s.max_shake.max(1.0 - s.mean_stability) * 100.0).round() as u32;
+                            let z_part = s
+                                .max_zoom
+                                .filter(|&z| z >= 1.18)
+                                .map(|z| format!(" · Z{z:.1}×"))
+                                .unwrap_or_default();
+                            let art_part = s
+                                .mean_artifacts
+                                .map(|a| (a * 100.0).round() as u32)
+                                .filter(|&a| a >= 15)
+                                .map(|a| format!(" · A{a}"))
+                                .unwrap_or_default();
+                            format!("F{f_pct} · E{e_pct} · M{m_pct} · S{sh_pct}{z_part}{art_part}")
+                        });
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .when_some(metrics_str, |d2, m| {
+                                    d2.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(9.5))
+                                            .text_color(c(INK_TERTIARY))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(m),
+                                    )
+                                })
+                                .when(!clip_tags.is_empty(), |d2| d2.child(tags_row)),
+                        )
+                    }),
+            );
 
         grid = grid.child(card);
     }

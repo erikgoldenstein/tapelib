@@ -728,81 +728,108 @@
 				{@const ctags = tagIndex.by_content[c.id] ?? []}
 				{@const qa = analysis.clips[c.id]}
 				{@const lensRes = qa ? evaluateSummary(qa, customFilter) : null}
-				<article class="panel clip-card" data-testid="clip-card">
-					<div class="card-top">
-						<label class="card-chk">
+				{@const isSelected = selectedClipIds.includes(c.id)}
+				{@const artPct = qa?.mean_artifacts != null ? Math.round(qa.mean_artifacts * 100) : 0}
+				{@const maxZoom = qa?.max_zoom ?? 1}
+				<!--
+				  Constraint brief (Refactoring UI Workflow B/C):
+				  Primary: full-bleed 16:9 frame (~82% of card surface).
+				  Secondary: corner lens/duration scrims + flush 5px metric ribbon + filename.
+				  Tertiary: camera + compact numeric editorial readout (F/E/M/S, Z/A only when salient).
+				  Separation: surface color lift + subtle 1px border on card only (no double borders).
+				-->
+				<article
+					class="clip-card"
+					class:selected={isSelected}
+					data-testid="clip-card"
+					title={`${fileName(c.primary)} · ${fmtDate(c.time)} · ${c.device ?? 'Unknown camera'}${qa ? ` · ${qa.summary}` : ''}`}
+				>
+					<div class="card-media">
+						<Scrub
+							content={c.id}
+							label={fileName(c.primary)}
+							durationS={c.duration_s}
+							href={clipHref(c.id)}
+							fullBleed={true}
+						/>
+						<label class="card-chk" class:visible={isSelected}>
 							<input
 								type="checkbox"
 								aria-label={`Select clip ${fileName(c.primary)}`}
-								checked={selectedClipIds.includes(c.id)}
+								checked={isSelected}
 								onchange={() => toggleClip(c.id)}
 							/>
 						</label>
-						<div class="card-badges">
-							{#if qa && lensRes}
+						{#if qa && lensRes}
+							<div class="card-badges">
 								<span
-									class="qa-badge"
-									class:qa-hit={lensRes.matchRatio >= 0.2}
-									class:qa-miss={lensRes.matchRatio < 0.2}
-									title={qa.summary}
+									class="overlay-pill tabular"
+									class:overlay-hit={lensRes.matchRatio >= 0.2}
+									title={`${Math.round(lensRes.matchRatio * 100)}% ${activeLensLabel}${lensRes.matchedSeconds >= 0.5 ? ` · ${lensRes.matchedSeconds.toFixed(1)}s` : ''} · ${qa.summary}`}
 								>
-									{Math.round(lensRes.matchRatio * 100)}% {activeLensLabel}
+									{Math.round(lensRes.matchRatio * 100)}%
 								</span>
-								{#if (qa.impact_count ?? 0) > 0}
-									<span class="qa-badge qa-impact">{qa.impact_count}⚡</span>
+								{#if maxZoom >= 1.18}
+									<span class="overlay-pill overlay-zoom tabular" title={`Peak zoom ${maxZoom.toFixed(1)}×`}>
+										{maxZoom.toFixed(1)}×
+									</span>
 								{/if}
-							{/if}
-						</div>
+								{#if (qa.impact_count ?? 0) > 0}
+									<span class="overlay-pill overlay-impact tabular" title={`${qa.impact_count} impact(s)`}>
+										{qa.impact_count}⚡
+									</span>
+								{/if}
+							</div>
+						{/if}
 					</div>
-					<a class="card-thumb-link" href={clipHref(c.id)} aria-label={`Open ${fileName(c.primary)}`}>
-						<Scrub content={c.id} label={fileName(c.primary)} durationS={c.duration_s} />
-					</a>
 					{#if qa && lensRes}
-						<div class="qa-dual card-qa" title={qa.summary} aria-label="Clip metric profile">
-							<div class="qa-strip">
+						<div class="card-ribbon" title={qa.summary} aria-label="Clip metric profile">
+							<div class="ribbon-row ribbon-match">
 								{#each lensRes.matchedBuckets as hit, bi (bi)}
-									<span class="qa-seg" class:qa-seg-hit={hit}></span>
+									<span class="ribbon-seg" class:ribbon-hit={hit}></span>
 								{/each}
 							</div>
 							{#if qa.shake_strip?.length}
-								<div class="qa-strip qa-strip-motion">
+								<div class="ribbon-row">
 									{#each qa.shake_strip as sh, bi (bi)}
 										{@const mo = qa.motion_strip?.[bi] ?? 0}
-										<span
-											class="qa-seg"
-											style={`background:${sh >= 42 ? '#e05252' : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.12)'};opacity:${Math.max(0.25, Math.max(sh, mo) / 100)}`}
-										></span>
-									{/each}
-								</div>
-							{/if}
-							{#if qa.artifact_strip?.length}
-								<div class="qa-strip qa-strip-motion">
-									{#each qa.artifact_strip as art, bi (bi)}
+										{@const art = qa.artifact_strip?.[bi] ?? 0}
 										{@const dig = qa.digital_strip?.[bi] ?? 0}
 										{@const an = qa.analog_strip?.[bi] ?? 0}
 										<span
-											class="qa-seg"
-											style={`background:${art < 15 ? 'rgba(255,255,255,0.08)' : dig > an ? '#e89744' : '#d962b0'};opacity:${art < 15 ? 0.5 : Math.max(0.35, art / 100)}`}
+											class="ribbon-seg"
+											style={`background:${sh >= 42 ? '#e05252' : art >= 35 ? (dig > an ? '#e89744' : '#d962b0') : mo >= 14 ? '#9364e8' : 'rgba(255,255,255,0.06)'};opacity:${Math.max(0.28, Math.max(sh, mo, art) / 100)}`}
 										></span>
 									{/each}
 								</div>
 							{/if}
 						</div>
-						<div class="muted card-metrics tabular">
-							F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Sh {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%{#if qa.mean_artifacts != null} · Art {Math.round(qa.mean_artifacts * 100)}%{/if}
-						</div>
 					{/if}
-					<a class="card-name" href={clipHref(c.id)} title={c.primary}>{fileName(c.primary)}</a>
-					<div class="muted card-sub tabular">
-						<span>{c.device ?? 'Unknown camera'}</span>
-						{#if c.duration_s}<span>{c.duration_s.toFixed(1)}s</span>{/if}
+					<div class="card-foot">
+						<div class="card-row1">
+							<a class="card-name" href={clipHref(c.id)} title={c.primary}>{fileName(c.primary)}</a>
+							<span class="card-cam" title={c.device ?? 'Unknown camera'}>{c.device ?? ''}</span>
+						</div>
+						{#if qa || ctags.length}
+							<div class="card-row2">
+								{#if qa}
+									<span class="card-metrics tabular" title={qa.summary}>
+										F{Math.round(qa.mean_sharpness * 100)} · E{Math.round(qa.mean_exposure * 100)} · M{Math.round((qa.mean_motion ?? 0) * 100)} · S{Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}{#if maxZoom >= 1.18} · <span class="m-zoom">Z{maxZoom.toFixed(1)}×</span>{/if}{#if artPct >= 15} · <span class="m-art">A{artPct}</span>{/if}
+									</span>
+								{/if}
+								{#if ctags.length}
+									<div class="card-tags">
+										{#each ctags.slice(0, 2) as t (t)}
+											<span class="micro-tag">#{t}<button type="button" class="untag" aria-label={`Remove #${t}`} title="Remove tag (admin)" onclick={() => removeTag(c.id, t)}>×</button></span>
+										{/each}
+										{#if ctags.length > 2}
+											<span class="micro-tag muted">+{ctags.length - 2}</span>
+										{/if}
+									</div>
+								{/if}
+							</div>
+						{/if}
 					</div>
-					<div class="muted card-sub">{fmtDate(c.time)}</div>
-					{#if ctags.length}
-						<div class="clip-tags">
-							{#each ctags as t (t)}<span class="mini-tag">#{t}<button type="button" class="untag" aria-label={`Remove #${t}`} title="Remove tag (admin)" onclick={() => removeTag(c.id, t)}>×</button></span>{/each}
-						</div>
-					{/if}
 				</article>
 			{/if}
 		{:else}
@@ -961,60 +988,210 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: stretch;
-		gap: 0.75rem;
+		gap: 0.5rem;
 	}
 	.ingest-divider {
 		display: flex;
 		align-items: stretch;
-		gap: 0.45rem;
-		padding: 0.35rem 0.35rem 0.35rem 0.15rem;
+		gap: 0.4rem;
+		padding: 0.25rem 0.25rem 0.25rem 0.1rem;
 		flex: 0 0 auto;
-		min-height: 12rem;
+		min-height: 11.2rem;
 	}
 	.divider-line {
-		width: 3px;
+		width: 2.5px;
 		border-radius: 999px;
-		background: linear-gradient(180deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 28%, transparent) 100%);
+		background: linear-gradient(180deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 24%, transparent) 100%);
 	}
 	.divider-meta {
 		writing-mode: vertical-rl;
 		transform: rotate(180deg);
 		display: flex;
 		align-items: center;
-		gap: 0.45rem;
-		font-size: 0.74rem;
-		line-height: 1.25;
-		max-height: 15.5rem;
+		gap: 0.4rem;
+		font-size: 0.72rem;
+		line-height: 1.2;
+		max-height: 12.2rem;
 		overflow: hidden;
 		white-space: nowrap;
 	}
 	.divider-date { color: var(--accent); font-weight: 700; letter-spacing: 0.02em; }
 	.divider-title { color: var(--ink); font-weight: 600; }
-	.divider-sub { font-size: 0.7rem; }
+	.divider-sub { font-size: 0.68rem; }
 	.clip-card {
-		width: 232px;
-		flex: 0 0 232px;
-		padding: 0.55rem;
+		width: 268px;
+		flex: 1 1 248px;
+		max-width: 316px;
+		padding: 0;
+		background: var(--panel);
+		border: 1px solid var(--line);
+		border-radius: 8px;
+		overflow: hidden;
 		display: flex;
 		flex-direction: column;
-		gap: 0.35rem;
+		transition: border-color 120ms ease, background 120ms ease;
 	}
-	.card-top { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; min-height: 1.3rem; }
-	.card-chk { display: inline-flex; align-items: center; cursor: pointer; }
-	.card-badges { display: flex; flex-wrap: wrap; gap: 0.25rem; justify-content: flex-end; }
-	.card-thumb-link { display: flex; justify-content: center; text-decoration: none; }
-	.card-qa { width: 100%; margin: 0.1rem 0 0; }
-	.card-metrics { font-size: 0.7rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.card-name {
-		font-size: 0.84rem;
+	.clip-card:hover {
+		border-color: var(--border);
+		background: var(--elevated);
+	}
+	.clip-card.selected {
+		border-color: var(--border-accent);
+	}
+	.card-media {
+		position: relative;
+		width: 100%;
+		background: #0e0e0d;
+	}
+	.card-chk {
+		position: absolute;
+		top: 0.35rem;
+		left: 0.35rem;
+		z-index: 2;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 1.45rem;
+		height: 1.45rem;
+		border-radius: 5px;
+		background: rgba(12, 12, 11, 0.72);
+		cursor: pointer;
+		opacity: 0;
+		transition: opacity 120ms ease;
+	}
+	.clip-card:hover .card-chk,
+	.clip-card:focus-within .card-chk,
+	.card-chk.visible {
+		opacity: 1;
+	}
+	.card-chk input {
+		margin: 0;
+		padding: 0;
+		width: 0.85rem;
+		height: 0.85rem;
+		accent-color: var(--accent);
+		cursor: pointer;
+	}
+	.card-badges {
+		position: absolute;
+		top: 0.35rem;
+		right: 0.35rem;
+		z-index: 2;
+		display: flex;
+		align-items: center;
+		gap: 0.2rem;
+		pointer-events: none;
+	}
+	.overlay-pill {
+		font-size: 0.66rem;
 		font-weight: 600;
+		line-height: 1.3;
+		padding: 0.05rem 0.36rem;
+		border-radius: 4px;
+		background: rgba(14, 14, 13, 0.78);
+		color: var(--muted);
+	}
+	.overlay-pill.overlay-hit {
+		background: rgba(20, 52, 37, 0.86);
+		color: #6ee0a8;
+	}
+	.overlay-pill.overlay-zoom {
+		background: rgba(16, 48, 45, 0.86);
+		color: #64dcc8;
+	}
+	.overlay-pill.overlay-impact {
+		background: rgba(68, 22, 22, 0.88);
+		color: #ff948e;
+	}
+	.card-ribbon {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		background: #10100f;
+	}
+	.ribbon-row {
+		display: flex;
+		gap: 1px;
+		height: 2px;
+		width: 100%;
+	}
+	.ribbon-row.ribbon-match {
+		height: 3px;
+	}
+	.ribbon-seg {
+		flex: 1;
+		height: 100%;
+		background: rgba(255, 255, 255, 0.06);
+	}
+	.ribbon-seg.ribbon-hit {
+		background: #3b9a6d;
+	}
+	.card-foot {
+		padding: 0.32rem 0.48rem 0.38rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.14rem;
+		min-width: 0;
+	}
+	.card-row1 {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 0.4rem;
+		min-width: 0;
+	}
+	.card-name {
+		font-size: 0.78rem;
+		font-weight: 500;
+		color: var(--ink);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		text-decoration: none;
+		min-width: 0;
 	}
-	.card-name:hover { text-decoration: underline; }
-	.card-sub { display: flex; justify-content: space-between; gap: 0.4rem; font-size: 0.75rem; }
+	.card-name:hover { color: var(--accent); text-decoration: underline; }
+	.card-cam {
+		font-size: 0.68rem;
+		color: var(--tertiary);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		max-width: 45%;
+		flex-shrink: 0;
+	}
+	.card-row2 {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.35rem;
+		min-width: 0;
+	}
+	.card-metrics {
+		font-size: 0.65rem;
+		color: var(--tertiary);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		min-width: 0;
+	}
+	.m-zoom { color: #5cd4c0; }
+	.m-art { color: #e879c2; }
+	.card-tags {
+		display: flex;
+		align-items: center;
+		gap: 0.2rem;
+		flex-shrink: 0;
+	}
+	.micro-tag {
+		font-size: 0.64rem;
+		padding: 0 0.3rem;
+		border-radius: 4px;
+		background: color-mix(in srgb, var(--accent) 12%, transparent);
+		color: var(--accent);
+		white-space: nowrap;
+		line-height: 1.4;
+	}
 	.upload-cta {
 		text-decoration: none;
 		background: var(--accent-fill);
