@@ -106,8 +106,16 @@ pub struct MicroPairEstimate {
     pub vel_ty: f32,
     pub vel_rot: f32,
     pub vel_zoom: f32,
+    pub d_ln_zoom: f32,
     pub confidence: f32,
     pub fit_sigma_px: f32,
+    pub inlier_count: usize,
+    pub distinct_cells: usize,
+    pub inlier_frac: f32,
+    pub med_ncc: f32,
+    pub med_res_px: f32,
+    pub periodic_frac: f32,
+    pub disp_px: f32,
 }
 
 /// Orthogonal motion-compensated scene activity measurement for one frame pair.
@@ -212,11 +220,12 @@ impl PersistentFlowTracker {
         self.frame_idx = 1;
     }
 
-    /// Cheap anchor-only micro-pair tracker across two adjacent native frames (`Δt_native ≈ 1/24–1/60s`).
+    /// Cheap anchor micro-pair tracker across two adjacent native frames (`Δt_native ≈ 1/24–1/60s`).
     ///
     /// Measures high-frequency (>4 Hz) handheld tremor without aliasing, provides cadence-invariant
-    /// shake across 6/3/2 fps sampling tiers, and tracks fast FPV maneuvers (`300°/s+`) where a
-    /// 1/6 s macro step would exceed the search window!
+    /// shake across 6/3/2 fps sampling tiers, and tracks fast 3D indoor FPV maneuvers (`300°/s+`)
+    /// where a 1/6–1/2 s macro step suffers extreme perspective/barrel distortion or exits the box!
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn track_micro_pair(
         &self,
         base_grid: &[u8],
@@ -225,6 +234,7 @@ impl PersistentFlowTracker {
         osd_grid: &[bool],
         noise_sigma: f32,
         dt_s: f32,
+        prefer_fresh: bool,
     ) -> MicroPairEstimate {
         if self.gw < 32
             || self.gh < 24
@@ -240,21 +250,75 @@ impl PersistentFlowTracker {
         let half_w = gw as f32 * 0.5;
         let half_h = gh as f32 * 0.5;
         let noise_g = estimate_grid_noise(next_grid, gw, gh).max(noise_sigma * 0.30);
-        // Tight search window (±12×±8 px over ~33ms covers up to ~400°/s FPV yaw cleanly!).
+        // Tight search window (±12×±8 px over ~16–33ms covers up to ~600°/s FPV yaw cleanly!).
         let max_dx = (gw / 9).clamp(6, 12) as isize;
         let max_dy = (gh / 8).clamp(5, 8) as isize;
         let max_cost = 13.5 + 0.85 * noise_g;
 
-        // Prefer locked background anchors; fall back to all active tracks during warm-up / fast FPV.
-        let use_locked = self.tracks.iter().filter(|t| t.is_bg).count() >= 5;
-        let mut obs: Vec<TrackObs> = Vec::with_capacity(self.tracks.len());
-
-        for (t_idx, tr) in self.tracks.iter().enumerate() {
-            if use_locked && !tr.is_bg {
-                continue;
+        // Build candidate anchor points: use locked background anchors when tracking a healthy
+        // steady/window scene, OR fresh 8×8 Shi-Tomasi corners on `base_grid` when the macro step
+        // lost lock (fast 3D FPV / violent camera bump) or active track count is low!
+        let locked_cnt = self.tracks.iter().filter(|t| t.is_bg).count();
+        let mut seeds: Vec<(f32, f32, bool, u16)> = Vec::with_capacity(GRID_COLS * GRID_ROWS);
+        if !prefer_fresh && locked_cnt >= 6 {
+            for tr in &self.tracks {
+                if tr.is_bg {
+                    seeds.push((tr.x, tr.y, true, tr.age));
+                }
             }
-            let px_i = tr.x.round() as isize;
-            let py_i = tr.y.round() as isize;
+        } else if !prefer_fresh && self.tracks.len() >= 14 {
+            for tr in &self.tracks {
+                seeds.push((tr.x, tr.y, tr.is_bg, tr.age));
+            }
+        } else {
+            // Fresh 8×8 grid corner extraction on `base_grid` so micro-pair never starves!
+            let margin = (PATCH_R as usize) + 1;
+            let avail_w = gw.saturating_sub(2 * margin);
+            let avail_h = gh.saturating_sub(2 * margin);
+            let min_lambda = 4.5 + 1.15 * noise_g * noise_g;
+            if avail_w >= 8 && avail_h >= 8 {
+                for r in 0..GRID_ROWS {
+                    let y0 = margin + r * avail_h / GRID_ROWS;
+                    let y1 = (margin + (r + 1) * avail_h / GRID_ROWS).min(gh - margin);
+                    for c in 0..GRID_COLS {
+                        let x0 = margin + c * avail_w / GRID_COLS;
+                        let x1 = (margin + (c + 1) * avail_w / GRID_COLS).min(gw - margin);
+                        let mut best_score = min_lambda;
+                        let mut best_pt: Option<(usize, usize)> = None;
+                        for y in y0..y1 {
+                            if corrupt_rows.get(y).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            for x in x0..x1 {
+                                if osd_grid.get(y * gw + x).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                                let (lmin, lmax) =
+                                    corner_structure_tensor_5x5(base_grid, gw, gh, x, y);
+                                if lmin > best_score
+                                    && lmin > 0.055 * (lmax + 1e-4)
+                                    && patch_osd_fraction(osd_grid, gw, x, y, PATCH_R) <= 0.20
+                                {
+                                    best_score = lmin;
+                                    best_pt = Some((x, y));
+                                }
+                            }
+                        }
+                        if let Some((bx, by)) = best_pt {
+                            seeds.push((bx as f32, by as f32, false, 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut obs: Vec<TrackObs> = Vec::with_capacity(seeds.len());
+        let mut attempts = 0usize;
+        let mut periodic_rejects = 0usize;
+
+        for (t_idx, &(sx, sy, is_bg, age)) in seeds.iter().enumerate() {
+            let px_i = sx.round() as isize;
+            let py_i = sy.round() as isize;
             if px_i < PATCH_R + 1
                 || py_i < PATCH_R + 1
                 || px_i >= gw as isize - PATCH_R - 1
@@ -269,16 +333,22 @@ impl PersistentFlowTracker {
             {
                 continue;
             }
+            attempts += 1;
             let Some((dx_i, dy_i, dx_f, dy_f, d1, d2)) = match_patch_coarse_fine_basin(
                 base_grid, next_grid, gw, gh, px, py, PATCH_R, max_dx, max_dy,
             ) else {
                 continue;
             };
-            let uniqueness = (d2 - d1) / (d2 + 1.0);
-            if d1 > max_cost || (d2.is_finite() && uniqueness < 0.08) {
+            if d1 > max_cost {
                 continue;
             }
-            // Fast FB verification
+            if d2.is_finite() {
+                let uniqueness = (d2 - d1) / (d2 + 1.0);
+                if uniqueness < 0.09 {
+                    periodic_rejects += 1;
+                    continue;
+                }
+            }
             let bx_i = px as isize + dx_i;
             let by_i = py as isize + dy_i;
             if bx_i < PATCH_R + 1
@@ -306,29 +376,47 @@ impl PersistentFlowTracker {
             if fb_err > 0.75 + 0.04 * noise_g + 0.04 * disp_px {
                 continue;
             }
-            let cell_c = ((tr.x / gw as f32) * GRID_COLS as f32)
+            // Noise-normalized patch NCC directly between `base_grid` and `next_grid`.
+            let (tmpl, tvar) = sample_patch_zero_mean(base_grid, gw, gh, sx, sy);
+            if tvar < 9.0 {
+                continue;
+            }
+            let nx = (sx + dx_f).clamp(PATCH_R as f32 + 1.0, (gw as f32) - PATCH_R as f32 - 2.0);
+            let ny = (sy + dy_f).clamp(PATCH_R as f32 + 1.0, (gh as f32) - PATCH_R as f32 - 2.0);
+            let raw_ncc = sample_patch_ncc(next_grid, gw, gh, nx, ny, &tmpl, tvar);
+            let ncc_exp = (tvar / (tvar + noise_g * noise_g + 1.0)).sqrt().max(0.25);
+            let ncc = (raw_ncc / ncc_exp).clamp(-1.0, 1.0);
+            if ncc < 0.58 {
+                continue;
+            }
+
+            let cell_c = ((sx / gw as f32) * GRID_COLS as f32)
                 .floor()
                 .clamp(0.0, (GRID_COLS - 1) as f32) as usize;
-            let cell_r = ((tr.y / gh as f32) * GRID_ROWS as f32)
+            let cell_r = ((sy / gh as f32) * GRID_ROWS as f32)
                 .floor()
                 .clamp(0.0, (GRID_ROWS - 1) as f32) as usize;
             obs.push(TrackObs {
                 track_idx: t_idx,
-                cx: tr.x - half_w,
-                cy: tr.y - half_h,
+                cx: sx - half_w,
+                cy: sy - half_h,
                 u: dx_f,
                 v: dy_f,
-                nx: tr.x + dx_f,
-                ny: tr.y + dy_f,
+                nx,
+                ny,
                 cell: cell_r * GRID_COLS + cell_c,
-                age: tr.age,
-                is_bg: tr.is_bg,
+                age,
+                is_bg,
                 fb_err,
-                ncc: 0.9,
+                ncc,
                 cycle_err: 0.0,
                 has_cycle: false,
-                weight: if tr.is_bg { 1.0 } else { 0.6 },
-                persistent: tr.is_bg,
+                weight: if is_bg {
+                    1.0
+                } else {
+                    smoothstep(0.60, 0.90, ncc).max(0.35)
+                },
+                persistent: is_bg,
             });
         }
 
@@ -370,8 +458,26 @@ impl PersistentFlowTracker {
             stats.sigma_centroid_px
         };
 
+        let mut inl_nccs: Vec<f32> = inl.iter().map(|&i| obs[i].ncc).collect();
+        let med_ncc = median_in_place(&mut inl_nccs);
+        let mut inl_res: Vec<f32> = inl
+            .iter()
+            .map(|&i| {
+                let (pu, pv) = refined.predict(obs[i].cx, obs[i].cy);
+                (obs[i].u - pu).hypot(obs[i].v - pv)
+            })
+            .collect();
+        let med_res_px = median_in_place(&mut inl_res);
+        let distinct_cells = count_distinct_cells(&obs, &inl);
+        let inlier_frac = inl.len() as f32 / obs.len().max(1) as f32;
+        let periodic_frac = periodic_rejects as f32 / attempts.max(1) as f32;
+        let disp_px = refined.tx.hypot(refined.ty);
+        let d_ln_zoom = refined.scale().clamp(0.75, 1.35).ln();
+
         let inv_w_dt = 1.0 / (gw as f32 * dt_s).max(0.5);
         let conf = ((stats.n_eff / 7.0).clamp(0.0, 1.0)
+            * (distinct_cells as f32 / 4.0).clamp(0.40, 1.0)
+            * smoothstep(0.62, 0.88, med_ncc).clamp(0.35, 1.0)
             * ramp(1.4 - fit_sigma_px, 0.0, 1.0).clamp(0.3, 1.0))
         .clamp(0.0, 1.0);
 
@@ -379,9 +485,17 @@ impl PersistentFlowTracker {
             vel_tx: refined.tx * inv_w_dt,
             vel_ty: refined.ty * inv_w_dt,
             vel_rot: refined.rotation_rad() / dt_s,
-            vel_zoom: refined.scale().clamp(0.75, 1.35).ln() / dt_s,
+            vel_zoom: d_ln_zoom / dt_s,
+            d_ln_zoom,
             confidence: conf,
             fit_sigma_px,
+            inlier_count: inl.len(),
+            distinct_cells,
+            inlier_frac,
+            med_ncc,
+            med_res_px,
+            periodic_frac,
+            disp_px,
         }
     }
 
@@ -755,14 +869,24 @@ impl PersistentFlowTracker {
             );
 
         // Apply background identity hysteresis: once locked, hold incumbent steady during transient
-        // water gusts; require a challenger to beat incumbent by 1.5× for 3 consecutive frames!
+        // water gusts; require a challenger to beat incumbent by 1.5× for 3 consecutive frames,
+        // UNLESS the incumbent model has become severely inconsistent (`inc_res > 0.65`, e.g. at
+        // zoom-out onset!) while the challenger fits tightly (`best_res <= 0.38`)!
         let mut switched_background = false;
-        let chosen_model = if let Some((inc_m, _inc_inl, inc_q)) = incumbent_cand {
+        let chosen_model = if let Some((inc_m, inc_inl, inc_q)) = incumbent_cand {
+            let (_, inc_res, _, _, _) = layer_rigidity_stats(&observations, &inc_inl, inc_m);
+            let best_inl_check = collect_inlier_indices(&observations, best_model, inlier_r);
+            let (_, best_res, _, _, _) =
+                layer_rigidity_stats(&observations, &best_inl_check, best_model);
             let model_diff = (best_model.tx - inc_m.tx).hypot(best_model.ty - inc_m.ty)
                 + ((best_model.a - inc_m.a).hypot(best_model.b - inc_m.b)) * (gw as f32 * 0.25);
             if model_diff <= 0.75 {
                 self.challenger_streak = 0;
                 inc_m
+            } else if inc_res > 0.65 && best_res <= 0.38 && best_inl_check.len() >= 6 {
+                self.challenger_streak = 0;
+                switched_background = true;
+                best_model
             } else if best_score > inc_q * 1.50 {
                 self.challenger_streak = self.challenger_streak.saturating_add(1);
                 if self.challenger_streak >= 3 {
@@ -951,11 +1075,17 @@ impl PersistentFlowTracker {
             && med_ncc >= 0.74
             && med_res <= 0.45 + 0.04 * noise_g
             && (cyc_errs.is_empty() || med_cycle_err <= 1.15 + 0.05 * noise_g);
-        let has_tight_rigid_burst = inlier_count >= 7
+        let has_tight_rigid_burst = (inlier_count >= 7
             && distinct_cells >= 4
             && med_res <= 0.42 + 0.04 * noise_g
             && med_ncc >= 0.76
-            && (cyc_errs.is_empty() || med_cycle_err <= 1.35 + 0.05 * noise_g);
+            && (cyc_errs.is_empty() || med_cycle_err <= 1.35 + 0.05 * noise_g))
+            || (self.has_locked_bg
+                && inlier_count >= 5
+                && distinct_cells >= 3
+                && med_res <= 0.30 + 0.04 * noise_g
+                && med_ncc >= 0.82
+                && (cyc_errs.is_empty() || med_cycle_err <= 0.85 + 0.04 * noise_g));
 
         let mut unobservable_reason = if conflicting_overlay && !self.has_locked_bg {
             Some(UnobservableReason::Overlay)

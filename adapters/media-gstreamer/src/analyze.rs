@@ -49,8 +49,10 @@ use crate::{ct, discover};
 
 /// Analysis working width for luma focus, exposure, and impulse cleaning.
 const SAMPLE_WIDTH: u32 = 320;
-/// Maximum sampled frames per clip (6 fps × 60 s = 360 frames).
-const MAX_SAMPLES: usize = 360;
+/// Maximum sampled frames per clip (up to 6 min continuous: 6 fps <=60s, 3 fps <=270s, 2 fps <=360s).
+const MAX_SAMPLES: usize = 850;
+/// Duration threshold (seconds) up to which we run full continuous sequential analysis.
+const SEQUENTIAL_MAX_DUR_S: f64 = 360.0;
 /// Number of timeline segments emitted in the full analysis document.
 const MAX_SEGMENTS: usize = 64;
 /// Number of trajectory history points kept for local smooth-velocity regression (~0.65s at 6 fps).
@@ -129,7 +131,7 @@ pub fn analyze_clip_jsonl(src: &Path, out_jsonl: &Path) -> Result<AnalyzeJsonlMe
     let dur = info.duration_s.max(0.1);
     let (aw, ah) = analysis_dims(info.width, info.height);
 
-    let is_sparse = dur > 180.0;
+    let is_sparse = dur > SEQUENTIAL_MAX_DUR_S;
     let (samples, lens_signal) = if is_sparse {
         sample_paired_bursts(src, aw, ah, dur)?
     } else {
@@ -206,7 +208,7 @@ pub fn analyze_clip(src: &Path, out_json: &Path) -> Result<ClipAnalysis> {
     let dur = info.duration_s.max(0.1);
     let (aw, ah) = analysis_dims(info.width, info.height);
 
-    let (samples, _lens) = if dur <= 180.0 {
+    let (samples, _lens) = if dur <= SEQUENTIAL_MAX_DUR_S {
         sample_sequential(src, aw, ah, dur)?
     } else {
         sample_paired_bursts(src, aw, ah, dur)?
@@ -238,7 +240,7 @@ fn sample_sequential(
 )> {
     let step_s = if dur <= 60.0 {
         1.0 / 6.0
-    } else if dur <= 120.0 {
+    } else if dur <= 270.0 {
         1.0 / 3.0
     } else {
         0.5
@@ -308,10 +310,19 @@ fn sample_sequential(
             next_tick_s = Some(time_s + step_s - 0.004);
         } else if is_micro {
             want_micro_pair = false;
+            let prefer_fresh = samples.last().is_some_and(|s| {
+                s.camera_uncertain
+                    || (s.inlier_count <= 14
+                        && s.scene.activity >= 0.60
+                        && s.vel_tx.hypot(s.vel_ty) < 0.035)
+            });
+            let prev_rigid = recent_rigid_lock(&samples);
             #[allow(clippy::cast_possible_truncation)]
-            let mp = tracker.observe_micro_pair(&frame, dt_micro as f32);
-            if let Some(last) = samples.last_mut() {
-                apply_micro_pair(last, mp);
+            let mp = tracker.observe_micro_pair(&frame, dt_micro as f32, prefer_fresh);
+            if let Some(last) = samples.last_mut()
+                && apply_micro_pair(last, mp, prev_rigid)
+            {
+                tracker.note_micro_pair_motion(last.artifact_detail.signal_loss.unwrap_or(0.0));
             }
         }
     }
@@ -350,7 +361,7 @@ fn sample_paired_bursts(
     let (r, _, _) = pipeline.state(ct(Duration::from_secs(60)));
     r.map_err(|e| anyhow!("preroll: {e}"))?;
 
-    let bursts = 45usize;
+    let bursts = 64usize;
     let ticks_per_burst = 5u32;
     let tick_step_s = 1.0 / 6.0;
     #[allow(clippy::cast_precision_loss)]
@@ -413,10 +424,19 @@ fn sample_paired_bursts(
                 next_tick_s = Some(ts + tick_step_s - 0.004);
             } else if is_micro {
                 want_micro = false;
+                let prefer_fresh = samples.last().is_some_and(|s| {
+                    s.camera_uncertain
+                        || (s.inlier_count <= 14
+                            && s.scene.activity >= 0.60
+                            && s.vel_tx.hypot(s.vel_ty) < 0.035)
+                });
+                let prev_rigid = recent_rigid_lock(&samples);
                 #[allow(clippy::cast_possible_truncation)]
-                let mp = tracker.observe_micro_pair(&frame, dt_micro as f32);
-                if let Some(last) = samples.last_mut() {
-                    apply_micro_pair(last, mp);
+                let mp = tracker.observe_micro_pair(&frame, dt_micro as f32, prefer_fresh);
+                if let Some(last) = samples.last_mut()
+                    && apply_micro_pair(last, mp, prev_rigid)
+                {
+                    tracker.note_micro_pair_motion(last.artifact_detail.signal_loss.unwrap_or(0.0));
                 }
             }
         }
@@ -425,26 +445,156 @@ fn sample_paired_bursts(
     Ok((samples, tracker.finish_lens_signal()))
 }
 
+/// Returns true when the shot achieved genuine post-warmup **macro** rigid background lock
+/// (`idx >= 3`, `inlier_count >= 4`, `confidence.motion >= 0.32`) within the last `1.15 s` —
+/// bridging short macro dips (e.g. thin window frame during bump/zoom onset) without EVER
+/// allowing warmup frame `fidx <= 2` or an infinite micro-only chain to rescue full-frame
+/// chaotic water!
+fn recent_rigid_lock(samples: &[FrameSample]) -> bool {
+    let n = samples.len();
+    if n < 4 || !samples[n - 1].contiguous {
+        return false;
+    }
+    let cur_t = samples[n - 1].time_s;
+    let mut i = n - 1;
+    while i > 3 {
+        i -= 1;
+        let p = &samples[i];
+        if (cur_t - p.time_s) > 1.15 {
+            break;
+        }
+        if !p.camera_uncertain && p.inlier_count >= 4 && p.confidence.motion >= 0.32 {
+            return true;
+        }
+        if !p.contiguous {
+            break;
+        }
+    }
+    false
+}
+
 /// Attaches a native micro-pair velocity measurement to its owning [`FrameSample`] and rescues
-/// fast FPV frames where the 1/6s macro step exceeded the search radius (`TooFast`) while the
-/// native 1/30s micro-pair tracked cleanly!
-fn apply_micro_pair(sample: &mut FrameSample, mp: MicroPairEstimate) {
+/// fast 3D FPV flight, sudden camera bumps, or screen-locked overlay hijacks (e.g. Betaflight
+/// OSD locking a 1/6s macro step at `(0,0)` during fast yaw turns while the native 1/60s
+/// micro-pair tracks the rigid moving world cleanly across the whole frame!).
+///
+/// Returns `true` when the micro-pair proved verified rigid camera motion (`|v| >= 0.15 fw/s`),
+/// signalling [`FlowTracker::note_micro_pair_motion`] to update the persistent 2D-glyph OSD mask.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn apply_micro_pair(sample: &mut FrameSample, mp: MicroPairEstimate, prev_rigid: bool) -> bool {
     sample.micro = mp;
-    if sample.unobservable_reason == Some(UnobservableReason::TooFast)
-        && mp.confidence >= 0.42
-        && sample.hist_diff <= 0.42
-        && sample.artifact_detail.signal_loss.unwrap_or(0.0) < 0.55
+
+    // If BOTH macro and micro trackers find zero rigid anchors on heavy broadband RF snow or
+    // severe analog corruption, classify the frame as `SignalLoss` rather than `TooFast`/`Nonrigid`
+    // so dead RF static never fires a false crash impact!
+    if sample.camera_uncertain
+        && sample.inlier_count == 0
+        && mp.confidence < 0.20
+        && (sample.artifact_detail.snow.unwrap_or(0.0) >= 0.58 || sample.analog_artifacts >= 0.80)
     {
+        sample.unobservable_reason = Some(UnobservableReason::SignalLoss);
+        return false;
+    }
+
+    let max_hist_diff = if sample.dt_s > 0.25 { 0.85 } else { 0.50 };
+    if sample.hist_diff > max_hist_diff
+        || sample.artifact_detail.signal_loss.unwrap_or(0.0) >= 0.50
+        || mp.confidence < 0.40
+    {
+        return false;
+    }
+
+    let mp_speed = mp.vel_tx.hypot(mp.vel_ty).max(0.35 * mp.vel_rot.abs());
+
+    // Case 0: Screen-locked overlay hijack (e.g. unmasked Betaflight OSD / HUD text holding
+    // 5–14 macro tracks at `(0,0)` during a fast turn while >= 60% of the frame moves rigidly!).
+    let macro_speed = sample.vel_tx.hypot(sample.vel_ty);
+    let overlay_hijack = !sample.camera_uncertain
+        && macro_speed < 0.035
+        && sample.vel_rot.abs() < 0.08
+        && sample.inlier_count <= 14
+        && sample.scene.activity >= 0.62
+        && mp.inlier_count >= 12
+        && mp.distinct_cells >= 5
+        && mp.inlier_frac >= 0.55
+        && mp.med_ncc >= 0.80
+        && mp.med_res_px <= 0.45
+        && mp.periodic_frac < 0.20
+        && mp_speed >= 0.22;
+
+    if overlay_hijack {
         sample.vel_tx = mp.vel_tx;
         sample.vel_ty = mp.vel_ty;
         sample.vel_rot = mp.vel_rot;
         sample.vel_zoom = mp.vel_zoom;
         sample.fit_sigma_px = mp.fit_sigma_px;
+        sample.effective_anchors = (mp.inlier_count as f32).max(sample.effective_anchors);
+        sample.lr_disagree_px = mp.med_res_px;
+        sample.confidence.motion = (mp.confidence * 0.85).clamp(0.45, 0.90);
+        sample.confidence.shake = sample.confidence.motion;
+        return true;
+    }
+
+    let rescue_candidate = matches!(
+        sample.unobservable_reason,
+        Some(UnobservableReason::TooFast | UnobservableReason::Nonrigid)
+    );
+    if !rescue_candidate {
+        return false;
+    }
+
+    // 1. Fast / 3D rigid motion rescue (indoor FPV forward flight, fast turns, violent bumps):
+    let toofast_rescue = sample.unobservable_reason == Some(UnobservableReason::TooFast)
+        && mp.inlier_count >= 5
+        && mp.distinct_cells >= 3
+        && mp.med_ncc >= 0.70
+        && mp.med_res_px <= 0.65
+        && mp.periodic_frac < 0.35;
+
+    let fast_rigid_rescue = toofast_rescue
+        || (mp.inlier_count >= 10
+            && mp.distinct_cells >= 4
+            && mp.inlier_frac >= 0.45
+            && mp.med_ncc >= 0.80
+            && mp.med_res_px <= 0.50
+            && mp.periodic_frac < 0.30
+            && (mp.disp_px >= 0.85
+                || mp.vel_tx.hypot(mp.vel_ty) >= 0.15
+                || mp.vel_rot.abs() >= 0.35
+                || mp.vel_zoom.abs() >= 0.35));
+
+    // 2. Thin-border continuity bridge (e.g. single window frame around ocean on C0291):
+    //    if the shot had verified rigid lock within the last 1–2 ticks and the micro-pair locks
+    //    tightly across >= 3 cells, bridge across the macro dip so path-domain shake & zoom stay
+    //    unbroken (never fires on full-frame chaotic water, which lacks prior rigid lock!).
+    //    Allow higher frame-wide `periodic_frac` (< 0.55) when the winning rigid inliers themselves
+    //    are ultra-crisp (`med_ncc >= 0.85, med_res_px <= 0.28`), because ocean waves filling 80%
+    //    of a window inflate frame-wide `periodic_frac` without hurting the rigid window corners.
+    let continuity_bridge = prev_rigid
+        && mp.inlier_count >= 5
+        && mp.distinct_cells >= 3
+        && ((mp.med_ncc >= 0.82 && mp.med_res_px <= 0.38 && mp.periodic_frac < 0.25)
+            || (mp.med_ncc >= 0.85 && mp.med_res_px <= 0.28 && mp.periodic_frac < 0.55));
+
+    if fast_rigid_rescue || continuity_bridge {
+        sample.vel_tx = mp.vel_tx;
+        sample.vel_ty = mp.vel_ty;
+        sample.vel_rot = mp.vel_rot;
+        sample.vel_zoom = mp.vel_zoom;
+        if mp.inlier_count >= 8 && mp.distinct_cells >= 4 && sample.scene.activity < 0.30 {
+            sample.d_ln_zoom = (mp.vel_zoom * sample.dt_s as f32).clamp(-0.35, 0.35);
+            sample.scale_observable = true;
+        }
+        sample.fit_sigma_px = mp.fit_sigma_px;
+        sample.effective_anchors = (mp.inlier_count as f32).max(sample.effective_anchors);
+        sample.lr_disagree_px = mp.med_res_px;
         sample.camera_uncertain = false;
         sample.unobservable_reason = None;
         sample.confidence.motion = (mp.confidence * 0.85).clamp(0.35, 0.90);
         sample.confidence.shake = sample.confidence.motion;
+        return mp_speed >= 0.15 && mp.inlier_count >= 10 && mp.distinct_cells >= 4;
     }
+    false
 }
 
 /// Parses negotiated `I420` / `GRAY8` buffer layout and limited-vs-full color range from GStreamer caps.
@@ -550,6 +700,7 @@ pub struct FlowTracker {
     prev_corrupt_grid: Vec<bool>,
     prev_hist: Option<[f32; 16]>,
     prev_clean_y: Option<Vec<u8>>,
+    prev_prev_clean_y: Option<Vec<u8>>,
     prev_time_s: Option<f64>,
     prev_signal_loss: f32,
     /// Per-pixel persistence score for detecting static FPV OSD overlays during moving flight.
@@ -559,6 +710,9 @@ pub struct FlowTracker {
     chroma_baseline: Option<f32>,
     /// Short sliding window of reliable camera velocity vectors for causal preview shake.
     traj: VecDeque<TrajPoint>,
+    /// Cached active content rect `(x0, y0, w, h)` after removing black pillarbox/letterbox bars
+    /// so micro-pairs and macro steps always crop the exact same pixels.
+    active_crop: Option<(usize, usize, usize, usize)>,
     /// Multi-frame persistent-anchor camera estimator (adaptive corners + NCC + cycle check).
     persistent: PersistentFlowTracker,
     /// Modular visual lens focal-length estimator reusing decoded luma & patch flow.
@@ -580,12 +734,14 @@ impl FlowTracker {
             prev_corrupt_grid: vec![false; gh],
             prev_hist: None,
             prev_clean_y: None,
+            prev_prev_clean_y: None,
             prev_time_s: None,
             prev_signal_loss: 0.0,
             osd_accum: vec![0; aw * ah],
             osd_mask: vec![false; aw * ah],
             chroma_baseline: None,
             traj: VecDeque::with_capacity(TRAJ_HISTORY_MAX),
+            active_crop: None,
             persistent: PersistentFlowTracker::new(gw, gh),
             lens: crate::lens::LensVisualAccumulator::default(),
         }
@@ -600,10 +756,29 @@ impl FlowTracker {
     pub fn reset_continuity(&mut self) {
         self.prev_grid = None;
         self.prev_hist = None;
+        self.prev_prev_clean_y = None;
         self.prev_clean_y = None;
         self.prev_time_s = None;
         self.traj.clear();
         self.persistent.reset();
+    }
+
+    /// Updates the persistent 2D-glyph OSD mask after a native micro-pair proves strong rigid
+    /// camera motion (e.g. fast indoor FPV flight or OSD-hijacked yaw turn), so Betaflight /
+    /// HUD overlays get masked immediately instead of starving the macro tracker.
+    pub fn note_micro_pair_motion(&mut self, signal_loss: f32) {
+        if signal_loss < 0.45
+            && let (Some(prev_cy), Some(curr_cy)) = (&self.prev_prev_clean_y, &self.prev_clean_y)
+        {
+            update_osd_mask_if_scene_changed(
+                prev_cy,
+                curr_cy,
+                self.aw,
+                self.ah,
+                &mut self.osd_accum,
+                &mut self.osd_mask,
+            );
+        }
     }
 
     /// Tracks locked active anchors across an adjacent native frame (`Δt_native ≈ 1/24–1/60 s`)
@@ -613,28 +788,38 @@ impl FlowTracker {
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    pub fn observe_micro_pair(&self, frame: &NativeFrame<'_>, dt_s: f32) -> MicroPairEstimate {
+    pub fn observe_micro_pair(
+        &self,
+        frame: &NativeFrame<'_>,
+        dt_s: f32,
+        prefer_fresh: bool,
+    ) -> MicroPairEstimate {
         let Some(base_grid) = &self.prev_grid else {
             return MicroPairEstimate::default();
         };
         if self.prev_signal_loss >= 0.55 || frame.w < 16 || frame.h < 16 {
             return MicroPairEstimate::default();
         }
-        // Fast direct downsample from native Y into `gw × gh` flow grid.
+        let cropped = if let Some((cx0, cy0, cw, ch)) = self.active_crop {
+            frame.crop_rect(cx0, cy0, cw, ch)
+        } else {
+            *frame
+        };
+        // Fast direct downsample from active native Y into `gw × gh` flow grid.
         let mut next_grid = vec![0u8; self.gw * self.gh];
         for gy in 0..self.gh {
-            let y0 = gy * frame.h / self.gh;
-            let y1 = ((gy + 1) * frame.h / self.gh).max(y0 + 1).min(frame.h);
+            let y0 = gy * cropped.h / self.gh;
+            let y1 = ((gy + 1) * cropped.h / self.gh).max(y0 + 1).min(cropped.h);
             for gx in 0..self.gw {
-                let x0 = gx * frame.w / self.gw;
-                let x1 = ((gx + 1) * frame.w / self.gw).max(x0 + 1).min(frame.w);
+                let x0 = gx * cropped.w / self.gw;
+                let x1 = ((gx + 1) * cropped.w / self.gw).max(x0 + 1).min(cropped.w);
                 let mut sum = 0.0_f32;
                 let mut cnt = 0u32;
                 for y in y0..y1 {
-                    let row = y * frame.y_stride;
+                    let row = y * cropped.y_stride;
                     for x in x0..x1 {
-                        let raw = f32::from(frame.y[row + x]);
-                        let v = if frame.limited_range {
+                        let raw = f32::from(cropped.y[row + x]);
+                        let v = if cropped.limited_range {
                             ((raw - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0)
                         } else {
                             raw
@@ -662,6 +847,7 @@ impl FlowTracker {
             &osd_grid,
             0.0,
             dt_s,
+            prefer_fresh,
         )
     }
 
@@ -683,9 +869,35 @@ impl FlowTracker {
         time_s: f64,
         allow_continuity: bool,
     ) -> FrameSample {
+        // Stage 0: Zero-copy active viewport crop (eliminates 4:3 pillarbox & 2.39:1 letterbox
+        // matte bars before artifact, exposure, focus, OSD, and optical-flow analysis!).
+        let crop_rect = frame.detect_active_rect();
+        // Stabilize active crop when a momentary dark frame shrinks it, but immediately release
+        // back to full frame if a later shot/chapter fills more of the frame!
+        let use_rect = match self.active_crop {
+            Some(prev) if prev.2 < frame.w || prev.3 < frame.h => {
+                if crop_rect.2 > prev.2 + 8 || crop_rect.3 > prev.3 + 8 {
+                    crop_rect
+                } else if crop_rect.2 >= prev.2.saturating_sub(16)
+                    && crop_rect.3 >= prev.3.saturating_sub(16)
+                {
+                    prev
+                } else {
+                    crop_rect
+                }
+            }
+            _ => crop_rect,
+        };
+        if use_rect.2 < frame.w || use_rect.3 < frame.h {
+            self.active_crop = Some(use_rect);
+        } else {
+            self.active_crop = None;
+        }
+        let active_frame = frame.crop_rect(use_rect.0, use_rect.1, use_rect.2, use_rect.3);
+
         // Stage A: Native-resolution artifact analysis + cleaned analysis-sized luma + masks.
         let art = analyze_artifacts(
-            frame,
+            &active_frame,
             self.aw,
             self.ah,
             self.chroma_baseline,
@@ -1025,8 +1237,9 @@ impl FlowTracker {
 
         // Update persistent screen-space OSD mask ONLY when verified rigid background camera
         // motion (`>= 1.5 px`) occurred, requiring 2D glyph corner contrast (never masks 1D
-        // straight window jambs/sills or static shorelines!). Gently decay on calm frames so
-        // transient hits never stick permanently.
+        // straight window jambs/sills or static shorelines!). Do NOT wipe out learned OSD pixels
+        // during stationary hovers/pauses (`update_osd_mask_if_scene_changed` already decays any
+        // pixel that stops being a static 2D glyph once the camera moves again!).
         if verified_camera_moved
             && signal_loss < 0.45
             && let Some(prev_cy) = &self.prev_clean_y
@@ -1039,8 +1252,6 @@ impl FlowTracker {
                 &mut self.osd_accum,
                 &mut self.osd_mask,
             );
-        } else if signal_loss < 0.45 {
-            decay_osd_mask(&mut self.osd_accum, &mut self.osd_mask, self.aw, self.ah);
         }
 
         // Stage B1: Artifact-decoupled focus (uses up-to-date OSD mask so Betaflight glyphs never
@@ -1055,9 +1266,15 @@ impl FlowTracker {
             signal_loss,
         );
 
+        // Reset rolling chroma baseline across abrupt scene changes so cutting from a vivid
+        // shot to a clean desaturated/Log shot never mimics analog colorburst dropout.
+        if hist_diff > 0.55 && signal_loss < 0.35 && art.analog < 0.35 {
+            self.chroma_baseline = art.chroma_p75;
+        }
         self.prev_grid = Some(grid);
         self.prev_corrupt_grid = corrupt_grid;
         self.prev_hist = Some(hist);
+        self.prev_prev_clean_y = self.prev_clean_y.take();
         self.prev_clean_y = Some(art.clean_y);
         self.prev_time_s = Some(time_s);
         self.prev_signal_loss = signal_loss;
@@ -1295,32 +1512,6 @@ fn update_osd_mask_if_scene_changed(
     dilate_osd_mask(&raw_osd, mask, w, h);
 }
 
-/// Gently decays OSD accumulator on non-moving frames so transient false positives never stick
-/// permanently while genuine persistent Betaflight OSD stays masked during pauses.
-fn decay_osd_mask(accum: &mut [u8], mask: &mut [bool], w: usize, h: usize) {
-    if accum.len() < w * h || mask.len() < w * h || w < 4 || h < 4 {
-        return;
-    }
-    let mut any_active = false;
-    for a in accum.iter_mut() {
-        if *a > 0 {
-            *a = a.saturating_sub(1);
-            if *a >= 6 {
-                any_active = true;
-            }
-        }
-    }
-    if !any_active {
-        mask.fill(false);
-        return;
-    }
-    let mut raw = vec![false; w * h];
-    for (i, &a) in accum.iter().enumerate() {
-        raw[i] = a >= 6;
-    }
-    dilate_osd_mask(&raw, mask, w, h);
-}
-
 fn dilate_osd_mask(raw_osd: &[bool], mask: &mut [bool], w: usize, h: usize) {
     mask.fill(false);
     for y in 1..(h - 1) {
@@ -1473,8 +1664,12 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             continue;
         }
         let clean_sides = s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
-            && prev.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45;
-        let abrupt_jump = s.hist_diff > 0.48 && s.confidence.motion < 0.40;
+            && prev.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
+            && s.analog_artifacts < 0.45
+            && prev.analog_artifacts < 0.45;
+        let cut_hist_thr = if s.dt_s > 0.25 { 0.80 } else { 0.50 };
+        let abrupt_jump =
+            s.hist_diff > cut_hist_thr && (s.confidence.motion < 0.35 || s.inlier_count == 0);
         let prev_calm = i <= 1 || samples[i - 1].hist_diff < 0.22;
         let next_calm = i + 1 >= samples.len() || samples[i + 1].hist_diff < 0.22;
         if clean_sides && abrupt_jump && prev_calm && next_calm {
@@ -2032,12 +2227,24 @@ fn decompose_path_and_dynamics(
             && s.highlight_clip < 0.45;
         let prev_tracked_or_crashing =
             valid_track(i - 1) || (s.time_s - last_toofast_impact_t) <= 1.2;
+        // Never declare a violent crash/tumble when the native 1/60s micro-pair tracked cleanly
+        // and measured gentle motion (e.g. someone walking past a landed drone or a normal 0.33–0.5s
+        // indoor FPV turn where only the coarse macro step lost track!).
+        let micro_speed = s
+            .micro
+            .vel_tx
+            .hypot(s.micro.vel_ty)
+            .max(0.35 * s.micro.vel_rot.abs());
+        let micro_disproves_violence = s.micro.confidence >= 0.40 && micro_speed < 0.85;
+        let coarse_cadence_ok = s.dt_s <= 0.25 || s.micro.confidence < 0.30;
         if s.unobservable_reason == Some(UnobservableReason::TooFast)
             && !is_cut[i]
             && !is_flash[i]
             && stable_exposure
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
             && prev_tracked_or_crashing
+            && !micro_disproves_violence
+            && coarse_cadence_ok
             && s.scene.activity >= 0.42
         {
             let ev = (0.60 + 0.40 * ramp(s.scene.activity, 0.42, 0.85)).clamp(0.0, 1.0);
@@ -2153,6 +2360,9 @@ fn decompose_path_and_dynamics(
         }
 
         // 3. Integrate camera path `P[0..=len]` (in frame-widths) at physical timestamps `tp`.
+        //    On coarse cadences (`dt > 0.25 s`) where instantaneous micro-pair velocities stand in
+        //    for macro steps, use 2nd-order trapezoidal integration so a single 16 ms twitch isn't
+        //    over-integrated across a full 0.33–0.50 s step.
         let mut p_path = vec![[0.0_f64; 3]; len + 1];
         let mut tp = vec![0.0_f64; len + 1];
         tp[0] = samples[start].time_s - samples[start].dt_s.clamp(0.02, 1.2);
@@ -2160,7 +2370,12 @@ fn decompose_path_and_dynamics(
             let dt = samples[start + k].dt_s.clamp(0.02, 1.2);
             tp[k + 1] = samples[start + k].time_s;
             for c in 0..3 {
-                p_path[k + 1][c] = p_path[k][c] + f64::from(v[k][c]) * dt;
+                let v_eff = if dt > 0.25 && k > 0 && samples[start + k].inlier_count == 0 {
+                    f64::midpoint(f64::from(v[k - 1][c]), f64::from(v[k][c]))
+                } else {
+                    f64::from(v[k][c])
+                };
+                p_path[k + 1][c] = p_path[k][c] + v_eff * dt;
             }
         }
 
@@ -2984,6 +3199,207 @@ mod tests {
         assert!(
             crisp_focus > blur_focus + 0.15,
             "static Betaflight OSD rescued blurry scene focus! crisp={crisp_focus}, blur_with_osd={blur_focus}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn pillarboxed_4x3_moving_footage_crops_matte_bars_and_tracks_motion_cleanly() {
+        // Simulate 1280×720 HDZero/analog DVR recording with 160 px pure-black 4:3 pillarbox bars
+        // on left & right (`[160..1120]`) while the active camera pans smoothly right.
+        let (w, h) = (320usize, 180usize);
+        let bar = 40usize; // 40/320 == 160/1280 (exact 4:3 in 16:9)
+        let mut tracker = FlowTracker::new(160, 90);
+        let mut samples = Vec::new();
+        for i in 0..18 {
+            let shift = i as f32 * 4.5;
+            let mut y = vec![0u8; w * h];
+            for py in 0..h {
+                for px in bar..(w - bar) {
+                    let sx = px as f32 + shift;
+                    let sy = py as f32;
+                    let pat = ((sx * 0.17).sin() * 48.0
+                        + (sy * 0.21).cos() * 44.0
+                        + ((sx + sy) * 0.11).sin() * 32.0
+                        + ((sx * 0.37).sin() * (sy * 0.33).cos()) * 28.0)
+                        + 128.0;
+                    y[py * w + px] = pat.round().clamp(16.0, 235.0) as u8;
+                }
+            }
+            let nf = NativeFrame::from_gray(&y, w, h);
+            let rect = nf.detect_active_rect();
+            assert!(
+                rect.0 >= 32 && rect.2 <= w - 64,
+                "pillarbox matte bars should be cropped out, got rect={rect:?}"
+            );
+            samples.push(tracker.push_native_frame(&nf, f64::from(i) / 6.0, i > 0));
+        }
+        let doc = build_clip_analysis(3.0, &samples);
+        let mid: Vec<_> = doc
+            .segments
+            .iter()
+            .filter(|s| s.start_s >= 0.6 && s.end_s <= 2.4)
+            .collect();
+        assert!(mid.len() >= 2, "expected middle segments in 3s clip");
+        let mean_mot = mid.iter().map(|s| s.motion).sum::<f32>() / mid.len() as f32;
+        let max_shk = mid.iter().map(|s| s.shake).fold(0.0_f32, f32::max);
+        assert!(
+            mean_mot >= 0.08,
+            "4:3 pillarbox bars must not hijack moving flight to static! mean_mot={mean_mot}"
+        );
+        assert!(
+            max_shk <= 0.15,
+            "4:3 pillarbox bars must not fabricate shake on smooth pan! max_shk={max_shk}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn ntsc_colorburst_dropout_and_rainbow_chroma_bands_register_as_analog_artifacts() {
+        let (w, h) = (320usize, 180usize);
+        let (uv_w, uv_h) = (w / 2, h / 2);
+        let make_luma = || {
+            let mut y = vec![128u8; w * h];
+            for py in 0..h {
+                for px in 0..w {
+                    let v = 120.0 + ((px as f32 * 0.08).sin() * (py as f32 * 0.09).cos()) * 42.0;
+                    y[py * w + px] = v.round().clamp(30.0, 220.0) as u8;
+                }
+            }
+            y
+        };
+        let y = make_luma();
+        let u_vivid = vec![172u8; uv_w * uv_h];
+        let v_vivid = vec![96u8; uv_w * uv_h];
+        let mut tracker = FlowTracker::new(w, h);
+        // Warm up chroma baseline on vivid clean color frames.
+        for i in 0..6 {
+            let nf = NativeFrame {
+                y: &y,
+                y_stride: w,
+                w,
+                h,
+                u: Some(&u_vivid),
+                v: Some(&v_vivid),
+                uv_stride: uv_w,
+                uv_w,
+                uv_h,
+                limited_range: false,
+            };
+            let s = tracker.push_native_frame(&nf, f64::from(i) / 6.0, i > 0);
+            assert!(
+                s.analog_artifacts < 0.10,
+                "clean vivid frame should have ~0 analog artifacts, got {}",
+                s.analog_artifacts
+            );
+        }
+
+        // Frame 6: Sudden total NTSC/PAL colorburst dropout (pure B&W U=128, V=128).
+        let u_bw = vec![128u8; uv_w * uv_h];
+        let v_bw = vec![128u8; uv_w * uv_h];
+        let nf_bw = NativeFrame {
+            y: &y,
+            y_stride: w,
+            w,
+            h,
+            u: Some(&u_bw),
+            v: Some(&v_bw),
+            uv_stride: uv_w,
+            uv_w,
+            uv_h,
+            limited_range: false,
+        };
+        let s_bw = tracker.push_native_frame(&nf_bw, 1.0, true);
+        assert!(
+            s_bw.analog_artifacts >= 0.55,
+            "NTSC/PAL colorburst dropout should fire analog_artifacts, got {} ({:?})",
+            s_bw.analog_artifacts,
+            s_bw.artifact_detail
+        );
+
+        // Frame 7: Horizontal rainbow analog phase-unlock chroma bands on luma-smooth frame.
+        let mut u_band = u_vivid.clone();
+        let mut v_band = v_vivid.clone();
+        for ry in 0..uv_h {
+            if ry % 4 == 0 {
+                let u_val = if (ry / 4) % 2 == 0 { 220u8 } else { 40u8 };
+                let v_val = if (ry / 4) % 2 == 0 { 45u8 } else { 215u8 };
+                for rx in 0..uv_w {
+                    u_band[ry * uv_w + rx] = u_val;
+                    v_band[ry * uv_w + rx] = v_val;
+                }
+            }
+        }
+        let nf_band = NativeFrame {
+            y: &y,
+            y_stride: w,
+            w,
+            h,
+            u: Some(&u_band),
+            v: Some(&v_band),
+            uv_stride: uv_w,
+            uv_w,
+            uv_h,
+            limited_range: false,
+        };
+        let s_band = tracker.push_native_frame(&nf_band, 1.17, true);
+        assert!(
+            s_band.analog_artifacts >= 0.45,
+            "horizontal rainbow chroma bands should fire analog_artifacts, got {} ({:?})",
+            s_band.analog_artifacts,
+            s_band.artifact_detail
+        );
+    }
+
+    #[test]
+    fn upscaled_480i_rf_snow_triggers_signal_loss_not_toofast() {
+        // Simulate 480i CVBS RF static snow upscaled 2× into 720p DVR (each 2×2 block shares
+        // a random snow value so 1px Haar is attenuated while 2×2 coarse Haar catches it!).
+        let (w, h) = (640usize, 360usize);
+        let mut y = vec![0u8; w * h];
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u8 = || -> u8 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 24) & 0xff) as u8
+        };
+        for by in 0..(h / 2) {
+            for bx in 0..(w / 2) {
+                let v = next_u8();
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        y[(by * 2 + dy) * w + (bx * 2 + dx)] = v;
+                    }
+                }
+            }
+        }
+        let mut tracker = FlowTracker::new(w, h);
+        let nf = NativeFrame::from_gray(&y, w, h);
+        let s = tracker.push_native_frame(&nf, 0.0, false);
+        assert!(
+            s.analog_artifacts >= 0.70,
+            "upscaled 480i->720p RF snow should register high analog_artifacts, got {} ({:?})",
+            s.analog_artifacts,
+            s.artifact_detail
+        );
+        assert!(
+            s.artifact_detail.signal_loss.unwrap_or(0.0) >= 0.50,
+            "upscaled pure RF snow should trigger signal_loss, got {:?}",
+            s.artifact_detail
+        );
+        assert_eq!(
+            s.unobservable_reason,
+            Some(UnobservableReason::SignalLoss),
+            "upscaled pure RF snow must classify as SignalLoss, not TooFast/Nonrigid"
         );
     }
 }

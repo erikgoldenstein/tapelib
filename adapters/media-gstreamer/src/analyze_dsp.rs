@@ -77,6 +77,125 @@ impl<'a> NativeFrame<'a> {
             raw
         }
     }
+
+    /// Detects pure-black vertical pillarbox (e.g. 4:3 analog FPV inside 16:9 720p) and
+    /// horizontal letterbox (e.g. 2.39:1 cinemascope) matte bars, returning the active rectangle
+    /// `(x0, y0, active_w, active_h)` aligned to 8px boundaries (preserving I420 2×2 chroma
+    /// alignment AND native 8×8 DCT phase!).
+    #[must_use]
+    pub fn detect_active_rect(&self) -> (usize, usize, usize, usize) {
+        let w = self.w;
+        let h = self.h;
+        if w < 64 || h < 48 || self.y.len() < h.saturating_sub(1) * self.y_stride + w {
+            return (0, 0, w, h);
+        }
+        let step_y = (h / 48).max(2);
+        let step_x = (w / 64).max(2);
+
+        let col_is_black = |x: usize| -> bool {
+            let mut exceed = 0usize;
+            let mut total = 0usize;
+            let mut y = 0;
+            while y < h {
+                if self.y_at(x, y) > 22.0 {
+                    exceed += 1;
+                }
+                total += 1;
+                y += step_y;
+            }
+            total > 0 && exceed * 100 < total * 2
+        };
+
+        let mut x0 = 0usize;
+        while x0 + 8 < w / 2 && col_is_black(x0) {
+            x0 += 2;
+        }
+        let mut x1 = w;
+        while x1 > w / 2 + 8 && col_is_black(x1 - 1) {
+            x1 -= 2;
+        }
+        // Only crop pillarbox when at least 4% matte bar exists and >= 40% active width remains.
+        if (x0 * 25 < w && (w - x1) * 25 < w) || x1 <= x0 || (x1 - x0) * 10 < w * 4 {
+            x0 = 0;
+            x1 = w;
+        } else {
+            x0 = (x0 + 7) & !7;
+            x1 = (x1 & !7).max(x0 + 32).min(w);
+        }
+
+        let row_is_black = |y: usize| -> bool {
+            let mut exceed = 0usize;
+            let mut total = 0usize;
+            let mut x = x0;
+            while x < x1 {
+                if self.y_at(x, y) > 22.0 {
+                    exceed += 1;
+                }
+                total += 1;
+                x += step_x;
+            }
+            total > 0 && exceed * 100 < total * 2
+        };
+
+        let mut y0 = 0usize;
+        while y0 + 8 < h / 2 && row_is_black(y0) {
+            y0 += 2;
+        }
+        let mut y1 = h;
+        while y1 > h / 2 + 8 && row_is_black(y1 - 1) {
+            y1 -= 2;
+        }
+        if (y0 * 25 < h && (h - y1) * 25 < h) || y1 <= y0 || (y1 - y0) * 10 < h * 4 {
+            y0 = 0;
+            y1 = h;
+        } else {
+            y0 = (y0 + 7) & !7;
+            y1 = (y1 & !7).max(y0 + 24).min(h);
+        }
+
+        (x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// Returns a zero-copy sub-rect view aligned to even pixel coordinates (safe for I420 chroma).
+    #[must_use]
+    pub fn crop_rect(&self, x0: usize, y0: usize, cw: usize, ch: usize) -> Self {
+        let rx0 = (x0 & !1).min(self.w.saturating_sub(2));
+        let ry0 = (y0 & !1).min(self.h.saturating_sub(2));
+        let rw = (cw & !1).min(self.w - rx0);
+        let rh = (ch & !1).min(self.h - ry0);
+        if rw < 16 || rh < 16 || (rx0 == 0 && ry0 == 0 && rw == self.w && rh == self.h) {
+            return *self;
+        }
+        let y_off = ry0 * self.y_stride + rx0;
+        let y_slice = self.y.get(y_off..).unwrap_or(self.y);
+        let (u_slice, v_slice, uv_w, uv_h) = match (self.u, self.v) {
+            (Some(u), Some(v)) if self.uv_stride > 0 => {
+                let cx0 = rx0 / 2;
+                let cy0 = ry0 / 2;
+                let cuw = (rw / 2).min(self.uv_w.saturating_sub(cx0));
+                let cuh = (rh / 2).min(self.uv_h.saturating_sub(cy0));
+                let uv_off = cy0 * self.uv_stride + cx0;
+                if cuw >= 8 && cuh >= 8 && uv_off < u.len() && uv_off < v.len() {
+                    (Some(&u[uv_off..]), Some(&v[uv_off..]), cuw, cuh)
+                } else {
+                    (None, None, 0, 0)
+                }
+            }
+            _ => (None, None, 0, 0),
+        };
+        Self {
+            y: y_slice,
+            y_stride: self.y_stride,
+            w: rw,
+            h: rh,
+            u: u_slice,
+            v: v_slice,
+            uv_stride: self.uv_stride,
+            uv_w,
+            uv_h,
+            limited_range: self.limited_range,
+        }
+    }
 }
 
 /// Outputs of Stage A (artifact estimation + corruption masks) for one frame.
@@ -168,7 +287,13 @@ pub fn analyze_artifacts(
     // independent noise doesn't over-subtract fine detail after box downsampling!
     let snow = snow_native.max(snow_ana);
     let noise_sigma = sigma_ana;
-    let struct_frac = struct_frac_native.max(struct_frac_ana);
+    // When native-resolution snow is severe (including upscaled 480i->720p CVBS static), don't
+    // let downsampled grid coherence or OSD tiles hide full RF signal loss.
+    let struct_frac = if snow_native >= 0.72 {
+        struct_frac_native.min(struct_frac_ana)
+    } else {
+        struct_frac_native.max(struct_frac_ana)
+    };
 
     // 6. Rolling static bands (per-row noise/impulse outliers + absolute floor) + torn rows.
     let mut corrupt_rows = vec![false; ah];
@@ -189,20 +314,27 @@ pub fn analyze_artifacts(
 
     // 7. Full RF signal loss: requires widespread broadband noise/corruption AND collapse of
     //    coherent image structure (so flyable noisy analog FPV DVR stays measurable while pure
-    //    dead-RF static snow collapses cleanly into signal_loss!).
-    let signal_loss = if snow >= 0.76 && struct_frac < 0.14 {
-        ramp(snow, 0.72, 0.92) * ramp(0.18 - struct_frac, 0.0, 0.14)
+    //    dead-RF static snow — including 480i->720p upscaled HEVC DVR snow! — collapses cleanly).
+    let signal_loss = if snow >= 0.72 && struct_frac < 0.34 {
+        ramp(snow, 0.68, 0.88) * ramp(0.36 - struct_frac, 0.0, 0.16)
     } else if corrupt_row_frac >= 0.75 && (snow >= 0.50 || impulse >= 0.50 || line_tear >= 0.65) {
         ramp(corrupt_row_frac, 0.68, 0.92)
     } else {
         0.0
     };
 
-    // 8. Optional I420 chroma noise & relative color dropout (never penalizes genuine monochrome
-    //    or clean desaturated Log profiles: color_dropout requires concurrent analog RF evidence!).
+    // 8. Optional I420 chroma noise, horizontal rainbow analog chroma bands, & relative color
+    //    dropout (never penalizes genuine monochrome or clean desaturated Log profiles!).
     let rf_evidence = snow.max(line_tear).max(impulse);
-    let (chroma_p75, chroma_noise, color_dropout) =
-        measure_chroma_artifacts(frame, chroma_baseline, signal_loss, rf_evidence);
+    let mean_luma_est =
+        raw_y.iter().map(|&v| f32::from(v)).sum::<f32>() / (raw_y.len().max(1) as f32 * 255.0);
+    let (chroma_p75, chroma_noise, color_dropout) = measure_chroma_artifacts(
+        frame,
+        chroma_baseline,
+        signal_loss,
+        rf_evidence,
+        mean_luma_est,
+    );
 
     let analog = snow
         .max(impulse)
@@ -385,6 +517,7 @@ fn measure_haar_noise_native(
 ) -> (f32, f32, f32) {
     let mut tile_stats: Vec<(f32, f32, f32)> = Vec::with_capacity(patches.len());
     let mut haar_vals: Vec<f32> = Vec::with_capacity(1024);
+    let mut haar2_vals: Vec<f32> = Vec::with_capacity(256);
 
     for &(x0, y0, pw, ph) in patches {
         if pw < 8 || ph < 8 {
@@ -407,8 +540,50 @@ fn measure_haar_noise_native(
         if haar_vals.len() < 16 {
             continue;
         }
-        let sigma = mad_sigma(&mut haar_vals);
+        let sig1 = mad_sigma(&mut haar_vals);
         let (grad_smooth, coherence) = patch_smooth_structure_native(frame, x0, y0, pw, ph);
+        // Also measure 2×2 coarse diagonal Haar so upscaled analog CVBS RF snow (480i -> 720p/1080p
+        // DVR where 1px snow is attenuated by the scaler, even with horizontal scanline streaks!)
+        // is caught when the band-limited upscale peak (`sig2 > sig1 * 1.25`) is present.
+        let mut sigma = sig1;
+        if pw >= 16 && ph >= 16 && coherence < 0.55 {
+            haar2_vals.clear();
+            let mut y2 = y0;
+            while y2 + 3 < y0 + ph {
+                let mut x2 = x0;
+                while x2 + 3 < x0 + pw {
+                    let a = 0.25
+                        * (frame.y_at(x2, y2)
+                            + frame.y_at(x2 + 1, y2)
+                            + frame.y_at(x2, y2 + 1)
+                            + frame.y_at(x2 + 1, y2 + 1));
+                    let b = 0.25
+                        * (frame.y_at(x2 + 2, y2)
+                            + frame.y_at(x2 + 3, y2)
+                            + frame.y_at(x2 + 2, y2 + 1)
+                            + frame.y_at(x2 + 3, y2 + 1));
+                    let c = 0.25
+                        * (frame.y_at(x2, y2 + 2)
+                            + frame.y_at(x2 + 1, y2 + 2)
+                            + frame.y_at(x2, y2 + 3)
+                            + frame.y_at(x2 + 1, y2 + 3));
+                    let d = 0.25
+                        * (frame.y_at(x2 + 2, y2 + 2)
+                            + frame.y_at(x2 + 3, y2 + 2)
+                            + frame.y_at(x2 + 2, y2 + 3)
+                            + frame.y_at(x2 + 3, y2 + 3));
+                    haar2_vals.push((a - b - c + d) * 0.5);
+                    x2 += 4;
+                }
+                y2 += 4;
+            }
+            if haar2_vals.len() >= 12 {
+                let sig2 = mad_sigma(&mut haar2_vals);
+                if sig2 > sig1 * 1.25 && grad_smooth < 1.65 * sig2 + 10.0 {
+                    sigma = sig1.max(sig2 * 0.90);
+                }
+            }
+        }
         tile_stats.push((sigma, grad_smooth, coherence));
     }
 
@@ -469,14 +644,14 @@ fn summarize_noise_tiles(stats: &[(f32, f32, f32)]) -> (f32, f32, f32) {
         all_sigmas.push(sigma);
         // For independent white noise `sigma`, 2×2-averaged Sobel magnitude is ≈ 0.35 * sigma.
         // Real scene edges exceed `1.35 * sigma + 5.0` with directional coherence!
-        let excess_struct = grad_smooth - (0.55 * sigma);
-        if excess_struct > 6.5 && coh > 0.22 {
+        let excess_struct = grad_smooth - (0.85 * sigma);
+        if excess_struct > 7.5 && coh > 0.25 {
             structured += 1;
         }
         if grad_smooth < 18.0 || coh < 0.28 {
             low_struct_sigmas.push(sigma);
         }
-        if coh < 0.30 && grad_smooth < 1.15 * sigma + 8.0 {
+        if coh < 0.50 && grad_smooth < 1.30 * sigma + 8.0 {
             isotropic_noise_sigmas.push(sigma);
         }
     }
@@ -1060,8 +1235,8 @@ fn measure_ringing(
                         };
                         let denom = if left_flat && right_flat { 1.0 } else { 0.5 };
                         let lobe = (under + over) / ((step_abs + 4.0) * denom);
-                        if under.max(over) >= 3.5 {
-                            ring_sum += ramp(lobe, 0.12, 0.36);
+                        if under.max(over) >= 5.5 {
+                            ring_sum += ramp(lobe, 0.18, 0.42);
                         }
                         edge_cnt += 1;
                         x += 4;
@@ -1172,13 +1347,15 @@ fn measure_banding(frame: &NativeFrame<'_>, patches: &[(usize, usize, usize, usi
     ramp(band_patches as f32 / eligible as f32, 0.25, 0.85)
 }
 
-/// Optional I420 chroma noise & relative color-dropout estimator.
+/// Optional I420 chroma noise, horizontal NTSC/PAL rainbow chroma-band interference, & relative
+/// colorburst-dropout estimator.
 #[allow(clippy::cast_precision_loss)]
 fn measure_chroma_artifacts(
     frame: &NativeFrame<'_>,
     chroma_baseline: Option<f32>,
     signal_loss: f32,
     rf_evidence: f32,
+    mean_luma: f32,
 ) -> (Option<f32>, Option<f32>, Option<f32>) {
     let (Some(u), Some(v)) = (frame.u, frame.v) else {
         return (None, None, None);
@@ -1212,8 +1389,9 @@ fn measure_chroma_artifacts(
     }
     mags.sort_by(f32::total_cmp);
     let p75 = percentile_sorted(&mags, 0.75);
+    let p95 = percentile_sorted(&mags, 0.95);
 
-    // Diagonal Haar MAD on U & V planes for chroma noise.
+    // Diagonal Haar MAD on U & V planes for pixel-level chroma noise.
     let mut c_haar: Vec<f32> = Vec::with_capacity(512);
     let mut cy = 0;
     while cy + 1 < ch {
@@ -1240,17 +1418,89 @@ fn measure_chroma_artifacts(
     } else {
         0.0
     };
-    let c_noise = ramp(c_sigma, 3.0, 14.0);
+    let c_noise_haar = ramp(c_sigma, 3.0, 14.0);
+
+    // Horizontal rainbow / NTSC-PAL phase-unlock chroma bands:
+    // Detect rows where vertical chroma jump `max(|ΔU|, |ΔV|) >= 12` occurs on luma-smooth pixels
+    // (`|ΔY| <= 16`). Natural object edges shift luma & chroma together; analog phase-unlock
+    // rainbow lines & neon bursts jump violently in chroma across smooth walls/ceilings!
+    let mut row_glitch_rows = 0usize;
+    let mut total_c_rows = 0usize;
+    let mut row_p75_jumps: Vec<f32> = Vec::with_capacity(ch / step_y.max(1) + 1);
+    let mut row_buf: Vec<f32> = Vec::with_capacity(48);
+    let mut ry = 1;
+    while ry < ch {
+        let ly = (ry * 2).min(frame.h.saturating_sub(1));
+        let ly_prev = ((ry - 1) * 2).min(frame.h.saturating_sub(1));
+        row_buf.clear();
+        let mut glitch_px = 0usize;
+        let mut row_px = 0usize;
+        let mut rx = 0;
+        while rx < cw {
+            let lx = (rx * 2).min(frame.w.saturating_sub(1));
+            let y_vj = (frame.y_at(lx, ly) - frame.y_at(lx, ly_prev)).abs();
+            let idx = ry * frame.uv_stride + rx;
+            let pidx = (ry - 1) * frame.uv_stride + rx;
+            let du = (f32::from(u[idx]) - f32::from(u[pidx])).abs();
+            let dv = (f32::from(v[idx]) - f32::from(v[pidx])).abs();
+            let c_vj = du.max(dv);
+            if y_vj <= 16.0 {
+                row_buf.push(c_vj);
+                if c_vj >= 12.0 {
+                    glitch_px += 1;
+                }
+            }
+            row_px += 1;
+            rx += step_x;
+        }
+        if row_px >= 8 {
+            total_c_rows += 1;
+            if glitch_px * 100 >= row_px * 16 {
+                row_glitch_rows += 1;
+            }
+            if row_buf.len() >= 6 {
+                row_buf.sort_by(f32::total_cmp);
+                row_p75_jumps.push(percentile_sorted(&row_buf, 0.75));
+            }
+        }
+        ry += step_y.max(1);
+    }
+    let c_band = if total_c_rows >= 4 && !row_p75_jumps.is_empty() {
+        let glitch_frac = row_glitch_rows as f32 / total_c_rows as f32;
+        row_p75_jumps.sort_by(f32::total_cmp);
+        let peak_row_j = percentile_sorted(&row_p75_jumps, 0.95);
+        ramp(glitch_frac, 0.04, 0.28)
+            .max(ramp(peak_row_j, 10.0, 26.0) * ramp(glitch_frac, 0.015, 0.08))
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let c_noise = c_noise_haar.max(c_band);
     let chroma_noise = Some(c_noise);
 
-    // Relative color dropout: ONLY trigger when the clip previously showed real color (`baseline > 12`)
-    // AND concurrent analog RF interference is present (so clean desaturated Log, fog, snow, or
-    // B&W footage never triggers a false analog color-dropout alarm!).
+    // Relative color dropout:
+    // 1. Partial desaturation requires concurrent analog RF evidence (`rf_gate`).
+    // 2. Sudden total NTSC/PAL colorburst loss (clip has strong verified color `base >= 16.0`
+    //    and drops cleanly to pure B&W `p75 < 3.5 && p95 < 8.5` at normal midtone exposure)
+    //    registers directly even if upscaled luma snow is low!
     let rf_gate = ramp(rf_evidence.max(c_noise), 0.12, 0.35);
+    let midtone_ok = (0.14..=0.86).contains(&mean_luma);
     let color_dropout = chroma_baseline.and_then(|base| {
-        if base > 12.0 && signal_loss < 0.65 && rf_gate > 0.0 {
+        if base > 12.0 && signal_loss < 0.65 {
             let drop_ratio = (1.0 - p75 / (base + 1.0)).clamp(0.0, 1.0);
-            Some((ramp(drop_ratio, 0.55, 0.90) * rf_gate).clamp(0.0, 1.0))
+            let rf_drop = if rf_gate > 0.0 {
+                (ramp(drop_ratio, 0.55, 0.90) * rf_gate).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let burst_loss = if base >= 22.0 && midtone_ok && p75 < 2.4 && p95 < 5.5 {
+                ramp(drop_ratio, 0.78, 0.94)
+            } else {
+                0.0
+            };
+            let combined = rf_drop.max(burst_loss);
+            if combined > 0.0 { Some(combined) } else { None }
         } else {
             None
         }
