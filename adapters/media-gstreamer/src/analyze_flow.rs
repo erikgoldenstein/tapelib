@@ -509,17 +509,18 @@ impl PersistentFlowTracker {
                 continue;
             };
 
-            // Only reject periodic ambiguities when a TRUE separate second local minimum exists
-            // (so blurry near-field window frames & motion-blurred FPV are NOT rejected as periodic!).
+            // First check that the best match is actually a valid match (not out-of-window crash
+            // tumble garbage); ONLY classify as periodic ambiguity when two genuinely GOOD separate
+            // local minima exist inside the search box!
+            if d1 > max_cost {
+                continue;
+            }
             if d2.is_finite() {
                 let uniqueness = (d2 - d1) / (d2 + 1.0);
                 if uniqueness < 0.11 {
                     periodic_rejects += 1;
                     continue;
                 }
-            }
-            if d1 > max_cost {
-                continue;
             }
 
             // Forward-backward check from matched position in `curr` back to `prev`.
@@ -661,6 +662,10 @@ impl PersistentFlowTracker {
             );
             let reason = if trackable_attempts < 6 {
                 UnobservableReason::Featureless
+            } else if (self.prev_was_tracked || (self.has_locked_bg && self.dropout_streak < 6))
+                && scene.activity >= 0.35
+            {
+                UnobservableReason::TooFast
             } else if periodic_rejects * 2 >= trackable_attempts {
                 UnobservableReason::Nonrigid
             } else if self.prev_was_tracked && scene.activity >= 0.18 {
@@ -790,6 +795,16 @@ impl PersistentFlowTracker {
                 &observations,
                 false,
             );
+            let reason = if (self.prev_was_tracked
+                || (self.has_locked_bg && self.dropout_streak < 6))
+                && scene.activity >= 0.35
+                && periodic_rejects * 2 < trackable_attempts.max(1)
+            {
+                UnobservableReason::TooFast
+            } else {
+                UnobservableReason::Nonrigid
+            };
+            self.dropout_streak = self.dropout_streak.saturating_add(1);
             self.prev_was_tracked = false;
             self.commit_track_updates(
                 curr,
@@ -803,12 +818,7 @@ impl PersistentFlowTracker {
             );
             self.push_grid_history(fidx, curr);
             self.frame_idx = fidx + 1;
-            return make_uncertain(
-                UnobservableReason::Nonrigid,
-                0.10,
-                scene,
-                screen_locked_frac,
-            );
+            return make_uncertain(reason, 0.10, scene, screen_locked_frac);
         }
 
         // Fit strictly over locked background anchors when available (zero water LS contamination!).
@@ -838,6 +848,16 @@ impl PersistentFlowTracker {
                 &observations,
                 false,
             );
+            let reason = if (self.prev_was_tracked
+                || (self.has_locked_bg && self.dropout_streak < 6))
+                && scene.activity >= 0.35
+                && periodic_rejects * 2 < trackable_attempts.max(1)
+            {
+                UnobservableReason::TooFast
+            } else {
+                UnobservableReason::Nonrigid
+            };
+            self.dropout_streak = self.dropout_streak.saturating_add(1);
             self.prev_was_tracked = false;
             self.commit_track_updates(
                 curr,
@@ -851,12 +871,7 @@ impl PersistentFlowTracker {
             );
             self.push_grid_history(fidx, curr);
             self.frame_idx = fidx + 1;
-            return make_uncertain(
-                UnobservableReason::Nonrigid,
-                0.10,
-                scene,
-                screen_locked_frac,
-            );
+            return make_uncertain(reason, 0.10, scene, screen_locked_frac);
         };
 
         bg_inliers = collect_inlier_indices(&observations, refined, inlier_r);
@@ -940,7 +955,7 @@ impl PersistentFlowTracker {
             && med_ncc >= 0.76
             && (cyc_errs.is_empty() || med_cycle_err <= 1.35 + 0.05 * noise_g);
 
-        let unobservable_reason = if conflicting_overlay && !self.has_locked_bg {
+        let mut unobservable_reason = if conflicting_overlay && !self.has_locked_bg {
             Some(UnobservableReason::Overlay)
         } else if fidx >= 3 {
             if !has_persistent_rigidity
@@ -985,6 +1000,16 @@ impl PersistentFlowTracker {
             !camera_uncertain,
         );
 
+        // Distinguish sudden violent camera motion (`TooFast`, e.g. FPV crash/tumble right after
+        // rigid tracking) from genuinely non-rigid ambient texture (`Nonrigid`, e.g. ocean waves).
+        if unobservable_reason == Some(UnobservableReason::Nonrigid)
+            && (self.prev_was_tracked || (self.has_locked_bg && self.dropout_streak < 6))
+            && scene.activity >= 0.42
+            && periodic_frac < 0.45
+        {
+            unobservable_reason = Some(UnobservableReason::TooFast);
+        }
+
         let confidence = if camera_uncertain {
             0.14
         } else {
@@ -1017,8 +1042,10 @@ impl PersistentFlowTracker {
         if !camera_uncertain && bg_inliers.len() >= 4 {
             self.has_locked_bg = true;
             self.prev_was_tracked = true;
+            self.dropout_streak = 0;
             self.prev_model = refined;
         } else {
+            self.dropout_streak = self.dropout_streak.saturating_add(1);
             self.prev_was_tracked = false;
         }
         self.push_grid_history(fidx, curr);

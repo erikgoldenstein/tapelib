@@ -1660,15 +1660,22 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
                     };
                     reason_counts[ri] += 1;
                     // Tracking-independent violence fallback: if a previously tracked shot suddenly
-                    // collapses into TooFast + heavy activity spike, record crash impact!
-                    if !impact
-                        && reason == UnobservableReason::TooFast
-                        && fd.impact_ev >= 0.55
+                    // collapses into TooFast + heavy activity spike, record crash impact & tumble!
+                    if reason == UnobservableReason::TooFast
                         && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.50
                     {
-                        impact = true;
-                        shake_peak = shake_peak.max(fd.impact_ev);
-                        impact_times.push((s.time_s * 10.0).round() / 10.0);
+                        if fd.shake >= 0.50 {
+                            shake_peak = shake_peak.max(fd.shake);
+                            shake_num += fd.shake * 0.55;
+                            shake_den += 0.55;
+                            shake_vals.push(fd.shake);
+                            motion_samples = motion_samples.max(1);
+                        }
+                        if !impact && fd.impact_ev >= 0.55 {
+                            impact = true;
+                            shake_peak = shake_peak.max(fd.impact_ev);
+                            impact_times.push((s.time_s * 10.0).round() / 10.0);
+                        }
                     }
                 }
             }
@@ -2003,8 +2010,11 @@ fn decompose_path_and_dynamics(
     };
 
     // Tracking-independent violence detector for sudden `TooFast` track collapse right after
-    // a solidly tracked shot (e.g. violent FPV crash blur that kills optical flow!), gated against
-    // lens blackouts / sudden brightness plunges.
+    // a solidly tracked shot (e.g. violent FPV crash blur/tumble that kills optical flow!), gated
+    // against scene cuts, flashes, RF dropouts, and lens blackouts / sudden brightness plunges.
+    // Note: violent rotation/tumble of the same scene keeps global luma histogram nearly constant,
+    // so we require high raw frame-difference `scene.activity >= 0.42` rather than `hist_diff`.
+    let mut last_toofast_impact_t = f64::NEG_INFINITY;
     for i in 1..n {
         let s = &samples[i];
         let prev = &samples[i - 1];
@@ -2013,16 +2023,22 @@ fn decompose_path_and_dynamics(
             && (s.mean_luma - prev.mean_luma).abs() < 0.16
             && s.shadow_clip < 0.45
             && s.highlight_clip < 0.45;
+        let prev_tracked_or_crashing =
+            valid_track(i - 1) || (s.time_s - last_toofast_impact_t) <= 1.2;
         if s.unobservable_reason == Some(UnobservableReason::TooFast)
             && !is_cut[i]
             && !is_flash[i]
             && stable_exposure
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
-            && valid_track(i - 1)
-            && s.scene.activity >= 0.45
-            && s.hist_diff >= 0.12
+            && prev_tracked_or_crashing
+            && s.scene.activity >= 0.42
         {
-            out[i].impact_ev = (0.55 + 0.45 * ramp(s.scene.activity, 0.45, 0.90)).clamp(0.0, 1.0);
+            let ev = (0.60 + 0.40 * ramp(s.scene.activity, 0.42, 0.85)).clamp(0.0, 1.0);
+            out[i].shake = ev;
+            if valid_track(i - 1) && (s.time_s - last_toofast_impact_t) >= 0.80 {
+                out[i].impact_ev = ev;
+                last_toofast_impact_t = s.time_s;
+            }
         }
     }
 
@@ -2262,8 +2278,14 @@ fn decompose_path_and_dynamics(
                         }
                     }
                 }
-                let oscillatory = (vel_pos && vel_neg) || res_flips >= 2 || acc_flips >= 2;
-                let scale = if oscillatory { 1.0_f32 } else { 0.18_f32 };
+                // A single deliberate monotonic reframe (`0 -> fast -> 0`) NEVER reverses velocity
+                // and has at most 1–2 acceleration sign transitions, even though its smoother
+                // residual `P - S` naturally rings through 2 zero-crossings around ramp-in/out!
+                // True oscillatory shake/sway either reverses velocity direction OR exhibits
+                // repeated velocity pulsing (`acc_flips >= 3`).
+                let _ = res_flips;
+                let oscillatory = (vel_pos && vel_neg) || acc_flips >= 3;
+                let scale = if oscillatory { 1.0_f32 } else { 0.14_f32 };
                 sway_fw[k][c] = res_fw[k][c] * scale;
             }
         }
