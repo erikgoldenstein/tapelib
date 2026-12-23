@@ -432,6 +432,7 @@ fn apply_micro_pair(sample: &mut FrameSample, mp: MicroPairEstimate) {
     sample.micro = mp;
     if sample.unobservable_reason == Some(UnobservableReason::TooFast)
         && mp.confidence >= 0.42
+        && sample.hist_diff <= 0.42
         && sample.artifact_detail.signal_loss.unwrap_or(0.0) < 0.55
     {
         sample.vel_tx = mp.vel_tx;
@@ -782,7 +783,7 @@ impl FlowTracker {
                 }
             } else if signal_loss >= 0.65 {
                 self.traj.clear();
-                // Let `flow_tracker.step` handle brief 1–2 frame RF dropout retention!
+                // Let `persistent.step` handle brief 1–2 frame RF dropout retention!
                 if let Some(prev_g) = &self.prev_grid {
                     let _ = self.persistent.step(
                         prev_g,
@@ -794,6 +795,12 @@ impl FlowTracker {
                         signal_loss,
                     );
                 }
+            } else {
+                // Recovering on the first clean frame after signal loss: re-seed tracker cleanly
+                // so stale RF snow frames never pollute 3-step cycle consistency!
+                self.traj.clear();
+                self.persistent
+                    .seed_first_frame(&grid, &corrupt_grid, &osd_grid, art.noise_sigma);
             }
             self.lens.observe_frame(
                 &art.clean_y,

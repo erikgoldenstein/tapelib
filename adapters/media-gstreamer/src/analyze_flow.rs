@@ -446,11 +446,13 @@ impl PersistentFlowTracker {
             self.dropout_streak = self.dropout_streak.saturating_add(1);
             if self.dropout_streak > 2 {
                 self.tracks.clear();
+                self.grid_ring.clear();
                 self.has_locked_bg = false;
+                self.frame_idx = 0;
+            } else {
+                self.frame_idx = fidx + 1;
             }
             self.prev_was_tracked = false;
-            self.push_grid_history(fidx, curr);
-            self.frame_idx = fidx + 1;
             return make_uncertain(
                 UnobservableReason::SignalLoss,
                 0.0,
@@ -1004,6 +1006,7 @@ impl PersistentFlowTracker {
         // rigid tracking) from genuinely non-rigid ambient texture (`Nonrigid`, e.g. ocean waves).
         if unobservable_reason == Some(UnobservableReason::Nonrigid)
             && (self.prev_was_tracked || (self.has_locked_bg && self.dropout_streak < 6))
+            && inlier_count < 6
             && scene.activity >= 0.42
             && periodic_frac < 0.45
         {
