@@ -29,6 +29,7 @@ pub const ANALYZER_ROUTES: &[(&str, &str)] = &[
 pub const WRITES: &[(&str, &str, &[Role])] = &[
     ("POST", "/v1/analyses", &[]),
     ("POST", "/v1/cards/infer", &[Role::Reader, Agent]),
+    ("POST", "/v1/checkout", &[Role::Reader, Agent]),
     ("POST", "/v1/clock-periods", &[]),
     ("DELETE", "/v1/contents/{cid}", &[]),
     ("POST", "/v1/contents/{cid}/analyze", &[]),

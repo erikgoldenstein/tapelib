@@ -525,7 +525,7 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(metrics))
         .routes(routes!(events))
         .routes(routes!(views))
-        .routes(routes!(checkout))
+        .routes(routes!(checkout, checkout_post))
         .routes(routes!(project_plan))
         .routes(routes!(render_jobs))
         .routes(routes!(get_render, put_render, add_render))
@@ -2167,6 +2167,27 @@ struct CheckoutQ {
     target: Option<String>,
 }
 
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct CheckoutBody {
+    /// Content IDs to include in the checkout (no URL-length limit).
+    contents: Vec<ContentId>,
+    /// Optional recipes in preference order.
+    #[serde(default)]
+    recipes: Option<Vec<String>>,
+    /// Optional resolution target (`auto-540p`, `auto-720p`, `auto-1080p`, or `fixed-full|half|quarter|eighth`).
+    #[serde(default)]
+    target: Option<String>,
+}
+
+fn default_checkout_recipes() -> Vec<String> {
+    vec![
+        "h264-intra-quarter".into(),
+        "h264-intra-half".into(),
+        "h264-gop12-half".into(),
+        "h264-gop12-quarter".into(),
+    ]
+}
+
 #[utoipa::path(get, path = "/v1/checkout", tag = "edit", params(CheckoutQ), responses((status = 200, body = tapelib_store::projects::Checkout), (status = "default", description = "Error", body = ApiError)))]
 async fn checkout(
     State(st): State<AppState>,
@@ -2178,18 +2199,25 @@ async fn checkout(
         .filter(|s| !s.is_empty())
         .map(content_id)
         .collect::<Result<Vec<_>, _>>()?;
-    let recipes: Vec<String> = q.recipes.map_or_else(
-        || {
-            vec![
-                "h264-intra-quarter".into(),
-                "h264-intra-half".into(),
-                "h264-gop12-half".into(),
-                "h264-gop12-quarter".into(),
-            ]
-        },
-        |r| r.split(',').map(str::to_owned).collect(),
-    );
+    let recipes: Vec<String> = q.recipes.map_or_else(default_checkout_recipes, |r| {
+        r.split(',').map(str::to_owned).collect()
+    });
     let target = q.target;
+    with_archive(&st, move |a| {
+        Ok(a.checkout_with_target(&contents, target.as_deref(), &recipes)?)
+    })
+    .await
+    .map(Json)
+}
+
+#[utoipa::path(post, path = "/v1/checkout", tag = "edit", request_body = CheckoutBody, responses((status = 200, body = tapelib_store::projects::Checkout), (status = "default", description = "Error", body = ApiError)))]
+async fn checkout_post(
+    State(st): State<AppState>,
+    Json(b): Json<CheckoutBody>,
+) -> ApiResult<tapelib_store::projects::Checkout> {
+    let recipes = b.recipes.unwrap_or_else(default_checkout_recipes);
+    let target = b.target;
+    let contents = b.contents;
     with_archive(&st, move |a| {
         Ok(a.checkout_with_target(&contents, target.as_deref(), &recipes)?)
     })

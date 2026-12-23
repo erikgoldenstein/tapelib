@@ -826,6 +826,8 @@ impl SelectFilter {
             let ok = self.focus.matches(sum.mean_sharpness)
                 && self.exposure.matches(sum.mean_exposure)
                 && self.shake.matches(shake)
+                && sum.mean_highlight_clip <= self.max_clip + 1e-4
+                && sum.mean_shadow_clip <= self.max_clip + 1e-4
                 && self.highlights.matches(sum.mean_highlight_clip)
                 && self.shadows.matches(sum.mean_shadow_clip)
                 && art_ok
@@ -885,6 +887,8 @@ impl SelectFilter {
                 && self.exposure.matches(exposure)
                 && self.motion.matches(motion)
                 && self.shake.matches(shake)
+                && hi <= self.max_clip + 1e-4
+                && sh <= self.max_clip + 1e-4
                 && self.highlights.matches(hi)
                 && self.shadows.matches(sh)
                 && art_ok

@@ -95,7 +95,7 @@ export interface paths {
         };
         get: operations["checkout"];
         put?: never;
-        post?: never;
+        post: operations["checkout_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1456,6 +1456,14 @@ export interface components {
             missing: components["schemas"]["ContentId"][];
             /** Format: int32 */
             v: number;
+        };
+        CheckoutBody: {
+            /** @description Content IDs to include in the checkout (no URL-length limit). */
+            contents: components["schemas"]["ContentId"][];
+            /** @description Optional recipes in preference order. */
+            recipes?: string[] | null;
+            /** @description Optional resolution target (`auto-540p`, `auto-720p`, `auto-1080p`, or `fixed-full|half|quarter|eighth`). */
+            target?: string | null;
         };
         /**
          * @description One file of a checkout (J4): which proxy to fetch and the name it gets in the working folder.
@@ -3372,6 +3380,38 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Checkout"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    checkout_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckoutBody"];
+            };
+        };
         responses: {
             200: {
                 headers: {

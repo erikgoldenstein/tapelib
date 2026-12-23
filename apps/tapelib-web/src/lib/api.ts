@@ -202,12 +202,10 @@ export const api = {
 	decide: (d: ShootDecision) => ok(client.POST('/v1/shoot-decisions', { body: d })),
 	checkout: (contents: string[], target?: string) =>
 		ok(
-			client.GET('/v1/checkout', {
-				params: {
-					query: {
-						contents: contents.join(','),
-						...(target ? { target } : {})
-					}
+			client.POST('/v1/checkout', {
+				body: {
+					contents,
+					...(target ? { target } : {})
 				}
 			})
 		),
@@ -271,13 +269,24 @@ export interface Metrics {
 	locations: { id: string; current: number; failed: number; oldestS?: number }[];
 	poolFill?: number;
 	readOnly: boolean;
+	journalDamaged: boolean;
+	sealChanged: number;
 	openIngests: number;
 	renderJobs: number;
 }
 
 /** The Prometheus text the server exposes, as the numbers the UI shows. */
 export function parseMetrics(text: string): Metrics {
-	const m: Metrics = { contents: 0, byLevel: {}, locations: [], readOnly: false, openIngests: 0, renderJobs: 0 };
+	const m: Metrics = {
+		contents: 0,
+		byLevel: {},
+		locations: [],
+		readOnly: false,
+		journalDamaged: false,
+		sealChanged: 0,
+		openIngests: 0,
+		renderJobs: 0
+	};
 	const loc = (id: string) => {
 		let l = m.locations.find((x) => x.id === id);
 		if (!l) m.locations.push((l = { id, current: 0, failed: 0 }));
@@ -311,6 +320,12 @@ export function parseMetrics(text: string): Metrics {
 			case 'tapelib_read_only':
 				m.readOnly = v === 1;
 				break;
+			case 'tapelib_journal_damaged':
+				m.journalDamaged = v === 1;
+				break;
+			case 'tapelib_seal_changed':
+				m.sealChanged = v;
+				break;
 			case 'tapelib_open_ingests':
 				m.openIngests = v;
 				break;
@@ -325,15 +340,21 @@ export function parseMetrics(text: string): Metrics {
 /** Journal events (SSE); returns a function that stops listening. Payloads over 16 KiB arrive
  * summarized with `truncated: true` (fetch the resource for the full record). */
 export function onJournal(
-	f: (e: { seq: number; kind: string; payload: unknown; truncated?: boolean }) => void
+	f: (e: { seq: number; kind: string; payload: unknown; truncated?: boolean }) => void,
+	onState?: (connected: boolean) => void
 ): () => void {
 	if (typeof EventSource === 'undefined') return () => {};
 	const es = new EventSource('/v1/events');
+	es.onopen = () => onState?.(true);
+	es.onerror = () => onState?.(false);
 	es.addEventListener('journal', (ev) => f(JSON.parse((ev as MessageEvent).data)));
 	es.addEventListener('analysis.updated', (ev) => {
 		const data = JSON.parse((ev as MessageEvent).data);
 		f({ seq: 0, kind: 'analysis.updated', payload: data });
 	});
 	es.addEventListener('lagged', () => f({ seq: -1, kind: 'lagged', payload: null }));
-	return () => es.close();
+	return () => {
+		onState?.(false);
+		es.close();
+	};
 }

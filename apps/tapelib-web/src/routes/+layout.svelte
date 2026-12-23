@@ -36,8 +36,20 @@
 	});
 
 	onMount(() => {
-		const stop = onJournal((e) => noteEvent(e.kind, e.payload));
-		live.connected = true;
+		let seenOpen = false;
+		const stop = onJournal(
+			(e) => noteEvent(e.kind, e.payload),
+			(isOpen) => {
+				live.connected = isOpen;
+				if (isOpen) {
+					if (seenOpen) {
+						// Reconnected after a drop: trigger a fresh reload of custody, library, and analysis.
+						noteEvent('lagged');
+					}
+					seenOpen = true;
+				}
+			}
+		);
 		return stop;
 	});
 
@@ -74,6 +86,8 @@
 				</div>
 				{#if live.connected}
 					<div class="conn-sub">Live updates active</div>
+				{:else if connected}
+					<div class="conn-sub muted">Reconnecting live stream…</div>
 				{/if}
 			</div>
 
@@ -94,6 +108,12 @@
 			{:else}
 				{#if metrics.readOnly}
 					<p class="error small"><strong>The archive is read-only.</strong> See the catalog runbook.</p>
+				{/if}
+				{#if metrics.journalDamaged}
+					<p class="error small"><strong>Journal chain damage detected.</strong> Inspect logs and stop writes immediately.</p>
+				{/if}
+				{#if metrics.sealChanged > 0}
+					<p class="error small"><strong>{metrics.sealChanged} sealed file(s) changed.</strong> Check fixity logs and run <code>tape repair</code>.</p>
 				{/if}
 				<p class="prot-summary">
 					<strong>{metrics.contents}</strong> originals ·
