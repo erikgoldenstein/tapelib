@@ -334,6 +334,146 @@ fn format_h264_pipeline(backend: H264Backend, bitrate_bps: u64, gop: u32) -> Str
     }
 }
 
+/// Modular hardware & driver telemetry reported by worker nodes (`tapelib-worker`, `tapelib-render`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerHardwareProfile {
+    /// Selected GStreamer H.264 encoder backend (e.g. `nvenc (nvh264enc)`).
+    pub encoder: String,
+    /// Graphics/acceleration driver summary (e.g. `NVIDIA NVENC / CUDA (560.35)`, `VA-API (Intel iHD)`).
+    pub driver: String,
+    /// Compute capacity summary (e.g. `16 CPU threads · 32 GiB RAM · NVIDIA RTX 3060`).
+    pub compute: String,
+}
+
+impl WorkerHardwareProfile {
+    /// Standard HTTP headers attached to worker mTLS requests.
+    #[must_use]
+    pub fn telemetry_headers(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("x-tapelib-hw", self.encoder.clone()),
+            ("x-tapelib-worker-driver", self.driver.clone()),
+            ("x-tapelib-worker-compute", self.compute.clone()),
+        ]
+    }
+}
+
+/// Probes the current worker's encoder, acceleration driver, and compute capacity (CPU threads,
+/// RAM, and detected GPU/iGPU model) without spawning slow external subprocesses.
+#[must_use]
+pub fn detect_worker_hardware() -> WorkerHardwareProfile {
+    let backend = detect_h264();
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let ram_gib = read_mem_total_gib();
+    let driver = detect_driver_label(backend);
+    let gpu = detect_gpu_model(backend);
+
+    let mut compute_parts = vec![format!("{threads} CPU threads")];
+    if let Some(gib) = ram_gib {
+        compute_parts.push(format!("{gib} GiB RAM"));
+    }
+    if let Some(model) = gpu {
+        compute_parts.push(model);
+    }
+
+    WorkerHardwareProfile {
+        encoder: backend.label().to_owned(),
+        driver,
+        compute: compute_parts.join(" · "),
+    }
+}
+
+fn read_mem_total_gib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some((kib + (1 << 19)) >> 20);
+        }
+    }
+    None
+}
+
+fn detect_driver_label(backend: H264Backend) -> String {
+    match backend {
+        H264Backend::Nvenc { .. } => {
+            if let Some(ver) = std::fs::read_to_string("/sys/module/nvidia/version")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                format!("NVIDIA NVENC / CUDA ({ver})")
+            } else {
+                "NVIDIA NVENC / CUDA".to_owned()
+            }
+        }
+        H264Backend::Va { .. } => {
+            let libva = std::env::var("LIBVA_DRIVER_NAME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let kmod = detect_drm_driver();
+            match (libva, kmod) {
+                (Some(va), Some(km)) => format!("VA-API ({va} / {km})"),
+                (Some(va), None) => format!("VA-API ({va})"),
+                (None, Some(km)) => format!("VA-API ({km})"),
+                (None, None) => "VA-API".to_owned(),
+            }
+        }
+        H264Backend::OpenH264 => "CPU Software (OpenH264)".to_owned(),
+    }
+}
+
+fn detect_drm_driver() -> Option<String> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("renderD") {
+            continue;
+        }
+        let uevent = entry.path().join("device/uevent");
+        if let Ok(text) = std::fs::read_to_string(uevent) {
+            for line in text.lines() {
+                if let Some(drv) = line.strip_prefix("DRIVER=") {
+                    let drv = drv.trim();
+                    if !drv.is_empty() {
+                        return Some(drv.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_gpu_model(backend: H264Backend) -> Option<String> {
+    match backend {
+        H264Backend::Nvenc { .. } => {
+            if let Ok(entries) = std::fs::read_dir("/proc/driver/nvidia/gpus") {
+                for entry in entries.flatten() {
+                    if let Ok(info) = std::fs::read_to_string(entry.path().join("information")) {
+                        for line in info.lines() {
+                            if let Some(model) = line.strip_prefix("Model:") {
+                                let m = model.trim();
+                                if !m.is_empty() {
+                                    return Some(m.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some("NVIDIA GPU".to_owned())
+        }
+        H264Backend::Va { .. } => match detect_drm_driver().as_deref() {
+            Some("i915" | "xe") => Some("Intel iGPU (VA-API)".to_owned()),
+            Some("amdgpu") => Some("AMD GPU (VA-API)".to_owned()),
+            Some(other) => Some(format!("GPU ({other})")),
+            None => Some("VA-API Accelerator".to_owned()),
+        },
+        H264Backend::OpenH264 => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

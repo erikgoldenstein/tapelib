@@ -10,7 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tapelib_api::Client;
@@ -202,6 +203,7 @@ pub struct Worker {
     cfg: Config,
     client: Client,
     renderer: Box<dyn Renderer>,
+    used_compute_ms: AtomicU64,
 }
 
 impl std::fmt::Debug for Worker {
@@ -215,25 +217,49 @@ impl std::fmt::Debug for Worker {
 
 impl Worker {
     pub fn new(cfg: Config) -> Res<Self> {
-        let renderer: Box<dyn Renderer> = match cfg.renderer.as_str() {
-            "fake" => Box::new(Fake),
-            "native" => {
-                tapelib_media_gstreamer::init()?;
-                Box::new(Native {
-                    recipe: cfg.recipe.clone(),
-                    width: cfg.width,
-                    height: cfg.height,
-                })
-            }
-            r => return Err(format!("unknown renderer {r:?} (native, fake)").into()),
-        };
+        let (renderer, owned_headers): (Box<dyn Renderer>, Vec<(&'static str, String)>) =
+            match cfg.renderer.as_str() {
+                "fake" => (
+                    Box::new(Fake),
+                    vec![
+                        ("x-tapelib-hw", "fake".to_owned()),
+                        ("x-tapelib-worker-driver", "Fake Renderer (Test)".to_owned()),
+                        (
+                            "x-tapelib-worker-compute",
+                            format!(
+                                "{} CPU threads",
+                                std::thread::available_parallelism()
+                                    .map_or(1, std::num::NonZeroUsize::get)
+                            ),
+                        ),
+                    ],
+                ),
+                "native" => {
+                    tapelib_media_gstreamer::init()?;
+                    let profile = tapelib_media_gstreamer::hw::detect_worker_hardware();
+                    (
+                        Box::new(Native {
+                            recipe: cfg.recipe.clone(),
+                            width: cfg.width,
+                            height: cfg.height,
+                        }),
+                        profile.telemetry_headers(),
+                    )
+                }
+                r => return Err(format!("unknown renderer {r:?} (native, fake)").into()),
+            };
+        let headers: Vec<(&str, &str)> = owned_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
         let s = &cfg.server;
-        let client = Client::new(&s.url, &s.ca, &s.cert, &s.key)?;
+        let client = Client::new_with_headers(&s.url, &s.ca, &s.cert, &s.key, &headers)?;
         std::fs::create_dir_all(&cfg.scratch)?;
         Ok(Self {
             cfg,
             client,
             renderer,
+            used_compute_ms: AtomicU64::new(0),
         })
     }
 
@@ -261,11 +287,23 @@ impl Worker {
             originals.insert(*c, p);
         }
         let out = dir.join(format!("render.{}", self.renderer.ext()));
+        let started = Instant::now();
         let mut made = self.renderer.render(&plan, &originals, &out)?;
+        let job_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+        let total_ms = self.used_compute_ms.fetch_add(job_ms, Ordering::Relaxed) + job_ms;
+        let job_ms_s = job_ms.to_string();
+        let total_ms_s = total_ms.to_string();
         made["project"] = serde_json::json!(id);
         made["assets"] = serde_json::json!(plan.assets);
         self.client.put_file(&format!("/v1/renders/{id}"), &out)?;
-        self.client.post_json::<_, serde_json::Value>(&format!("/v1/renders/{id}"), &serde_json::json!({ "ext": self.renderer.ext(), "made": made, "tool": format!("{TOOL} / {}", self.renderer.name()) }))?;
+        self.client.post_json_with_headers::<_, serde_json::Value>(
+            &format!("/v1/renders/{id}"),
+            &serde_json::json!({ "ext": self.renderer.ext(), "made": made, "tool": format!("{TOOL} / {}", self.renderer.name()) }),
+            &[
+                ("x-tapelib-job-ms", &job_ms_s),
+                ("x-tapelib-worker-used-ms", &total_ms_s),
+            ],
+        )?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

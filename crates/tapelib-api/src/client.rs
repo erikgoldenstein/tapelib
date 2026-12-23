@@ -332,6 +332,21 @@ impl Client {
         self.post(p, body)
     }
 
+    /// POSTs JSON with additional per-request headers (e.g. worker compute-time telemetry).
+    pub fn post_json_with_headers<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        p: &str,
+        body: &B,
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
+        let mut req = self.http.post(self.url(p)).json(body);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let r = req.send().map_err(err)?;
+        Self::check(r)?.json().map_err(err)
+    }
+
     /// Downloads a resource to a file (synced), e.g. `/v1/contents/{id}`.
     pub fn download(&self, p: &str, out: &Path) -> Result<u64> {
         let mut r = Self::check(self.http.get(self.url(p)).send().map_err(err)?)?;

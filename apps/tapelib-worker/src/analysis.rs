@@ -5,6 +5,8 @@
 //! uploads `observations.jsonl`, and completes or fails cleanly under the lease token.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use serde::Deserialize;
 use tapelib_analysis::quality::QUALITY_ANALYZER_ID;
@@ -24,9 +26,13 @@ struct ClaimedJob {
     inputs: Vec<ClaimedInput>,
 }
 
-/// Claims and executes available modular analysis jobs (currently `clip-quality` v2) via
+/// Claims and executes available modular analysis jobs (currently `clip-quality` v3) via
 /// `/v1/jobs/analyze/*`, returning `(completed, errors)`.
-pub fn run_analysis_pass(client: &Client, scratch: &Path) -> (usize, Vec<String>) {
+pub fn run_analysis_pass(
+    client: &Client,
+    scratch: &Path,
+    used_compute_ms: &AtomicU64,
+) -> (usize, Vec<String>) {
     let mut made = 0usize;
     let mut errors = Vec::new();
     let max_per_pass = 16usize;
@@ -72,9 +78,14 @@ pub fn run_analysis_pass(client: &Client, scratch: &Path) -> (usize, Vec<String>
             if job.analyzer_id != QUALITY_ANALYZER_ID {
                 return Err(format!("unsupported analyzer {}", job.analyzer_id));
             }
+            let started = Instant::now();
             let out_jsonl = dir.join("observations.jsonl");
             let meta = tapelib_media_gstreamer::analyze::analyze_clip_jsonl(&src, &out_jsonl)
                 .map_err(|e| format!("analyze_clip_jsonl: {e}"))?;
+            let job_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+            let total_ms = used_compute_ms.fetch_add(job_ms, Ordering::Relaxed) + job_ms;
+            let job_ms_s = job_ms.to_string();
+            let total_ms_s = total_ms.to_string();
 
             client
                 .put_file_with_header(
@@ -86,7 +97,7 @@ pub fn run_analysis_pass(client: &Client, scratch: &Path) -> (usize, Vec<String>
                 .map_err(|e| format!("upload observations: {e}"))?;
 
             let _: serde_json::Value = client
-                .post_json(
+                .post_json_with_headers(
                     &format!("/v1/jobs/analyze/{encoded_id}/complete"),
                     &serde_json::json!({
                         "lease_token": job.lease_token,
@@ -94,6 +105,10 @@ pub fn run_analysis_pass(client: &Client, scratch: &Path) -> (usize, Vec<String>
                         "sampled_frames": meta.sampled_frames,
                         "coverage": meta.coverage,
                     }),
+                    &[
+                        ("x-tapelib-job-ms", &job_ms_s),
+                        ("x-tapelib-worker-used-ms", &total_ms_s),
+                    ],
                 )
                 .map_err(|e| format!("complete job: {e}"))?;
             Ok(())

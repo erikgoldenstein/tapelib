@@ -10,8 +10,9 @@ pub mod thumb;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tapelib_api::Client;
@@ -136,6 +137,7 @@ pub struct Pass {
 pub struct Worker {
     cfg: Config,
     client: Client,
+    used_compute_ms: AtomicU64,
 }
 
 impl std::fmt::Debug for Worker {
@@ -151,12 +153,20 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 impl Worker {
     pub fn new(cfg: Config) -> Res<Self> {
         tapelib_media_gstreamer::init()?;
-        let hw = tapelib_media_gstreamer::hw::detect_h264().label();
+        let profile = tapelib_media_gstreamer::hw::detect_worker_hardware();
+        let owned_headers = profile.telemetry_headers();
+        let headers: Vec<(&str, &str)> = owned_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
         let s = &cfg.server;
-        let client =
-            Client::new_with_headers(&s.url, &s.ca, &s.cert, &s.key, &[("x-tapelib-hw", hw)])?;
+        let client = Client::new_with_headers(&s.url, &s.ca, &s.cert, &s.key, &headers)?;
         std::fs::create_dir_all(&cfg.scratch)?;
-        Ok(Self { cfg, client })
+        Ok(Self {
+            cfg,
+            client,
+            used_compute_ms: AtomicU64::new(0),
+        })
     }
 
     /// One pass: every recipe's queue, grouped per original (fetched and checked once).
@@ -218,7 +228,8 @@ impl Worker {
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if run_clip_quality {
-            let (a_made, a_errs) = analysis::run_analysis_pass(&self.client, &self.cfg.scratch);
+            let (a_made, a_errs) =
+                analysis::run_analysis_pass(&self.client, &self.cfg.scratch, &self.used_compute_ms);
             p.made += a_made;
             p.errors.extend(a_errs);
         }
@@ -259,13 +270,23 @@ impl Worker {
             for job in jobs {
                 let (kind, version, ext) = job.kind();
                 let out = dir.join(format!("{}.{ext}", job.name()));
+                let started = Instant::now();
                 match job.make(c, &src, &out) {
                     Ok(made) => {
+                        let job_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                        let total_ms =
+                            self.used_compute_ms.fetch_add(job_ms, Ordering::Relaxed) + job_ms;
+                        let job_ms_s = job_ms.to_string();
+                        let total_ms_s = total_ms.to_string();
                         self.client
                             .put_file(&format!("/v1/derived/{c}/{}", job.name()), &out)?;
-                        self.client.post_json::<_, serde_json::Value>(
+                        self.client.post_json_with_headers::<_, serde_json::Value>(
                             &format!("/v1/derived/{c}/{}", job.name()),
                             &serde_json::json!({ "kind": kind, "recipes_version": version, "ext": ext, "made": made, "tool": TOOL }),
+                            &[
+                                ("x-tapelib-job-ms", &job_ms_s),
+                                ("x-tapelib-worker-used-ms", &total_ms_s),
+                            ],
                         )?;
                         p.made += 1;
                     }

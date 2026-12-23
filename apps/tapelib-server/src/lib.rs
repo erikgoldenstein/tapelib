@@ -100,9 +100,29 @@ struct WorkerEntry {
     last_seen_at: String,
     last_route: String,
     encoder: Option<String>,
+    driver: Option<String>,
+    compute: Option<String>,
+    used_compute_ms: u64,
+    jobs_completed: u64,
     capabilities: std::collections::BTreeSet<String>,
     derivatives_uploaded: u64,
     renders_uploaded: u64,
+}
+
+fn header_str(headers: &axum::http::HeaderMap, name: &str, max_len: usize) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= max_len)
+        .map(str::to_owned)
+}
+
+fn header_u64(headers: &axum::http::HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 impl WorkerTracker {
@@ -118,12 +138,11 @@ impl WorkerTracker {
         if !matches!(peer.role, Role::Worker | Role::Analyzer) {
             return false;
         }
-        let hw = headers
-            .get("x-tapelib-hw")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .map(str::to_owned);
+        let hw = header_str(headers, "x-tapelib-hw", 64);
+        let driver = header_str(headers, "x-tapelib-worker-driver", 96);
+        let compute = header_str(headers, "x-tapelib-worker-compute", 160);
+        let job_ms = header_u64(headers, "x-tapelib-job-ms");
+        let reported_used_ms = header_u64(headers, "x-tapelib-worker-used-ms");
         let now_str = jiff::Timestamp::now().to_string();
         let Ok(mut g) = self.entries.lock() else {
             return false;
@@ -136,6 +155,10 @@ impl WorkerTracker {
             last_seen_at: now_str.clone(),
             last_route: String::new(),
             encoder: None,
+            driver: None,
+            compute: None,
+            used_compute_ms: 0,
+            jobs_completed: 0,
             capabilities: std::collections::BTreeSet::new(),
             derivatives_uploaded: 0,
             renders_uploaded: 0,
@@ -146,6 +169,12 @@ impl WorkerTracker {
         entry.last_route = format!("{method} {route}");
         if let Some(enc) = hw {
             entry.encoder = Some(enc);
+        }
+        if let Some(drv) = driver {
+            entry.driver = Some(drv);
+        }
+        if let Some(comp) = compute {
+            entry.compute = Some(comp);
         }
         match route {
             "/v1/jobs/derived" | "/v1/jobs/proxies" | "/v1/derived/{cid}/{recipe}" => {
@@ -164,11 +193,27 @@ impl WorkerTracker {
             _ => {}
         }
         if ok && *method == axum::http::Method::POST {
-            if route == "/v1/derived/{cid}/{recipe}" {
-                entry.derivatives_uploaded += 1;
-            } else if route == "/v1/renders/{id}" {
-                entry.renders_uploaded += 1;
+            let completed_job = match route {
+                "/v1/derived/{cid}/{recipe}" => {
+                    entry.derivatives_uploaded += 1;
+                    true
+                }
+                "/v1/renders/{id}" => {
+                    entry.renders_uploaded += 1;
+                    true
+                }
+                "/v1/jobs/analyze/{id}/complete" => true,
+                _ => false,
+            };
+            if completed_job {
+                entry.jobs_completed += 1;
+                if let Some(ms) = job_ms {
+                    entry.used_compute_ms = entry.used_compute_ms.saturating_add(ms);
+                }
             }
+        }
+        if let Some(total_ms) = reported_used_ms {
+            entry.used_compute_ms = entry.used_compute_ms.max(total_ms);
         }
         first_time
     }
@@ -188,6 +233,10 @@ impl WorkerTracker {
                     last_seen_at: e.last_seen_at.clone(),
                     last_route: e.last_route.clone(),
                     encoder: e.encoder.clone(),
+                    driver: e.driver.clone(),
+                    compute: e.compute.clone(),
+                    used_compute_ms: e.used_compute_ms,
+                    jobs_completed: e.jobs_completed,
                     capabilities: e.capabilities.iter().cloned().collect(),
                     derivatives_uploaded: e.derivatives_uploaded,
                     renders_uploaded: e.renders_uploaded,
@@ -207,6 +256,18 @@ pub struct WorkerNode {
     pub last_seen_at: String,
     pub last_route: String,
     pub encoder: Option<String>,
+    /// Graphics / acceleration driver reported by the worker (e.g. `VA-API (iHD / i915)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// Compute capacity reported by the worker (CPU threads, RAM, GPU/iGPU model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<String>,
+    /// Cumulative compute time spent on completed jobs, in milliseconds.
+    #[serde(default)]
+    pub used_compute_ms: u64,
+    /// Total completed jobs (derivatives, renders, and analysis runs).
+    #[serde(default)]
+    pub jobs_completed: u64,
     pub capabilities: Vec<String>,
     pub derivatives_uploaded: u64,
     pub renders_uploaded: u64,
@@ -565,7 +626,8 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
         .into_response();
     }
     let actor = actor_of(&st.cfg, &peer, req.headers());
-    let worker_headers = (peer.role == Role::Worker).then(|| req.headers().clone());
+    let worker_headers =
+        matches!(peer.role, Role::Worker | Role::Analyzer).then(|| req.headers().clone());
     let resp = ACTOR.scope(actor, next.run(req)).await;
     if let Some(hdrs) = worker_headers {
         let status = resp.status();

@@ -61,6 +61,19 @@
 		off: 'Disabled'
 	};
 
+	function fmtDurationMs(ms?: number): string {
+		const totalMs = Math.max(0, Math.round(ms ?? 0));
+		if (totalMs === 0) return '0s';
+		if (totalMs < 1000) return `${totalMs}ms`;
+		const s = totalMs / 1000;
+		if (s < 60) return `${s.toFixed(1)}s`;
+		const m = Math.floor(s / 60);
+		const remS = Math.round(s % 60);
+		if (m < 60) return `${m}m ${remS}s`;
+		const h = Math.floor(m / 60);
+		return `${h}h ${m % 60}m`;
+	}
+
 	async function load() {
 		try {
 			const [w, o, h, an, lc, ti] = await Promise.all([
@@ -277,19 +290,30 @@
 							<span class="status-pill" class:online={w.online} class:offline={!w.online}>
 								{w.online ? 'Online' : 'Offline'}
 							</span>
-							{#if w.encoder}
+							{#if w.driver}
+								<span class="hw-pill" title="Acceleration driver">{w.driver}</span>
+							{:else if w.encoder}
 								<span class="hw-pill">{w.encoder}</span>
+							{/if}
+							{#if w.encoder && w.driver}
+								<span class="cap-pill" title="Selected encoder">{w.encoder}</span>
 							{/if}
 						</div>
 						<span class="muted small tabular">Last seen {fmtAge(w.last_seen_s_ago)} ago</span>
 					</div>
 
 					<div class="worker-meta">
+						{#if w.compute}
+							<span class="cap-pill" data-testid="worker-compute">Compute: {w.compute}</span>
+						{/if}
+						<span class="cap-pill tabular" data-testid="worker-used-time">
+							Used time: {fmtDurationMs(w.used_compute_ms)}
+						</span>
 						{#each w.capabilities as cap (cap)}
 							<span class="cap-pill">{cap}</span>
 						{/each}
 						<span class="muted small tabular">
-							{w.derivatives_uploaded} derivative(s) · {w.renders_uploaded} render(s)
+							{w.jobs_completed ?? (w.derivatives_uploaded + w.renders_uploaded)} job(s) · {w.derivatives_uploaded} derivative(s) · {w.renders_uploaded} render(s)
 						</span>
 						<span class="muted small">
 							Last request: <code>{w.last_route}</code>

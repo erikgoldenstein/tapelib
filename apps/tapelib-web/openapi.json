@@ -9798,16 +9798,36 @@
               "type": "string"
             }
           },
+          "compute": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compute capacity reported by the worker (CPU threads, RAM, GPU/iGPU model)."
+          },
           "derivatives_uploaded": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "driver": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Graphics / acceleration driver reported by the worker (e.g. `VA-API (iHD / i915)`)."
           },
           "encoder": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "jobs_completed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total completed jobs (derivatives, renders, and analysis runs).",
+            "minimum": 0
           },
           "last_route": {
             "type": "string"
@@ -9834,6 +9854,12 @@
           },
           "serial": {
             "type": "string"
+          },
+          "used_compute_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative compute time spent on completed jobs, in milliseconds.",
+            "minimum": 0
           }
         }
       },

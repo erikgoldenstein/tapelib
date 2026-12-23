@@ -3105,9 +3105,18 @@ export interface components {
         };
         WorkerNode: {
             capabilities: string[];
+            /** @description Compute capacity reported by the worker (CPU threads, RAM, GPU/iGPU model). */
+            compute?: string | null;
             /** Format: int64 */
             derivatives_uploaded: number;
+            /** @description Graphics / acceleration driver reported by the worker (e.g. `VA-API (iHD / i915)`). */
+            driver?: string | null;
             encoder?: string | null;
+            /**
+             * Format: int64
+             * @description Total completed jobs (derivatives, renders, and analysis runs).
+             */
+            jobs_completed?: number;
             last_route: string;
             last_seen_at: string;
             /** Format: int64 */
@@ -3118,6 +3127,11 @@ export interface components {
             /** Format: int64 */
             renders_uploaded: number;
             serial: string;
+            /**
+             * Format: int64
+             * @description Cumulative compute time spent on completed jobs, in milliseconds.
+             */
+            used_compute_ms?: number;
         };
         WorkersStatus: {
             analysis_mode: components["schemas"]["AnalysisExecutor"];
