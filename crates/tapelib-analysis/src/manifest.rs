@@ -212,13 +212,13 @@ impl AnalyzerManifest {
     }
 }
 
-/// Built-in manifest for `clip-quality` v7 (active-crop, micro-pair continuity, & CVBS artifact analysis).
+/// Built-in manifest for `clip-quality` v8 (15 Hz spine, two-scale decomposition, & anti-OSD tracking).
 #[must_use]
 pub fn clip_quality_manifest() -> AnalyzerManifest {
     let mut params = BTreeMap::new();
     params.insert(
         "sampling_policy".into(),
-        serde_json::Value::String("artifact-decoupled-v7".into()),
+        serde_json::Value::String("artifact-decoupled-v8".into()),
     );
     params.insert("max_segments".into(), serde_json::json!(64));
     AnalyzerManifest {

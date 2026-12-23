@@ -38,7 +38,12 @@ pub const CLIP_QUALITY_ANALYZER: &str = "clip-quality";
 /// flight without `Nonrigid` gaps or Betaflight OSD `(0,0)` snaps), 2×2 coarse Haar upscaled
 /// CVBS RF snow / `SignalLoss` detection, NTSC/PAL colorburst dropout & horizontal rainbow
 /// chroma-band detectors, and tightened 4K optical-sharpening ringing guards.
-pub const CLIP_QUALITY_VERSION: u32 = 7;
+/// Version 8 adds a continuous ~15 Hz (~67 ms) optical-flow velocity spine with two-scale
+/// physical decomposition (`S_fast` σ=0.17 s for quick smooth turns + tortuosity-gated `S_slow`
+/// σ=0.42 s for 1.3–2.0 Hz handheld bobbing), same-field-parity 33 ms micro-pairs, 1-tick
+/// shake-peak dropout bridging, and directional-coherence anti-OSD hijack rejection so quick
+/// smooth maneuvers stay pure Motion while brief shakes, bumps, and crashes score high Shake.
+pub const CLIP_QUALITY_VERSION: u32 = 8;
 /// Derivative recipe name stored under `derived/analysis/<cid>/clip-quality-v1.json`.
 /// Keeping the canonical recipe key while bumping [`CLIP_QUALITY_VERSION`] ensures workers and
 /// hosts automatically upgrade v1 results in place without duplicating derivative entries.
