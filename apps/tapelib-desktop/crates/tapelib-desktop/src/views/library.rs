@@ -878,7 +878,8 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
     for (idx, clip) in visible_clips.iter().enumerate() {
         if !app.sort_by_lens && prev_ingest != Some(clip.ingest) {
             prev_ingest = Some(clip.ingest);
-            let ing = snap.ingests.iter().find(|i| i.id == clip.ingest);
+            let ingest_key = clip.ingest.to_string();
+            let ing = snap.ingests.iter().find(|i| i.id == ingest_key);
             let ing_date = clip
                 .time
                 .map(|t| t.strftime("%d %b %Y").to_string())
