@@ -5,7 +5,7 @@
 //! re-hashes it against the hash list and only its report adds the location (Inv. 3, J6).
 //! Files already present with the same size are left alone; the verify pass judges them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tapelib_io::durable::{create_dir_all_durable, fsync_dir};
 
-use crate::{Result, io_at};
+use crate::{Error, Result, io_at};
 
 const JOURNAL_GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -109,10 +109,14 @@ struct JournalLineHeader {
     payload: serde_json::Value,
 }
 
-fn list_journal_files(journal_dir: &Path) -> Result<Vec<PathBuf>> {
+fn list_journal_files(journal_dir: &Path, has_sealed_ingests: bool) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let Ok(years) = fs::read_dir(journal_dir) else {
-        return Ok(out);
+    let years = match fs::read_dir(journal_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !has_sealed_ingests => {
+            return Ok(out);
+        }
+        Err(e) => return Err(io_at(journal_dir)(e)),
     };
     for y in years {
         let y = y.map_err(io_at(journal_dir))?.path();
@@ -131,14 +135,26 @@ fn list_journal_files(journal_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Copies a valid hash-chained prefix of `src/journal/` into `dst/journal/`, returning the set
-/// of `seal` ingest directories (`ingests/<name>` or `imports/<name>`) referenced by that prefix.
-fn copy_consistent_journal(src: &Path, dst: &Path, r: &mut Report) -> Result<BTreeSet<String>> {
+struct VerifiedJournal {
+    /// `(relative path from archive root, verified line bytes)` in chronological order.
+    files: Vec<(PathBuf, Vec<u8>)>,
+    entries: u64,
+    /// Sealed ingest directories (`ingests/<name>` or `imports/<name>`) active in this prefix
+    /// (excluding travel ingests subsequently marked `ingest.reclaimed`).
+    active_sealed_dirs: BTreeSet<String>,
+}
+
+/// Reads and verifies a consistent hash-chained prefix of `src/journal/` in memory without
+/// writing to `dst` yet, so callers can ensure every sealed original referenced by the prefix
+/// is durably copied to `dst` BEFORE publishing `dst/journal/`.
+fn read_verified_journal(src: &Path, has_sealed_ingests: bool) -> Result<VerifiedJournal> {
     let src_jdir = src.join("journal");
-    let files = list_journal_files(&src_jdir)?;
+    let files = list_journal_files(&src_jdir, has_sealed_ingests)?;
     let mut expected_seq = 1u64;
     let mut expected_prev = JOURNAL_GENESIS.to_owned();
-    let mut sealed_dirs = BTreeSet::new();
+    let mut sealed_by_ingest: BTreeMap<String, String> = BTreeMap::new();
+    let mut verified_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut entries = 0u64;
 
     for (file_idx, path) in files.iter().enumerate() {
         let is_last_file = file_idx + 1 == files.len();
@@ -195,38 +211,56 @@ fn copy_consistent_journal(src: &Path, dst: &Path, r: &mut Report) -> Result<BTr
                     .get("dir")
                     .and_then(serde_json::Value::as_str)
             {
-                sealed_dirs.insert(dir.to_owned());
+                let key = parsed
+                    .payload
+                    .get("ingest")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(dir)
+                    .to_owned();
+                sealed_by_ingest.insert(key, dir.to_owned());
+            } else if parsed.kind == tapelib_core::event::kind::RECLAIMED
+                && let Some(ingest) = parsed
+                    .payload
+                    .get("ingest")
+                    .and_then(serde_json::Value::as_str)
+            {
+                sealed_by_ingest.remove(ingest);
             }
             expected_prev = blake3::hash(line_bytes).to_hex().to_string();
             expected_seq += 1;
             verified_buf.extend_from_slice(&raw[cursor..=cursor + rel_end]);
             cursor += rel_end + 1;
-            r.journal_entries += 1;
+            entries += 1;
         }
         if !verified_buf.is_empty() {
-            let rel = path.strip_prefix(src).unwrap_or(path);
-            let target = dst.join(rel);
-            let already_same = fs::read(&target).is_ok_and(|existing| existing == verified_buf);
-            if already_same {
-                r.present += 1;
-            } else {
-                write_atomic_bytes(&target, &verified_buf)?;
-                r.copied_bytes += verified_buf.len() as u64;
-                r.copied_files += 1;
-            }
-            r.journal_files += 1;
+            let rel = path.strip_prefix(src).unwrap_or(path).to_path_buf();
+            verified_files.push((rel, verified_buf));
         }
     }
-    Ok(sealed_dirs)
+    if has_sealed_ingests && entries == 0 {
+        return Err(Error::BadPath(format!(
+            "source journal at {} is missing or empty while sealed ingests exist",
+            src_jdir.display()
+        )));
+    }
+    Ok(VerifiedJournal {
+        files: verified_files,
+        entries,
+        active_sealed_dirs: sealed_by_ingest.into_values().collect(),
+    })
 }
 
 /// Copies every sealed ingest of `src` (an archive root) to `dst`, a consistent verified prefix
 /// of `journal/` covering every copied ingest, and the hash lists. Ingests without `SEALED`
 /// (in progress, interrupted) are skipped.
+///
+/// Publication order guarantees crash-recoverability: every sealed original referenced by the
+/// verified journal prefix is durably copied to `dst` BEFORE any `dst/journal/` file is written.
 pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
     let mut r = Report::default();
     let mut copied_dirs: BTreeSet<String> = BTreeSet::new();
 
+    // Pass 1: copy every currently sealed ingest directory (`SEALED` written last per ingest).
     for group in ["ingests", "imports"] {
         let g = src.join("originals").join(group);
         let Ok(rd) = fs::read_dir(&g) else { continue };
@@ -243,22 +277,41 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
         }
     }
 
-    // Copy a verified hash-chained journal prefix AFTER copying sealed ingests so every copied
-    // sealed ingest is covered by its `seal` event in `dst/journal/`.
-    let journal_sealed = copy_consistent_journal(src, dst, &mut r)?;
+    // Verify the source journal prefix in memory BEFORE writing any journal file to `dst`.
+    let journal = read_verified_journal(src, !copied_dirs.is_empty())?;
 
-    // If an ingest sealed concurrently between the originals pass and the journal pass, copy it
-    // too so the destination holds every sealed original referenced by its journal.
-    for rel in journal_sealed {
-        if copied_dirs.contains(&rel) {
+    // Pass 2: copy any ingest sealed concurrently between Pass 1 and reading the journal, so
+    // `dst` holds every non-reclaimed sealed ingest referenced by `journal` BEFORE publishing it.
+    for rel in &journal.active_sealed_dirs {
+        if copied_dirs.contains(rel) {
             continue;
         }
-        let d = src.join("originals").join(&rel);
-        if d.join("SEALED").is_file() {
-            copy_sealed_ingest_dir(src, dst, &d, &mut r)?;
-            copied_dirs.insert(rel);
+        let d = src.join("originals").join(rel);
+        if !d.join("SEALED").is_file() {
+            return Err(Error::BadPath(format!(
+                "source journal references sealed ingest {rel} whose SEALED directory is missing at {}",
+                d.display()
+            )));
         }
+        copy_sealed_ingest_dir(src, dst, &d, &mut r)?;
+        copied_dirs.insert(rel.clone());
     }
+
+    // Pass 3: publish the verified journal prefix only now that all referenced originals exist
+    // durably on `dst`.
+    for (rel, verified_buf) in &journal.files {
+        let target = dst.join(rel);
+        let already_same = fs::read(&target).is_ok_and(|existing| existing == *verified_buf);
+        if already_same {
+            r.present += 1;
+        } else {
+            write_atomic_bytes(&target, verified_buf)?;
+            r.copied_bytes += verified_buf.len() as u64;
+            r.copied_files += 1;
+        }
+        r.journal_files += 1;
+    }
+    r.journal_entries = journal.entries;
 
     for f in [
         "hashlist.b3",
