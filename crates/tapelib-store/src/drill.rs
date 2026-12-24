@@ -2,7 +2,9 @@
 //! a replica, an offline disk) into scratch space and check them against the exported hash
 //! list. Needs no lock and writes nothing into the source tree.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,7 @@ pub fn restore_drill(
         uncached: true,
         ..DrillReport::default()
     };
+    let mut seen_ok = BTreeSet::new();
     for (i, (hex, path)) in parse_b3sum(list).into_iter().enumerate() {
         if sample > 1 && i % sample != 0 {
             continue;
@@ -69,7 +72,9 @@ pub fn restore_drill(
                 r.restored += 1;
                 r.bytes += u.digests.id.size;
                 r.uncached &= u.is_guaranteed();
-                r.ok.push(u.digests.id);
+                if seen_ok.insert(u.digests.id) {
+                    r.ok.push(u.digests.id);
+                }
             }
             Ok(_) => r.failed.push(format!("{path}: restored bytes differ")),
             Err(e) => r.failed.push(format!("{path}: {e}")),
@@ -79,28 +84,49 @@ pub fn restore_drill(
 }
 
 /// Verifies a copy of the archive tree in place (a replica's received dataset, an offline
-/// disk): every `sample`-th entry of `list` re-hashed with an uncached read.
+/// disk): every `sample`-th entry of `list` re-hashed with an uncached read, deduplicating
+/// identical hard-linked inodes so each inode is read once.
 pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
     let mut r = DrillReport {
         source: tree.display().to_string(),
         uncached: true,
         ..DrillReport::default()
     };
+    let mut seen_ok = BTreeSet::new();
+    let mut inode_cache: BTreeMap<(u64, u64), std::result::Result<(ContentId, bool), String>> =
+        BTreeMap::new();
     for (i, (hex, path)) in parse_b3sum(list).into_iter().enumerate() {
         if sample > 1 && i % sample != 0 {
             continue;
         }
-        match hash_uncached(&tree.join(&path)) {
-            Ok(u)
-                if blake3::Hash::from_bytes(u.digests.id.blake3)
-                    .to_hex()
-                    .as_str()
-                    == hex =>
+        let full = tree.join(&path);
+        let key = fs::metadata(&full).ok().map(|m| (m.dev(), m.ino()));
+        let check = if let Some(k) = key
+            && let Some(cached) = inode_cache.get(&k)
+        {
+            cached.clone()
+        } else {
+            let computed = match hash_uncached(&full) {
+                Ok(u) => {
+                    r.bytes += u.digests.id.size;
+                    Ok((u.digests.id, u.is_guaranteed()))
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            if let Some(k) = key {
+                inode_cache.insert(k, computed.clone());
+            }
+            computed
+        };
+        match check {
+            Ok((cid, guaranteed))
+                if blake3::Hash::from_bytes(cid.blake3).to_hex().as_str() == hex =>
             {
                 r.restored += 1;
-                r.bytes += u.digests.id.size;
-                r.uncached &= u.is_guaranteed();
-                r.ok.push(u.digests.id);
+                r.uncached &= guaranteed;
+                if seen_ok.insert(cid) {
+                    r.ok.push(cid);
+                }
             }
             Ok(_) => r.failed.push(format!("{path}: bytes differ")),
             Err(e) => r.failed.push(format!("{path}: {e}")),

@@ -105,17 +105,25 @@ fn stat(p: &Path) -> std::io::Result<Stat> {
     })
 }
 
-/// One sealed content as a fixity run sees it.
+/// One stored on-disk path belonging to a sealed content (multiple entries when identical
+/// files appear at more than one path in an ingest).
 #[derive(Debug, Clone)]
-struct Item {
-    content: ContentId,
-    /// The ingest whose copy is checked.
-    holder: IngestId,
+struct StoredPath {
     path: PathBuf,
     /// Path relative to the ingest's `files/` (the baseline key).
     rel: String,
     /// Index into [`FixityPlan::ingests`].
     ingest: usize,
+}
+
+/// One sealed content as a fixity run sees it.
+#[derive(Debug, Clone)]
+struct Item {
+    content: ContentId,
+    /// The primary holder ingest recorded in `contents`.
+    holder: IngestId,
+    /// Every stored path of this content on disk (hard-linked duplicates included).
+    paths: Vec<StoredPath>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +171,11 @@ pub struct FixityOutcome {
     journal: Option<std::result::Result<u64, String>>,
 }
 
+fn inode_key(p: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(p).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
 fn rehash_items(method: Method, tool_suffix: &'static str, list: &[&Item]) -> Batch {
     let mut b = Batch {
         method,
@@ -172,21 +185,53 @@ fn rehash_items(method: Method, tool_suffix: &'static str, list: &[&Item]) -> Ba
         bytes: 0,
         uncached: true,
     };
+    // Deduplicate reads by `(dev, ino)` so hard-linked duplicate paths inside an ingest are
+    // hashed only once, while any distinct inode (e.g. a broken hard link or corrupt sibling)
+    // is hashed independently.
+    let mut inode_cache: BTreeMap<(u64, u64), std::result::Result<(ContentId, bool), String>> =
+        BTreeMap::new();
     for it in list {
-        match hash_uncached(&it.path) {
-            Ok(r) if r.digests.id == it.content => {
-                b.uncached &= r.is_guaranteed();
-                b.ok.push(it.content);
+        let mut first_err: Option<String> = None;
+        for sp in &it.paths {
+            let key = inode_key(&sp.path);
+            let res = if let Some(k) = key
+                && let Some(cached) = inode_cache.get(&k)
+            {
+                cached.clone()
+            } else {
+                let computed = match hash_uncached(&sp.path) {
+                    Ok(r) => {
+                        b.bytes += r.digests.id.size;
+                        Ok((r.digests.id, r.is_guaranteed()))
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Some(k) = key {
+                    inode_cache.insert(k, computed.clone());
+                }
+                computed
+            };
+            match res {
+                Ok((got, guaranteed)) if got == it.content => {
+                    b.uncached &= guaranteed;
+                }
+                Ok((got, _)) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("{}: hashes to {got}", sp.path.display()));
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("{}: {e}", sp.path.display()));
+                    }
+                }
             }
-            Ok(r) => b.failed.push((
-                it.content,
-                format!("{}: hashes to {}", it.path.display(), r.digests.id),
-            )),
-            Err(e) => b
-                .failed
-                .push((it.content, format!("{}: {e}", it.path.display()))),
         }
-        b.bytes += it.content.size;
+        if let Some(err) = first_err {
+            b.failed.push((it.content, err));
+        } else {
+            b.ok.push(it.content);
+        }
     }
     b
 }
@@ -245,16 +290,23 @@ impl FixityPlan {
                 .collect();
             let (mut ok, mut suspect, mut suspects) = (Vec::new(), Vec::new(), Vec::new());
             for it in &items {
-                let now_stat = stat(&it.path).ok();
-                let same = baselines[it.ingest]
-                    .as_ref()
-                    .and_then(|b| b.get(&it.rel))
-                    .is_some_and(|b| now_stat.as_ref() == Some(b));
-                if same && snapshot_ok[it.ingest] {
-                    ok.push((it.content, it.holder));
-                } else {
-                    suspect.push((it.content, it.path.display().to_string()));
+                let mut changed_path: Option<String> = None;
+                for sp in &it.paths {
+                    let now_stat = stat(&sp.path).ok();
+                    let same = baselines[sp.ingest]
+                        .as_ref()
+                        .and_then(|b| b.get(&sp.rel))
+                        .is_some_and(|b| now_stat.as_ref() == Some(b));
+                    if !(same && snapshot_ok[sp.ingest]) {
+                        changed_path = Some(sp.path.display().to_string());
+                        break;
+                    }
+                }
+                if let Some(bad_path) = changed_path {
+                    suspect.push((it.content, bad_path));
                     suspects.push(it);
+                } else {
+                    ok.push((it.content, it.holder));
                 }
             }
             // A changed stat says nothing about the bytes: re-hash those files now and let
@@ -406,6 +458,36 @@ impl Archive {
         .map_err(io_at(&b))
     }
 
+    /// Updates ONLY the specified `rels` inside an ingest's stat baseline so repairing one file
+    /// never re-baselines (and hides tampering on) unrelated files in the same ingest.
+    fn update_baseline_entries(&self, rel_dir: &str, rels: &[String]) -> Result<()> {
+        let b = self.baseline_path(rel_dir);
+        let Ok(raw) = fs::read(&b) else {
+            return self.write_baseline(rel_dir);
+        };
+        let mut map: BTreeMap<String, Stat> = match serde_json::from_slice(&raw) {
+            Ok(m) => m,
+            Err(_) => return self.write_baseline(rel_dir),
+        };
+        let files_root = self.originals().join(rel_dir).join("files");
+        for rel in rels {
+            let p = files_root.join(rel);
+            map.insert(rel.clone(), stat(&p).map_err(io_at(&p))?);
+        }
+        let parent = b.parent().unwrap_or(&b).to_owned();
+        create_dir_all_durable(&parent).map_err(io_at(&parent))?;
+        let name = b
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        write_durable(
+            &parent,
+            &name,
+            &serde_json::to_vec(&map).map_err(tapelib_journal::Error::Payload)?,
+        )
+        .map_err(io_at(&b))
+    }
+
     /// Finishes what a crash between the seal event and its follow-up skipped: the stat
     /// baseline (staging cleanup and the hash list follow in recovery). The baseline is written
     /// only after the files re-hash correctly, so it never vouches for bytes nobody read.
@@ -463,19 +545,64 @@ impl Archive {
         list: &[ContentId],
     ) -> Result<(Vec<ContentId>, Vec<(ContentId, String)>, u64, bool)> {
         let (mut ok, mut failed, mut bytes, mut uncached) = (Vec::new(), Vec::new(), 0u64, true);
+        let mut inode_cache: BTreeMap<(u64, u64), std::result::Result<(ContentId, bool), String>> =
+            BTreeMap::new();
         for c in list {
-            let Some(p) = self.content_path(*c)? else {
-                continue;
-            };
-            match hash_uncached(&p) {
-                Ok(r) if r.digests.id == *c => {
-                    uncached &= r.is_guaranteed();
-                    ok.push(*c);
-                }
-                Ok(r) => failed.push((*c, format!("{}: hashes to {}", p.display(), r.digests.id))),
-                Err(e) => failed.push((*c, format!("{}: {e}", p.display()))),
+            let mut holders = self.catalog.stored_paths_of(*c)?;
+            if holders.is_empty()
+                && let Some(h) = self.catalog.holder(*c)?
+            {
+                holders.push(h);
             }
-            bytes += c.size;
+            if holders.is_empty() {
+                continue;
+            }
+            let mut first_err: Option<String> = None;
+            for h in holders {
+                let p = self
+                    .originals()
+                    .join(&h.dir)
+                    .join("files")
+                    .join(std::ffi::OsStr::from_bytes(&h.path));
+                let key = inode_key(&p);
+                let res = if let Some(k) = key
+                    && let Some(cached) = inode_cache.get(&k)
+                {
+                    cached.clone()
+                } else {
+                    let computed = match hash_uncached(&p) {
+                        Ok(r) => {
+                            bytes += r.digests.id.size;
+                            Ok((r.digests.id, r.is_guaranteed()))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    if let Some(k) = key {
+                        inode_cache.insert(k, computed.clone());
+                    }
+                    computed
+                };
+                match res {
+                    Ok((got, guaranteed)) if got == *c => {
+                        uncached &= guaranteed;
+                    }
+                    Ok((got, _)) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{}: hashes to {got}", p.display()));
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{}: {e}", p.display()));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                failed.push((*c, err));
+            } else {
+                ok.push(*c);
+            }
         }
         Ok((ok, failed, bytes, uncached))
     }
@@ -493,8 +620,20 @@ impl Archive {
     pub fn plan_fixity(&self, policy: &Policy, o: &RunOptions) -> Result<FixityPlan> {
         let mut ingest_index: BTreeMap<String, usize> = BTreeMap::new();
         let mut ingests = Vec::new();
-        let mut items = Vec::new();
-        for (c, h) in self.catalog.sealed_contents()? {
+        let mut by_content: BTreeMap<ContentId, Item> = BTreeMap::new();
+
+        let mut stored_rows = self.catalog.sealed_stored_paths()?;
+        if stored_rows.is_empty() {
+            stored_rows = self.catalog.sealed_contents()?;
+        }
+        let primary_holders: BTreeMap<ContentId, IngestId> = self
+            .catalog
+            .sealed_contents()?
+            .into_iter()
+            .map(|(c, h)| (c, h.ingest))
+            .collect();
+
+        for (c, h) in stored_rows {
             let idx = if let Some(i) = ingest_index.get(&h.dir) {
                 *i
             } else {
@@ -510,9 +649,7 @@ impl Archive {
                 ingest_index.insert(h.dir.clone(), ingests.len() - 1);
                 ingests.len() - 1
             };
-            items.push(Item {
-                content: c,
-                holder: h.ingest,
+            let sp = StoredPath {
                 path: self
                     .originals()
                     .join(&h.dir)
@@ -520,8 +657,18 @@ impl Archive {
                     .join(std::ffi::OsStr::from_bytes(&h.path)),
                 rel: String::from_utf8_lossy(&h.path).into_owned(),
                 ingest: idx,
-            });
+            };
+            by_content
+                .entry(c)
+                .or_insert_with(|| Item {
+                    content: c,
+                    holder: primary_holders.get(&c).copied().unwrap_or(h.ingest),
+                    paths: Vec::new(),
+                })
+                .paths
+                .push(sp);
         }
+        let items: Vec<Item> = by_content.into_values().collect();
         Ok(FixityPlan {
             now: self.now(),
             policy: *policy,
@@ -662,9 +809,12 @@ impl Archive {
         Ok(out)
     }
 
-    /// `b3sum -c` list of every sealed content, paths relative to the archive root.
+    /// `b3sum -c` list of every stored sealed path, relative to the archive root.
     pub fn hash_list(&self) -> Result<String> {
-        let rows = self.catalog.sealed_contents()?;
+        let mut rows = self.catalog.sealed_stored_paths()?;
+        if rows.is_empty() {
+            rows = self.catalog.sealed_contents()?;
+        }
         let paths: Vec<(String, ContentId)> = rows
             .iter()
             .map(|(c, h)| {
@@ -688,22 +838,22 @@ impl Archive {
         let list = self.hash_list()?;
         let dir = self.fixity_dir();
         write_durable(&dir, "hashlist.b3", list.as_bytes()).map_err(io_at(&dir))?;
-        let ids = self
-            .catalog
-            .sealed_contents()?
-            .iter()
-            .fold(String::new(), |mut s, (c, h)| {
-                use std::fmt::Write as _;
-                let _ = writeln!(
-                    s,
-                    "{c}  originals/{}/files/{}",
-                    h.dir,
-                    String::from_utf8_lossy(&h.path)
-                        .replace('\\', "\\\\")
-                        .replace('\n', "\\n")
-                );
-                s
-            });
+        let mut rows = self.catalog.sealed_stored_paths()?;
+        if rows.is_empty() {
+            rows = self.catalog.sealed_contents()?;
+        }
+        let ids = rows.iter().fold(String::new(), |mut s, (c, h)| {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                s,
+                "{c}  originals/{}/files/{}",
+                h.dir,
+                String::from_utf8_lossy(&h.path)
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+            );
+            s
+        });
         write_durable(&dir, "hashlist.ids", ids.as_bytes()).map_err(io_at(&dir))?;
         if let Some(key) = self.signing_key() {
             let comment = format!(
@@ -719,10 +869,12 @@ impl Archive {
         Ok(dir.join("hashlist.b3"))
     }
 
-    /// Replaces a damaged sealed file with a good copy from another location: the copy is
-    /// hashed from its medium first, the replacement is written durably and re-read, and the
-    /// repair is journaled as a verification.
+    /// Replaces every stored sealed path of `c` (including hard-linked duplicate paths within
+    /// an ingest) with a verified copy from `good`, updates ONLY the repaired files' stat
+    /// baseline entries, and journals the verification.
     pub fn repair(&mut self, c: ContentId, good: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+
         let r = hash_uncached(good).map_err(io_at(good))?;
         if r.digests.id != c {
             return Err(Error::Mismatch {
@@ -730,46 +882,107 @@ impl Archive {
                 got: r.digests.id,
             });
         }
-        let target = self
-            .content_path(c)?
-            .ok_or_else(|| Error::BadPath(format!("{c} is not sealed here")))?;
-        let dir = target.parent().unwrap_or(&target).to_owned();
-        let part = dir.join(format!(".{c}.repair"));
-        let _ = fs::remove_file(&part);
-        fs::copy(good, &part).map_err(io_at(&part))?;
-        fs::File::open(&part)
-            .and_then(|f| f.sync_all())
-            .map_err(io_at(&part))?;
-        // Keep the recorded modification time (MHL compares it).
-        let mtime = fs::metadata(&target).ok().and_then(|m| m.modified().ok());
-        if let Some(t) = mtime {
-            let _ = fs::File::options()
-                .write(true)
-                .open(&part)
-                .and_then(|f| f.set_modified(t));
+        let mut holders = self.catalog.stored_paths_of(c)?;
+        if holders.is_empty()
+            && let Some(h) = self.catalog.holder(c)?
+        {
+            holders.push(h);
         }
-        fs::rename(&part, &target).map_err(io_at(&target))?;
-        tapelib_io::durable::fsync_dir(&dir).map_err(io_at(&dir))?;
-        let back = hash_uncached(&target).map_err(io_at(&target))?;
-        let ok = back.digests.id == c;
+        if holders.is_empty() {
+            return Err(Error::BadPath(format!("{c} is not sealed here")));
+        }
+
+        let mut first_target: Option<PathBuf> = None;
+        let mut first_in_ingest: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut repaired_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut repaired_paths: Vec<PathBuf> = Vec::new();
+
+        for h in &holders {
+            let target = self
+                .originals()
+                .join(&h.dir)
+                .join("files")
+                .join(std::ffi::OsStr::from_bytes(&h.path));
+            let dir = target.parent().unwrap_or(&target).to_owned();
+            create_dir_all_durable(&dir).map_err(io_at(&dir))?;
+            let mtime = fs::metadata(&target).ok().and_then(|m| m.modified().ok());
+            let part = dir.join(format!(".{c}.repair"));
+            let _ = fs::remove_file(&part);
+
+            // Preserve hard-link sharing among identical files within the same ingest when
+            // possible, falling back to a full durable copy if hard links are unsupported.
+            let linked = first_in_ingest
+                .get(&h.dir)
+                .is_some_and(|src| fs::hard_link(src, &part).is_ok());
+            if !linked {
+                fs::copy(good, &part).map_err(io_at(&part))?;
+                if let Some(t) = mtime {
+                    let _ = fs::File::options()
+                        .write(true)
+                        .open(&part)
+                        .and_then(|f| f.set_modified(t));
+                }
+                let mut perms = fs::metadata(&part).map_err(io_at(&part))?.permissions();
+                perms.set_mode(0o444);
+                let _ = fs::set_permissions(&part, perms);
+                fs::File::open(&part)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_at(&part))?;
+            }
+            fs::rename(&part, &target).map_err(io_at(&target))?;
+            tapelib_io::durable::fsync_dir(&dir).map_err(io_at(&dir))?;
+
+            first_in_ingest
+                .entry(h.dir.clone())
+                .or_insert_with(|| target.clone());
+            if first_target.is_none() {
+                first_target = Some(target.clone());
+            }
+            repaired_by_dir
+                .entry(h.dir.clone())
+                .or_default()
+                .push(String::from_utf8_lossy(&h.path).into_owned());
+            repaired_paths.push(target);
+        }
+
+        // Re-hash every repaired path (deduplicating identical inodes) before journaling.
+        let mut ok = true;
+        let mut uncached = true;
+        let mut last_got = c;
+        let mut checked_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for target in &repaired_paths {
+            let key = inode_key(target);
+            if let Some(k) = key
+                && !checked_inodes.insert(k)
+            {
+                continue;
+            }
+            let back = hash_uncached(target).map_err(io_at(target))?;
+            uncached &= back.is_guaranteed();
+            if back.digests.id != c {
+                ok = false;
+                last_got = back.digests.id;
+            }
+        }
         self.record_verification(&Verification {
             location: self.cfg.location.id.clone(),
             method: Method::Full,
             ok: if ok { vec![c] } else { vec![] },
             failed: if ok { vec![] } else { vec![c] },
             tool: format!("tapelib-store {} repair", env!("CARGO_PKG_VERSION")),
-            uncached: back.is_guaranteed(),
+            uncached,
         })?;
-        // The replacement is a new inode: refresh that ingest's seal-check baseline.
-        if let Some(h) = self.catalog.holder(c)? {
-            self.write_baseline(&h.dir)?;
+        // Surgically update ONLY the repaired path(s) in each ingest's stat baseline so
+        // unrelated files in the same ingest are never re-baselined.
+        for (rel_dir, rels) in &repaired_by_dir {
+            self.update_baseline_entries(rel_dir, rels)?;
         }
         if ok {
-            Ok(target)
+            Ok(first_target.unwrap_or_default())
         } else {
             Err(Error::Mismatch {
                 expected: c,
-                got: back.digests.id,
+                got: last_got,
             })
         }
     }

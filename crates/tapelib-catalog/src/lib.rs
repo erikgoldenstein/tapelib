@@ -880,6 +880,7 @@ impl Catalog {
     }
 
     /// Every sealed content with where it lives (fixity, export).
+    /// Every sealed content's primary holder, ordered by content ID.
     pub fn sealed_contents(&self) -> Result<Vec<(ContentId, Holder)>> {
         let mut st = self.db.prepare(
             "SELECT c.id, c.ingest, i.dir, c.path, c.xxh64 FROM contents c JOIN ingests i ON i.id = c.ingest WHERE i.state = 'sealed' ORDER BY c.id",
@@ -908,6 +909,79 @@ impl Catalog {
                     xxh64: x.and_then(|x| u64::from_str_radix(&x, 16).ok()),
                 },
             ));
+        }
+        Ok(out)
+    }
+
+    /// Every stored path of every active sealed content (`stored_in = ingest`, matching the
+    /// content's current holder ingest — including identical hard-linked duplicates inside that
+    /// ingest, while excluding superseded copies after a re-ingest), ordered by `(content, ingest, path)`.
+    pub fn sealed_stored_paths(&self) -> Result<Vec<(ContentId, Holder)>> {
+        let mut st = self.db.prepare(
+            "SELECT o.content, o.ingest, i.dir, o.path, o.xxh64 \
+             FROM occurrences o \
+             JOIN contents c ON c.id = o.content AND c.ingest = o.ingest \
+             JOIN ingests i ON i.id = o.ingest \
+             WHERE i.state = 'sealed' AND o.stored_in = o.ingest \
+             ORDER BY o.content, o.ingest, o.path",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (c, i, dir, path, x) = row?;
+            out.push((
+                c.parse()
+                    .map_err(|_| Error::Invalid(format!("bad content id {c}")))?,
+                Holder {
+                    ingest: i
+                        .parse()
+                        .map_err(|_| Error::Invalid(format!("bad ingest id {i}")))?,
+                    dir,
+                    path,
+                    xxh64: x.and_then(|x| u64::from_str_radix(&x, 16).ok()),
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Every active sealed stored path for a single content `c` inside its holder ingest.
+    pub fn stored_paths_of(&self, c: ContentId) -> Result<Vec<Holder>> {
+        let mut st = self.db.prepare(
+            "SELECT o.ingest, i.dir, o.path, o.xxh64 \
+             FROM occurrences o \
+             JOIN contents c ON c.id = o.content AND c.ingest = o.ingest \
+             JOIN ingests i ON i.id = o.ingest \
+             WHERE i.state = 'sealed' AND o.content = ?1 AND o.stored_in = o.ingest \
+             ORDER BY o.ingest, o.path",
+        )?;
+        let rows = st.query_map([c.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (i, dir, path, x) = row?;
+            out.push(Holder {
+                ingest: i
+                    .parse()
+                    .map_err(|_| Error::Invalid(format!("bad ingest id {i}")))?,
+                dir,
+                path,
+                xxh64: x.and_then(|x| u64::from_str_radix(&x, 16).ok()),
+            });
         }
         Ok(out)
     }

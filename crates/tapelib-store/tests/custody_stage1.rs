@@ -31,7 +31,17 @@ fn cfg(root: &Path) -> Config {
 }
 
 fn open(root: &Path) -> Archive {
-    Archive::open(cfg(root), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap()
+    for attempt in 0..20 {
+        match Archive::open(cfg(root), Box::new(NoImmutability), Arc::new(SystemClock)) {
+            Ok(a) => return a,
+            Err(tapelib_store::Error::Locked(_)) if attempt + 1 < 20 => {
+                // Parallel test spawning `unshare` can briefly hold an inherited FD across fork/exec.
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => panic!("Archive::open({}) failed: {e}", root.display()),
+        }
+    }
+    unreachable!()
 }
 
 fn make_card(dir: &Path, prefix: &str, count: usize) -> FolderSource {
@@ -461,5 +471,144 @@ TAPELIB_CASEFOLD_DIR="$d/ci" "$1" --exact bug3_case_insensitive_store_refuses_co
     assert!(
         status.success(),
         "casefold tmpfs subtest failed with status {status}"
+    );
+}
+
+/// Bug 4A: identical files in one ingest are hard-linked; repair must replace EVERY stored path
+/// of that content, and fixity + hashlist must cover every stored path (detecting corruption on
+/// a secondary duplicate path while reading shared inodes only once).
+#[test]
+fn bug4a_repair_fixes_all_duplicate_paths_and_fixity_covers_every_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use tapelib_store::fixity::{Policy as FixityPolicy, RunOptions};
+
+    let t = tempfile::tempdir().unwrap();
+    let card_dir = t.path().join("card");
+    std::fs::create_dir_all(card_dir.join("DCIM")).unwrap();
+    std::fs::create_dir_all(card_dir.join("PRIVATE")).unwrap();
+    let payload = b"identical-footage-payload-123456";
+    std::fs::write(card_dir.join("DCIM/A.MOV"), payload).unwrap();
+    std::fs::write(card_dir.join("PRIVATE/B.MOV"), payload).unwrap();
+    let good = t.path().join("good.mov");
+    std::fs::write(&good, payload).unwrap();
+    let cid = tapelib_io::digests_of(payload).id;
+
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let src = FolderSource::new(&card_dir, "card").assume_read_only();
+    let sealed = ingest(&mut a, &src);
+
+    // Hash list must cover BOTH stored paths.
+    let hl = a.hash_list().unwrap();
+    assert!(hl.contains("DCIM/A.MOV"), "hashlist missing A.MOV:\n{hl}");
+    assert!(
+        hl.contains("PRIVATE/B.MOV"),
+        "hashlist missing duplicate path B.MOV:\n{hl}"
+    );
+
+    let path_a = a.originals().join(&sealed.dir).join("files/DCIM/A.MOV");
+    let path_b = a.originals().join(&sealed.dir).join("files/PRIVATE/B.MOV");
+
+    // Corrupt the shared inode in-place (corrupts both A.MOV and B.MOV).
+    let mut perms = std::fs::metadata(&path_a).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&path_a, perms).unwrap();
+    std::fs::write(&path_a, b"CORRUPTED-INODE-BYTES-0000000000").unwrap();
+    assert_eq!(
+        std::fs::read(&path_b).unwrap(),
+        b"CORRUPTED-INODE-BYTES-0000000000"
+    );
+
+    // Repair must fix BOTH A.MOV and B.MOV!
+    a.repair(cid, &good).unwrap();
+    assert_eq!(std::fs::read(&path_a).unwrap(), payload);
+    assert_eq!(
+        std::fs::read(&path_b).unwrap(),
+        payload,
+        "repair left duplicate path PRIVATE/B.MOV corrupt"
+    );
+
+    // Now replace ONLY B.MOV with a distinct corrupt inode -> full fixity MUST detect it!
+    let tmp_bad = path_b.with_extension("bad");
+    std::fs::write(&tmp_bad, b"CORRUPT-ONLY-B-PATH-999999999999").unwrap();
+    std::fs::rename(&tmp_bad, &path_b).unwrap();
+    let report = a
+        .fixity(
+            &FixityPolicy::default(),
+            &RunOptions {
+                seal_check: false,
+                full: true,
+                sample: false,
+                everything: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        report.failed.iter().any(|(c, _)| *c == cid),
+        "full fixity must detect corrupt duplicate path B.MOV: {report:?}"
+    );
+}
+
+/// Bug 4B: repairing one file in an ingest must update ONLY that file's baseline entry, never
+/// re-baselining unrelated files (which would hide tampering on those files).
+#[test]
+fn bug4b_repair_does_not_rebaseline_unrelated_files() {
+    use std::os::unix::fs::PermissionsExt;
+    use tapelib_store::fixity::{Policy as FixityPolicy, RunOptions};
+
+    let t = tempfile::tempdir().unwrap();
+    let card_dir = t.path().join("card");
+    std::fs::create_dir_all(card_dir.join("DCIM")).unwrap();
+    let bytes_a = b"clip-alpha-original-bytes";
+    let bytes_u = b"clip-unrelated-original-bytes";
+    std::fs::write(card_dir.join("DCIM/A.MOV"), bytes_a).unwrap();
+    std::fs::write(card_dir.join("DCIM/UNRELATED.MOV"), bytes_u).unwrap();
+    let good_a = t.path().join("good_a.mov");
+    std::fs::write(&good_a, bytes_a).unwrap();
+    let cid_a = tapelib_io::digests_of(bytes_a).id;
+    let cid_u = tapelib_io::digests_of(bytes_u).id;
+
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let src = FolderSource::new(&card_dir, "card").assume_read_only();
+    let sealed = ingest(&mut a, &src);
+
+    let path_a = a.originals().join(&sealed.dir).join("files/DCIM/A.MOV");
+    let path_u = a
+        .originals()
+        .join(&sealed.dir)
+        .join("files/DCIM/UNRELATED.MOV");
+
+    // Corrupt A.MOV and tamper UNRELATED.MOV BEFORE repairing A.MOV.
+    for p in [&path_a, &path_u] {
+        let mut perms = std::fs::metadata(p).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(p, perms).unwrap();
+    }
+    std::fs::write(&path_a, b"bad-a").unwrap();
+    std::fs::write(&path_u, b"TAMPERED-UNRELATED-BYTES!!").unwrap();
+
+    // Repair ONLY A.MOV.
+    a.repair(cid_a, &good_a).unwrap();
+
+    // Seal check MUST still catch UNRELATED.MOV's tampering!
+    let report = a
+        .fixity(
+            &FixityPolicy::default(),
+            &RunOptions {
+                seal_check: true,
+                full: false,
+                sample: false,
+                everything: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        report.seal_changed.iter().any(|(c, _)| *c == cid_u),
+        "repair of A.MOV must NOT hide tampering on UNRELATED.MOV: {report:?}"
+    );
+    assert!(
+        report.failed.iter().any(|(c, _)| *c == cid_u),
+        "seal-check re-hash must fail UNRELATED.MOV: {report:?}"
     );
 }

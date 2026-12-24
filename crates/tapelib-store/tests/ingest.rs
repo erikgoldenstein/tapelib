@@ -333,7 +333,7 @@ fn restore_drill_from_a_copy_of_the_tree() {
     let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
     let r =
         tapelib_store::drill::restore_drill(&root, &list, &t.path().join("scratch"), 1).unwrap();
-    assert_eq!((r.restored, r.failed.len()), (4, 0));
+    assert_eq!((r.restored, r.failed.len()), (5, 0));
     // A damaged copy elsewhere fails the drill.
     let copy = t.path().join("replica");
     let o = Command::new("cp")
@@ -364,7 +364,7 @@ fn verify_tree_names_failed_contents_exactly() {
     let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
     let ids = std::fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
     let r = tapelib_store::drill::verify_tree(&root, &list, 1);
-    assert_eq!((r.restored, r.failed.len()), (4, 0));
+    assert_eq!((r.restored, r.failed.len()), (5, 0));
     let c = ContentId::of(b"movie two");
     let p = a.content_path(c).unwrap().unwrap();
     std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
@@ -478,7 +478,7 @@ fn interrupted_file_copy_completes_on_the_next_run() {
     assert!(!part.exists());
     let list = std::fs::read_to_string(disk.join("fixity/hashlist.b3")).unwrap();
     let v = tapelib_store::drill::verify_tree(&disk, &list, 1);
-    assert!(v.failed.is_empty() && v.restored == 4, "{:?}", v.failed);
+    assert!(v.failed.is_empty() && v.restored == 5, "{:?}", v.failed);
 }
 
 #[test]
@@ -501,7 +501,7 @@ fn file_copy_replica_verifies_and_repairs_home() {
     // The copy verifies against the hash list it carries, with b3sum too.
     let list = std::fs::read_to_string(disk.join("fixity/hashlist.b3")).unwrap();
     let v = tapelib_store::drill::verify_tree(&disk, &list, 1);
-    assert!(v.failed.is_empty() && v.restored == 4, "{:?}", v.failed);
+    assert!(v.failed.is_empty() && v.restored == 5, "{:?}", v.failed);
     if let Some(o) = tool(&["b3sum", "-c", "fixity/hashlist.b3"], &disk) {
         assert!(o.status.success());
     }
