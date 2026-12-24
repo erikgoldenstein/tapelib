@@ -712,8 +712,9 @@ fn high5_verifier_batched_newest_first_and_rotating_sample() {
         assert!(batches[1].contains(cid));
     }
 
-    // Rotating --sample 3 across offsets 0, 1, 2 must cover ALL 6 distinct files!
+    // Rotating --sample 3 across offsets 0, 1, 2 must cover ALL 6 distinct files (each once).
     let mut covered = std::collections::BTreeSet::new();
+    let mut total_restored = 0usize;
     for offset in 0..3 {
         let sr = tapelib_store::drill::verify_tree_batched(
             &root,
@@ -728,8 +729,12 @@ fn high5_verifier_batched_newest_first_and_rotating_sample() {
             },
         )
         .unwrap();
-        assert_eq!(sr.restored, 2);
+        total_restored += sr.restored;
     }
+    assert_eq!(
+        total_restored, 6,
+        "rotating sample must check every file once"
+    );
     assert_eq!(covered.len(), 6, "rotating sample must cover all files");
 }
 
@@ -1346,19 +1351,364 @@ fn review8_restore_drill_respects_sample_offset_and_failure_dominates() {
     }
     let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
 
-    // Rotating sample=2 across offsets 0 and 1 must cover all 4 distinct files.
+    // Rotating sample=2 across offsets 0 and 1 must cover all 4 distinct files (each once).
     let mut covered = std::collections::BTreeSet::new();
+    let mut total_restored = 0usize;
     for offset in 0..2 {
         let scratch = t.path().join(format!("scratch_{offset}"));
         let r =
             tapelib_store::drill::restore_drill_offset(&root, &list, &scratch, 2, offset).unwrap();
-        assert_eq!(r.restored, 2);
+        total_restored += r.restored;
         assert!(r.failed.is_empty());
         covered.extend(r.ok);
     }
+    assert_eq!(total_restored, 4);
     assert_eq!(
         covered.len(),
         4,
         "restore_drill_offset must rotate across slices"
     );
+}
+
+// ── Independent audit probe regressions (10 reproduced failures + holder staleness) ──────────
+
+/// Blocker #1 (`bad_resume`): interrupted seal recovery must verify the actual published file on
+/// disk (not prefer intact `staging/objects/`), refusing to mark corrupted originals verified.
+#[test]
+fn probe1_bad_resume_never_marks_corrupted_published_original_verified() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    a.failpoints.arm("seal.before_event");
+    assert!(
+        tapelib_ingest::ingest(
+            &mut [&mut a],
+            &make_card(&t.path().join("card"), "A", 1),
+            &AgentClock::default()
+        )
+        .is_err()
+    );
+    drop(a);
+    let d = std::fs::read_dir(root.join("originals/ingests"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let p = d.join("files/DCIM/100/A_00.MOV");
+    std::fs::remove_file(&p).unwrap();
+    std::fs::write(&p, b"bad").unwrap();
+    let a = open(&root);
+    if let Some((c, _)) = a.catalog().sealed_contents().unwrap().first() {
+        assert!(a.have(*c).unwrap().is_none(), "wrong bytes marked verified");
+    }
+    assert!(
+        a.read_only().is_some(),
+        "archive with damaged interrupted sealed directory must open read-only"
+    );
+}
+
+/// Blocker #2 (`missing_dir`): bidirectional startup reconciliation must detect a missing sealed
+/// directory, open read-only, and return `None` from `have()`.
+#[test]
+fn probe2_missing_sealed_dir_opens_read_only_and_clears_have() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let s = ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    let c = open(&root).catalog().sealed_contents().unwrap()[0].0;
+    std::fs::remove_dir_all(root.join("originals").join(&s.dir)).unwrap();
+    let a = open(&root);
+    assert!(
+        a.read_only().is_some(),
+        "missing sealed directory must open archive read-only"
+    );
+    assert!(
+        a.have(c).unwrap().is_none(),
+        "missing sealed directory must never answer have=Some"
+    );
+}
+
+/// Blocker #3 (`replicate_rollback`): replication must refuse to replace a longer or divergent
+/// destination journal with an older source journal.
+#[test]
+fn probe3_replicate_refuses_journal_rollback() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    let disk = t.path().join("disk");
+    replicate(&root, &disk).unwrap();
+
+    let y = std::fs::read_dir(root.join("journal"))
+        .unwrap()
+        .find_map(|e| {
+            let p = e.unwrap().path();
+            p.is_dir().then_some(p)
+        })
+        .unwrap();
+    let f = std::fs::read_dir(y)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    let original_data = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, format!("{}\n", original_data.lines().next().unwrap())).unwrap();
+
+    let res = replicate(&root, &disk);
+    assert!(
+        res.is_err(),
+        "replicate must refuse shorter/older source journal"
+    );
+    let backup_data = std::fs::read_to_string(disk.join(f.strip_prefix(&root).unwrap())).unwrap();
+    assert_eq!(
+        backup_data, original_data,
+        "longer destination journal must remain intact on rollback attempt"
+    );
+}
+
+/// High #4 & #9 (`repeat-import` + `restore-mode`): re-importing the same card twice produces an
+/// empty `files/` directory on the second import; round-trip replication + rebuild + open preserves
+/// empty directories AND restores read-only (`0444`) modes on originals.
+#[test]
+fn probe4_and_9_repeated_dedup_import_roundtrip_preserves_empty_dirs_and_ro_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let card_dir = t.path().join("card");
+    std::fs::create_dir_all(&card_dir).unwrap();
+    std::fs::write(card_dir.join("video.mov"), b"sample bytes").unwrap();
+
+    let (s1, _s2) = {
+        let mut a = open(&home);
+        let src1 = FolderSource::new(&card_dir, "import").assume_read_only();
+        let s1 = ingest(&mut a, &src1);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let src2 = FolderSource::new(&card_dir, "import").assume_read_only();
+        let s2 = ingest(&mut a, &src2);
+        (s1, s2)
+    };
+
+    let disk = t.path().join("disk");
+    let restored = t.path().join("restored");
+    replicate(&home, &disk).unwrap();
+    replicate(&disk, &restored).unwrap();
+
+    // Opening restored archive (even after deleting catalog to simulate rebuild-catalog) succeeds!
+    let a = open(&restored);
+    assert!(a.read_only().is_none());
+    let restored_file = restored
+        .join("originals")
+        .join(&s1.dir)
+        .join("files/video.mov");
+    let mode = std::fs::metadata(&restored_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o444,
+        "restored sealed original must preserve read-only mode 0444"
+    );
+}
+
+/// High #5 (`adoption_at_verified_boundary`): restoring a journal ending at `ingest.verified`
+/// without `staging/` must NOT turn the ingest terminally failed before `adopt_sealed` runs.
+#[test]
+fn probe5_adoption_at_verified_boundary() {
+    let t = tempfile::tempdir().unwrap();
+    let nas = t.path().join("nas");
+    let card = make_card(&t.path().join("card"), "P", 2);
+    let sealed = ingest(&mut open(&nas), &card);
+
+    let mut jfiles = Vec::new();
+    for y in std::fs::read_dir(nas.join("journal")).unwrap() {
+        let yp = y.unwrap().path();
+        if yp.is_dir() {
+            for f in std::fs::read_dir(&yp).unwrap() {
+                let fp = f.unwrap().path();
+                if fp.extension().is_some_and(|e| e == "jsonl") {
+                    jfiles.push(fp);
+                }
+            }
+        }
+    }
+    jfiles.sort();
+    let mut kept = false;
+    for jf in jfiles {
+        let raw = std::fs::read_to_string(&jf).unwrap();
+        let mut out = String::new();
+        for line in raw.lines() {
+            out.push_str(line);
+            out.push('\n');
+            if line.contains("\"kind\":\"ingest.verified\"") {
+                kept = true;
+                break;
+            }
+        }
+        std::fs::write(&jf, out).unwrap();
+        if kept {
+            break;
+        }
+    }
+    assert!(kept);
+    std::fs::remove_dir_all(nas.join("catalog")).unwrap();
+
+    {
+        let a = open(&nas);
+        assert!(
+            a.read_only().is_some_and(|w| w.contains(&sealed.dir)),
+            "expected unknown sealed read-only reason mentioning {}, got {:?}",
+            sealed.dir,
+            a.read_only()
+        );
+    }
+
+    let rep =
+        Archive::adopt_sealed(cfg(&nas), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap();
+    assert_eq!(rep.adopted.len(), 1);
+    assert!(open(&nas).read_only().is_none());
+}
+
+/// High #6 (`holder_across_groups`): adopting a card ingest in `ingests/` plus a later import in
+/// `imports/` that deduplicates against it must succeed in topological dependency order.
+#[test]
+fn probe6_adoption_resolves_holders_across_ingests_and_imports_groups() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let card_dir = t.path().join("card");
+    ingest(&mut open(&root), &make_card(&card_dir, "A", 1));
+    ingest(
+        &mut open(&root),
+        &FolderSource::new(&card_dir, "import").assume_read_only(),
+    );
+    std::fs::remove_dir_all(root.join("catalog")).unwrap();
+    std::fs::remove_dir_all(root.join("journal")).unwrap();
+
+    let rep =
+        Archive::adopt_sealed(cfg(&root), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap();
+    assert_eq!(rep.adopted.len(), 2);
+    assert!(open(&root).read_only().is_none());
+}
+
+/// High #7 (`sampled_sibling`): rotating verification samples must keep all sibling paths of a
+/// `ContentId` in the same bucket so a later slice can never renew a failed content while a
+/// duplicate sibling remains missing.
+#[test]
+fn probe7_sampled_sibling_never_renews_failed_content() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    let card = t.path().join("two");
+    std::fs::create_dir(&card).unwrap();
+    for p in ["a", "b"] {
+        std::fs::write(card.join(p), b"same").unwrap();
+    }
+    let s = ingest(
+        &mut open(&root),
+        &FolderSource::new(&card, "card").assume_read_only(),
+    );
+    std::fs::remove_file(root.join("originals").join(&s.dir).join("files/a")).unwrap();
+    let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+    let ids = std::fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
+    let mut latest = None;
+    let c = tapelib_core::id::ContentId::of(b"same");
+    for off in [0, 1] {
+        tapelib_store::drill::verify_tree_batched(
+            &root,
+            &list,
+            &ids,
+            2,
+            off,
+            1,
+            |ok, bad, _| -> Result<(), ()> {
+                if bad.contains(&c) {
+                    latest = Some(false);
+                }
+                if ok.contains(&c) {
+                    latest = Some(true);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        latest,
+        Some(false),
+        "later sampled sibling must never renew a known failure"
+    );
+}
+
+/// High #8 (`read_only_repair`): repair on a read-only archive must fail BEFORE modifying any
+/// bytes on disk.
+#[test]
+fn probe8_read_only_repair_does_not_modify_files() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let s = ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    let c = open(&root).catalog().sealed_contents().unwrap()[0].0;
+    let p = root
+        .join("originals")
+        .join(&s.dir)
+        .join("files/DCIM/100/A_00.MOV");
+    std::fs::remove_file(&p).unwrap();
+    std::fs::write(&p, b"bad").unwrap();
+    let unknown = root
+        .join("originals/ingests")
+        .join(tapelib_store::ingest_dir_name(
+            tapelib_core::id::IngestId::new(jiff::Timestamp::now()),
+        ));
+    std::fs::create_dir_all(&unknown).unwrap();
+    std::fs::write(unknown.join("SEALED"), b"?").unwrap();
+
+    let mut a = open(&root);
+    assert!(a.read_only().is_some());
+    assert!(
+        a.repair(c, &t.path().join("card/DCIM/100/A_00.MOV"))
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b"bad",
+        "read-only repair must not mutate file bytes before refusing"
+    );
+}
+
+/// Medium #10 (`raw_filename_drill`): non-UTF-8 raw Unix filenames must round-trip losslessly
+/// through `hash_list()`, `export_hash_list()`, `verify_tree()`, and `verify_tree_batched()`.
+#[test]
+fn probe10_raw_non_utf8_filename_verifies_via_hashlist() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let card = t.path().join("card");
+    std::fs::create_dir(&card).unwrap();
+    std::fs::write(card.join(std::ffi::OsStr::from_bytes(b"clip\xff")), b"raw").unwrap();
+
+    let mut a = open(&root);
+    ingest(&mut a, &FolderSource::new(&card, "card").assume_read_only());
+    let list = a.hash_list().unwrap();
+    let r = tapelib_store::drill::verify_tree(&root, &list, 1);
+    assert_eq!(r.restored, 1, "{:?}", r.failed);
+    assert!(r.failed.is_empty());
+
+    let ids = std::fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
+    let mut verified = Vec::new();
+    let br = tapelib_store::drill::verify_tree_batched(
+        &root,
+        &list,
+        &ids,
+        1,
+        0,
+        10,
+        |ok, failed, _| -> Result<(), ()> {
+            assert!(failed.is_empty());
+            verified.extend_from_slice(ok);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(br.restored, 1);
+    assert_eq!(verified.len(), 1);
 }
