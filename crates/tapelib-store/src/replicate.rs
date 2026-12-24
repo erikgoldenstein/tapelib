@@ -33,7 +33,7 @@ pub struct Report {
 fn temp_staging_path(dst_root: &Path, dir: &Path) -> PathBuf {
     let tmp_dir = dst_root.join(".tapelib-replicate-tmp");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("part-{}-{seq}", std::process::id());
+    let name = format!(".{}-{seq}.part", std::process::id());
     if create_dir_all_durable(&tmp_dir).is_ok() {
         return tmp_dir.join(name);
     }
