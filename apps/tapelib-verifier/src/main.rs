@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use tapelib_api::Client;
 use tapelib_core::event::{Method, Verification};
-use tapelib_store::drill::{failed_ids, restore_drill, verify_tree_batched};
+use tapelib_store::drill::{failed_ids, restore_drill_offset, verify_tree_batched};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -74,14 +74,23 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let c = Client::new(&cli.server, &cli.ca, &cli.cert, &cli.key)?;
     let tool = format!("tapelib-verifier {}", env!("CARGO_PKG_VERSION"));
     let sample = cli.sample.max(1);
+    let offset = cli
+        .sample_offset
+        .unwrap_or_else(|| default_sample_offset(sample));
     let r = match &cli.drill {
         Some(scratch) => {
-            let r = restore_drill(&cli.tree, &list, scratch, sample)?;
+            let r = restore_drill_offset(&cli.tree, &list, scratch, sample, offset)?;
             let failed = failed_ids(&ids, &r);
+            let failed_set: std::collections::BTreeSet<_> = failed.iter().copied().collect();
+            let ok: Vec<_> =
+                r.ok.iter()
+                    .copied()
+                    .filter(|cid| !failed_set.contains(cid))
+                    .collect();
             c.report_verification(&Verification {
                 location: cli.location.clone(),
                 method: Method::Drill,
-                ok: r.ok.clone(),
+                ok,
                 failed,
                 tool,
                 uncached: r.uncached,
@@ -94,9 +103,6 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             } else {
                 Method::Full
             };
-            let offset = cli
-                .sample_offset
-                .unwrap_or_else(|| default_sample_offset(sample));
             verify_tree_batched(
                 &cli.tree,
                 &list,

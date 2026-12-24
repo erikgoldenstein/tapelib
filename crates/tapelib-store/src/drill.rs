@@ -45,14 +45,30 @@ pub fn restore_drill(
     scratch: &Path,
     sample: usize,
 ) -> std::io::Result<DrillReport> {
+    restore_drill_offset(tree, list, scratch, sample, 0)
+}
+
+/// Like [`restore_drill`], selecting entries at `i % sample == sample_offset % sample` so
+/// sampled restore drills rotate across slices. Failure on any duplicate path dominates success
+/// for that content across the entire run.
+pub fn restore_drill_offset(
+    tree: &Path,
+    list: &str,
+    scratch: &Path,
+    sample: usize,
+    sample_offset: usize,
+) -> std::io::Result<DrillReport> {
+    let sample = sample.max(1);
+    let offset = sample_offset % sample;
     let mut r = DrillReport {
         source: tree.display().to_string(),
         uncached: true,
         ..DrillReport::default()
     };
     let mut seen_ok = BTreeSet::new();
+    let mut failed_hexes = BTreeSet::new();
     for (i, (hex, path)) in parse_b3sum(list).into_iter().enumerate() {
-        if sample > 1 && i % sample != 0 {
+        if sample > 1 && i % sample != offset {
             continue;
         }
         let src = tree.join(&path);
@@ -76,16 +92,28 @@ pub fn restore_drill(
                     r.ok.push(u.digests.id);
                 }
             }
-            Ok(_) => r.failed.push(format!("{path}: restored bytes differ")),
-            Err(e) => r.failed.push(format!("{path}: {e}")),
+            Ok(_) => {
+                failed_hexes.insert(hex);
+                r.failed.push(format!("{path}: restored bytes differ"));
+            }
+            Err(e) => {
+                failed_hexes.insert(hex);
+                r.failed.push(format!("{path}: {e}"));
+            }
         }
+    }
+    if !failed_hexes.is_empty() {
+        r.ok.retain(|cid| {
+            !failed_hexes.contains(blake3::Hash::from_bytes(cid.blake3).to_hex().as_str())
+        });
     }
     Ok(r)
 }
 
 /// Verifies a copy of the archive tree in place (a replica's received dataset, an offline
 /// disk): every `sample`-th entry of `list` re-hashed with an uncached read, deduplicating
-/// identical hard-linked inodes so each inode is read once.
+/// identical hard-linked inodes so each inode is read once. Failure on any duplicate path
+/// dominates success for that content.
 pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
     let mut r = DrillReport {
         source: tree.display().to_string(),
@@ -93,6 +121,7 @@ pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
         ..DrillReport::default()
     };
     let mut seen_ok = BTreeSet::new();
+    let mut failed_hexes = BTreeSet::new();
     let mut inode_cache: BTreeMap<(u64, u64), std::result::Result<(ContentId, bool), String>> =
         BTreeMap::new();
     for (i, (hex, path)) in parse_b3sum(list).into_iter().enumerate() {
@@ -128,9 +157,20 @@ pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
                     r.ok.push(cid);
                 }
             }
-            Ok(_) => r.failed.push(format!("{path}: bytes differ")),
-            Err(e) => r.failed.push(format!("{path}: {e}")),
+            Ok(_) => {
+                failed_hexes.insert(hex);
+                r.failed.push(format!("{path}: bytes differ"));
+            }
+            Err(e) => {
+                failed_hexes.insert(hex);
+                r.failed.push(format!("{path}: {e}"));
+            }
         }
+    }
+    if !failed_hexes.is_empty() {
+        r.ok.retain(|cid| {
+            !failed_hexes.contains(blake3::Hash::from_bytes(cid.blake3).to_hex().as_str())
+        });
     }
     r
 }
@@ -147,7 +187,11 @@ fn ingest_sort_key(path: &str) -> &str {
 /// Verifies a copy of the archive tree in place, **newest ingests first**, reporting in
 /// incremental batches of `batch_size` files and rotating `--sample` via `sample_offset`.
 ///
-/// Hard-linked duplicate inodes are hashed once. Every batch invokes `on_batch(ok, failed, uncached)`.
+/// Hard-linked duplicate inodes are hashed once. Outcomes are aggregated per [`ContentId`] across
+/// all selected paths in the run: failure always dominates success regardless of batch boundaries
+/// or traversal order, and a content ID is published in `ok` only after every expected path for
+/// that content in the run has passed. Every batch invokes `on_batch(ok, failed, uncached)`.
+#[allow(clippy::too_many_lines)]
 pub fn verify_tree_batched<E>(
     tree: &Path,
     list: &str,
@@ -161,16 +205,10 @@ pub fn verify_tree_batched<E>(
     let offset = sample_offset % sample;
     let batch_size = batch_size.max(1);
 
-    let mut path_to_cid: BTreeMap<String, ContentId> = BTreeMap::new();
-    for line in ids_text.lines() {
-        let Some((id_s, rel)) = line.split_once("  ") else {
-            continue;
-        };
-        let rel = rel.replace("\\n", "\n").replace("\\\\", "\\");
-        if let Ok(cid) = id_s.parse::<ContentId>() {
-            path_to_cid.insert(rel, cid);
-        }
-    }
+    let path_to_cid: BTreeMap<String, ContentId> = parse_ids(ids_text)
+        .into_iter()
+        .map(|(cid, rel)| (rel, cid))
+        .collect();
 
     let mut entries = parse_b3sum(list);
     // Newest ingests first so recently replicated cards reach SafeToFormat immediately instead
@@ -181,12 +219,34 @@ pub fn verify_tree_batched<E>(
             .then_with(|| a.1.cmp(&b.1))
     });
 
+    let selected: Vec<(String, String)> = entries
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| sample <= 1 || i % sample == offset)
+        .map(|(_, e)| e)
+        .collect();
+
+    // Count how many selected paths belong to each content ID (and hex digest fallback) so
+    // `ok` is never emitted until every expected path for that content has passed.
+    let mut remaining_by_cid: BTreeMap<ContentId, usize> = BTreeMap::new();
+    let mut remaining_by_hex: BTreeMap<String, usize> = BTreeMap::new();
+    for (hex, path) in &selected {
+        *remaining_by_hex.entry(hex.clone()).or_insert(0) += 1;
+        if let Some(&cid) = path_to_cid.get(path) {
+            *remaining_by_cid.entry(cid).or_insert(0) += 1;
+        }
+    }
+
     let mut r = DrillReport {
         source: tree.display().to_string(),
         uncached: true,
         ..DrillReport::default()
     };
     let mut seen_ok = BTreeSet::new();
+    let mut failed_cids = BTreeSet::new();
+    let mut failed_hexes = BTreeSet::new();
+    let mut reported_failed = BTreeSet::new();
+    let mut cid_uncached: BTreeMap<ContentId, bool> = BTreeMap::new();
     let mut inode_cache: BTreeMap<(u64, u64), std::result::Result<(ContentId, bool), String>> =
         BTreeMap::new();
 
@@ -195,10 +255,17 @@ pub fn verify_tree_batched<E>(
     let mut batch_uncached = true;
     let mut batch_count = 0usize;
 
-    for (i, (hex, path)) in entries.into_iter().enumerate() {
-        if sample > 1 && i % sample != offset {
-            continue;
+    for (hex, path) in selected {
+        let expected_cid = path_to_cid.get(&path).copied();
+        if let Some(rem) = remaining_by_hex.get_mut(&hex) {
+            *rem = rem.saturating_sub(1);
         }
+        if let Some(cid) = expected_cid
+            && let Some(rem) = remaining_by_cid.get_mut(&cid)
+        {
+            *rem = rem.saturating_sub(1);
+        }
+
         let full = tree.join(&path);
         let key = fs::metadata(&full).ok().map(|m| (m.dev(), m.ino()));
         let check = if let Some(k) = key
@@ -224,26 +291,38 @@ pub fn verify_tree_batched<E>(
             {
                 r.restored += 1;
                 r.uncached &= guaranteed;
-                batch_uncached &= guaranteed;
-                if seen_ok.insert(cid) {
+                let entry_uncached = cid_uncached.entry(cid).or_insert(true);
+                *entry_uncached &= guaranteed;
+                let cid_done = remaining_by_cid.get(&cid).copied().unwrap_or(0) == 0
+                    && remaining_by_hex.get(&hex).copied().unwrap_or(0) == 0;
+                if cid_done
+                    && !failed_cids.contains(&cid)
+                    && !failed_hexes.contains(&hex)
+                    && seen_ok.insert(cid)
+                {
+                    batch_uncached &= *entry_uncached;
                     r.ok.push(cid);
                     batch_ok.push(cid);
                 }
             }
             Ok(_) => {
                 r.failed.push(format!("{path}: bytes differ"));
-                if let Some(&cid) = path_to_cid.get(&path)
-                    && !batch_failed.contains(&cid)
-                {
-                    batch_failed.push(cid);
+                failed_hexes.insert(hex);
+                if let Some(cid) = expected_cid {
+                    failed_cids.insert(cid);
+                    if reported_failed.insert(cid) {
+                        batch_failed.push(cid);
+                    }
                 }
             }
             Err(e) => {
                 r.failed.push(format!("{path}: {e}"));
-                if let Some(&cid) = path_to_cid.get(&path)
-                    && !batch_failed.contains(&cid)
-                {
-                    batch_failed.push(cid);
+                failed_hexes.insert(hex);
+                if let Some(cid) = expected_cid {
+                    failed_cids.insert(cid);
+                    if reported_failed.insert(cid) {
+                        batch_failed.push(cid);
+                    }
                 }
             }
         }
