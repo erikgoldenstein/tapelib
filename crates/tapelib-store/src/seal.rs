@@ -210,20 +210,84 @@ fn mtime_of(ns: Option<i128>) -> Option<Timestamp> {
     Timestamp::from_nanosecond(ns?).ok()
 }
 
-/// Places `src` at `dst`: hard link (same filesystem, no data written) or a copy through
-/// `copy_file_range` (ZFS block clone across datasets). Returns whether bytes were copied.
-fn place(src: &Path, dst: &Path) -> io::Result<bool> {
+/// Store filename semantics probed at open time (spec S1.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NameSemantics {
+    pub folds_case: bool,
+    pub normalizes_unicode: bool,
+}
+
+/// Probes whether `dir`'s filesystem folds ASCII/Unicode case or normalizes Unicode NFD/NFC.
+#[must_use]
+pub(crate) fn probe_name_semantics(dir: &Path) -> NameSemantics {
+    let probe = dir.join(format!(
+        ".tapelib-name-probe-{}-{}",
+        std::process::id(),
+        Timestamp::now().as_nanosecond()
+    ));
+    if fs::create_dir(&probe).is_err() {
+        return NameSemantics::default();
+    }
+    let folds_case = fs::write(probe.join("Aa"), b"").is_ok() && probe.join("aa").exists();
+    let normalizes_unicode =
+        fs::write(probe.join("e\u{0301}"), b"").is_ok() && probe.join("\u{00e9}").exists();
+    let _ = fs::remove_dir_all(&probe);
+    NameSemantics {
+        folds_case,
+        normalizes_unicode,
+    }
+}
+
+fn is_hard_link_unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+    ) || matches!(
+        e.raw_os_error(),
+        Some(18 /* EXDEV */ | 1 /* EPERM */ | 38 /* ENOSYS */ | 95 /* EOPNOTSUPP */)
+    )
+}
+
+fn verify_existing_matches(dst: &Path, expected: ContentId) -> Result<()> {
+    let hashed = hash_uncached(dst).map_err(io_at(dst))?;
+    if hashed.digests.id == expected {
+        Ok(())
+    } else {
+        Err(Error::Mismatch {
+            expected,
+            got: hashed.digests.id,
+        })
+    }
+}
+
+/// Places `src` at `dst`: hard link (same filesystem, no data written) or a durable copy
+/// (`copy_file_range` / ZFS block clone / exFAT fallback) whenever hard links are unsupported.
+///
+/// If `dst` already exists, it is accepted ONLY if its uncached content hash matches `expected`
+/// (closing silent loss on case-insensitive or normalizing filesystems). Returns whether bytes
+/// were copied and must be re-hashed from the medium.
+pub(crate) fn place(src: &Path, dst: &Path, expected: ContentId) -> Result<bool> {
     match fs::hard_link(src, dst) {
         Ok(()) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) if e.raw_os_error() == Some(18) /* EXDEV */ => {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            verify_existing_matches(dst, expected)?;
+            Ok(false)
+        }
+        Err(e) if is_hard_link_unsupported(&e) => {
+            if dst.exists() {
+                verify_existing_matches(dst, expected)?;
+                return Ok(false);
+            }
             let part = dst.with_extension("tapelib-part");
-            fs::copy(src, &part)?; // uses copy_file_range on Linux
-            fs::File::open(&part)?.sync_all()?;
-            fs::rename(&part, dst)?;
+            let _ = fs::remove_file(&part);
+            fs::copy(src, &part).map_err(io_at(&part))?; // uses copy_file_range on Linux
+            fs::File::open(&part)
+                .and_then(|f| f.sync_all())
+                .map_err(io_at(&part))?;
+            fs::rename(&part, dst).map_err(io_at(dst))?;
             Ok(true)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(io_at(dst)(e)),
     }
 }
 
@@ -294,7 +358,7 @@ impl Archive {
         // 1. Place every content this ingest holds, in carrier layout.
         create_dir_all_durable(&files_dir).map_err(io_at(&files_dir))?;
         let mut first: BTreeMap<ContentId, PathBuf> = BTreeMap::new();
-        let mut copied: BTreeSet<ContentId> = BTreeSet::new();
+        let mut copied: Vec<(ContentId, PathBuf)> = Vec::new();
         let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for f in manifest
             .files
@@ -308,16 +372,15 @@ impl Archive {
                 dirs.insert(parent.to_owned());
             }
             let src = first.get(&c).cloned().unwrap_or_else(|| self.object(c));
-            if place(&src, &dst).map_err(io_at(&dst))? {
-                copied.insert(c);
+            if place(&src, &dst, c)? {
+                copied.push((c, dst.clone()));
             }
             first.entry(c).or_insert(dst);
         }
         self.failpoints.hit("seal.placed")?;
 
-        // A copy wrote new bytes: they are verified again, from the medium (Inv. 2).
-        for c in &copied {
-            let p = &first[c];
+        // A copy wrote new bytes: every copied path is verified again, from the medium (Inv. 2).
+        for (c, p) in &copied {
             let r = hash_uncached(p).map_err(io_at(p))?;
             if r.digests.id != *c {
                 let f = tapelib_core::ingest::Failure {
@@ -325,7 +388,7 @@ impl Archive {
                     resumable: true,
                     paths: vec![],
                 };
-                let _ = fs::remove_dir_all(&dir);
+                let _ = quarantine_tree(&self.originals(), &dir);
                 self.fail(id, &f)?;
                 return Err(Error::Failed(f));
             }
@@ -1059,4 +1122,44 @@ fn make_writable(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn place_accepts_existing_only_when_hash_matches() {
+        let t = tempfile::tempdir().unwrap();
+        let src_a = t.path().join("src_a");
+        let src_b = t.path().join("src_b");
+        let dst = t.path().join("dst");
+        fs::write(&src_a, b"alpha-bytes").unwrap();
+        fs::write(&src_b, b"beta-different-bytes").unwrap();
+        let cid_a = tapelib_io::digests_of(b"alpha-bytes").id;
+        let cid_b = tapelib_io::digests_of(b"beta-different-bytes").id;
+
+        // First placement links src_a -> dst.
+        assert!(!place(&src_a, &dst, cid_a).unwrap());
+        // Repeating with identical content hash succeeds.
+        assert!(!place(&src_a, &dst, cid_a).unwrap());
+        // Placing a different content over an existing file MUST fail with Mismatch!
+        let err = place(&src_b, &dst, cid_b).unwrap_err();
+        assert!(
+            matches!(err, Error::Mismatch { expected, got } if expected == cid_b && got == cid_a),
+            "expected Mismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hard_link_unsupported_covers_exdev_and_exfat_errnos() {
+        for errno in [18 /* EXDEV */, 1 /* EPERM */, 38 /* ENOSYS */, 95 /* EOPNOTSUPP */] {
+            assert!(is_hard_link_unsupported(&io::Error::from_raw_os_error(errno)));
+        }
+        assert!(is_hard_link_unsupported(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+    }
 }

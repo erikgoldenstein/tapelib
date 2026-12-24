@@ -187,6 +187,8 @@ pub struct Archive {
     read_only: Option<String>,
     /// Sealed ingest directories found on disk with no matching journal state (kept intact).
     pub(crate) unknown_sealed: Vec<String>,
+    /// Case-folding and Unicode normalization semantics probed on `originals/`.
+    pub(crate) name_semantics: seal::NameSemantics,
     /// Journal damage observed by the latest fixity run (exposed in health & metrics).
     pub(crate) journal_damage: Option<String>,
     /// Count of breached seals observed by the latest fixity run (exposed in health & metrics).
@@ -326,6 +328,7 @@ impl Archive {
         }
         let failpoints = Arc::new(Failpoints::default());
         let cfg_objects = cfg.root.join("staging/objects");
+        let name_semantics = seal::probe_name_semantics(&cfg.root.join("originals/ingests"));
         let mut a = Self {
             cfg,
             journal,
@@ -336,6 +339,7 @@ impl Archive {
             offers: BTreeMap::new(),
             read_only,
             unknown_sealed: Vec::new(),
+            name_semantics,
             journal_damage: None,
             seal_changed: 0,
             _lock: lock,
@@ -536,6 +540,30 @@ impl Archive {
         walk: WalkAccounting,
         collisions: Vec<Vec<Vec<u8>>>,
     ) -> Result<()> {
+        if !collisions.is_empty()
+            && (self.name_semantics.folds_case || self.name_semantics.normalizes_unicode)
+        {
+            let flat: Vec<Vec<u8>> = collisions.iter().flatten().cloned().collect();
+            let names: Vec<String> = collisions
+                .iter()
+                .map(|grp| {
+                    grp.iter()
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" vs ")
+                })
+                .collect();
+            let failure = core_ingest::Failure {
+                reason: format!(
+                    "store cannot hold colliding paths (S1.4): {}",
+                    names.join("; ")
+                ),
+                resumable: false,
+                paths: flat,
+            };
+            self.fail(id, &failure)?;
+            return Err(Error::Failed(failure));
+        }
         let Open::Detected(d) = self.take(id)? else {
             return Err(Error::WrongState {
                 id,
@@ -637,6 +665,27 @@ impl Archive {
             }
             by_path.insert(f.path.clone(), combined.len());
             combined.push(f.clone());
+        }
+        // S1.4 defense-in-depth: even if an agent did not report collisions in `scanned`,
+        // refuse colliding paths before copying when the store folds case or normalizes names.
+        if self.name_semantics.folds_case || self.name_semantics.normalizes_unicode {
+            let paths: Vec<Vec<u8>> = combined.iter().map(|o| o.path.clone()).collect();
+            let cols = tapelib_ingest::collisions(&paths);
+            if !cols.is_empty() {
+                let names: Vec<String> = cols
+                    .iter()
+                    .map(|grp| {
+                        grp.iter()
+                            .map(|p| String::from_utf8_lossy(p).into_owned())
+                            .collect::<Vec<_>>()
+                            .join(" vs ")
+                    })
+                    .collect();
+                return Err(Error::BadPath(format!(
+                    "store cannot hold colliding paths (S1.4): {}",
+                    names.join("; ")
+                )));
+            }
         }
         let mut missing = BTreeSet::new();
         for f in &files {

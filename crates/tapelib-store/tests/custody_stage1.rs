@@ -408,3 +408,58 @@ fn bug2b_catalog_apply_failure_does_not_poison_journal_or_lock_archive() {
     assert!(a2.read_only().is_none(), "{:?}", a2.read_only());
     assert_eq!(a2.journal_seq(), seq_before);
 }
+
+/// Bug 3: on a real case-insensitive filesystem (Linux tmpfs with `-o casefold` + `chattr +F`),
+/// ingesting a card containing `CLIP.MOV` and `clip.mov` with different bytes must be REFUSED
+/// before copying (spec S1.4), never silently dropping one file while claiming to hold both.
+#[test]
+fn bug3_case_insensitive_store_refuses_colliding_paths() {
+    if let Ok(ci_dir) = std::env::var("TAPELIB_CASEFOLD_DIR") {
+        let t = tempfile::tempdir().unwrap();
+        let card_dir = t.path().join("card");
+        std::fs::create_dir_all(card_dir.join("DCIM")).unwrap();
+        std::fs::write(card_dir.join("DCIM/CLIP.MOV"), b"upper-case-clip-bytes").unwrap();
+        std::fs::write(card_dir.join("DCIM/clip.mov"), b"lower-case-clip-different-bytes").unwrap();
+        let src = FolderSource::new(&card_dir, "card").assume_read_only();
+
+        let archive_root = PathBuf::from(ci_dir).join("archive");
+        let mut a = open(&archive_root);
+        let res = tapelib_ingest::ingest(&mut [&mut a], &src, &AgentClock::default());
+        assert!(
+            res.is_err(),
+            "case-insensitive store MUST refuse colliding paths CLIP.MOV / clip.mov before copying, got: {res:?}"
+        );
+        assert_eq!(
+            a.catalog().sealed_contents().unwrap().len(),
+            0,
+            "no colliding clip may be sealed or silently lost"
+        );
+        return;
+    }
+
+    // Re-exec this exact test inside a user+mount namespace with a casefold tmpfs.
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new("unshare")
+        .args([
+            "-rm",
+            "bash",
+            "-c",
+            r#"
+set -eu
+d=$(mktemp -d)
+trap 'umount "$d" 2>/dev/null || true; rmdir "$d" 2>/dev/null || true' EXIT
+mount -t tmpfs -o casefold tmpfs "$d"
+mkdir "$d/ci"
+chattr +F "$d/ci"
+TAPELIB_CASEFOLD_DIR="$d/ci" "$1" --exact bug3_case_insensitive_store_refuses_colliding_paths --nocapture
+"#,
+            "_",
+        ])
+        .arg(&exe)
+        .status()
+        .expect("unshare available on Linux");
+    assert!(
+        status.success(),
+        "casefold tmpfs subtest failed with status {status}"
+    );
+}
