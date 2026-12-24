@@ -105,6 +105,24 @@ fn stat(p: &Path) -> std::io::Result<Stat> {
     })
 }
 
+/// Lossless JSON map key for an arbitrary relative Unix path inside `files/`.
+/// Valid UTF-8 paths keep their exact string key (compatible with existing baselines); non-UTF-8
+/// byte sequences use a collision-free `\0hex:<hex>` prefix (NUL bytes cannot appear in Unix paths).
+fn baseline_key(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) if !s.starts_with("\0hex:") => s.to_owned(),
+        _ => {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(5 + raw.len() * 2);
+            out.push_str("\0hex:");
+            for &b in raw {
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        }
+    }
+}
+
 /// One stored on-disk path belonging to a sealed content (multiple entries when identical
 /// files appear at more than one path in an ingest).
 #[derive(Debug, Clone)]
@@ -434,11 +452,8 @@ impl Archive {
                 if e.file_type().map_err(io_at(&p))?.is_dir() {
                     stack.push(p);
                 } else {
-                    let rel = p
-                        .strip_prefix(&files)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .into_owned();
+                    let rel =
+                        baseline_key(p.strip_prefix(&files).unwrap_or(&p).as_os_str().as_bytes());
                     out.insert(rel, stat(&p).map_err(io_at(&p))?);
                 }
             }
@@ -460,19 +475,20 @@ impl Archive {
 
     /// Updates ONLY the specified `rels` inside an ingest's stat baseline so repairing one file
     /// never re-baselines (and hides tampering on) unrelated files in the same ingest.
-    fn update_baseline_entries(&self, rel_dir: &str, rels: &[String]) -> Result<()> {
+    ///
+    /// If the existing baseline is missing, unreadable, or malformed, this starts from an **empty**
+    /// map containing only the verified repaired entries — leaving every unrelated file untrusted
+    /// (absent from the baseline) until a full-content verification succeeds.
+    fn update_baseline_entries(&self, rel_dir: &str, rels: &[Vec<u8>]) -> Result<()> {
         let b = self.baseline_path(rel_dir);
-        let Ok(raw) = fs::read(&b) else {
-            return self.write_baseline(rel_dir);
-        };
-        let mut map: BTreeMap<String, Stat> = match serde_json::from_slice(&raw) {
-            Ok(m) => m,
-            Err(_) => return self.write_baseline(rel_dir),
-        };
+        let mut map: BTreeMap<String, Stat> = fs::read(&b)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
         let files_root = self.originals().join(rel_dir).join("files");
         for rel in rels {
-            let p = files_root.join(rel);
-            map.insert(rel.clone(), stat(&p).map_err(io_at(&p))?);
+            let p = files_root.join(std::ffi::OsStr::from_bytes(rel));
+            map.insert(baseline_key(rel), stat(&p).map_err(io_at(&p))?);
         }
         let parent = b.parent().unwrap_or(&b).to_owned();
         create_dir_all_durable(&parent).map_err(io_at(&parent))?;
@@ -655,7 +671,7 @@ impl Archive {
                     .join(&h.dir)
                     .join("files")
                     .join(std::ffi::OsStr::from_bytes(&h.path)),
-                rel: String::from_utf8_lossy(&h.path).into_owned(),
+                rel: baseline_key(&h.path),
                 ingest: idx,
             };
             by_content
@@ -894,7 +910,7 @@ impl Archive {
 
         let mut first_target: Option<PathBuf> = None;
         let mut first_in_ingest: BTreeMap<String, PathBuf> = BTreeMap::new();
-        let mut repaired_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut repaired_by_dir: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
         let mut repaired_paths: Vec<PathBuf> = Vec::new();
 
         for h in &holders {
@@ -941,7 +957,7 @@ impl Archive {
             repaired_by_dir
                 .entry(h.dir.clone())
                 .or_default()
-                .push(String::from_utf8_lossy(&h.path).into_owned());
+                .push(h.path.clone());
             repaired_paths.push(target);
         }
 
@@ -972,12 +988,12 @@ impl Archive {
             tool: format!("tapelib-store {} repair", env!("CARGO_PKG_VERSION")),
             uncached,
         })?;
-        // Surgically update ONLY the repaired path(s) in each ingest's stat baseline so
-        // unrelated files in the same ingest are never re-baselined.
-        for (rel_dir, rels) in &repaired_by_dir {
-            self.update_baseline_entries(rel_dir, rels)?;
-        }
         if ok {
+            // Surgically update ONLY the verified repaired path(s) in each ingest's stat
+            // baseline so unrelated files in the same ingest are never re-baselined.
+            for (rel_dir, rels) in &repaired_by_dir {
+                self.update_baseline_entries(rel_dir, rels)?;
+            }
             Ok(first_target.unwrap_or_default())
         } else {
             Err(Error::Mismatch {
