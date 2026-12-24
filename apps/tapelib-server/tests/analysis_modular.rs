@@ -152,6 +152,7 @@ fn start_server(dir: &Path, pki: &Path) -> Server {
         numcopies: 2,
         tls: Tls {
             ca: pki.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: pki.join("server.pem"),
             key: pki.join("server.key"),

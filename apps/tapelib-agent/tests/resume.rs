@@ -120,6 +120,7 @@ fn a_card_that_breaks_off_resumes_the_same_ingest() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),

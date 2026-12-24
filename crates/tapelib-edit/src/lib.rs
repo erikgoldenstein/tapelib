@@ -131,6 +131,9 @@ pub enum Segment {
         /// Optional resolution-independent normalized spatial transform (zoom, pan, anchor, rotation, crop, keyframes).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transform: Option<ClipTransform>,
+        /// Optional Tapelib 3D `.cube` LUT ID to apply during full-resolution renders.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lut_id: Option<String>,
     },
 }
 
@@ -252,6 +255,7 @@ pub fn plan_items(items: &[otio::Item], assets: &[Asset]) -> Result<Plan, Vec<Re
             frames,
             speed: otio::time_scalar(it),
             transform: it.transform.clone().filter(|t| !t.is_identity()),
+            lut_id: it.lut_id.clone(),
         });
     }
     if errors.is_empty() {
@@ -321,6 +325,7 @@ mod tests {
                 frames: 20,
                 speed: 1.0,
                 transform: None,
+                lut_id: None,
             }
         );
         let e = plan(
@@ -381,6 +386,7 @@ mod formats {
                 frames: 30,
                 speed: 1.0,
                 transform: None,
+                lut_id: None,
             },
             Segment::Gap { frames: 5 },
             Segment::Clip {
@@ -389,6 +395,7 @@ mod formats {
                 frames: 20,
                 speed: 2.0,
                 transform: None,
+                lut_id: None,
             },
         ]
     }

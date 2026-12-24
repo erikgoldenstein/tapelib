@@ -75,6 +75,7 @@ fn proxies_are_made_and_broken_files_quarantined() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),

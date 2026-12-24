@@ -82,6 +82,7 @@ fn every_kind_is_made_and_served() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),

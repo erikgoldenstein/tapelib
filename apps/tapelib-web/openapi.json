@@ -4379,6 +4379,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "apply_lut",
+            "in": "query",
+            "description": "When `true`, resolves each clip's camera/profile/project `.cube` 3D LUT and bakes it during render.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "description": "Optional browsing project tag used to break project-scoped LUT precedence ties.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -9702,6 +9720,13 @@
                 "enum": [
                   "clip"
                 ]
+              },
+              "lut_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Optional Tapelib 3D `.cube` LUT ID to apply during full-resolution renders."
               },
               "speed": {
                 "type": "number",

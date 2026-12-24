@@ -62,6 +62,7 @@ fn native_render_matches_the_otio_frame_by_frame() {
                     frames,
                     speed: otio::time_scalar(i),
                     transform: i.transform.clone(),
+                    lut_path: None,
                 }
             }
         })
@@ -144,6 +145,7 @@ fn native_render_preserves_framing_between_proxy_and_original_with_transforms() 
             frames: 10,
             speed: 1.0,
             transform: Some(tf.clone()),
+            lut_path: None,
         }],
         25.0,
         320,
@@ -159,6 +161,7 @@ fn native_render_preserves_framing_between_proxy_and_original_with_transforms() 
             frames: 10,
             speed: 1.0,
             transform: Some(tf),
+            lut_path: None,
         }],
         25.0,
         320,

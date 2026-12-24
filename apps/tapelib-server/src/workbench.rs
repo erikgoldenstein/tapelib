@@ -136,6 +136,8 @@ fn build_reel_timeline_spec(
     root: &std::path::Path,
     cat: &tapelib_catalog::Catalog,
     reel: &SelectReel,
+    apply_lut: bool,
+    browsing_project: Option<&str>,
 ) -> Result<TimelineSpec, ApiFailure> {
     if reel.items.is_empty() {
         return Err(api_err(
@@ -145,6 +147,16 @@ fn build_reel_timeline_spec(
         ));
     }
     let probes = cat.probes().map_err(tapelib_store::Error::from)?;
+    let lut_cat = if apply_lut {
+        tapelib_store::luts::load_catalog(root).ok()
+    } else {
+        None
+    };
+    let all_tags = if apply_lut {
+        cat.tags_by_content().unwrap_or_default()
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let mut clips = Vec::with_capacity(reel.items.len());
     let mut default_fps = reel.fps.unwrap_or(0.0);
 
@@ -185,6 +197,24 @@ fn build_reel_timeline_spec(
             })
             .collect();
 
+        let lut_id = lut_cat.as_ref().and_then(|lc| {
+            let cam = tapelib_organize::camera::infer_file(&original_path, probe.as_ref(), None, None);
+            let profile = probe
+                .as_ref()
+                .and_then(|p| tapelib_media::color_profile::from_fields(&p.fields));
+            let tags = all_tags
+                .get(&item.content_id)
+                .map_or(&[][..], Vec::as_slice);
+            tapelib_store::luts::resolve_lut(
+                lc,
+                cam.as_ref().map(|c| c.name.as_str()),
+                profile.as_ref(),
+                tags,
+                browsing_project,
+            )
+            .map(|r| r.lut.id)
+        });
+
         clips.push(TimelineClipSpec {
             content: item.content_id,
             original_path,
@@ -195,6 +225,7 @@ fn build_reel_timeline_spec(
             duration_s: dur_s,
             proxy_ext: Some("mov".into()),
             markers,
+            lut_id,
         });
     }
 
@@ -256,7 +287,7 @@ pub async fn export_select(
                 "select reel not found",
             ));
         };
-        let spec = build_reel_timeline_spec(&root, cat, &reel)?;
+        let spec = build_reel_timeline_spec(&root, cat, &reel, false, None)?;
         Ok((reel, spec))
     })
     .await?;
@@ -304,13 +335,25 @@ pub async fn export_select(
     }
 }
 
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RenderSelectQuery {
+    /// When `true`, resolves each clip's camera/profile/project `.cube` 3D LUT and bakes it during render.
+    #[serde(default)]
+    pub apply_lut: bool,
+    /// Optional browsing project tag used to break project-scoped LUT precedence ties.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
 /// `POST /v1/selects/{id}/render`: builds an OTIO timeline from a Select reel and submits it
 /// directly as a Tapelib render project so render workers conform and render full-res originals.
-#[utoipa::path(post, path = "/v1/selects/{id}/render", tag = "edit", params(("id" = String, Path, description = "Select reel ID")), responses((status = 200, body = tapelib_core::event::ProjectSent), (status = 404, body = ApiError), (status = "default", body = ApiError)))]
+#[utoipa::path(post, path = "/v1/selects/{id}/render", tag = "edit", params(("id" = String, Path, description = "Select reel ID"), RenderSelectQuery), responses((status = 200, body = tapelib_core::event::ProjectSent), (status = 404, body = ApiError), (status = "default", body = ApiError)))]
 pub async fn render_select(
     State(st): State<AppState>,
     Extension(peer): Extension<Peer>,
     UrlPath(id): UrlPath<String>,
+    Query(q): Query<RenderSelectQuery>,
 ) -> ApiResult<tapelib_core::event::ProjectSent> {
     let root = st.cfg.root.clone();
     let sent = with_archive(&st, move |a| {
@@ -321,7 +364,13 @@ pub async fn render_select(
                 "select reel not found",
             ));
         };
-        let spec = build_reel_timeline_spec(&root, a.catalog(), &reel)?;
+        let spec = build_reel_timeline_spec(
+            &root,
+            a.catalog(),
+            &reel,
+            q.apply_lut,
+            q.project.as_deref(),
+        )?;
         let otio_bytes = serde_json::to_vec_pretty(&build_otio(&spec))
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "json", e))?;
         Ok(a.add_project("otio", &reel.name, &otio_bytes, &peer.name)?)

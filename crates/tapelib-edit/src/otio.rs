@@ -34,6 +34,9 @@ pub struct Item {
     /// Canonical resolution-independent spatial transform extracted from clip metadata or filters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<ClipTransform>,
+    /// Optional Tapelib 3D LUT ID (`metadata.tapelib.lut_id`) to apply during rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_id: Option<String>,
 }
 
 fn rt(v: &Value) -> Option<(f64, f64)> {
@@ -126,6 +129,12 @@ pub fn items(timeline: &Value) -> Result<Vec<Item>> {
                 })
                 .or_else(|| target_url.as_deref().and_then(crate::proxy_dims_of));
             let transform = crate::conform::extract_otio_transform(child, proxy_dims);
+            let lut_id = child
+                .pointer("/metadata/tapelib/lut_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             out.push(Item {
                 track: ti,
                 kind: kind.clone(),
@@ -160,6 +169,7 @@ pub fn items(timeline: &Value) -> Result<Vec<Item>> {
                     .unwrap_or_default(),
                 proxy_dims,
                 transform,
+                lut_id,
             });
             if !is_transition {
                 pos += dur;

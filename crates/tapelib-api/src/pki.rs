@@ -74,9 +74,36 @@ pub fn generate_key_and_csr(hint_cn: &str) -> Result<(String, String), Error> {
     Ok((key.serialize_pem(), csr.pem()?))
 }
 
-/// Verifies a client's PKCS#10 CSR signature and signs its public key with the tapelib CA,
-/// strictly enforcing `CN = <role>:<name>`, `NoCa`, and `ClientAuth` EKU (ignoring untrusted
-/// fields from the CSR).
+/// Splits a PEM bundle into individual `-----BEGIN CERTIFICATE-----...-----END CERTIFICATE-----`
+/// blocks in order.
+fn split_pem_certs(pem: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut cur = String::new();
+    let mut in_block = false;
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            cur.clear();
+            cur.push_str(trimmed);
+            cur.push('\n');
+        } else if in_block {
+            cur.push_str(trimmed);
+            cur.push('\n');
+            if trimmed == "-----END CERTIFICATE-----" {
+                blocks.push(cur.clone());
+                in_block = false;
+            }
+        }
+    }
+    blocks
+}
+
+/// Verifies a client's PKCS#10 CSR signature and signs its public key with the tapelib CA
+/// (root or intermediate), strictly enforcing `CN = <role>:<name>`, `NoCa`, and `ClientAuth` EKU
+/// (ignoring untrusted fields from the CSR). When `ca_cert_pem` is an intermediate CA chain
+/// (`[intermediate, root, ...]`), the intermediate CA certificate is appended to the returned
+/// certificate PEM so TLS clients present the full chain automatically.
 pub fn sign_csr(
     ca_cert_pem: &str,
     ca_key_pem: &str,
@@ -84,8 +111,10 @@ pub fn sign_csr(
     role: Role,
     name: &str,
 ) -> Result<String, Error> {
+    let ca_blocks = split_pem_certs(ca_cert_pem);
+    let signing_ca_pem = ca_blocks.first().map_or(ca_cert_pem, String::as_str);
     let ca_key = KeyPair::from_pem(ca_key_pem)?;
-    let issuer = Issuer::from_ca_cert_pem(ca_cert_pem, ca_key)?;
+    let issuer = Issuer::from_ca_cert_pem(signing_ca_pem, ca_key)?;
     let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)?;
     let cn = role_cn(role, name);
     let mut params = CertificateParams::new(Vec::<String>::new())?;
@@ -96,7 +125,16 @@ pub fn sign_csr(
     params.not_after = rcgen::date_time_ymd(2100, 1, 1);
     csr.params = params;
     let cert = csr.signed_by(&issuer)?;
-    Ok(cert.pem())
+    let mut out_pem = cert.pem();
+    if ca_blocks.len() > 1 {
+        for inter in &ca_blocks[..ca_blocks.len() - 1] {
+            if !out_pem.ends_with('\n') {
+                out_pem.push('\n');
+            }
+            out_pem.push_str(inter);
+        }
+    }
+    Ok(out_pem)
 }
 
 fn role_cn(role: Role, name: &str) -> String {
@@ -123,8 +161,48 @@ pub fn init(dir: &Path, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Creates an intermediate CA (`ca.pem` chain, `ca.key`, and `root-ca.pem` trust anchor) in
+/// `out_dir`, signed by the offline root CA in `root_dir`.
+///
+/// Deploy `out_dir/ca.pem` + `out_dir/ca.key` on the online server for enrollment (`--ca-key`),
+/// while keeping `root_dir/ca.key` offline and configuring TLS trust stores with `root-ca.pem`.
+pub fn init_intermediate(root_dir: &Path, name: &str, out_dir: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(out_dir)?;
+    let root_cert_pem = std::fs::read_to_string(root_dir.join("ca.pem"))?;
+    let root_blocks = split_pem_certs(&root_cert_pem);
+    let root_leaf = root_blocks.first().map_or(root_cert_pem.as_str(), String::as_str);
+    let root_key = KeyPair::from_pem(&std::fs::read_to_string(root_dir.join("ca.key"))?)?;
+    let root_issuer = Issuer::from_ca_cert_pem(root_leaf, root_key)?;
+
+    let mut p = CertificateParams::new(Vec::<String>::new())?;
+    p.distinguished_name
+        .push(DnType::CommonName, format!("tapelib Intermediate CA {name}"));
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    p.not_after = rcgen::date_time_ymd(2100, 1, 1);
+    let inter_key = KeyPair::generate()?;
+    let inter_cert = p.signed_by(&inter_key, &root_issuer)?;
+
+    let mut chain = inter_cert.pem();
+    if !chain.ends_with('\n') {
+        chain.push('\n');
+    }
+    chain.push_str(&root_cert_pem);
+
+    std::fs::write(out_dir.join("ca.pem"), chain)?;
+    write_private(&out_dir.join("ca.key"), &inter_key.serialize_pem())?;
+    std::fs::write(
+        out_dir.join("root-ca.pem"),
+        root_blocks.last().map_or(root_cert_pem.as_str(), String::as_str),
+    )?;
+    Ok(())
+}
+
 /// Issues `<out>.pem` / `<out>.key`: a server certificate (`hosts` as SANs) when `role` is
 /// `None`, else a client certificate with CN `<role>:<name>`.
+///
+/// Works seamlessly with either a root CA directory or an intermediate CA directory created by
+/// [`init_intermediate`]; intermediate certificates are appended to `<out>.pem` automatically.
 pub fn issue(
     ca_dir: &Path,
     role: Option<Role>,
@@ -132,9 +210,11 @@ pub fn issue(
     hosts: &[String],
     out: &Path,
 ) -> Result<(), Error> {
+    let ca_cert_pem = std::fs::read_to_string(ca_dir.join("ca.pem"))?;
+    let ca_blocks = split_pem_certs(&ca_cert_pem);
+    let signing_ca_pem = ca_blocks.first().map_or(ca_cert_pem.as_str(), String::as_str);
     let ca_key = KeyPair::from_pem(&std::fs::read_to_string(ca_dir.join("ca.key"))?)?;
-    let issuer =
-        Issuer::from_ca_cert_pem(&std::fs::read_to_string(ca_dir.join("ca.pem"))?, ca_key)?;
+    let issuer = Issuer::from_ca_cert_pem(signing_ca_pem, ca_key)?;
     let mut p = CertificateParams::new(hosts.to_vec())?;
     for h in hosts {
         if let Ok(ip) = h.parse::<std::net::IpAddr>() {
@@ -143,15 +223,10 @@ pub fn issue(
     }
     let cn = match role {
         None => name.to_owned(),
-        Some(r) => format!(
-            "{}:{name}",
-            serde_json::to_value(r)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        ),
+        Some(r) => role_cn(r, name),
     };
     p.distinguished_name.push(DnType::CommonName, cn);
+    p.is_ca = IsCa::NoCa;
     p.extended_key_usages = vec![if role.is_none() {
         ExtendedKeyUsagePurpose::ServerAuth
     } else {
@@ -160,7 +235,61 @@ pub fn issue(
     p.not_after = rcgen::date_time_ymd(2100, 1, 1);
     let key = KeyPair::generate()?;
     let cert = p.signed_by(&key, &issuer)?;
-    std::fs::write(out.with_extension("pem"), cert.pem())?;
+    let mut out_pem = cert.pem();
+    if ca_blocks.len() > 1 {
+        for inter in &ca_blocks[..ca_blocks.len() - 1] {
+            if !out_pem.ends_with('\n') {
+                out_pem.push('\n');
+            }
+            out_pem.push_str(inter);
+        }
+    }
+    std::fs::write(out.with_extension("pem"), out_pem)?;
     write_private(&out.with_extension("key"), &key.serialize_pem())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn intermediate_ca_issues_chained_certs_with_root_trust_anchor() {
+        let base = std::env::temp_dir().join(format!(
+            "tapelib-pki-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_dir = base.join("root");
+        let inter_dir = base.join("inter");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        init(&root_dir, "offline-root").unwrap();
+        init_intermediate(&root_dir, "s0-online", &inter_dir).unwrap();
+
+        let inter_ca_pem = std::fs::read_to_string(inter_dir.join("ca.pem")).unwrap();
+        assert_eq!(split_pem_certs(&inter_ca_pem).len(), 2);
+        let root_anchor = std::fs::read_to_string(inter_dir.join("root-ca.pem")).unwrap();
+        assert_eq!(split_pem_certs(&root_anchor).len(), 1);
+
+        issue(
+            &inter_dir,
+            Some(Role::Agent),
+            "macbook",
+            &[],
+            &out_dir.join("macbook"),
+        )
+        .unwrap();
+        let issued = std::fs::read_to_string(out_dir.join("macbook.pem")).unwrap();
+        assert_eq!(split_pem_certs(&issued).len(), 2);
+
+        let (_k, csr) = generate_key_and_csr("macbook").unwrap();
+        let inter_key = std::fs::read_to_string(inter_dir.join("ca.key")).unwrap();
+        let enrolled = sign_csr(&inter_ca_pem, &inter_key, &csr, Role::Worker, "g0").unwrap();
+        assert_eq!(split_pem_certs(&enrolled).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

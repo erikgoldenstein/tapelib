@@ -55,6 +55,9 @@ pub struct TimelineClipSpec {
     /// Clip-relative markers falling within or attached to this clip.
     #[serde(default)]
     pub markers: Vec<TimelineMarker>,
+    /// Optional Tapelib 3D `.cube` LUT ID to apply during full-resolution renders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_id: Option<String>,
 }
 
 /// Complete specification of a timeline to export to `.otio` or FCP7 `.xml`.
@@ -179,6 +182,16 @@ pub fn build_otio(spec: &TimelineSpec) -> Value {
             "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": dur_f, "rate": rate }
         });
 
+        let mut tapelib_meta = serde_json::Map::new();
+        tapelib_meta.insert("content_id".into(), json!(clip.content.to_string()));
+        tapelib_meta.insert("source_start_s".into(), json!(start_s));
+        tapelib_meta.insert("source_end_s".into(), json!(end_s));
+        if let Some(lut_id) = clip.lut_id.as_deref()
+            && !lut_id.is_empty()
+        {
+            tapelib_meta.insert("lut_id".into(), json!(lut_id));
+        }
+
         video_children.push(json!({
             "OTIO_SCHEMA": "Clip.2",
             "name": display_name,
@@ -190,11 +203,7 @@ pub fn build_otio(spec: &TimelineSpec) -> Value {
             "effects": [],
             "markers": clip_markers,
             "metadata": {
-                "tapelib": {
-                    "content_id": clip.content.to_string(),
-                    "source_start_s": start_s,
-                    "source_end_s": end_s
-                }
+                "tapelib": Value::Object(tapelib_meta)
             }
         }));
 
@@ -573,6 +582,7 @@ mod tests {
                         comment: "Sun breaks through clouds".into(),
                         color: "GREEN".into(),
                     }],
+                    lut_id: Some("lut-slog3-rec709".into()),
                 },
                 TimelineClipSpec {
                     content: c2,
@@ -584,6 +594,7 @@ mod tests {
                     duration_s: 15.0,
                     proxy_ext: Some("mov".into()),
                     markers: vec![],
+                    lut_id: None,
                 },
             ],
             markers: vec![TimelineMarker {
@@ -624,11 +635,13 @@ mod tests {
                 content,
                 start_s,
                 frames,
+                lut_id,
                 ..
             } => {
                 assert_eq!(*content, c1);
                 assert!((*start_s - 2.0).abs() < 1e-6);
                 assert_eq!(*frames, 100);
+                assert_eq!(lut_id.as_deref(), Some("lut-slog3-rec709"));
             }
             other @ Segment::Gap { .. } => panic!("expected clip, got {other:?}"),
         }

@@ -32,6 +32,17 @@ pub trait Renderer: Send + Sync {
         originals: &BTreeMap<ContentId, PathBuf>,
         out: &Path,
     ) -> Res<serde_json::Value>;
+
+    /// Renders `plan` with optional local `.cube` 3D LUT files keyed by `lut_id`.
+    fn render_with_luts(
+        &self,
+        plan: &Plan,
+        originals: &BTreeMap<ContentId, PathBuf>,
+        _luts: &BTreeMap<String, PathBuf>,
+        out: &Path,
+    ) -> Res<serde_json::Value> {
+        self.render(plan, originals, out)
+    }
 }
 
 /// Writes the expanded plan: per output frame, the content and the source time it shows.
@@ -119,10 +130,21 @@ impl Renderer for Native {
         originals: &BTreeMap<ContentId, PathBuf>,
         out: &Path,
     ) -> Res<serde_json::Value> {
+        self.render_with_luts(plan, originals, &BTreeMap::new(), out)
+    }
+
+    fn render_with_luts(
+        &self,
+        plan: &Plan,
+        originals: &BTreeMap<ContentId, PathBuf>,
+        luts: &BTreeMap<String, PathBuf>,
+        out: &Path,
+    ) -> Res<serde_json::Value> {
         use tapelib_media_gstreamer::render::{Step, render};
         let recipe = tapelib_media_gstreamer::proxy::Recipe::find(&self.recipe)
             .ok_or_else(|| format!("unknown recipe {}", self.recipe))?;
         let mut steps = Vec::new();
+        let mut applied_luts: Vec<String> = Vec::new();
         for s in &plan.segments {
             steps.push(match s {
                 Segment::Gap { frames } => Step::Gap(*frames),
@@ -132,20 +154,31 @@ impl Renderer for Native {
                     frames,
                     speed,
                     transform,
-                } => Step::Clip {
-                    path: originals
-                        .get(content)
-                        .ok_or_else(|| format!("original {content} missing"))?,
-                    start_s: *start_s,
-                    frames: *frames,
-                    speed: *speed,
-                    transform: transform.clone(),
-                },
+                    lut_id,
+                } => {
+                    let lut_path = lut_id.as_deref().and_then(|id| {
+                        let p = luts.get(id)?;
+                        if !applied_luts.iter().any(|x| x == id) {
+                            applied_luts.push(id.to_owned());
+                        }
+                        Some(p.as_path())
+                    });
+                    Step::Clip {
+                        path: originals
+                            .get(content)
+                            .ok_or_else(|| format!("original {content} missing"))?,
+                        start_s: *start_s,
+                        frames: *frames,
+                        speed: *speed,
+                        transform: transform.clone(),
+                        lut_path,
+                    }
+                }
             });
         }
         let n = render(&steps, plan.rate, self.width, self.height, &recipe, out)?;
         Ok(
-            serde_json::json!({ "frames": n, "rate": plan.rate, "width": self.width, "height": self.height, "recipe": self.recipe, "timebase_rule": "last source frame at or before start + i·speed/rate" }),
+            serde_json::json!({ "frames": n, "rate": plan.rate, "width": self.width, "height": self.height, "recipe": self.recipe, "luts": applied_luts, "timebase_rule": "last source frame at or before start + i·speed/rate" }),
         )
     }
 }
@@ -297,9 +330,22 @@ impl Worker {
                 self.client.download(&format!("/v1/contents/{c}"), &p)?;
                 originals.insert(*c, p);
             }
+            let mut luts = BTreeMap::new();
+            for seg in &plan.segments {
+                if let Segment::Clip {
+                    lut_id: Some(lut_id),
+                    ..
+                } = seg
+                    && !luts.contains_key(lut_id)
+                {
+                    let lp = dir.join(format!("lut-{lut_id}.cube"));
+                    self.client.download(&format!("/v1/luts/{lut_id}"), &lp)?;
+                    luts.insert(lut_id.clone(), lp);
+                }
+            }
             let out = dir.join(format!("render.{}", self.renderer.ext()));
             let started = Instant::now();
-            let mut made = self.renderer.render(&plan, &originals, &out)?;
+            let mut made = self.renderer.render_with_luts(&plan, &originals, &luts, &out)?;
             let job_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
             let total_ms = self.used_compute_ms.fetch_add(job_ms, Ordering::Relaxed) + job_ms;
             let job_ms_s = job_ms.to_string();

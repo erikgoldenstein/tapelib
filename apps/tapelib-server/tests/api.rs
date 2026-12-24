@@ -70,6 +70,7 @@ fn start_with(dir: &Path, pki: &Path, revoked: Vec<String>) -> Server {
         numcopies: 2,
         tls: Tls {
             ca: pki.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: pki.join("server.pem"),
             key: pki.join("server.key"),
@@ -351,6 +352,7 @@ fn csr_enrollment_issues_working_mtls_cert_and_rejects_replay_and_unauth() {
         numcopies: 2,
         tls: Tls {
             ca: pki.join("ca.pem"),
+            ca_cert: None,
             ca_key: Some(pki.join("ca.key")),
             cert: pki.join("server.pem"),
             key: pki.join("server.key"),
@@ -991,4 +993,115 @@ fn selects_markers_export_otio_fcp7_and_submit_render() {
         .delete(&format!("/v1/contents/{cid}/markers/{}", marker.id))
         .unwrap();
     admin.delete(&format!("/v1/selects/{}", reel.id)).unwrap();
+}
+
+/// Offline root CA -> online intermediate CA -> issued server/client certs & CSR enrollment
+/// must all authenticate cleanly over mTLS when the trust store contains ONLY `root-ca.pem`.
+#[test]
+fn intermediate_ca_mtls_and_csr_enrollment_verify_against_offline_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_pki = dir.path().join("root-ca");
+    let inter_pki = dir.path().join("inter-ca");
+    let certs = dir.path().join("certs");
+    std::fs::create_dir_all(&certs).unwrap();
+
+    pki::init(&root_pki, "offline-root").unwrap();
+    pki::init_intermediate(&root_pki, "s0-online", &inter_pki).unwrap();
+
+    // Server + admin certs issued by the intermediate CA (offline root key untouched after init_intermediate).
+    pki::issue(&inter_pki, None, "srv", &["127.0.0.1".into()], &certs.join("server")).unwrap();
+    pki::issue(&inter_pki, Some(Role::Admin), "me", &[], &certs.join("me")).unwrap();
+    pki::issue(&inter_pki, Some(Role::Agent), "macbook", &[], &certs.join("macbook")).unwrap();
+
+    // Server trusts ONLY root-ca.pem, while holding intermediate ca.pem + ca.key for online enrollment.
+    let cfg = Config {
+        listen: "127.0.0.1:0".into(),
+        root: dir.path().join("archive"),
+        location: LocationCfg {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age_days: 7,
+            store: "local".into(),
+        },
+        numcopies: 2,
+        tls: Tls {
+            ca: inter_pki.join("root-ca.pem"),
+            ca_cert: Some(inter_pki.join("ca.pem")),
+            ca_key: Some(inter_pki.join("ca.key")),
+            cert: certs.join("server.pem"),
+            key: certs.join("server.key"),
+            revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
+        },
+        immutability: "none".into(),
+        fixity: Fixity {
+            interval_s: 0,
+            ..Fixity::default()
+        },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
+        locations: vec![],
+    };
+    let archive = tapelib_server::open_archive(&cfg).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tapelib_server::serve(cfg, archive, tx, async {
+                let _ = stop_rx.await;
+            }))
+            .unwrap();
+    });
+    let addr = rx.blocking_recv().unwrap();
+    let url = format!("https://{addr}");
+
+    // 1. Pre-issued intermediate client cert authenticates against offline-root trust store.
+    let mac = Client::new(
+        &url,
+        &inter_pki.join("root-ca.pem"),
+        &certs.join("macbook.pem"),
+        &certs.join("macbook.key"),
+    )
+    .unwrap();
+    assert!(mac.health().unwrap().read_only.is_none());
+
+    // 2. Online CSR enrollment signs with the intermediate CA (offline root key untouched!),
+    //    and the enrolled client authenticates cleanly against the offline root trust store!
+    let admin = Client::new(
+        &url,
+        &inter_pki.join("root-ca.pem"),
+        &certs.join("me.pem"),
+        &certs.join("me.key"),
+    )
+    .unwrap();
+    let tok: tapelib_api::enroll::CreateTokenResp = admin
+        .post_json(
+            "/v1/enroll/tokens",
+            &tapelib_api::enroll::CreateTokenReq {
+                role: Role::Worker,
+                name: "g0-inter".into(),
+                server: url.clone(),
+                enroll_url: None,
+                ttl_secs: Some(300),
+            },
+        )
+        .unwrap();
+    let enrolled_dir = dir.path().join("enrolled");
+    let enrolled = tapelib_api::enroll::redeem_to_dir(&tok.uri, &enrolled_dir).unwrap();
+    let enrolled_client = Client::new(
+        &url,
+        &inter_pki.join("root-ca.pem"),
+        &enrolled.tls_dir.join(format!("{}.pem", enrolled.name)),
+        &enrolled.tls_dir.join(format!("{}.key", enrolled.name)),
+    )
+    .unwrap();
+    assert!(enrolled_client.health().unwrap().read_only.is_none());
+
+    let _ = stop_tx.send(());
+    let _ = thread.join();
 }

@@ -2816,14 +2816,22 @@ async fn enroll_redeem(
             "online enrollment requires tls.ca_key in server.toml",
         ));
     };
-    let ca_pem = tokio::fs::read_to_string(&st.cfg.tls.ca)
+    let trust_ca_pem = tokio::fs::read_to_string(&st.cfg.tls.ca)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    let signing_ca_pem = match st.cfg.tls.ca_cert.as_ref() {
+        Some(p) => tokio::fs::read_to_string(p)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?,
+        None => trust_ca_pem.clone(),
+    };
     let ca_key_pem = tokio::fs::read_to_string(ca_key_path)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
     let enroll = st.enroll.clone();
-    let resp = tokio::task::spawn_blocking(move || enroll.redeem(&ca_pem, &ca_key_pem, req))
+    let resp = tokio::task::spawn_blocking(move || {
+        enroll.redeem(&trust_ca_pem, &signing_ca_pem, &ca_key_pem, req)
+    })
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
         .map_err(|e| api_err(StatusCode::UNAUTHORIZED, "enroll-failed", e))?;
@@ -3395,6 +3403,7 @@ mod revocation_tests {
         let file = t.path().join("revoked");
         let tls = config::Tls {
             ca: "/ca".into(),
+            ca_cert: None,
             ca_key: None,
             cert: "/c".into(),
             key: "/k".into(),
@@ -3421,6 +3430,7 @@ mod revocation_tests {
         let missing = t.path().join("does-not-exist.revoked");
         let tls = config::Tls {
             ca: "/ca".into(),
+            ca_cert: None,
             ca_key: None,
             cert: "/c".into(),
             key: "/k".into(),

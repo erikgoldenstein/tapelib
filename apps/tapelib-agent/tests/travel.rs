@@ -99,6 +99,7 @@ fn travel_then_sync_then_reclaim() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),
@@ -315,6 +316,7 @@ fn reclaim_refuses_to_leave_only_one_copy_without_replica() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),
@@ -470,6 +472,7 @@ fn sync_does_not_vouch_for_deleted_travel_files() {
         numcopies: 2,
         tls: Tls {
             ca: p.join("ca.pem"),
+            ca_cert: None,
             ca_key: None,
             cert: p.join("server.pem"),
             key: p.join("server.key"),

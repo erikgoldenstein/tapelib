@@ -60,6 +60,11 @@ pub struct LocationCfg {
 #[serde(deny_unknown_fields)]
 pub struct Tls {
     pub ca: PathBuf,
+    /// Optional signing CA certificate chain (e.g. intermediate CA `[intermediate, root]`) paired
+    /// with `ca_key` for online enrollment while `ca` remains the offline root trust anchor.
+    /// Defaults to `ca` when omitted.
+    #[serde(default)]
+    pub ca_cert: Option<PathBuf>,
     /// Optional CA private key for single-use CSR device enrollment (`POST /v1/enroll/tokens`,
     /// `POST /v1/enroll/redeem`). Omit to disable online enrollment.
     #[serde(default)]

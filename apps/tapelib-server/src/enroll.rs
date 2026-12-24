@@ -98,7 +98,8 @@ impl EnrollmentStore {
 
     pub fn redeem(
         &self,
-        ca_cert_pem: &str,
+        trust_ca_pem: &str,
+        signing_ca_pem: &str,
         ca_key_pem: &str,
         req: RedeemReq,
     ) -> Result<RedeemResp, String> {
@@ -124,11 +125,11 @@ impl EnrollmentStore {
             return Err("invalid, expired, or already-used enrollment token".into());
         };
 
-        let cert_pem = pki::sign_csr(ca_cert_pem, ca_key_pem, &req.csr_pem, tok.role, &tok.name)
+        let cert_pem = pki::sign_csr(signing_ca_pem, ca_key_pem, &req.csr_pem, tok.role, &tok.name)
             .map_err(|e| format!("invalid CSR: {e}"))?;
 
         Ok(RedeemResp {
-            ca_pem: ca_cert_pem.to_owned(),
+            ca_pem: trust_ca_pem.to_owned(),
             cert_pem,
             name: tok.name,
             role: tok.role,

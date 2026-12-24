@@ -3076,6 +3076,8 @@ export interface components {
             frames: number;
             /** @enum {string} */
             kind: "clip";
+            /** @description Optional Tapelib 3D `.cube` LUT ID to apply during full-resolution renders. */
+            lut_id?: string | null;
             /** Format: double */
             speed: number;
             /** Format: double */
@@ -6879,7 +6881,12 @@ export interface operations {
     };
     render_select: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description When `true`, resolves each clip's camera/profile/project `.cube` 3D LUT and bakes it during render. */
+                apply_lut?: boolean;
+                /** @description Optional browsing project tag used to break project-scoped LUT precedence ties. */
+                project?: string;
+            };
             header?: never;
             path: {
                 /** @description Select reel ID */

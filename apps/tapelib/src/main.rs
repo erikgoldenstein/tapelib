@@ -342,6 +342,16 @@ enum Pki {
         #[arg(long, default_value = "home")]
         name: String,
     },
+    /// Intermediate CA signed by the offline root CA (`ca.pem` chain + `ca.key` + `root-ca.pem`).
+    /// Deploy this on the online server for enrollment so the root CA key can stay offline.
+    InitIntermediate {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "online")]
+        name: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Hash-list signing key (`hashlist.key` + `hashlist.pub`); keep a copy of the `.pub`
     /// with every replica's verifier and offline-disk instructions.
     SigningKey {
@@ -412,6 +422,9 @@ fn run(cli: Cli) -> R {
         Cmd::Pki {
             cmd: Pki::Init { dir, name },
         } => tapelib_api::pki::init(&dir, &name)?,
+        Cmd::Pki {
+            cmd: Pki::InitIntermediate { dir, name, out },
+        } => tapelib_api::pki::init_intermediate(&dir, &name, &out)?,
         Cmd::Pki {
             cmd: Pki::SigningKey { dir },
         } => println!("{}", tapelib_store::sign::generate(&dir)?.display()),

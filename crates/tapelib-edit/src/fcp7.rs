@@ -108,6 +108,7 @@ pub fn items(xml: &str) -> Result<Vec<Item>, String> {
             metadata_keys: vec![],
             proxy_dims,
             transform,
+            lut_id: None,
         });
         pos = end;
     }
@@ -312,5 +313,6 @@ pub(crate) fn gap(at: f64, frames: f64, rate: f64) -> Item {
         metadata_keys: vec![],
         proxy_dims: None,
         transform: None,
+        lut_id: None,
     }
 }
