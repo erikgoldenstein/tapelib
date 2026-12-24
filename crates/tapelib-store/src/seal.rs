@@ -112,11 +112,14 @@ impl Archive {
     }
 
     pub(crate) fn sealing_path(&self, id: IngestId, rel: &[u8]) -> PathBuf {
-        self.originals()
-            .join(self.group_of(id))
-            .join(ingest_dir_name(id))
-            .join("files")
-            .join(std::ffi::OsStr::from_bytes(rel))
+        let name = ingest_dir_name(id);
+        let base = self.originals().join(self.group_of(id));
+        let rel_os = std::ffi::OsStr::from_bytes(rel);
+        let staging = base.join(format!(".sealing-{name}")).join("files").join(rel_os);
+        if staging.exists() {
+            return staging;
+        }
+        base.join(name).join("files").join(rel_os)
     }
 
     /// Runs the seal protocol for a verified ingest.
@@ -151,8 +154,16 @@ impl Archive {
         let manifest = v.state().manifest.clone();
         let reduced = v.state().reduced_guarantee.clone();
         let name = ingest_dir_name(id);
+        let group_dir = self.originals().join(self.group_of(id));
         let rel_dir = format!("{}/{name}", self.group_of(id));
-        let dir = self.originals().join(&rel_dir);
+        let final_dir = group_dir.join(&name);
+        // Build the sealed directory under a hidden `.sealing-<name>` sibling first, then
+        // atomically rename into `originals/<group>/<name>` once `SEALED` is durable so a crash
+        // midway never exposes a partial folder inside `originals/`.
+        let dir = group_dir.join(format!(".sealing-{name}"));
+        if dir.exists() {
+            let _ = remove_tree(&dir);
+        }
         let files_dir = dir.join("files");
 
         // 1. Place every content this ingest holds, in carrier layout.
@@ -345,12 +356,17 @@ impl Archive {
         fsync_dir(&dir).map_err(io_at(&dir))?;
         self.failpoints.hit("seal.before_marker")?;
 
-        // 3. SEALED last.
+        // 3. SEALED last, then atomically publish `.sealing-<name>` -> `<name>`.
         let marker = format!(
             "{id}\nmanifest blake3 {manifest_blake3}\nmhl blake3 {}\n",
             generation.blake3
         );
         write_durable(&dir, "SEALED", marker.as_bytes()).map_err(io_at(&dir))?;
+        if final_dir.exists() {
+            let _ = remove_tree(&final_dir);
+        }
+        fs::rename(&dir, &final_dir).map_err(io_at(&final_dir))?;
+        fsync_dir(&group_dir).map_err(io_at(&group_dir))?;
         self.complete_seal(
             id,
             &rel_dir,
@@ -443,14 +459,31 @@ impl Archive {
             needed.extend(m.files.iter().filter_map(|f| f.content));
         }
         let objects = self.objects();
+        let stale_cutoff =
+            std::time::SystemTime::now().checked_sub(std::time::Duration::from_hours(24));
         for e in fs::read_dir(&objects).map_err(io_at(&objects))?.flatten() {
             let n = e.file_name();
             let Some(s) = n.to_str() else { continue };
+            let is_stale = stale_cutoff.is_some_and(|cut| {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|mtime| mtime < cut)
+            });
+            if let Some(stem) = s.strip_suffix(".part") {
+                if let Ok(c) = stem.parse::<ContentId>()
+                    && !needed.contains(&c)
+                    && (is_stale || self.catalog.holder(c)?.is_some())
+                {
+                    let _ = fs::remove_file(e.path());
+                }
+                continue;
+            }
             let Ok(c) = s.parse::<ContentId>() else {
                 continue;
             };
-            // Only complete objects whose content is sealed here; never a partial upload.
-            if !needed.contains(&c) && self.catalog.holder(c)?.is_some() {
+            // Remove objects already sealed here, or abandoned (failed/orphaned) objects older
+            // than 24 h that no open ingest references.
+            if !needed.contains(&c) && (self.catalog.holder(c)?.is_some() || is_stale) {
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -482,6 +515,24 @@ impl Archive {
             };
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
+                if let Some(target_name) = n.strip_prefix(".sealing-") {
+                    let temp_dir = e.path();
+                    if let Some(id) = target_name
+                        .split_once('_')
+                        .and_then(|(_, i)| i.parse::<IngestId>().ok())
+                        && temp_dir.join("SEALED").exists()
+                        && matches!(self.open.get(&id), Some(Open::Verified(_)))
+                    {
+                        let final_dir = base.join(target_name);
+                        if !final_dir.exists() && fs::rename(&temp_dir, &final_dir).is_ok() {
+                            let _ = fsync_dir(&base);
+                            dirs.push((id, group, target_name.to_owned()));
+                            continue;
+                        }
+                    }
+                    let _ = remove_tree(&temp_dir);
+                    continue;
+                }
                 if let Some(id) = n
                     .split_once('_')
                     .and_then(|(_, i)| i.parse::<IngestId>().ok())
@@ -499,6 +550,8 @@ impl Archive {
                 continue;
             }
             if state.as_deref() == Some("reclaimed") {
+                // Interrupted reclaim: journal recorded `reclaimed` before `remove_tree` finished.
+                let _ = remove_tree(&base.join(&name));
                 continue;
             }
             let dir = base.join(&name);

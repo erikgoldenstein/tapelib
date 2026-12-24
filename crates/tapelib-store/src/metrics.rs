@@ -70,6 +70,12 @@ impl Archive {
             "Ingests not sealed or failed yet.",
             &[(String::new(), n(self.open_ingests().len()))],
         );
+        #[allow(clippy::cast_precision_loss)]
+        g(
+            "tapelib_staging_bytes",
+            "Bytes currently occupying staging/objects (complete and partial uploads).",
+            &[(String::new(), self.staging().total_bytes() as f64)],
+        );
         g(
             "tapelib_contents",
             "Sealed originals.",

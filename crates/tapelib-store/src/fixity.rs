@@ -549,12 +549,21 @@ impl Archive {
             ..RunReport::default()
         };
         let hashed_before = self.last_rehash(&loc)?;
+        // Never allow a stat-only seal check to renew any content whose latest verification failed
+        // (`ok = 0`): silent bit-rot leaves stat unchanged, so only a full cryptographic re-hash
+        // may clear a failure.
+        let failed_before: BTreeSet<ContentId> = self
+            .catalog
+            .last_verified(&loc)?
+            .into_iter()
+            .filter_map(|(c, _, ok)| (!ok).then_some(c))
+            .collect();
         if let Some((ok, suspect)) = out.seal {
             report.seal_checked = ok.len() + suspect.len();
             // Contents sealed, re-ingested or reclaimed while the files were read are not
-            // renewed: only a content whose holder is still the one that was checked AND whose
-            // cryptographic hash is still within `full_period` (D5: a stat-only seal check never
-            // extends cryptographic freshness past the full re-hash period).
+            // renewed: only a content whose holder is still the one that was checked, whose latest
+            // verification did not fail, AND whose cryptographic hash is still within `full_period`
+            // (D5: a stat-only seal check never extends cryptographic freshness past `full_period`).
             let checked: BTreeSet<(ContentId, IngestId)> = ok.into_iter().collect();
             let current = self.catalog.sealed_contents()?;
             let mut renewed = BTreeSet::new();
@@ -563,7 +572,7 @@ impl Archive {
                 let hash_fresh = hashed_before
                     .get(c)
                     .is_some_and(|t| out.now.duration_since(*t) < out.policy.full_period);
-                if checked.contains(&(*c, h.ingest)) && hash_fresh {
+                if checked.contains(&(*c, h.ingest)) && hash_fresh && !failed_before.contains(c) {
                     renewed.insert(*c);
                 } else {
                     excluded.push(*c);

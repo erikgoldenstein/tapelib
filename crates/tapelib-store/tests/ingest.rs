@@ -950,3 +950,132 @@ fn at_scale_seal_checks_do_not_grow_the_journal_with_the_archive() {
     eprintln!("rebuild from journal: {:?}", started.elapsed());
     assert_eq!(live, rebuilt, "rebuild = live at scale");
 }
+
+#[test]
+fn daily_seal_check_never_erases_existing_fixity_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let card = t.path().join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    let bytes = b"original camera bytes";
+    std::fs::write(card.join("CLIP001.MP4"), bytes).unwrap();
+    let c = tapelib_io::digests_of(bytes).id;
+
+    let mut a = open(&root);
+    let src = FolderSource::new(&card, "card").assume_read_only();
+    let _sealed = ingest(&mut a, &src).unwrap();
+    let loc = a.config().location.id.clone();
+
+    // Simulate a bit-rot hash failure recorded after seal while file stat stays unchanged.
+    a.record_verification(&Verification {
+        location: loc.clone(),
+        method: Method::Full,
+        ok: vec![],
+        failed: vec![c],
+        tool: "test-bitrot".into(),
+        uncached: true,
+    })
+    .unwrap();
+    let before = a.catalog().last_verified(&loc).unwrap();
+    assert!(
+        before.iter().any(|(id, _, ok)| *id == c && !*ok),
+        "failure must be recorded before seal_check: {before:?}"
+    );
+
+    // Run daily stat-only seal_check: it MUST NOT overwrite ok=0 back to ok=1!
+    let policy = tapelib_store::fixity::Policy::default();
+    let seal_only = tapelib_store::fixity::RunOptions {
+        seal_check: true,
+        ..Default::default()
+    };
+    a.fixity(&policy, &seal_only).unwrap();
+    let after = a.catalog().last_verified(&loc).unwrap();
+    assert!(
+        after.iter().any(|(id, _, ok)| *id == c && !*ok),
+        "stat-only seal_check must NEVER erase an existing fixity failure: {after:?}"
+    );
+}
+
+#[test]
+fn reclaim_verification_removes_travel_copy_without_incrementing_failed_metric() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let card = t.path().join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    let bytes = b"travel footage bytes";
+    std::fs::write(card.join("CLIP002.MP4"), bytes).unwrap();
+    let c = tapelib_io::digests_of(bytes).id;
+
+    let mut a = open(&root);
+    let src = FolderSource::new(&card, "card").assume_read_only();
+    let _sealed = ingest(&mut a, &src).unwrap();
+
+    a.declare(
+        Location {
+            id: "laptop-ssd".into(),
+            device: "laptop-ssd".into(),
+            domain: FailureDomain::Travel,
+            max_age: SignedDuration::from_hours(24 * 7),
+        },
+        "local",
+    )
+    .unwrap();
+    a.record_verification(&Verification {
+        location: "laptop-ssd".into(),
+        method: Method::Copy,
+        ok: vec![c],
+        failed: vec![],
+        tool: "tapelib-agent 0.0.0".into(),
+        uncached: true,
+    })
+    .unwrap();
+    assert_eq!(a.catalog().last_verified("laptop-ssd").unwrap().len(), 1);
+
+    // Reclaim removes the travel copy without recording a red fixity failure.
+    a.record_verification(&Verification {
+        location: "laptop-ssd".into(),
+        method: Method::Copy,
+        ok: vec![],
+        failed: vec![c],
+        tool: "tapelib-agent 0.0.0 reclaim".into(),
+        uncached: true,
+    })
+    .unwrap();
+    assert!(
+        a.catalog().last_verified("laptop-ssd").unwrap().is_empty(),
+        "reclaimed travel copy must be removed from verification_latest"
+    );
+    let m = a.metrics().unwrap();
+    assert!(
+        m.contains("tapelib_location_failed_contents{location=\"laptop-ssd\"} 0"),
+        "reclaimed travel copy must not count as a failed verification:\n{m}"
+    );
+    assert!(
+        m.contains("tapelib_staging_bytes "),
+        "staging bytes metric must be exported:\n{m}"
+    );
+}
+
+#[test]
+fn concurrent_staging_receives_for_same_content_do_not_corrupt_part_file() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("archive");
+    let a = open(&root);
+    let staging = a.staging();
+    let payload: Vec<u8> = (0..262_144u32).map(|i| (i % 251) as u8).collect();
+    let cid = tapelib_io::digests_of(&payload).id;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let st = staging.clone();
+            let bytes = payload.clone();
+            handles.push(s.spawn(move || st.receive(cid, 0, &bytes[..])));
+        }
+        for h in handles {
+            let n = h.join().unwrap().expect("serialized concurrent receive");
+            assert_eq!(n, cid.size);
+        }
+    });
+    assert_eq!(staging.staged_len(cid), cid.size);
+}

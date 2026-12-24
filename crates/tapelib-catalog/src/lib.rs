@@ -1142,11 +1142,17 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             let mut hist = tx.prepare_cached(
                 "INSERT OR REPLACE INTO verifications(seq, location, content, at, ok, method, uncached) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
-            // Same rule as `Facts::record`: later wins, a failure wins a tie.
+            // Reclaim events report that a travel copy was intentionally removed after home
+            // confirmed SafeToFormat without it: remove that location's verification entry so
+            // it stops counting toward protection levels WITHOUT polluting failed-fixity alarms!
+            let is_reclaim = p.tool.ends_with(" reclaim") && p.ok.is_empty();
             let mut latest = tx.prepare_cached(
                 "INSERT INTO verification_latest(content, location, at, ok) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, ok = excluded.ok
                  WHERE excluded.at > verification_latest.at OR (excluded.at = verification_latest.at AND excluded.ok = 0)",
+            )?;
+            let mut del_reclaimed = tx.prepare_cached(
+                "DELETE FROM verification_latest WHERE content = ?1 AND location = ?2 AND at <= ?3",
             )?;
             let seq = i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?;
             for (c, ok) in
@@ -1163,7 +1169,11 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                     method,
                     i64::from(p.uncached)
                 ])?;
-                latest.execute(params![c.to_string(), p.location, at, ok])?;
+                if is_reclaim && ok == 0 {
+                    del_reclaimed.execute(params![c.to_string(), p.location, at])?;
+                } else {
+                    latest.execute(params![c.to_string(), p.location, at, ok])?;
+                }
             }
         }
         kind::CAPABILITIES => {
@@ -1314,10 +1324,12 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                     json(&p)?
                 ],
             )?;
+            // Never let a stat-only sweep clear an existing fixity failure (`ok = 0`): only a
+            // real cryptographic re-hash (`kind::VERIFIED`) may clear a failed verification!
             let mut latest = tx.prepare_cached(
                 "INSERT INTO verification_latest(content, location, at, ok) VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, ok = 1
-                 WHERE excluded.at > verification_latest.at",
+                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at
+                 WHERE excluded.at > verification_latest.at AND verification_latest.ok = 1",
             )?;
             for c in &covered {
                 latest.execute(params![c.to_string(), p.location, at])?;

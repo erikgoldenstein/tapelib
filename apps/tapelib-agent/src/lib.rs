@@ -528,15 +528,17 @@ impl Agent {
                     }
                     Err(e) => return Err(e.into()),
                 }
-                // Home must stop counting the travel copy.
-                let _ = home.report_verification(&Verification {
+                // Home must stop counting the travel copy BEFORE we proceed to any other travel
+                // store (otherwise a transient reporting failure could let a second travel store
+                // reclaim too, dropping protection down to a single NAS copy).
+                home.report_verification(&Verification {
                     location: t.id.clone(),
                     method: Method::Copy,
                     ok: vec![],
                     failed: contents,
                     tool: format!("tapelib-agent {} reclaim", env!("CARGO_PKG_VERSION")),
                     uncached: true,
-                });
+                })?;
                 out.push(format!("{}: {}", t.id, r.id));
             }
         }

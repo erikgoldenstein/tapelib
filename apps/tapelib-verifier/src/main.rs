@@ -75,7 +75,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         ok: r.ok.clone(),
         failed,
         tool: format!("tapelib-verifier {}", env!("CARGO_PKG_VERSION")),
-        uncached: true,
+        uncached: r.uncached,
     })?;
     println!(
         "{}",

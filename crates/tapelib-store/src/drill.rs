@@ -30,6 +30,9 @@ pub struct DrillReport {
     pub failed: Vec<String>,
     /// Content IDs of every file restored and verified.
     pub ok: Vec<ContentId>,
+    /// True iff every restored/verified file was hashed with a guaranteed uncached read.
+    #[serde(default)]
+    pub uncached: bool,
 }
 
 /// Restores every `sample`-th entry (1 = all) of `list` from `tree` into `scratch` and checks
@@ -42,6 +45,7 @@ pub fn restore_drill(
 ) -> std::io::Result<DrillReport> {
     let mut r = DrillReport {
         source: tree.display().to_string(),
+        uncached: true,
         ..DrillReport::default()
     };
     for (i, (hex, path)) in parse_b3sum(list).into_iter().enumerate() {
@@ -64,6 +68,7 @@ pub fn restore_drill(
             {
                 r.restored += 1;
                 r.bytes += u.digests.id.size;
+                r.uncached &= u.is_guaranteed();
                 r.ok.push(u.digests.id);
             }
             Ok(_) => r.failed.push(format!("{path}: restored bytes differ")),
@@ -78,6 +83,7 @@ pub fn restore_drill(
 pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
     let mut r = DrillReport {
         source: tree.display().to_string(),
+        uncached: true,
         ..DrillReport::default()
     };
     for (i, (hex, path)) in parse_b3sum(list).into_iter().enumerate() {
@@ -93,6 +99,7 @@ pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
             {
                 r.restored += 1;
                 r.bytes += u.digests.id.size;
+                r.uncached &= u.is_guaranteed();
                 r.ok.push(u.digests.id);
             }
             Ok(_) => r.failed.push(format!("{path}: bytes differ")),

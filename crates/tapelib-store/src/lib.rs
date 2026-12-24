@@ -340,6 +340,7 @@ impl Archive {
             staging: Staging {
                 objects: cfg_objects,
                 failpoints,
+                locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             },
             signing_key: None,
             on_event: None,
@@ -900,6 +901,7 @@ impl Archive {
                 self.sealing_path(id, &f.path)
             };
             if let Ok(r) = hash_uncached(&p) {
+                e.uncached &= r.is_guaranteed();
                 e.store_reread.insert(c, r.digests.id);
             }
         }
@@ -941,16 +943,30 @@ impl Archive {
 }
 
 /// Content-addressed staging: uploads touch only their own object, so they run without
-/// holding the archive (and its catalog connection).
+/// holding the archive (and its catalog connection). Per-`ContentId` locking serializes
+/// concurrent uploads or overlapping retries for the same object without blocking others.
 #[derive(Debug, Clone)]
 pub struct Staging {
     objects: PathBuf,
     failpoints: Arc<Failpoints>,
+    locks: Arc<std::sync::Mutex<std::collections::HashMap<ContentId, Arc<std::sync::Mutex<()>>>>>,
 }
 
 impl Staging {
     fn object(&self, c: ContentId) -> PathBuf {
         self.objects.join(c.to_string())
+    }
+
+    /// Total bytes currently held in `staging/objects` (complete and `.part` files).
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        fs::read_dir(&self.objects).ok().map_or(0, |rd| {
+            rd.flatten()
+                .filter_map(|e| e.metadata().ok())
+                .filter(fs::Metadata::is_file)
+                .map(|m| m.len())
+                .sum()
+        })
     }
 
     /// Bytes of `c` already in staging (complete or partial), for resumable uploads.
@@ -964,8 +980,32 @@ impl Staging {
 
     /// Receives bytes of `c` at `offset` (resumable). Completes the object when all bytes are
     /// there and they hash to `c`; a wrong result is discarded (torn or corrupted upload).
-    /// Takes `&self`: uploads run concurrently with other calls.
+    /// Takes `&self`: uploads for different `ContentId`s run concurrently while overlapping
+    /// uploads for the same `ContentId` serialize cleanly.
     pub fn receive(&self, c: ContentId, offset: u64, mut body: impl Read) -> Result<u64> {
+        let cell = {
+            let mut map = self
+                .locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(c)
+                .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = self.receive_locked(c, offset, &mut body);
+        drop(guard);
+        if let Ok(mut map) = self.locks.lock()
+            && map.get(&c).is_some_and(|a| Arc::strong_count(a) == 1)
+        {
+            map.remove(&c);
+        }
+        res
+    }
+
+    fn receive_locked(&self, c: ContentId, offset: u64, body: &mut impl Read) -> Result<u64> {
         let fin = self.object(c);
         if fin.exists() {
             return Ok(c.size);

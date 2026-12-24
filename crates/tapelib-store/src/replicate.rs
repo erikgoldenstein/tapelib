@@ -97,10 +97,16 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
     ] {
         let from = src.join("fixity").join(f);
         if from.is_file() {
-            // Lists change after every seal: always replace.
+            // Lists change after every seal: copy to a temp file and atomically rename so a
+            // failure or crash midway never leaves the target without a hash list.
             let to = dst.join("fixity").join(f);
-            let _ = fs::remove_file(&to);
-            copy_file(&from, &to, &mut r)?;
+            let tmp = dst.join("fixity").join(format!(".{f}.tmp"));
+            let _ = fs::remove_file(&tmp);
+            copy_file(&from, &tmp, &mut r)?;
+            fs::rename(&tmp, &to).map_err(io_at(&to))?;
+            if let Some(parent) = to.parent() {
+                fsync_dir(parent).map_err(io_at(parent))?;
+            }
         }
     }
     Ok(r)
