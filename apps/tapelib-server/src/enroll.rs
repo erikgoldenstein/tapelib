@@ -125,8 +125,14 @@ impl EnrollmentStore {
             return Err("invalid, expired, or already-used enrollment token".into());
         };
 
-        let cert_pem = pki::sign_csr(signing_ca_pem, ca_key_pem, &req.csr_pem, tok.role, &tok.name)
-            .map_err(|e| format!("invalid CSR: {e}"))?;
+        let cert_pem = pki::sign_csr(
+            signing_ca_pem,
+            ca_key_pem,
+            &req.csr_pem,
+            tok.role,
+            &tok.name,
+        )
+        .map_err(|e| format!("invalid CSR: {e}"))?;
 
         Ok(RedeemResp {
             ca_pem: trust_ca_pem.to_owned(),

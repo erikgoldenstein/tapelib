@@ -185,15 +185,15 @@ fn copy_consistent_journal(src: &Path, dst: &Path, r: &mut Report) -> Result<BTr
                     file: path.clone(),
                     line: line_no,
                     seq: expected_seq,
-                    reason: format!(
-                        "chain break (got seq {}, prev {})",
-                        parsed.seq, parsed.prev
-                    ),
+                    reason: format!("chain break (got seq {}, prev {})", parsed.seq, parsed.prev),
                 }
                 .into());
             }
             if parsed.kind == tapelib_core::event::kind::SEAL
-                && let Some(dir) = parsed.payload.get("dir").and_then(serde_json::Value::as_str)
+                && let Some(dir) = parsed
+                    .payload
+                    .get("dir")
+                    .and_then(serde_json::Value::as_str)
             {
                 sealed_dirs.insert(dir.to_owned());
             }

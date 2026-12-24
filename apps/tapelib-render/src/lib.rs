@@ -345,7 +345,9 @@ impl Worker {
             }
             let out = dir.join(format!("render.{}", self.renderer.ext()));
             let started = Instant::now();
-            let mut made = self.renderer.render_with_luts(&plan, &originals, &luts, &out)?;
+            let mut made = self
+                .renderer
+                .render_with_luts(&plan, &originals, &luts, &out)?;
             let job_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
             let total_ms = self.used_compute_ms.fetch_add(job_ms, Ordering::Relaxed) + job_ms;
             let job_ms_s = job_ms.to_string();

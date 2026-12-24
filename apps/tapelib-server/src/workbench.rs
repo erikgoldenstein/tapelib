@@ -2,10 +2,10 @@
 //! one-click OTIO / FCP7 XML timeline export, direct select-to-render submission, and
 //! timecode-pinned clip markers/notes.
 
+use axum::Json;
 use axum::extract::{Extension, Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde::{Deserialize, Serialize};
 use tapelib_api::ApiError;
 use tapelib_edit::export::{
@@ -17,7 +17,9 @@ use tapelib_store::selects::{
     delete_reel, derive_chapters, get_reel, list_markers, list_reels, update_reel,
 };
 
-use crate::{ApiFailure, ApiResult, AppState, Peer, api_err, content_id, with_archive, with_reader};
+use crate::{
+    ApiFailure, ApiResult, AppState, Peer, api_err, content_id, with_archive, with_reader,
+};
 
 /// `GET /v1/contents/{cid}/chapters`: auto-derived scene chapters from `clip-quality` analysis.
 #[utoipa::path(get, path = "/v1/contents/{cid}/chapters", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, body = Vec<SceneChapter>), (status = "default", body = ApiError)))]
@@ -198,7 +200,8 @@ fn build_reel_timeline_spec(
             .collect();
 
         let lut_id = lut_cat.as_ref().and_then(|lc| {
-            let cam = tapelib_organize::camera::infer_file(&original_path, probe.as_ref(), None, None);
+            let cam =
+                tapelib_organize::camera::infer_file(&original_path, probe.as_ref(), None, None);
             let profile = probe
                 .as_ref()
                 .and_then(|p| tapelib_media::color_profile::from_fields(&p.fields));
@@ -364,13 +367,8 @@ pub async fn render_select(
                 "select reel not found",
             ));
         };
-        let spec = build_reel_timeline_spec(
-            &root,
-            a.catalog(),
-            &reel,
-            q.apply_lut,
-            q.project.as_deref(),
-        )?;
+        let spec =
+            build_reel_timeline_spec(&root, a.catalog(), &reel, q.apply_lut, q.project.as_deref())?;
         let otio_bytes = serde_json::to_vec_pretty(&build_otio(&spec))
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "json", e))?;
         Ok(a.add_project("otio", &reel.name, &otio_bytes, &peer.name)?)
@@ -417,7 +415,14 @@ pub async fn create_marker(
 ) -> ApiResult<ClipMarker> {
     let cid = content_id(&cid)?;
     let root = st.cfg.root.clone();
-    let author = format!("{}:{}", serde_json::to_value(peer.role).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(), peer.name);
+    let author = format!(
+        "{}:{}",
+        serde_json::to_value(peer.role)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        peer.name
+    );
     let marker = tokio::task::spawn_blocking(move || {
         add_marker(
             &root,

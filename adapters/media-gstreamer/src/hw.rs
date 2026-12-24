@@ -35,9 +35,9 @@ impl H264Backend {
     #[must_use]
     pub const fn factory_name(self) -> &'static str {
         match self {
-            Self::Nvenc { factory }
-            | Self::Va { factory }
-            | Self::VideoToolbox { factory } => factory,
+            Self::Nvenc { factory } | Self::Va { factory } | Self::VideoToolbox { factory } => {
+                factory
+            }
             Self::OpenH264 => "openh264enc",
         }
     }

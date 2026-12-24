@@ -1252,7 +1252,12 @@ impl TapelibApp {
         cx.notify();
     }
 
-    pub fn render_select_reel(&mut self, reel_id: String, reel_name: String, cx: &mut Context<Self>) {
+    pub fn render_select_reel(
+        &mut self,
+        reel_id: String,
+        reel_name: String,
+        cx: &mut Context<Self>,
+    ) {
         let cfg = self.current_cfg();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
@@ -1265,7 +1270,12 @@ impl TapelibApp {
         cx.notify();
     }
 
-    pub fn delete_select_reel(&mut self, reel_id: String, reel_name: String, cx: &mut Context<Self>) {
+    pub fn delete_select_reel(
+        &mut self,
+        reel_id: String,
+        reel_name: String,
+        cx: &mut Context<Self>,
+    ) {
         let cfg = self.current_cfg();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {

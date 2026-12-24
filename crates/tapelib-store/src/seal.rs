@@ -78,7 +78,9 @@ fn parse_path_json(v: &serde_json::Value) -> Result<Vec<u8>> {
             .decode(b64)
             .map_err(|e| Error::BadPath(format!("invalid base64 path in manifest: {e}")));
     }
-    Err(Error::BadPath("manifest line has invalid path field".into()))
+    Err(Error::BadPath(
+        "manifest line has invalid path field".into(),
+    ))
 }
 
 fn parse_manifest_jsonl(id: IngestId, bytes: &[u8]) -> Result<Manifest> {
@@ -244,7 +246,9 @@ fn is_hard_link_unsupported(e: &io::Error) -> bool {
         io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
     ) || matches!(
         e.raw_os_error(),
-        Some(18 /* EXDEV */ | 1 /* EPERM */ | 38 /* ENOSYS */ | 95 /* EOPNOTSUPP */)
+        Some(
+            18 /* EXDEV */ | 1 /* EPERM */ | 38 /* ENOSYS */ | 95 /* EOPNOTSUPP */
+        )
     )
 }
 
@@ -304,7 +308,10 @@ impl Archive {
         let name = ingest_dir_name(id);
         let base = self.originals().join(self.group_of(id));
         let rel_os = std::ffi::OsStr::from_bytes(rel);
-        let staging = base.join(format!(".sealing-{name}")).join("files").join(rel_os);
+        let staging = base
+            .join(format!(".sealing-{name}"))
+            .join("files")
+            .join(rel_os);
         if staging.exists() {
             return staging;
         }
@@ -557,7 +564,8 @@ impl Archive {
                     final_dir.display()
                 )));
             }
-            let moved = quarantine_tree(&self.originals(), &final_dir).map_err(io_at(&final_dir))?;
+            let moved =
+                quarantine_tree(&self.originals(), &final_dir).map_err(io_at(&final_dir))?;
             self.recovery_notes.push(format!(
                 "{id}: quarantined pre-existing unsealed folder to {}",
                 moved.display()
@@ -747,8 +755,8 @@ impl Archive {
                         ));
                         continue;
                     }
-                    let moved = quarantine_tree(&self.originals(), &temp_dir)
-                        .map_err(io_at(&temp_dir))?;
+                    let moved =
+                        quarantine_tree(&self.originals(), &temp_dir).map_err(io_at(&temp_dir))?;
                     self.recovery_notes.push(format!(
                         "quarantined unsealed staging folder {group}/{n} to {}",
                         moved.display()
@@ -1154,8 +1162,15 @@ mod tests {
 
     #[test]
     fn hard_link_unsupported_covers_exdev_and_exfat_errnos() {
-        for errno in [18 /* EXDEV */, 1 /* EPERM */, 38 /* ENOSYS */, 95 /* EOPNOTSUPP */] {
-            assert!(is_hard_link_unsupported(&io::Error::from_raw_os_error(errno)));
+        for errno in [
+            18, /* EXDEV */
+            1,  /* EPERM */
+            38, /* ENOSYS */
+            95, /* EOPNOTSUPP */
+        ] {
+            assert!(is_hard_link_unsupported(&io::Error::from_raw_os_error(
+                errno
+            )));
         }
         assert!(is_hard_link_unsupported(&io::Error::new(
             io::ErrorKind::Unsupported,

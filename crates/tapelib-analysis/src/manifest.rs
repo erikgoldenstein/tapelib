@@ -276,7 +276,10 @@ pub fn clip_quality_manifest() -> AnalyzerManifest {
 #[must_use]
 pub fn speech_whisper_manifest() -> AnalyzerManifest {
     let mut params = BTreeMap::new();
-    params.insert("task".into(), serde_json::Value::String("transcribe".into()));
+    params.insert(
+        "task".into(),
+        serde_json::Value::String("transcribe".into()),
+    );
     AnalyzerManifest {
         id: SPEECH_ANALYZER_ID.to_owned(),
         version: 1,
@@ -308,11 +311,16 @@ pub fn speech_whisper_manifest() -> AnalyzerManifest {
 #[must_use]
 pub fn visual_embed_manifest() -> AnalyzerManifest {
     let mut params = BTreeMap::new();
-    params.insert("sampling".into(), serde_json::Value::String("keyframes-320w".into()));
+    params.insert(
+        "sampling".into(),
+        serde_json::Value::String("keyframes-320w".into()),
+    );
     AnalyzerManifest {
         id: VISUAL_EMBED_ANALYZER_ID.to_owned(),
         version: 1,
-        description: "Local CLIP/SigLIP keyframe semantic embeddings and zero-shot visual concept tags".into(),
+        description:
+            "Local CLIP/SigLIP keyframe semantic embeddings and zero-shot visual concept tags"
+                .into(),
         media_classes: vec![MediaClass::Video, MediaClass::Image],
         privacy: PrivacyClass::Local,
         compute: ComputeClass::GpuPreferred,

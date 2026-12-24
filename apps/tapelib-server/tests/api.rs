@@ -825,7 +825,14 @@ fn large_verifications_and_project_uploads_succeed() {
 fn agent_isolation_and_render_failure_reporting() {
     let dir = tempfile::tempdir().unwrap();
     let pki = pki_dir(dir.path());
-    pki::issue(&pki, Some(Role::Agent), "laptop2", &[], &pki.join("laptop2")).unwrap();
+    pki::issue(
+        &pki,
+        Some(Role::Agent),
+        "laptop2",
+        &[],
+        &pki.join("laptop2"),
+    )
+    .unwrap();
     pki::issue(&pki, Some(Role::Worker), "gpu0", &[], &pki.join("gpu0")).unwrap();
     let srv = start(dir.path(), &pki);
 
@@ -850,8 +857,14 @@ fn agent_isolation_and_render_failure_reporting() {
         .get_bytes(&format!("/v1/contents/{cid}"))
         .unwrap_err()
         .to_string();
-    assert!(agent_dl.contains("403"), "expected 403 for agent GET original: {agent_dl}");
-    assert_eq!(reader.get_bytes(&format!("/v1/contents/{cid}")).unwrap(), b"clip one");
+    assert!(
+        agent_dl.contains("403"),
+        "expected 403 for agent GET original: {agent_dl}"
+    );
+    assert_eq!(
+        reader.get_bytes(&format!("/v1/contents/{cid}")).unwrap(),
+        b"clip one"
+    );
 
     // Least privilege: laptop2 cannot mutate an ingest opened by laptop1.
     let opened: serde_json::Value = laptop1
@@ -883,7 +896,10 @@ fn agent_isolation_and_render_failure_reporting() {
         )
         .unwrap_err()
         .to_string();
-    assert!(hijack.contains("403"), "expected 403 for cross-agent ingest mutation: {hijack}");
+    assert!(
+        hijack.contains("403"),
+        "expected 403 for cross-agent ingest mutation: {hijack}"
+    );
 
     // Render worker reports a render failure -> surfaced in GET /v1/renders/failures.
     let failed: tapelib_server::RenderFailure = worker
@@ -935,9 +951,8 @@ fn selects_markers_export_otio_fcp7_and_submit_render() {
         )
         .unwrap();
     assert_eq!(marker.color, "GREEN");
-    let listed: Vec<tapelib_store::selects::ClipMarker> = admin
-        .get(&format!("/v1/contents/{cid}/markers"))
-        .unwrap();
+    let listed: Vec<tapelib_store::selects::ClipMarker> =
+        admin.get(&format!("/v1/contents/{cid}/markers")).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].label, "Hero frame");
 
@@ -966,15 +981,27 @@ fn selects_markers_export_otio_fcp7_and_submit_render() {
         .get_bytes(&format!("/v1/selects/{}/export?format=otio", reel.id))
         .unwrap();
     let otio_str = String::from_utf8(otio_bytes).unwrap();
-    assert!(otio_str.contains(&format!("__vl-{tag}")), "OTIO missing asset tag: {otio_str}");
-    assert!(otio_str.contains("Hero frame"), "OTIO missing marker: {otio_str}");
+    assert!(
+        otio_str.contains(&format!("__vl-{tag}")),
+        "OTIO missing asset tag: {otio_str}"
+    );
+    assert!(
+        otio_str.contains("Hero frame"),
+        "OTIO missing marker: {otio_str}"
+    );
 
     let xml_bytes = admin
         .get_bytes(&format!("/v1/selects/{}/export?format=fcp7", reel.id))
         .unwrap();
     let xml_str = String::from_utf8(xml_bytes).unwrap();
-    assert!(xml_str.contains(&format!("__vl-{tag}")), "FCP7 XML missing asset tag: {xml_str}");
-    assert!(xml_str.contains("Hero frame"), "FCP7 XML missing marker: {xml_str}");
+    assert!(
+        xml_str.contains(&format!("__vl-{tag}")),
+        "FCP7 XML missing asset tag: {xml_str}"
+    );
+    assert!(
+        xml_str.contains("Hero frame"),
+        "FCP7 XML missing marker: {xml_str}"
+    );
 
     // 4. Submit select reel directly to full-res render queue!
     let sent: tapelib_core::event::ProjectSent = admin
@@ -986,7 +1013,10 @@ fn selects_markers_export_otio_fcp7_and_submit_render() {
     assert_eq!(sent.name, "Morning Highlights");
     assert_eq!(sent.assets, vec![cid]);
     let jobs: Vec<ContentId> = admin.get("/v1/jobs/renders").unwrap();
-    assert!(jobs.contains(&sent.project), "select render must appear in /v1/jobs/renders");
+    assert!(
+        jobs.contains(&sent.project),
+        "select render must appear in /v1/jobs/renders"
+    );
 
     // 5. Cleanup marker and reel.
     admin
@@ -1009,9 +1039,23 @@ fn intermediate_ca_mtls_and_csr_enrollment_verify_against_offline_root() {
     pki::init_intermediate(&root_pki, "s0-online", &inter_pki).unwrap();
 
     // Server + admin certs issued by the intermediate CA (offline root key untouched after init_intermediate).
-    pki::issue(&inter_pki, None, "srv", &["127.0.0.1".into()], &certs.join("server")).unwrap();
+    pki::issue(
+        &inter_pki,
+        None,
+        "srv",
+        &["127.0.0.1".into()],
+        &certs.join("server"),
+    )
+    .unwrap();
     pki::issue(&inter_pki, Some(Role::Admin), "me", &[], &certs.join("me")).unwrap();
-    pki::issue(&inter_pki, Some(Role::Agent), "macbook", &[], &certs.join("macbook")).unwrap();
+    pki::issue(
+        &inter_pki,
+        Some(Role::Agent),
+        "macbook",
+        &[],
+        &certs.join("macbook"),
+    )
+    .unwrap();
 
     // Server trusts ONLY root-ca.pem, while holding intermediate ca.pem + ca.key for online enrollment.
     let cfg = Config {

@@ -644,12 +644,8 @@ pub fn apply_lut_i420(frame: &mut [u8], w: u32, h: u32, lut: &CubeLut) {
                     v_sum += ocr;
                 }
             }
-            u_plane[cidx] = (128.0 + (u_sum * 0.25) * 224.0)
-                .round()
-                .clamp(16.0, 240.0) as u8;
-            v_plane[cidx] = (128.0 + (v_sum * 0.25) * 224.0)
-                .round()
-                .clamp(16.0, 240.0) as u8;
+            u_plane[cidx] = (128.0 + (u_sum * 0.25) * 224.0).round().clamp(16.0, 240.0) as u8;
+            v_plane[cidx] = (128.0 + (v_sum * 0.25) * 224.0).round().clamp(16.0, 240.0) as u8;
         }
     }
 }
@@ -757,6 +753,10 @@ DOMAIN_MAX 1.0 1.0 1.0
             2 * ((width / 2) * (height / 2)) as usize,
         ));
         apply_lut_i420(&mut frame, width, height, &lut);
-        assert!(frame[0] > 200, "expected inverted bright luma, got {}", frame[0]);
+        assert!(
+            frame[0] > 200,
+            "expected inverted bright luma, got {}",
+            frame[0]
+        );
     }
 }

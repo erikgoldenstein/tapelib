@@ -170,13 +170,17 @@ pub fn init_intermediate(root_dir: &Path, name: &str, out_dir: &Path) -> Result<
     std::fs::create_dir_all(out_dir)?;
     let root_cert_pem = std::fs::read_to_string(root_dir.join("ca.pem"))?;
     let root_blocks = split_pem_certs(&root_cert_pem);
-    let root_leaf = root_blocks.first().map_or(root_cert_pem.as_str(), String::as_str);
+    let root_leaf = root_blocks
+        .first()
+        .map_or(root_cert_pem.as_str(), String::as_str);
     let root_key = KeyPair::from_pem(&std::fs::read_to_string(root_dir.join("ca.key"))?)?;
     let root_issuer = Issuer::from_ca_cert_pem(root_leaf, root_key)?;
 
     let mut p = CertificateParams::new(Vec::<String>::new())?;
-    p.distinguished_name
-        .push(DnType::CommonName, format!("tapelib Intermediate CA {name}"));
+    p.distinguished_name.push(
+        DnType::CommonName,
+        format!("tapelib Intermediate CA {name}"),
+    );
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     p.not_after = rcgen::date_time_ymd(2100, 1, 1);
@@ -193,7 +197,9 @@ pub fn init_intermediate(root_dir: &Path, name: &str, out_dir: &Path) -> Result<
     write_private(&out_dir.join("ca.key"), &inter_key.serialize_pem())?;
     std::fs::write(
         out_dir.join("root-ca.pem"),
-        root_blocks.last().map_or(root_cert_pem.as_str(), String::as_str),
+        root_blocks
+            .last()
+            .map_or(root_cert_pem.as_str(), String::as_str),
     )?;
     Ok(())
 }
@@ -212,7 +218,9 @@ pub fn issue(
 ) -> Result<(), Error> {
     let ca_cert_pem = std::fs::read_to_string(ca_dir.join("ca.pem"))?;
     let ca_blocks = split_pem_certs(&ca_cert_pem);
-    let signing_ca_pem = ca_blocks.first().map_or(ca_cert_pem.as_str(), String::as_str);
+    let signing_ca_pem = ca_blocks
+        .first()
+        .map_or(ca_cert_pem.as_str(), String::as_str);
     let ca_key = KeyPair::from_pem(&std::fs::read_to_string(ca_dir.join("ca.key"))?)?;
     let issuer = Issuer::from_ca_cert_pem(signing_ca_pem, ca_key)?;
     let mut p = CertificateParams::new(hosts.to_vec())?;
@@ -256,10 +264,7 @@ mod tests {
 
     #[test]
     fn intermediate_ca_issues_chained_certs_with_root_trust_anchor() {
-        let base = std::env::temp_dir().join(format!(
-            "tapelib-pki-test-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("tapelib-pki-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root_dir = base.join("root");
         let inter_dir = base.join("inter");

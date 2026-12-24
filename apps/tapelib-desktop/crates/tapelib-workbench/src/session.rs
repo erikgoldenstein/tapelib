@@ -433,7 +433,11 @@ impl Session {
             .get(&format!("/v1/contents/{content}/transcript"))?)
     }
 
-    pub fn fetch_clip_similar(&self, content: ContentId, limit: usize) -> Result<serde_json::Value> {
+    pub fn fetch_clip_similar(
+        &self,
+        content: ContentId,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
         Ok(self
             .client
             .get(&format!("/v1/contents/{content}/similar?limit={limit}"))?)
@@ -523,11 +527,7 @@ impl Session {
         Ok(self.client.get("/v1/selects")?)
     }
 
-    pub fn create_select_reel(
-        &self,
-        name: &str,
-        items: &[SelectItemDto],
-    ) -> Result<SelectReelDto> {
+    pub fn create_select_reel(&self, name: &str, items: &[SelectItemDto]) -> Result<SelectReelDto> {
         Ok(self.client.post_json(
             "/v1/selects",
             &serde_json::json!({ "name": name, "items": items }),

@@ -923,29 +923,30 @@ pub async fn content_transcript(
 ) -> ApiResult<ContentTranscriptResponse> {
     let cid = content_id(&cid)?;
     let analysis = st.analysis.clone();
-    let resp = tokio::task::spawn_blocking(move || -> Result<ContentTranscriptResponse, ApiFailure> {
-        let store = analysis.store.lock().map_err(|_| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "lock",
-                "analysis store poisoned",
-            )
-        })?;
-        let segments = store.transcript_for(cid).map_err(map_analysis_err)?;
-        let visual_tags = store
-            .visual_tags_for(cid)
-            .map_err(map_analysis_err)?
-            .into_iter()
-            .map(|(label, score)| VisualTagSummary { label, score })
-            .collect();
-        Ok(ContentTranscriptResponse {
-            content_id: cid,
-            segments,
-            visual_tags,
+    let resp =
+        tokio::task::spawn_blocking(move || -> Result<ContentTranscriptResponse, ApiFailure> {
+            let store = analysis.store.lock().map_err(|_| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lock",
+                    "analysis store poisoned",
+                )
+            })?;
+            let segments = store.transcript_for(cid).map_err(map_analysis_err)?;
+            let visual_tags = store
+                .visual_tags_for(cid)
+                .map_err(map_analysis_err)?
+                .into_iter()
+                .map(|(label, score)| VisualTagSummary { label, score })
+                .collect();
+            Ok(ContentTranscriptResponse {
+                content_id: cid,
+                segments,
+                visual_tags,
+            })
         })
-    })
-    .await
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
     Ok(Json(resp))
 }
 
@@ -970,20 +971,21 @@ pub async fn content_similar(
     let cid = content_id(&cid)?;
     let limit = q.limit.unwrap_or(12).clamp(1, 50);
     let analysis = st.analysis.clone();
-    let matches = tokio::task::spawn_blocking(move || -> Result<Vec<VisualMomentMatch>, ApiFailure> {
-        let store = analysis.store.lock().map_err(|_| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "lock",
-                "analysis store poisoned",
-            )
-        })?;
-        store
-            .similar_to_content(cid, q.at_s, limit)
-            .map_err(map_analysis_err)
-    })
-    .await
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+    let matches =
+        tokio::task::spawn_blocking(move || -> Result<Vec<VisualMomentMatch>, ApiFailure> {
+            let store = analysis.store.lock().map_err(|_| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lock",
+                    "analysis store poisoned",
+                )
+            })?;
+            store
+                .similar_to_content(cid, q.at_s, limit)
+                .map_err(map_analysis_err)
+        })
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
     Ok(Json(matches))
 }
 
@@ -1009,10 +1011,7 @@ pub struct VisualSearchRequest {
 
 /// Calls the optional configured live CLIP/SigLIP text-to-vector encoder endpoint (e.g. on `g0`),
 /// returning `(model_id, normalized_vector)` within 3 seconds, or `None` if unconfigured/offline.
-pub async fn encode_visual_query_text(
-    cfg: &Config,
-    text: &str,
-) -> Option<(String, Vec<f32>)> {
+pub async fn encode_visual_query_text(cfg: &Config, text: &str) -> Option<(String, Vec<f32>)> {
     #[derive(Deserialize)]
     struct EncResp {
         model: String,
@@ -1058,9 +1057,18 @@ fn clip_likely_has_audio(path: &str, probe: Option<&serde_json::Value>) -> bool 
         if let Some(has_audio) = fields.get("has_audio").and_then(serde_json::Value::as_bool) {
             return has_audio;
         }
-        if fields.get("audio_codec").and_then(serde_json::Value::as_str).is_some()
-            || fields.get("audio_channels").and_then(serde_json::Value::as_u64).is_some_and(|c| c > 0)
-            || fields.get("audio_rate").and_then(serde_json::Value::as_u64).is_some_and(|r| r > 0)
+        if fields
+            .get("audio_codec")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+            || fields
+                .get("audio_channels")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|c| c > 0)
+            || fields
+                .get("audio_rate")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|r| r > 0)
         {
             return true;
         }
@@ -1088,50 +1096,51 @@ pub async fn clips_search_visual(
         None
     };
     let analysis = st.analysis.clone();
-    let matches = tokio::task::spawn_blocking(move || -> Result<Vec<VisualMomentMatch>, ApiFailure> {
-        let store = analysis.store.lock().map_err(|_| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "lock",
-                "analysis store poisoned",
-            )
-        })?;
-        if let Some(vec) = req.vector.as_deref()
-            && !vec.is_empty()
-        {
-            return store
-                .search_visual_by_vector(vec, req.model.as_deref(), None, min_score, limit)
-                .map_err(map_analysis_err);
-        }
-        if let Some((enc_model, enc_vec)) = live_encoded {
-            let filter_model = req.model.as_deref().or(Some(enc_model.as_str()));
-            let vec_hits = store
-                .search_visual_by_vector(&enc_vec, filter_model, None, min_score, limit)
-                .map_err(map_analysis_err)?;
-            if !vec_hits.is_empty() {
-                return Ok(vec_hits);
+    let matches =
+        tokio::task::spawn_blocking(move || -> Result<Vec<VisualMomentMatch>, ApiFailure> {
+            let store = analysis.store.lock().map_err(|_| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lock",
+                    "analysis store poisoned",
+                )
+            })?;
+            if let Some(vec) = req.vector.as_deref()
+                && !vec.is_empty()
+            {
+                return store
+                    .search_visual_by_vector(vec, req.model.as_deref(), None, min_score, limit)
+                    .map_err(map_analysis_err);
             }
-        }
-        if let Some(text) = req.text.as_deref()
-            && !text.trim().is_empty()
-        {
-            let mut list: Vec<VisualMomentMatch> = store
-                .search_visual_by_text(&[text.to_owned()])
-                .map_err(map_analysis_err)?
-                .into_values()
-                .collect();
-            list.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.content_id.cmp(&b.content_id))
-            });
-            list.truncate(limit);
-            return Ok(list);
-        }
-        Ok(Vec::new())
-    })
-    .await
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+            if let Some((enc_model, enc_vec)) = live_encoded {
+                let filter_model = req.model.as_deref().or(Some(enc_model.as_str()));
+                let vec_hits = store
+                    .search_visual_by_vector(&enc_vec, filter_model, None, min_score, limit)
+                    .map_err(map_analysis_err)?;
+                if !vec_hits.is_empty() {
+                    return Ok(vec_hits);
+                }
+            }
+            if let Some(text) = req.text.as_deref()
+                && !text.trim().is_empty()
+            {
+                let mut list: Vec<VisualMomentMatch> = store
+                    .search_visual_by_text(&[text.to_owned()])
+                    .map_err(map_analysis_err)?
+                    .into_values()
+                    .collect();
+                list.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.content_id.cmp(&b.content_id))
+                });
+                list.truncate(limit);
+                return Ok(list);
+            }
+            Ok(Vec::new())
+        })
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
     Ok(Json(matches))
 }
 

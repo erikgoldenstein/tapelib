@@ -126,13 +126,14 @@ pub fn list_cards() -> anyhow::Result<Vec<CardInfo>> {
         let field = |key: &str| -> Option<String> {
             text.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                (k.trim() == key).then(|| v.trim().to_owned()).filter(|s| !s.is_empty())
+                (k.trim() == key)
+                    .then(|| v.trim().to_owned())
+                    .filter(|s| !s.is_empty())
             })
         };
         let is_external = field("Device Location")
             .is_some_and(|loc| loc.eq_ignore_ascii_case("External"))
-            || field("Removable Media")
-                .is_some_and(|r| r.eq_ignore_ascii_case("Removable"));
+            || field("Removable Media").is_some_and(|r| r.eq_ignore_ascii_case("Removable"));
         if !is_external {
             continue;
         }

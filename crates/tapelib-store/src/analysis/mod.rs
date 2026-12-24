@@ -1727,9 +1727,7 @@ impl AnalysisStore {
             if score < min_score {
                 continue;
             }
-            let replace = best_by_cid
-                .get(&cid)
-                .is_none_or(|prev| score > prev.score);
+            let replace = best_by_cid.get(&cid).is_none_or(|prev| score > prev.score);
             if replace {
                 let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                 #[allow(clippy::cast_precision_loss)]
@@ -1865,12 +1863,8 @@ impl AnalysisStore {
                     continue;
                 };
                 let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-                let hay = format!(
-                    "{} {}",
-                    caption.as_deref().unwrap_or(""),
-                    tags.join(" ")
-                )
-                .to_ascii_lowercase();
+                let hay = format!("{} {}", caption.as_deref().unwrap_or(""), tags.join(" "))
+                    .to_ascii_lowercase();
                 let matched = needles.iter().filter(|n| hay.contains(n.as_str())).count();
                 if matched == 0 {
                     continue;
@@ -1898,9 +1892,9 @@ impl AnalysisStore {
 
         // 2. Check `visual_tags` zero-shot labels
         {
-            let mut st = self.db.prepare(
-                "SELECT content_id, time_us, label, score FROM visual_tags",
-            )?;
+            let mut st = self
+                .db
+                .prepare("SELECT content_id, time_us, label, score FROM visual_tags")?;
             let rows = st.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -2032,9 +2026,9 @@ fn index_semantic_observations_tx(
     obs: &[ObservationEnvelope],
 ) -> Result<()> {
     let cid_s = cid.to_string();
-    let has_speech = obs
-        .iter()
-        .any(|o| (o.kind.as_str(), o.schema) == tapelib_analysis::observation::SPEECH_SEGMENT_SCHEMA);
+    let has_speech = obs.iter().any(|o| {
+        (o.kind.as_str(), o.schema) == tapelib_analysis::observation::SPEECH_SEGMENT_SCHEMA
+    });
     let has_embed = obs.iter().any(|o| {
         (o.kind.as_str(), o.schema) == tapelib_analysis::observation::VISUAL_EMBEDDING_SCHEMA
     });
@@ -2043,17 +2037,18 @@ fn index_semantic_observations_tx(
         .any(|o| (o.kind.as_str(), o.schema) == tapelib_analysis::observation::VISUAL_TAG_SCHEMA);
 
     if has_speech {
-        tx.execute("DELETE FROM speech_segments WHERE content_id = ?1", [&cid_s])?;
+        tx.execute(
+            "DELETE FROM speech_segments WHERE content_id = ?1",
+            [&cid_s],
+        )?;
         tx.execute("DELETE FROM speech_fts WHERE content_id = ?1", [&cid_s])?;
         for o in obs {
-            if (o.kind.as_str(), o.schema)
-                != tapelib_analysis::observation::SPEECH_SEGMENT_SCHEMA
-            {
+            if (o.kind.as_str(), o.schema) != tapelib_analysis::observation::SPEECH_SEGMENT_SCHEMA {
                 continue;
             }
-            let Ok(seg) =
-                serde_json::from_value::<tapelib_analysis::observation::SpeechSegment>(o.payload.clone())
-            else {
+            let Ok(seg) = serde_json::from_value::<tapelib_analysis::observation::SpeechSegment>(
+                o.payload.clone(),
+            ) else {
                 continue;
             };
             let text = seg.text.trim();
@@ -2075,10 +2070,12 @@ fn index_semantic_observations_tx(
     }
 
     if has_embed {
-        tx.execute("DELETE FROM visual_embeddings WHERE content_id = ?1", [&cid_s])?;
+        tx.execute(
+            "DELETE FROM visual_embeddings WHERE content_id = ?1",
+            [&cid_s],
+        )?;
         for o in obs {
-            if (o.kind.as_str(), o.schema)
-                != tapelib_analysis::observation::VISUAL_EMBEDDING_SCHEMA
+            if (o.kind.as_str(), o.schema) != tapelib_analysis::observation::VISUAL_EMBEDDING_SCHEMA
             {
                 continue;
             }
@@ -2117,16 +2114,23 @@ fn index_semantic_observations_tx(
             if (o.kind.as_str(), o.schema) != tapelib_analysis::observation::VISUAL_TAG_SCHEMA {
                 continue;
             }
-            let Ok(tag) =
-                serde_json::from_value::<tapelib_analysis::observation::VisualTag>(o.payload.clone())
-            else {
+            let Ok(tag) = serde_json::from_value::<tapelib_analysis::observation::VisualTag>(
+                o.payload.clone(),
+            ) else {
                 continue;
             };
             let time_us = o.start_us.unwrap_or(0);
             tx.execute(
                 "INSERT INTO visual_tags(content_id, run_id, time_us, label, score, category)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![&cid_s, run_id, time_us, tag.label.trim(), f64::from(tag.score), tag.category],
+                params![
+                    &cid_s,
+                    run_id,
+                    time_us,
+                    tag.label.trim(),
+                    f64::from(tag.score),
+                    tag.category
+                ],
             )?;
         }
     }
@@ -2499,7 +2503,10 @@ mod tests {
             params_hash: "p1".into(),
         };
         store.enqueue(&skey, 10, false).unwrap();
-        let claim = store.claim_specific(&skey, "w-whisper", 60).unwrap().unwrap();
+        let claim = store
+            .claim_specific(&skey, "w-whisper", 60)
+            .unwrap()
+            .unwrap();
         let speech_jsonl = concat!(
             "{\"kind\":\"speech.segment\",\"schema\":1,\"start_us\":1000000,\"end_us\":4200000,\"confidence\":0.95,\"payload\":{\"text\":\"Look at that sunset, I was there yesterday\",\"language\":\"en\"}}\n",
             "{\"kind\":\"speech.segment\",\"schema\":1,\"start_us\":5000000,\"end_us\":7000000,\"payload\":{\"text\":\"The water is completely calm\",\"language\":\"en\"}}\n"
@@ -2529,61 +2536,62 @@ mod tests {
             .unwrap();
 
         // 2. Publish visual embeddings + zero-shot tags on both clips (16-dim orthogonal basis).
-        let publish_visual = |store: &mut AnalysisStore, cid: ContentId, vec: Vec<f32>, tag: &str| {
-            let vkey = AnalysisKey {
-                content_id: cid,
-                analyzer_id: visual_m.id.clone(),
-                analyzer_version: visual_m.version,
-                params_hash: "v1".into(),
+        let publish_visual =
+            |store: &mut AnalysisStore, cid: ContentId, vec: Vec<f32>, tag: &str| {
+                let vkey = AnalysisKey {
+                    content_id: cid,
+                    analyzer_id: visual_m.id.clone(),
+                    analyzer_version: visual_m.version,
+                    params_hash: "v1".into(),
+                };
+                store.enqueue(&vkey, 10, false).unwrap();
+                let c = store.claim_specific(&vkey, "w-clip", 60).unwrap().unwrap();
+                let line1 = serde_json::json!({
+                    "kind": "visual.embedding",
+                    "schema": 1,
+                    "start_us": 2_000_000,
+                    "end_us": 2_000_000,
+                    "payload": {
+                        "model": "siglip-test",
+                        "dim": 16,
+                        "vector": vec,
+                        "caption": format!("a shot of {tag}"),
+                        "tags": [tag]
+                    }
+                });
+                let line2 = serde_json::json!({
+                    "kind": "visual.tag",
+                    "schema": 1,
+                    "start_us": 2_000_000,
+                    "end_us": 2_000_000,
+                    "confidence": 0.91,
+                    "payload": {
+                        "label": tag,
+                        "score": 0.91,
+                        "category": "zero-shot"
+                    }
+                });
+                let body = format!("{line1}\n{line2}\n");
+                store
+                    .stage_result(&c.storage_key, "w-clip", &c.lease_token, body.as_bytes())
+                    .unwrap();
+                store
+                    .complete(
+                        &c.storage_key,
+                        "w-clip",
+                        &c.lease_token,
+                        &visual_m,
+                        CompletionMeta {
+                            duration_us: Some(6_000_000),
+                            sampled_frames: Some(1),
+                            ..CompletionMeta::default()
+                        },
+                        Some(6_000_000),
+                        None,
+                        &[],
+                    )
+                    .unwrap();
             };
-            store.enqueue(&vkey, 10, false).unwrap();
-            let c = store.claim_specific(&vkey, "w-clip", 60).unwrap().unwrap();
-            let line1 = serde_json::json!({
-                "kind": "visual.embedding",
-                "schema": 1,
-                "start_us": 2_000_000,
-                "end_us": 2_000_000,
-                "payload": {
-                    "model": "siglip-test",
-                    "dim": 16,
-                    "vector": vec,
-                    "caption": format!("a shot of {tag}"),
-                    "tags": [tag]
-                }
-            });
-            let line2 = serde_json::json!({
-                "kind": "visual.tag",
-                "schema": 1,
-                "start_us": 2_000_000,
-                "end_us": 2_000_000,
-                "confidence": 0.91,
-                "payload": {
-                    "label": tag,
-                    "score": 0.91,
-                    "category": "zero-shot"
-                }
-            });
-            let body = format!("{line1}\n{line2}\n");
-            store
-                .stage_result(&c.storage_key, "w-clip", &c.lease_token, body.as_bytes())
-                .unwrap();
-            store
-                .complete(
-                    &c.storage_key,
-                    "w-clip",
-                    &c.lease_token,
-                    &visual_m,
-                    CompletionMeta {
-                        duration_us: Some(6_000_000),
-                        sampled_frames: Some(1),
-                        ..CompletionMeta::default()
-                    },
-                    Some(6_000_000),
-                    None,
-                    &[],
-                )
-                .unwrap();
-        };
 
         let mut v_lake = vec![0.0f32; 16];
         v_lake[0] = 1.0;

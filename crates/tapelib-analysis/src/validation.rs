@@ -493,7 +493,9 @@ fn validate_builtin_payload(
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| "visual.embedding@1 requires integer field \"dim\"".to_owned())?;
             if !(16..=4096).contains(&dim) {
-                return Err(format!("visual.embedding@1 dim must be in 16..=4096, got {dim}"));
+                return Err(format!(
+                    "visual.embedding@1 dim must be in 16..=4096, got {dim}"
+                ));
             }
             let vec = obj
                 .get("vector")
@@ -524,7 +526,9 @@ fn validate_builtin_payload(
                 }
                 for t in tags {
                     if t.as_str().is_none_or(|s| s.is_empty() || s.len() > 128) {
-                        return Err("visual.embedding@1 tags must be non-empty strings <= 128 bytes".into());
+                        return Err(
+                            "visual.embedding@1 tags must be non-empty strings <= 128 bytes".into(),
+                        );
                     }
                 }
             }

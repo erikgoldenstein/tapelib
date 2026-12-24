@@ -147,12 +147,20 @@ impl RenderFailureTracker {
         }
     }
 
-    pub fn record(&self, project: ContentId, error: String, tool: String, worker: String) -> RenderFailure {
+    pub fn record(
+        &self,
+        project: ContentId,
+        error: String,
+        tool: String,
+        worker: String,
+    ) -> RenderFailure {
         let mut g = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let attempts = g.get(&project).map_or(1, |prev| prev.attempts.saturating_add(1));
+        let attempts = g
+            .get(&project)
+            .map_or(1, |prev| prev.attempts.saturating_add(1));
         let entry = RenderFailure {
             project,
             error,
@@ -201,10 +209,7 @@ impl RenderFailureTracker {
         let Ok(ts) = f.failed_at.parse::<jiff::Timestamp>() else {
             return false;
         };
-        let elapsed_s = jiff::Timestamp::now()
-            .duration_since(ts)
-            .as_secs()
-            .max(0);
+        let elapsed_s = jiff::Timestamp::now().duration_since(ts).as_secs().max(0);
         let cooldown_s = if f.attempts == 1 { 60 } else { 300 };
         elapsed_s < cooldown_s
     }
@@ -2139,10 +2144,7 @@ fn paginate_vec<T>(items: Vec<T>, q: &PageQ) -> (usize, Vec<T>) {
 }
 
 #[utoipa::path(get, path = "/v1/clips", tag = "library", params(PageQ), responses((status = 200, body = Vec<tapelib_organize::Clip>), (status = "default", description = "Error", body = ApiError)))]
-async fn clips(
-    State(st): State<AppState>,
-    Query(q): Query<PageQ>,
-) -> Result<Response, ApiFailure> {
+async fn clips(State(st): State<AppState>, Query(q): Query<PageQ>) -> Result<Response, ApiFailure> {
     let memo = st.library.clone();
     let all = with_reader(&st, move |c| Ok(memo.organized(c)?.clips.clone())).await?;
     let (total, page) = paginate_vec(all, &q);
@@ -2861,9 +2863,9 @@ async fn enroll_redeem(
     let resp = tokio::task::spawn_blocking(move || {
         enroll.redeem(&trust_ca_pem, &signing_ca_pem, &ca_key_pem, req)
     })
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
-        .map_err(|e| api_err(StatusCode::UNAUTHORIZED, "enroll-failed", e))?;
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?
+    .map_err(|e| api_err(StatusCode::UNAUTHORIZED, "enroll-failed", e))?;
     tracing::info!(
         "enrolled mTLS certificate for {:?}:{}",
         resp.role,
@@ -3348,7 +3350,10 @@ key = "/k"
     #[test]
     fn paginate_vec_preserves_total_and_slices_cleanly() {
         let items = vec![10, 20, 30, 40, 50];
-        assert_eq!(paginate_vec(items.clone(), &PageQ::default()), (5, items.clone()));
+        assert_eq!(
+            paginate_vec(items.clone(), &PageQ::default()),
+            (5, items.clone())
+        );
         assert_eq!(
             paginate_vec(
                 items.clone(),

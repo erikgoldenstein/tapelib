@@ -211,14 +211,18 @@ fn bug1c_unsealed_leftover_is_quarantined_not_deleted() {
 
     let a = open(&root);
     assert!(a.read_only().is_none(), "{:?}", a.read_only());
-    assert!(!leftover.exists(), "unsealed leftover moved out of ingests/");
+    assert!(
+        !leftover.exists(),
+        "unsealed leftover moved out of ingests/"
+    );
     let qdir = root.join("originals/quarantine");
     assert!(qdir.is_dir(), "quarantine directory must exist");
-    let entries: Vec<_> = std::fs::read_dir(&qdir)
-        .unwrap()
-        .flatten()
-        .collect();
-    assert_eq!(entries.len(), 1, "leftover must be preserved in quarantine/");
+    let entries: Vec<_> = std::fs::read_dir(&qdir).unwrap().flatten().collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "leftover must be preserved in quarantine/"
+    );
     assert_eq!(
         std::fs::read(entries[0].path().join("files/partial.bin")).unwrap(),
         b"partial data"
@@ -332,7 +336,10 @@ fn bug2a_duplicate_offer_identical_noop_and_conflicting_rejected() {
         error: None,
     };
     let err = a.offer_batch(id, vec![o_conflict], true);
-    assert!(err.is_err(), "conflicting duplicate offer path must be rejected");
+    assert!(
+        err.is_err(),
+        "conflicting duplicate offer path must be rejected"
+    );
     assert!(a.read_only().is_none(), "archive must stay writable");
 
     // Upload the single unique content and stage -> must succeed without UNIQUE constraint error!
@@ -429,7 +436,11 @@ fn bug3_case_insensitive_store_refuses_colliding_paths() {
         let card_dir = t.path().join("card");
         std::fs::create_dir_all(card_dir.join("DCIM")).unwrap();
         std::fs::write(card_dir.join("DCIM/CLIP.MOV"), b"upper-case-clip-bytes").unwrap();
-        std::fs::write(card_dir.join("DCIM/clip.mov"), b"lower-case-clip-different-bytes").unwrap();
+        std::fs::write(
+            card_dir.join("DCIM/clip.mov"),
+            b"lower-case-clip-different-bytes",
+        )
+        .unwrap();
         let src = FolderSource::new(&card_dir, "card").assume_read_only();
 
         let archive_root = PathBuf::from(ci_dir).join("archive");

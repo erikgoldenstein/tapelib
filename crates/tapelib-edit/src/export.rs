@@ -465,7 +465,10 @@ pub fn extract_otio_markers(timeline: &Value) -> Vec<TimelineMarker> {
         })
     };
 
-    if let Some(tracks) = timeline.pointer("/tracks/children").and_then(Value::as_array) {
+    if let Some(tracks) = timeline
+        .pointer("/tracks/children")
+        .and_then(Value::as_array)
+    {
         for track in tracks {
             if let Some(ms) = track.get("markers").and_then(Value::as_array) {
                 for m in ms {
@@ -647,8 +650,16 @@ mod tests {
         }
         let otio_markers = extract_otio_markers(&otio);
         assert_eq!(otio_markers.len(), 2);
-        assert!(otio_markers.iter().any(|m| m.name == "Best light" && m.color == "GREEN"));
-        assert!(otio_markers.iter().any(|m| m.name == "Music beat" && m.comment == "Cut to drone"));
+        assert!(
+            otio_markers
+                .iter()
+                .any(|m| m.name == "Best light" && m.color == "GREEN")
+        );
+        assert!(
+            otio_markers
+                .iter()
+                .any(|m| m.name == "Music beat" && m.comment == "Cut to drone")
+        );
 
         // 2. FCP7 XML round-trip -> identical Plan + markers preserved!
         let xml = build_fcp7_xml(&spec);

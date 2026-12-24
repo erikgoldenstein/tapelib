@@ -314,7 +314,11 @@ pub fn delete_reel(root: &Path, id: &str) -> Result<bool> {
 
 pub fn list_markers(root: &Path, cid: ContentId) -> Result<Vec<ClipMarker>> {
     let mut list = load_markers(root)?.remove(&cid).unwrap_or_default();
-    list.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then_with(|| a.created_at.cmp(&b.created_at)));
+    list.sort_by(|a, b| {
+        a.start_s
+            .total_cmp(&b.start_s)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
     Ok(list)
 }
 
