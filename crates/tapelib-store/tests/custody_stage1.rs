@@ -458,6 +458,35 @@ fn bug3_case_insensitive_store_refuses_colliding_paths() {
         return;
     }
 
+    // Probe whether this environment can create a user+mount namespace with a casefold tmpfs
+    // (works on Linux host / `nix develop` / CI, but not inside Nix's `buildRustPackage` sandbox
+    // where `unshare`/`chattr` or nested `mount` are unavailable).
+    let can_mount_casefold = std::process::Command::new("unshare")
+        .args([
+            "-rm",
+            "bash",
+            "-c",
+            r#"
+set -eu
+d=$(mktemp -d)
+trap 'umount "$d" 2>/dev/null || true; rmdir "$d" 2>/dev/null || true' EXIT
+mount -t tmpfs -o casefold tmpfs "$d"
+mkdir "$d/ci"
+chattr +F "$d/ci"
+"#,
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !can_mount_casefold {
+        // Inside a restricted build sandbox (e.g. Nix `buildRustPackage`), `unshare`/`mount`/`chattr`
+        // cannot create a casefold tmpfs; S1.4 collision & `place` hash-mismatch unit tests in
+        // `tapelib-store` still run unconditionally.
+        eprintln!(
+            "note: skipping kernel casefold tmpfs mount (unavailable in restricted build sandbox)"
+        );
+        return;
+    }
+
     // Re-exec this exact test inside a user+mount namespace with a casefold tmpfs.
     let exe = std::env::current_exe().unwrap();
     let status = std::process::Command::new("unshare")
@@ -478,7 +507,7 @@ TAPELIB_CASEFOLD_DIR="$d/ci" "$1" --exact bug3_case_insensitive_store_refuses_co
         ])
         .arg(&exe)
         .status()
-        .expect("unshare available on Linux");
+        .expect("unshare available after probe succeeded");
     assert!(
         status.success(),
         "casefold tmpfs subtest failed with status {status}"
