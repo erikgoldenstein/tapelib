@@ -16,6 +16,8 @@
 	let reels = $state<SelectReel[]>([]);
 	let newReelName = $state('');
 	let reelNotice = $state('');
+	let applyLutOnRender = $state(true);
+	let lastDeletedReel = $state<SelectReel | null>(null);
 	let error = $state('');
 	let sent = $state('');
 	let edlRate = $state('25');
@@ -82,9 +84,31 @@
 	}
 
 	async function deleteReelById(reelId: string) {
+		const target = reels.find((r) => r.id === reelId) ?? null;
 		try {
 			await api.deleteSelect(reelId);
 			reels = reels.filter((r) => r.id !== reelId);
+			if (target) {
+				lastDeletedReel = target;
+				reelNotice = `Deleted select reel "${target.name}".`;
+			}
+		} catch (e) {
+			error = (e as Error).message;
+		}
+	}
+
+	async function undoDeleteReel() {
+		if (!lastDeletedReel) return;
+		const saved = lastDeletedReel;
+		try {
+			const restored = await api.createSelect({
+				name: saved.name,
+				fps: saved.fps,
+				items: saved.items ?? []
+			});
+			reels = [restored, ...reels];
+			lastDeletedReel = null;
+			reelNotice = `Restored select reel "${restored.name}".`;
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -94,8 +118,8 @@
 		reelNotice = '';
 		error = '';
 		try {
-			const p = await api.renderSelect(reel.id);
-			reelNotice = `Queued full-res render for "${p.name}" (${p.assets.length} originals).`;
+			const p = await api.renderSelect(reel.id, { apply_lut: applyLutOnRender });
+			reelNotice = `Queued full-res render for "${p.name}" (${p.assets.length} originals${applyLutOnRender ? ', with camera/project LUTs' : ''}).`;
 			await load();
 		} catch (e) {
 			error = (e as Error).message;
@@ -145,7 +169,14 @@
 		</form>
 	</div>
 	<p class="muted">Collect trimmed subclips or scene chapters on any clip's review page, then export straight to OpenTimelineIO (<code>.otio</code>) or FCP7 XML (<code>.xml</code>) with embedded markers — or queue a direct full-resolution render on your worker.</p>
-	{#if reelNotice}<p>{reelNotice}</p>{/if}
+	{#if reelNotice}
+		<p class="undo-bar">
+			<span>{reelNotice}</span>
+			{#if lastDeletedReel}
+				<button type="button" onclick={undoDeleteReel}>Undo delete</button>
+			{/if}
+		</p>
+	{/if}
 	{#if reels.length === 0}
 		<p class="muted">No select reels yet.</p>
 	{:else}
@@ -160,6 +191,7 @@
 						</div>
 						<div class="reel-actions">
 							{#if items.length > 0}
+								<label class="lut-toggle"><input type="checkbox" bind:checked={applyLutOnRender} /> Bake LUT</label>
 								<a class="btn-link" href={selectExportUrl(reel.id, 'otio')} download>Export .otio</a>
 								<a class="btn-link" href={selectExportUrl(reel.id, 'fcp7')} download>Export FCP7 .xml</a>
 								<button type="button" class="primary" onclick={() => queueReelRender(reel)}>Render full-res</button>
@@ -249,4 +281,6 @@
 	.subclip-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 	.subclip-info { flex: 1; min-width: 0; font-size: 0.86rem; }
 	.subclip-btns { display: flex; gap: 0.25rem; }
+	.undo-bar { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+	.lut-toggle { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.82rem; color: var(--muted); }
 </style>

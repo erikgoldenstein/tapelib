@@ -3946,7 +3946,12 @@ export interface operations {
     };
     clips: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional page size cap (omit for the full list). */
+                limit?: number;
+                /** @description Optional 0-based offset into the list. */
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6956,7 +6961,12 @@ export interface operations {
     };
     shoots: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional page size cap (omit for the full list). */
+                limit?: number;
+                /** @description Optional 0-based offset into the list. */
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;

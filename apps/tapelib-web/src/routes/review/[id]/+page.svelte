@@ -188,6 +188,8 @@
 		}
 	}
 
+	let lastRemovedTag = $state<string | null>(null);
+
 	async function removeTag(tag: string) {
 		if (!meta || tagBusy) return;
 		tagBusy = true;
@@ -195,6 +197,23 @@
 		try {
 			const idx = await api.updateTags({ contents: [meta.id], add: [], remove: [tag] });
 			meta = { ...meta, tags: idx.by_content[meta.id] ?? [] };
+			lastRemovedTag = tag;
+		} catch (e) {
+			tagError = e instanceof Error ? e.message : String(e);
+		} finally {
+			tagBusy = false;
+		}
+	}
+
+	async function undoRemoveTag() {
+		if (!meta || !lastRemovedTag || tagBusy) return;
+		const restore = lastRemovedTag;
+		tagBusy = true;
+		tagError = '';
+		try {
+			const idx = await api.updateTags({ contents: [meta.id], add: [restore], remove: [] });
+			meta = { ...meta, tags: idx.by_content[meta.id] ?? meta.tags };
+			lastRemovedTag = null;
 		} catch (e) {
 			tagError = e instanceof Error ? e.message : String(e);
 		} finally {
@@ -486,6 +505,12 @@
 				<input type="text" bind:value={newTag} placeholder="+ project tag" aria-label="Add project tag" />
 				<button type="submit" class="small" disabled={!newTag.trim() || tagBusy}>Add</button>
 			</form>
+			{#if lastRemovedTag}
+				<span class="chip">
+					Removed #{lastRemovedTag}
+					<button type="button" class="small" onclick={undoRemoveTag} disabled={tagBusy}>Undo</button>
+				</span>
+			{/if}
 			{#if tagError}
 				<span class="error" role="alert">{tagError}</span>
 			{/if}

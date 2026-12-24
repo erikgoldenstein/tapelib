@@ -281,6 +281,28 @@
           "library"
         ],
         "operationId": "clips",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Optional page size cap (omit for the full list).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Optional 0-based offset into the list.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -4474,6 +4496,28 @@
           "library"
         ],
         "operationId": "shoots",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Optional page size cap (omit for the full list).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Optional 0-based offset into the list.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

@@ -41,10 +41,26 @@
 		return { destroy: () => io.disconnect() };
 	}
 
+	let lastRemovedTag = $state<{ content: string; tag: string } | null>(null);
+
 	async function removeTag(content: string, tag: string) {
 		try {
 			tagIndex = await api.updateTags({ contents: [content], add: [], remove: [tag] });
+			lastRemovedTag = { content, tag };
 			tagNotice = `Removed #${tag}.`;
+			if (searchHits !== null) await runSearch();
+		} catch (e) {
+			error = (e as Error).message;
+		}
+	}
+
+	async function undoRemoveTag() {
+		if (!lastRemovedTag) return;
+		const { content, tag } = lastRemovedTag;
+		try {
+			tagIndex = await api.updateTags({ contents: [content], add: [tag], remove: [] });
+			lastRemovedTag = null;
+			tagNotice = `Restored #${tag}.`;
 			if (searchHits !== null) await runSearch();
 		} catch (e) {
 			error = (e as Error).message;
@@ -490,7 +506,14 @@
 					<Checkout contents={selectedClipIds} />
 				</div>
 			{/if}
-			{#if tagNotice}<p class="muted small-text">{tagNotice}</p>{/if}
+			{#if tagNotice}
+				<p class="muted small-text">
+					{tagNotice}
+					{#if lastRemovedTag}
+						<button type="button" class="small" onclick={undoRemoveTag}>Undo</button>
+					{/if}
+				</p>
+			{/if}
 
 			<ul class="clips">
 				{#each (orderedSearchHits ?? []).slice(0, shownHits) as h (h.clip.id)}

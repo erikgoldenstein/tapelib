@@ -187,8 +187,18 @@ export const api = {
 		) as Promise<SelectReel>,
 	deleteSelect: (id: string) =>
 		ok(client.DELETE('/v1/selects/{id}', { params: { path: { id } } })),
-	renderSelect: (id: string) =>
-		ok(client.POST('/v1/selects/{id}/render', { params: { path: { id } } })) as Promise<Project>,
+	renderSelect: (id: string, opts?: { apply_lut?: boolean; project?: string }) =>
+		ok(
+			client.POST('/v1/selects/{id}/render', {
+				params: {
+					path: { id },
+					query: {
+						...(opts?.apply_lut ? { apply_lut: true } : {}),
+						...(opts?.project ? { project: opts.project } : {})
+					}
+				}
+			})
+		) as Promise<Project>,
 	proposals: (content?: string, status?: ProposalStatus) =>
 		ok(
 			client.GET('/v1/proposals', {
