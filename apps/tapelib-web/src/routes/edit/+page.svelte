@@ -1,9 +1,10 @@
 <script lang="ts">
-	import { api, ApiError, type Project } from '#lib/api.ts';
+	import { api, ApiError, type Project, type RenderFailure } from '#lib/api.ts';
 	import { live } from '#lib/live.svelte.ts';
 
 	let projects = $state<Project[]>([]);
 	let waiting = $state<string[]>([]);
+	let failures = $state<Record<string, RenderFailure>>({});
 	let error = $state('');
 	let sent = $state('');
 	let edlRate = $state('25');
@@ -11,7 +12,14 @@
 
 	async function load() {
 		try {
-			[projects, waiting] = await Promise.all([api.projects(), api.renderJobs()]);
+			const [ps, ws, fs] = await Promise.all([
+				api.projects(),
+				api.renderJobs(),
+				api.renderFailures().catch(() => [] as RenderFailure[])
+			]);
+			projects = ps;
+			waiting = ws;
+			failures = Object.fromEntries(fs.map((f) => [f.project, f]));
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -74,7 +82,10 @@
 				<td>{p.format}</td>
 				<td>{p.assets.length}</td>
 				<td>
-					{#if waiting.includes(p.project)}
+					{#if failures[p.project]}
+						{@const f = failures[p.project]}
+						<span class="error">Failed ({f.attempts}× on {f.worker}): {f.error}</span>
+					{:else if waiting.includes(p.project)}
 						<span class="muted">waiting for the render node</span>
 					{:else}
 						<a href={`/v1/renders/${p.project}`} download>download</a>

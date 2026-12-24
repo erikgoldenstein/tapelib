@@ -205,7 +205,12 @@
 			if (p.phase === 'done') {
 				const cids = p.files.map((f) => f.cid).filter((c): c is string => Boolean(c));
 				if (tagsToApply.length && cids.length) {
-					void api.updateTags({ contents: cids, add: tagsToApply, remove: [] }).finally(loadData);
+					void api
+						.updateTags({ contents: cids, add: tagsToApply, remove: [] })
+						.catch((e) => {
+							error = `Ingest sealed, but applying tags failed: ${(e as Error).message}`;
+						})
+						.finally(loadData);
 				} else {
 					loadData();
 				}

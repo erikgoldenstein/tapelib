@@ -45,6 +45,7 @@
 	let copied = $state('');
 	let newTag = $state('');
 	let tagBusy = $state(false);
+	let tagError = $state('');
 	let expandedMetaKeys = $state<Record<string, boolean>>({});
 	let showFullRawJson = $state(false);
 
@@ -56,10 +57,13 @@
 		const t = newTag.trim();
 		if (!t || !meta || tagBusy) return;
 		tagBusy = true;
+		tagError = '';
 		try {
 			const idx = await api.updateTags({ contents: [meta.id], add: [t], remove: [] });
 			meta = { ...meta, tags: idx.by_content[meta.id] ?? meta.tags };
 			newTag = '';
+		} catch (e) {
+			tagError = e instanceof Error ? e.message : String(e);
 		} finally {
 			tagBusy = false;
 		}
@@ -68,9 +72,12 @@
 	async function removeTag(tag: string) {
 		if (!meta || tagBusy) return;
 		tagBusy = true;
+		tagError = '';
 		try {
 			const idx = await api.updateTags({ contents: [meta.id], add: [], remove: [tag] });
 			meta = { ...meta, tags: idx.by_content[meta.id] ?? [] };
+		} catch (e) {
+			tagError = e instanceof Error ? e.message : String(e);
 		} finally {
 			tagBusy = false;
 		}
@@ -349,6 +356,9 @@
 				<input type="text" bind:value={newTag} placeholder="+ project tag" aria-label="Add project tag" />
 				<button type="submit" class="small" disabled={!newTag.trim() || tagBusy}>Add</button>
 			</form>
+			{#if tagError}
+				<span class="error" role="alert">{tagError}</span>
+			{/if}
 		</div>
 	{/if}
 </header>

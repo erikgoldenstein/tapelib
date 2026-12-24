@@ -533,6 +533,8 @@ export function evaluateSummary(sum: ClipAnalysisSummary, f: SelectFilter): Summ
 			rangeMatches(f.focus, sum.mean_sharpness) &&
 			rangeMatches(f.exposure, sum.mean_exposure) &&
 			rangeMatches(f.shake, shake) &&
+			(sum.mean_highlight_clip ?? 0) <= f.maxClip + 1e-4 &&
+			(sum.mean_shadow_clip ?? 0) <= f.maxClip + 1e-4 &&
 			rangeMatches(f.highlights, sum.mean_highlight_clip ?? 0) &&
 			rangeMatches(f.shadows, sum.mean_shadow_clip ?? 0) &&
 			artOk &&

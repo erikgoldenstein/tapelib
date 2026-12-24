@@ -56,6 +56,7 @@ export type LutEntry = S['LutEntry'];
 export type LutRule = S['LutRule'];
 export type LutCatalog = S['LutCatalog'];
 export type ResolvedLut = S['ResolvedLut'];
+export type RenderFailure = S['RenderFailure'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -71,12 +72,23 @@ export class ApiError extends Error {
 
 const client = createClient<paths>({ baseUrl: '' });
 
+function notifyAuthExpired(status: number) {
+	if (status === 401 && typeof window !== 'undefined') {
+		window.dispatchEvent(new CustomEvent('tapelib:auth-expired'));
+	}
+}
+
 /** The data of a typed call, or an ApiError with the server's code and message. */
 async function ok<T>(p: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
 	const { data, error, response } = await p;
 	if (response.ok) return data as T;
+	notifyAuthExpired(response.status);
 	const e = (error ?? {}) as Partial<S['ApiError']>;
-	throw new ApiError(response.status, e.code ?? 'error', e.message ?? `${response.status} ${response.statusText}`);
+	const msg =
+		response.status === 401
+			? e.message ?? 'Session expired — please sign in again.'
+			: e.message ?? `${response.status} ${response.statusText}`;
+	throw new ApiError(response.status, e.code ?? (response.status === 401 ? 'unauthorized' : 'error'), msg);
 }
 
 export const api = {
@@ -204,6 +216,7 @@ export const api = {
 	addClockPeriod: (p: ClockPeriod) => ok(client.POST('/v1/clock-periods', { body: p })),
 	projects: () => ok(client.GET('/v1/projects')),
 	renderJobs: () => ok(client.GET('/v1/jobs/renders')),
+	renderFailures: () => ok(client.GET('/v1/renders/failures')) as Promise<RenderFailure[]>,
 	decide: (d: ShootDecision) => ok(client.POST('/v1/shoot-decisions', { body: d })),
 	checkout: (contents: string[], target?: string) =>
 		ok(
@@ -226,7 +239,16 @@ export const api = {
 		),
 	metrics: async () => {
 		const { data, response } = await client.GET('/v1/metrics', { parseAs: 'text' });
-		if (!response.ok) throw new ApiError(response.status, 'error', `${response.status} ${response.statusText}`);
+		if (!response.ok) {
+			notifyAuthExpired(response.status);
+			throw new ApiError(
+				response.status,
+				response.status === 401 ? 'unauthorized' : 'error',
+				response.status === 401
+					? 'Session expired — please sign in again.'
+					: `${response.status} ${response.statusText}`
+			);
+		}
 		return parseMetrics(data ?? '');
 	}
 };

@@ -11,6 +11,7 @@
 	let { children }: LayoutProps = $props();
 	let metrics = $state<Metrics | null>(null);
 	let error = $state('');
+	let authExpired = $state(false);
 
 	const nav = [
 		['/', 'Library'],
@@ -36,12 +37,17 @@
 	});
 
 	onMount(() => {
+		const onAuthExpired = () => {
+			authExpired = true;
+		};
+		window.addEventListener('tapelib:auth-expired', onAuthExpired);
 		let seenOpen = false;
 		const stop = onJournal(
 			(e) => noteEvent(e.kind, e.payload),
 			(isOpen) => {
 				live.connected = isOpen;
 				if (isOpen) {
+					authExpired = false;
 					if (seenOpen) {
 						// Reconnected after a drop: trigger a fresh reload of custody, library, and analysis.
 						noteEvent('lagged');
@@ -50,7 +56,10 @@
 				}
 			}
 		);
-		return stop;
+		return () => {
+			window.removeEventListener('tapelib:auth-expired', onAuthExpired);
+			stop();
+		};
 	});
 
 	const below = $derived(
@@ -153,11 +162,29 @@
 	</aside>
 
 	<main>
+		{#if authExpired}
+			<div class="auth-banner" role="alert">
+				<span>Your session has expired. Sign in again to continue.</span>
+				<button type="button" class="primary" onclick={() => window.location.reload()}>Sign in again</button>
+			</div>
+		{/if}
 		{@render children()}
 	</main>
 </div>
 
 <style>
+	.auth-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+		padding: 0.65rem 0.9rem;
+		margin-bottom: 0.9rem;
+		border-radius: 8px;
+		background: #3a1f1f;
+		border: 1px solid #8a3d3d;
+		color: #fbd5d5;
+	}
 	.shell {
 		display: grid;
 		grid-template-columns: 252px minmax(0, 1fr);

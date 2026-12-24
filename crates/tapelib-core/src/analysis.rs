@@ -1098,8 +1098,8 @@ impl SelectFilter {
             // Backwards-compatible fallback for v1 records lacking `shake`.
             (1.0 - seg.stability).clamp(0.0, 1.0)
         };
-        let clip_ok = seg.shadow_clip <= self.max_clip
-            && seg.highlight_clip <= self.max_clip
+        let clip_ok = seg.shadow_clip <= self.max_clip + 1e-4
+            && seg.highlight_clip <= self.max_clip + 1e-4
             && self.highlights.matches(seg.highlight_clip)
             && self.shadows.matches(seg.shadow_clip);
         self.focus.matches(seg.sharpness)

@@ -237,10 +237,16 @@ async function apiJson<T>(
 	} catch {
 		// Non-JSON error (e.g. proxy 502)
 	}
+	if (res.status === 401 && typeof window !== 'undefined') {
+		window.dispatchEvent(new CustomEvent('tapelib:auth-expired'));
+	}
 	const err: ExtendedApiError = new ApiError(
 		res.status,
-		errBody.code ?? 'error',
-		errBody.message ?? `${res.status} ${res.statusText}`
+		errBody.code ?? (res.status === 401 ? 'unauthorized' : 'error'),
+		errBody.message ??
+			(res.status === 401
+				? 'Session expired — please sign in again.'
+				: `${res.status} ${res.statusText}`)
 	);
 	if (typeof errBody.have === 'number') err.have = errBody.have;
 	throw err;
@@ -258,11 +264,13 @@ export class BrowserIngest {
 	// Persistent progress across pause/resume and retry.
 	private digests = new Map<string, FileDigests>();
 	private readErrors = new Map<string, string>();
-	private offered: RawOffered[] | null = null;
 	private ingestId: string | null = null;
 	private scanned = false;
-	private missingCids: string[] | null = null;
+	private offeredIndices = new Set<number>();
+	private sentAnyOffer = false;
+	private missingCids = new Set<string>();
 	private uploadedCids = new Set<string>();
+	private uploadedByCid = new Map<string, number>();
 	private staged = false;
 	private reread = new Map<string, string>();
 	private verified = false;
@@ -368,93 +376,8 @@ export class BrowserIngest {
 
 	private async run(): Promise<void> {
 		try {
-			// 1. First read: BLAKE3 + XXH64 of every file.
-			if (!this.offered) {
-				this.setPhase('hashing');
-				let hashed = 0;
-				for (let i = 0; i < this.items.length; i++) {
-					const item = this.items[i];
-					if (this.digests.has(item.path) || this.readErrors.has(item.path)) {
-						hashed += item.file.size;
-						continue;
-					}
-					await this.checkControl();
-					this.state.currentFile = item.path;
-					this.state.files[i].phase = 'hashing';
-					this.emit();
-					const startHashed = hashed;
-					let fileHashed = 0;
-					try {
-						const d = await hashFile(item.file, {
-							both: true,
-							checkControl: this.checkControl,
-							onProgress: (delta) => {
-								fileHashed += delta;
-								this.state.hashedBytes = startHashed + fileHashed;
-								this.emit();
-							}
-						});
-						this.digests.set(item.path, d);
-						this.state.files[i].cid = d.id;
-						this.state.files[i].phase = 'hashed';
-						hashed = startHashed + item.file.size;
-						this.state.hashedBytes = hashed;
-						this.emit();
-					} catch (e) {
-						if (e instanceof PauseSignal || e instanceof CancelSignal) {
-							this.state.hashedBytes = startHashed;
-							this.state.files[i].phase = 'queued';
-							throw e;
-						}
-						const msg = e instanceof Error ? e.message : String(e);
-						this.readErrors.set(item.path, msg);
-						this.state.files[i].phase = 'error';
-						this.state.files[i].error = msg;
-						hashed = startHashed + item.file.size;
-						this.state.hashedBytes = hashed;
-						this.emit();
-					}
-				}
-				this.offered = this.items.map((item) => {
-					const d = this.digests.get(item.path);
-					const err = this.readErrors.get(item.path) ?? null;
-					const mtime =
-						Number.isFinite(item.file.lastModified) && item.file.lastModified > 0
-							? BigInt(Math.round(item.file.lastModified)) * 1_000_000n
-							: null;
-					return {
-						path: item.pathBytes,
-						size: item.file.size,
-						mtime_ns: mtime,
-						digests: d ? { id: d.id, xxh64: d.xxh64 } : null,
-						error: err
-					};
-				});
-
-				// Best-effort post-hash SD card & camera inference before opening the ingest.
-				try {
-					const inf = await apiJson<UploadCardInference>('/v1/cards/infer', {
-						method: 'POST',
-						contentType: 'application/json',
-						signal: this.nextSignal(),
-						body: JSON.stringify({
-							files: this.items.map((item) => ({
-								path: item.path,
-								size: item.file.size,
-								content: this.digests.get(item.path)?.id ?? null
-							})),
-							label: this.label || null
-						})
-					});
-					this.state.cardInference = inf;
-					this.emit();
-				} catch {
-					// Never block ingest if card inference preview fails.
-				}
-			}
-
-			// 2. Open ingest, report walk accounting, exchange have-list.
-			if (!this.missingCids) {
+			// 1. Open ingest & report walk accounting up front so files can stream immediately.
+			if (!this.scanned) {
 				this.setPhase('opening');
 				this.state.currentFile = '';
 				this.emit();
@@ -488,157 +411,226 @@ export class BrowserIngest {
 					this.emit();
 				}
 
-				if (!this.scanned) {
-					const dirs = countDirs(this.items);
-					const files = this.items.length;
-					await apiJson(`/v1/ingests/${encodeURIComponent(this.ingestId)}/scanned`, {
-						method: 'POST',
-						contentType: 'application/json',
-						signal: sig,
-						body: JSON.stringify({
-							walk: {
-								walked: files + dirs,
-								files,
-								dirs,
-								symlinks: 0,
-								errors: 0,
-								excluded: 0
-							},
-							collisions: findCollisions(this.items)
-						})
-					});
-					this.scanned = true;
-				}
-
-				const missing = await apiJson<string[]>(
-					`/v1/ingests/${encodeURIComponent(this.ingestId)}/offer`,
-					{
-						method: 'POST',
-						contentType: 'application/json',
-						signal: sig,
-						body: jsonWithU64(this.offered)
-					}
-				);
-				this.missingCids = missing;
-				const missingSet = new Set(missing);
-
-				let uploadTotal = 0;
-				const counted = new Set<string>();
-				let alreadyCount = 0;
-				let toUploadCount = 0;
-				for (let i = 0; i < this.items.length; i++) {
-					const cid = this.state.files[i].cid;
-					if (!cid) continue;
-					if (missingSet.has(cid)) {
-						toUploadCount++;
-						if (!counted.has(cid)) {
-							counted.add(cid);
-							uploadTotal += this.items[i].file.size;
-						}
-					} else {
-						alreadyCount++;
-						this.state.files[i].phase = 'already-archived';
-						this.state.files[i].uploaded = this.items[i].file.size;
-					}
-				}
-				this.state.uploadTotalBytes = uploadTotal;
-				this.state.alreadyArchivedFiles = alreadyCount;
-				this.state.toUploadFiles = toUploadCount;
-				this.emit();
+				const dirs = countDirs(this.items);
+				const files = this.items.length;
+				await apiJson(`/v1/ingests/${encodeURIComponent(this.ingestId)}/scanned`, {
+					method: 'POST',
+					contentType: 'application/json',
+					signal: sig,
+					body: JSON.stringify({
+						walk: {
+							walked: files + dirs,
+							files,
+							dirs,
+							symlinks: 0,
+							errors: 0,
+							excluded: 0
+						},
+						collisions: findCollisions(this.items)
+					})
+				});
+				this.scanned = true;
 			}
 
-			// 3. Chunked resumable upload for every missing content ID.
+			// 2. Stream file-by-file: hash one file -> offer (?append) -> upload immediately if needed.
 			if (!this.staged) {
-				this.setPhase('uploading');
-				const firstFileByCid = new Map<string, SelectedFile>();
-				const indicesByCid = new Map<string, number[]>();
-				for (let i = 0; i < this.items.length; i++) {
-					const cid = this.state.files[i].cid;
-					if (!cid) continue;
-					if (!firstFileByCid.has(cid)) firstFileByCid.set(cid, this.items[i]);
-					const list = indicesByCid.get(cid) ?? [];
-					list.push(i);
-					indicesByCid.set(cid, list);
-				}
-
-				const calcUploaded = () => {
-					let sum = 0;
-					for (const cid of this.missingCids!) {
-						const idxs = indicesByCid.get(cid);
-						if (idxs?.length) sum += this.state.files[idxs[0]].uploaded;
-					}
-					return sum;
+				const recomputeUploadTotals = () => {
+					let uploadSum = 0;
+					for (const bytes of this.uploadedByCid.values()) uploadSum += bytes;
+					this.state.uploadedBytes = uploadSum;
 				};
 
-				for (const cid of this.missingCids!) {
-					if (this.uploadedCids.has(cid)) continue;
-					const item = firstFileByCid.get(cid);
-					if (!item) continue;
-					const idxs = indicesByCid.get(cid) ?? [];
-					this.state.currentFile = item.path;
-					for (const idx of idxs) this.state.files[idx].phase = 'uploading';
-					this.emit();
-
-					await this.checkControl();
-					const stagedResp = await apiJson<{ len: number }>(
-						`/v1/contents/${encodeURIComponent(cid)}/staged`,
-						{ signal: this.nextSignal() }
-					);
-					let offset = stagedResp.len;
-					for (const idx of idxs) this.state.files[idx].uploaded = Math.min(offset, item.file.size);
-					this.state.uploadedBytes = calcUploaded();
-					this.emit();
-
-					if (offset >= item.file.size) {
+				let hashed = 0;
+				for (let i = 0; i < this.items.length; i++) {
+					const item = this.items[i];
+					const alreadyHashed = this.digests.has(item.path) || this.readErrors.has(item.path);
+					if (!alreadyHashed) {
+						this.setPhase('hashing');
 						await this.checkControl();
-						await apiJson<{ len: number }>(
-							`/v1/contents/${encodeURIComponent(cid)}?offset=${offset}`,
+						this.state.currentFile = item.path;
+						this.state.files[i].phase = 'hashing';
+						this.emit();
+						const startHashed = hashed;
+						let fileHashed = 0;
+						try {
+							const d = await hashFile(item.file, {
+								both: true,
+								checkControl: this.checkControl,
+								onProgress: (delta) => {
+									fileHashed += delta;
+									this.state.hashedBytes = startHashed + fileHashed;
+									this.emit();
+								}
+							});
+							this.digests.set(item.path, d);
+							this.state.files[i].cid = d.id;
+							this.state.files[i].phase = 'hashed';
+							hashed = startHashed + item.file.size;
+							this.state.hashedBytes = hashed;
+							this.emit();
+						} catch (e) {
+							if (e instanceof PauseSignal || e instanceof CancelSignal) {
+								this.state.hashedBytes = startHashed;
+								this.state.files[i].phase = 'queued';
+								throw e;
+							}
+							const msg = e instanceof Error ? e.message : String(e);
+							this.readErrors.set(item.path, msg);
+							this.state.files[i].phase = 'error';
+							this.state.files[i].error = msg;
+							hashed = startHashed + item.file.size;
+							this.state.hashedBytes = hashed;
+							this.emit();
+						}
+					} else {
+						hashed += item.file.size;
+					}
+
+					const d = this.digests.get(item.path);
+					const cid = d?.id;
+					if (!this.offeredIndices.has(i)) {
+						await this.checkControl();
+						const err = this.readErrors.get(item.path) ?? null;
+						const mtime =
+							Number.isFinite(item.file.lastModified) && item.file.lastModified > 0
+								? BigInt(Math.round(item.file.lastModified)) * 1_000_000n
+								: null;
+						const entry: RawOffered = {
+							path: item.pathBytes,
+							size: item.file.size,
+							mtime_ns: mtime,
+							digests: d ? { id: d.id, xxh64: d.xxh64 } : null,
+							error: err
+						};
+						const append = this.sentAnyOffer ? 'true' : 'false';
+						const missing = await apiJson<string[]>(
+							`/v1/ingests/${encodeURIComponent(this.ingestId!)}/offer?append=${append}`,
 							{
-								method: 'PUT',
-								contentType: 'application/octet-stream',
-								body: new Blob([]),
-								signal: this.nextSignal()
+								method: 'POST',
+								contentType: 'application/json',
+								signal: this.nextSignal(),
+								body: jsonWithU64([entry])
 							}
 						);
-					} else {
-						while (offset < item.file.size) {
+						this.sentAnyOffer = true;
+						this.offeredIndices.add(i);
+						for (const m of missing) {
+							if (!this.missingCids.has(m)) {
+								this.missingCids.add(m);
+								if (m === cid) {
+									this.state.uploadTotalBytes += item.file.size;
+								}
+							}
+						}
+						if (cid) {
+							if (this.missingCids.has(cid)) {
+								this.state.toUploadFiles++;
+							} else {
+								this.state.alreadyArchivedFiles++;
+								this.state.files[i].phase = 'already-archived';
+								this.state.files[i].uploaded = item.file.size;
+							}
+						}
+						this.emit();
+					}
+
+					if (cid && this.missingCids.has(cid)) {
+						if (this.uploadedCids.has(cid)) {
+							this.state.files[i].uploaded = item.file.size;
+							this.state.files[i].phase = 'uploaded';
+							this.emit();
+						} else {
+							this.setPhase('uploading');
+							this.state.currentFile = item.path;
+							this.state.files[i].phase = 'uploading';
+							this.emit();
+
 							await this.checkControl();
-							const end = Math.min(offset + UPLOAD_CHUNK_BYTES, item.file.size);
-							const chunk = item.file.slice(offset, end);
-							try {
-								const putResp = await apiJson<{ len: number }>(
+							const stagedResp = await apiJson<{ len: number }>(
+								`/v1/contents/${encodeURIComponent(cid)}/staged`,
+								{ signal: this.nextSignal() }
+							);
+							let offset = stagedResp.len;
+							const capped = Math.min(offset, item.file.size);
+							this.state.files[i].uploaded = capped;
+							this.uploadedByCid.set(cid, capped);
+							recomputeUploadTotals();
+							this.emit();
+
+							if (offset >= item.file.size) {
+								await this.checkControl();
+								await apiJson<{ len: number }>(
 									`/v1/contents/${encodeURIComponent(cid)}?offset=${offset}`,
 									{
 										method: 'PUT',
 										contentType: 'application/octet-stream',
-										body: chunk,
+										body: new Blob([]),
 										signal: this.nextSignal()
 									}
 								);
-								offset = putResp.len;
-							} catch (e) {
-								if (e instanceof ApiError && e.code === 'offset') {
-									const have = (e as ExtendedApiError).have;
-									if (typeof have === 'number') {
-										offset = have;
-										continue;
+							} else {
+								while (offset < item.file.size) {
+									await this.checkControl();
+									const end = Math.min(offset + UPLOAD_CHUNK_BYTES, item.file.size);
+									const chunk = item.file.slice(offset, end);
+									try {
+										const putResp = await apiJson<{ len: number }>(
+											`/v1/contents/${encodeURIComponent(cid)}?offset=${offset}`,
+											{
+												method: 'PUT',
+												contentType: 'application/octet-stream',
+												body: chunk,
+												signal: this.nextSignal()
+											}
+										);
+										offset = putResp.len;
+									} catch (e) {
+										if (e instanceof ApiError && e.code === 'offset') {
+											const have = (e as ExtendedApiError).have;
+											if (typeof have === 'number') {
+												offset = have;
+												continue;
+											}
+										}
+										throw e;
 									}
+									const prog = Math.min(offset, item.file.size);
+									this.state.files[i].uploaded = prog;
+									this.uploadedByCid.set(cid, prog);
+									recomputeUploadTotals();
+									this.emit();
 								}
-								throw e;
 							}
-							for (const idx of idxs) this.state.files[idx].uploaded = Math.min(offset, item.file.size);
-							this.state.uploadedBytes = calcUploaded();
+
+							this.uploadedCids.add(cid);
+							this.uploadedByCid.set(cid, item.file.size);
+							this.state.files[i].uploaded = item.file.size;
+							this.state.files[i].phase = 'uploaded';
+							recomputeUploadTotals();
 							this.emit();
 						}
 					}
+				}
 
-					this.uploadedCids.add(cid);
-					for (const idx of idxs) {
-						this.state.files[idx].uploaded = item.file.size;
-						this.state.files[idx].phase = 'uploaded';
-					}
-					this.state.uploadedBytes = calcUploaded();
+				// Best-effort card & camera inference once all files are hashed.
+				try {
+					const inf = await apiJson<UploadCardInference>('/v1/cards/infer', {
+						method: 'POST',
+						contentType: 'application/json',
+						signal: this.nextSignal(),
+						body: JSON.stringify({
+							files: this.items.map((item) => ({
+								path: item.path,
+								size: item.file.size,
+								content: this.digests.get(item.path)?.id ?? null
+							})),
+							label: this.label || null
+						})
+					});
+					this.state.cardInference = inf;
 					this.emit();
+				} catch {
+					// Never block ingest if card inference preview fails.
 				}
 
 				await this.checkControl();
