@@ -166,13 +166,14 @@ pub struct FixityPlan {
     journal: Option<(PathBuf, tapelib_journal::Checkpoint)>,
 }
 
-/// One batch of re-hash results.
+/// One batch of re-hash results, carrying each content's checked holder ingest ID so stale
+/// outcomes from a superseded holder are discarded when finishing fixity.
 #[derive(Debug, Clone)]
 struct Batch {
     method: Method,
     tool_suffix: &'static str,
-    ok: Vec<ContentId>,
-    failed: Vec<(ContentId, String)>,
+    ok: Vec<(ContentId, IngestId)>,
+    failed: Vec<(ContentId, IngestId, String)>,
     bytes: u64,
     uncached: bool,
 }
@@ -246,9 +247,9 @@ fn rehash_items(method: Method, tool_suffix: &'static str, list: &[&Item]) -> Ba
             }
         }
         if let Some(err) = first_err {
-            b.failed.push((it.content, err));
+            b.failed.push((it.content, it.holder, err));
         } else {
-            b.ok.push(it.content);
+            b.ok.push((it.content, it.holder));
         }
     }
     b
@@ -444,6 +445,25 @@ impl Archive {
     /// the ingest a repair touched.
     pub(crate) fn write_baseline(&self, rel_dir: &str) -> Result<()> {
         let files = self.originals().join(rel_dir).join("files");
+        if !files.is_dir() {
+            // Older backups copied only files and omitted an empty `files/` directory on a
+            // 100%-deduplicated or unreadable-only ingest. Only reconstruct `files/` if the
+            // catalog confirms zero `Stored::Here` files belong in this ingest.
+            let expected_here: i64 = self
+                .catalog
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM occurrences o
+                     JOIN ingests i ON i.id = o.ingest
+                     WHERE i.dir = ?1 AND o.stored_in = o.ingest AND o.content IS NOT NULL",
+                    [rel_dir],
+                    |r| r.get(0),
+                )
+                .map_err(tapelib_catalog::Error::from)?;
+            if expected_here == 0 {
+                create_dir_all_durable(&files).map_err(io_at(&files))?;
+            }
+        }
         let mut out: BTreeMap<String, Stat> = BTreeMap::new();
         let mut stack = vec![files.clone()];
         while let Some(d) = stack.pop() {
@@ -504,12 +524,13 @@ impl Archive {
         .map_err(io_at(&b))
     }
 
-    /// Finishes what a crash between the seal event and its follow-up skipped: the stat
-    /// baseline (staging cleanup and the hash list follow in recovery). The baseline is written
-    /// only after the files re-hash correctly, so it never vouches for bytes nobody read.
-    pub(crate) fn finish_sealed(&mut self, rel_dir: &str) -> Result<()> {
+    /// Finishes what a crash between the seal event and its follow-up skipped (or a file-copy
+    /// restore that had no stat baselines yet): verifies stored files uncached, enforces read-only
+    /// (`0444`) modes, and writes the stat baseline. Returns `Ok(true)` if a baseline was written
+    /// (caller exports the hash list once at the end of recovery).
+    pub(crate) fn finish_sealed(&mut self, rel_dir: &str) -> Result<bool> {
         if self.baseline_path(rel_dir).exists() {
-            return Ok(());
+            return Ok(false);
         }
         let ids: Vec<ContentId> = self
             .catalog
@@ -520,28 +541,31 @@ impl Archive {
             .collect();
         let (ok, failed, _, uncached) = self.rehash(&ids)?;
         let good = failed.is_empty();
-        self.record_verification(&Verification {
-            location: self.cfg.location.id.clone(),
-            method: Method::Full,
-            ok,
-            failed: failed.iter().map(|f| f.0).collect(),
-            tool: format!("tapelib-store {} recovery", env!("CARGO_PKG_VERSION")),
-            uncached,
-        })?;
+        if !ids.is_empty() {
+            self.record_verification(&Verification {
+                location: self.cfg.location.id.clone(),
+                method: Method::Full,
+                ok,
+                failed: failed.iter().map(|f| f.0).collect(),
+                tool: format!("tapelib-store {} recovery", env!("CARGO_PKG_VERSION")),
+                uncached,
+            })?;
+        }
         if good {
-            self.write_baseline(rel_dir)?;
-            if let Err(e) = self.export_hash_list() {
-                self.recovery_notes
-                    .push(format!("hash-list export after recovery: {e}"));
+            let files_dir = self.originals().join(rel_dir).join("files");
+            if files_dir.is_dir() {
+                crate::seal::make_read_only(&files_dir).map_err(io_at(&files_dir))?;
             }
+            self.write_baseline(rel_dir)?;
             self.recovery_notes
                 .push(format!("{rel_dir}: finished an interrupted seal follow-up"));
+            Ok(true)
         } else {
             self.recovery_notes.push(format!(
                 "{rel_dir}: files differ after an interrupted seal follow-up: {failed:?}"
             ));
+            Ok(false)
         }
-        Ok(())
     }
 
     fn snapshot_of(&self, ingest: &str) -> Result<Option<String>> {
@@ -705,6 +729,7 @@ impl Archive {
     /// Records what [`FixityPlan::execute`] found: one `fixity.sweep`, one `verification` per
     /// re-hash batch, the run report and a fresh hash list.
     pub fn finish_fixity(&mut self, out: FixityOutcome) -> Result<RunReport> {
+        self.ensure_writable()?;
         let loc = self.cfg.location.id.clone();
         let tool = format!("tapelib-store {}", env!("CARGO_PKG_VERSION"));
         let mut report = RunReport {
@@ -767,18 +792,39 @@ impl Archive {
             }
             None => {}
         }
+        let current_holders: BTreeMap<ContentId, IngestId> = self
+            .catalog
+            .sealed_contents()?
+            .into_iter()
+            .map(|(c, h)| (c, h.ingest))
+            .collect();
         for b in out.batches {
-            report.rehashed += b.ok.len() + b.failed.len();
+            // Discard stale outcomes whose holder was replaced between `plan_fixity` and
+            // `finish_fixity` so an old failing holder can never overwrite a newly re-ingested copy.
+            let ok: Vec<ContentId> =
+                b.ok.into_iter()
+                    .filter(|(c, h)| current_holders.get(c) == Some(h))
+                    .map(|(c, _)| c)
+                    .collect();
+            let failed: Vec<(ContentId, String)> = b
+                .failed
+                .into_iter()
+                .filter(|(c, h, _)| current_holders.get(c) == Some(h))
+                .map(|(c, _, e)| (c, e))
+                .collect();
+            report.rehashed += ok.len() + failed.len();
             report.bytes += b.bytes;
-            report.failed.extend(b.failed.iter().cloned());
-            self.record_verification(&Verification {
-                location: loc.clone(),
-                method: b.method,
-                ok: b.ok,
-                failed: b.failed.iter().map(|f| f.0).collect(),
-                tool: format!("{tool}{}", b.tool_suffix),
-                uncached: b.uncached,
-            })?;
+            report.failed.extend(failed.iter().cloned());
+            if !ok.is_empty() || !failed.is_empty() {
+                self.record_verification(&Verification {
+                    location: loc.clone(),
+                    method: b.method,
+                    ok,
+                    failed: failed.iter().map(|f| f.0).collect(),
+                    tool: format!("{tool}{}", b.tool_suffix),
+                    uncached: b.uncached,
+                })?;
+            }
         }
         let hashed = self.last_rehash(&loc)?;
         report.overdue = self
@@ -826,50 +872,27 @@ impl Archive {
     }
 
     /// `b3sum -c` list of every stored sealed path, relative to the archive root.
+    /// Byte-preserving: valid UTF-8 paths without `\`, `\n`, `\r` are emitted verbatim for
+    /// standard `b3sum -c`; paths with control/escape characters or non-UTF-8 bytes use the
+    /// leading-`\` escaped format (`\\`, `\n`, `\r`, `\xHH`) decoded losslessly by `drill`.
     pub fn hash_list(&self) -> Result<String> {
         let mut rows = self.catalog.sealed_stored_paths()?;
         if rows.is_empty() {
             rows = self.catalog.sealed_contents()?;
         }
-        let paths: Vec<(String, ContentId)> = rows
-            .iter()
-            .map(|(c, h)| {
-                (
-                    format!(
-                        "originals/{}/files/{}",
-                        h.dir,
-                        String::from_utf8_lossy(&h.path)
-                    ),
-                    *c,
-                )
-            })
-            .collect();
-        Ok(tapelib_mhl::b3sum_list(
-            paths.iter().map(|(p, c)| (p.as_str(), c)),
-        ))
+        Ok(format_hash_list(&rows))
     }
 
     /// Writes `fixity/hashlist.b3` (replicated with the archive; `b3sum -c` from the root).
     pub fn export_hash_list(&self) -> Result<PathBuf> {
-        let list = self.hash_list()?;
-        let dir = self.fixity_dir();
-        write_durable(&dir, "hashlist.b3", list.as_bytes()).map_err(io_at(&dir))?;
         let mut rows = self.catalog.sealed_stored_paths()?;
         if rows.is_empty() {
             rows = self.catalog.sealed_contents()?;
         }
-        let ids = rows.iter().fold(String::new(), |mut s, (c, h)| {
-            use std::fmt::Write as _;
-            let _ = writeln!(
-                s,
-                "{c}  originals/{}/files/{}",
-                h.dir,
-                String::from_utf8_lossy(&h.path)
-                    .replace('\\', "\\\\")
-                    .replace('\n', "\\n")
-            );
-            s
-        });
+        let list = format_hash_list(&rows);
+        let ids = format_hash_ids(&rows);
+        let dir = self.fixity_dir();
+        write_durable(&dir, "hashlist.b3", list.as_bytes()).map_err(io_at(&dir))?;
         write_durable(&dir, "hashlist.ids", ids.as_bytes()).map_err(io_at(&dir))?;
         if let Some(key) = self.signing_key() {
             let comment = format!(
@@ -891,6 +914,7 @@ impl Archive {
     pub fn repair(&mut self, c: ContentId, good: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
 
+        self.ensure_writable()?;
         let r = hash_uncached(good).map_err(io_at(good))?;
         if r.digests.id != c {
             return Err(Error::Mismatch {
@@ -1002,4 +1026,102 @@ impl Archive {
             })
         }
     }
+}
+
+/// Losslessly escapes arbitrary Unix path bytes for `hashlist.b3` / `hashlist.ids`.
+///
+/// Valid UTF-8 paths without `\`, `\n`, or `\r` are returned verbatim (`needs_escape = false`)
+/// so standard `b3sum -c` checks them directly. Paths containing escape characters or non-UTF-8
+/// bytes escape `\\`, `\n`, `\r`, and invalid bytes as `\xHH` (`needs_escape = true`), decoded
+/// losslessly by `tapelib_store::drill`.
+#[must_use]
+pub fn escape_b3sum_path(raw: &[u8]) -> (bool, String) {
+    use std::fmt::Write as _;
+    if let Ok(s) = std::str::from_utf8(raw)
+        && !s.contains(['\\', '\n', '\r'])
+    {
+        return (false, s.to_owned());
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut rest = raw;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                for ch in valid.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        other => out.push(other),
+                    }
+                }
+                break;
+            }
+            Err(e) => {
+                let valid = std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or("");
+                for ch in valid.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        other => out.push(other),
+                    }
+                }
+                let bad_len = e.error_len().unwrap_or(rest.len() - e.valid_up_to());
+                for &b in &rest[e.valid_up_to()..e.valid_up_to() + bad_len] {
+                    let _ = write!(out, "\\x{b:02x}");
+                }
+                rest = &rest[e.valid_up_to() + bad_len..];
+            }
+        }
+    }
+    (true, out)
+}
+
+/// Formats a byte-preserving `b3sum -c` hash list for every stored path in `rows` (shared by
+/// `Archive::hash_list`, `Archive::export_hash_list`, and `tape hashlist`).
+#[must_use]
+pub fn format_hash_list(rows: &[(ContentId, tapelib_catalog::Holder)]) -> String {
+    use std::fmt::Write as _;
+    let mut sorted: Vec<(Vec<u8>, ContentId)> = rows
+        .iter()
+        .map(|(c, h)| {
+            let mut full = format!("originals/{}/files/", h.dir).into_bytes();
+            full.extend_from_slice(&h.path);
+            (full, *c)
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    for (raw_path, cid) in sorted {
+        let hex = blake3::Hash::from_bytes(cid.blake3).to_hex();
+        let (escaped, p) = escape_b3sum_path(&raw_path);
+        if escaped {
+            let _ = writeln!(out, "\\{hex}  {p}");
+        } else {
+            let _ = writeln!(out, "{hex}  {p}");
+        }
+    }
+    out
+}
+
+/// Formats a byte-preserving `hashlist.ids` matching `format_hash_list` order.
+#[must_use]
+pub fn format_hash_ids(rows: &[(ContentId, tapelib_catalog::Holder)]) -> String {
+    use std::fmt::Write as _;
+    let mut sorted: Vec<(Vec<u8>, ContentId)> = rows
+        .iter()
+        .map(|(c, h)| {
+            let mut full = format!("originals/{}/files/", h.dir).into_bytes();
+            full.extend_from_slice(&h.path);
+            (full, *c)
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    for (raw_path, cid) in sorted {
+        let (_, p) = escape_b3sum_path(&raw_path);
+        let _ = writeln!(out, "{cid}  {p}");
+    }
+    out
 }

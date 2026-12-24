@@ -500,24 +500,11 @@ fn run(cli: Cli) -> R {
         }
         Cmd::Hashlist { root } => {
             let c = Catalog::open(&root.join("catalog/catalog.db"))?;
-            let rows = c.sealed_contents()?;
-            let paths: Vec<(String, _)> = rows
-                .iter()
-                .map(|(id, h)| {
-                    (
-                        format!(
-                            "originals/{}/files/{}",
-                            h.dir,
-                            String::from_utf8_lossy(&h.path)
-                        ),
-                        *id,
-                    )
-                })
-                .collect();
-            print!(
-                "{}",
-                tapelib_mhl::b3sum_list(paths.iter().map(|(p, c)| (p.as_str(), c)))
-            );
+            let mut rows = c.sealed_stored_paths()?;
+            if rows.is_empty() {
+                rows = c.sealed_contents()?;
+            }
+            print!("{}", tapelib_store::fixity::format_hash_list(&rows));
         }
         Cmd::RestoreDrill {
             from,
