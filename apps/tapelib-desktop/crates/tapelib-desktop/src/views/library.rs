@@ -2235,6 +2235,288 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
             p = p.child(fp_card);
         }
 
+        // Workbench parity cards: Chapters & Select In/Out, Markers, Transcript, Visually Similar
+        let wb = app.clip_workbench.get(&cid);
+        let clip_dur = clip.duration_s;
+
+        // 1. Scene Chapters & In/Out Select Reel controls
+        {
+            let cur_in = app.mark_in_s.unwrap_or(0.0);
+            let cur_out = app.mark_out_s.or(clip_dur).unwrap_or(cur_in + 5.0);
+            let orig_label = orig.clone();
+            let mut ch_card = div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(c(BG_ELEVATED))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_label("Chapters & Selects"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(
+                            chip_button(
+                                "insp-mark-in",
+                                match app.mark_in_s {
+                                    Some(t) => format!("In {t:.1}s"),
+                                    None => "Mark In".to_owned(),
+                                },
+                                app.mark_in_s.is_some(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_mark_in(cid, clip_dur, cx);
+                            })),
+                        )
+                        .child(
+                            chip_button(
+                                "insp-mark-out",
+                                match app.mark_out_s {
+                                    Some(t) => format!("Out {t:.1}s"),
+                                    None => "Mark Out".to_owned(),
+                                },
+                                app.mark_out_s.is_some(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_mark_out(cid, clip_dur, cx);
+                            })),
+                        )
+                        .child(
+                            chip_button("insp-add-select", "+ Select Reel", true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.add_range_to_select(
+                                        cid,
+                                        cur_in,
+                                        cur_out,
+                                        orig_label.clone(),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+            if let Some(wb) = wb
+                && !wb.chapters.is_empty()
+            {
+                for (cidx, ch) in wb.chapters.iter().take(8).enumerate() {
+                    let st_s = ch.start_s;
+                    let en_s = ch.end_s;
+                    let ch_lbl = ch.label.clone();
+                    ch_card = ch_card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                chip_button(
+                                    ("insp-ch", cidx),
+                                    format!(
+                                        "{:.1}s–{:.1}s · {}",
+                                        ch.start_s, ch.end_s, ch.camera_mode
+                                    ),
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.seek_preview_to_s(cid, st_s, clip_dur, cx);
+                                })),
+                            )
+                            .child(
+                                chip_button(("insp-ch-sel", cidx), "+Reel", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.add_range_to_select(
+                                            cid,
+                                            st_s,
+                                            en_s,
+                                            ch_lbl.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            ),
+                    );
+                }
+            }
+            p = p.child(ch_card);
+        }
+
+        // 2. Timecode Markers
+        {
+            let mut mk_card = div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(c(BG_ELEVATED))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(section_label("Timecode Markers"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(
+                            chip_button("mk-good", "+ Good", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.add_quick_marker(cid, clip_dur, "Good", "GREEN", cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            chip_button("mk-cut", "+ Cut", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.add_quick_marker(cid, clip_dur, "Cut", "BLUE", cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            chip_button("mk-fix", "+ Fix", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.add_quick_marker(cid, clip_dur, "Fix", "RED", cx);
+                                }),
+                            ),
+                        ),
+                );
+            if let Some(wb) = wb {
+                for (midx, mk) in wb.markers.iter().take(10).enumerate() {
+                    let st_s = mk.start_s;
+                    let mid = mk.id.clone();
+                    mk_card = mk_card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                chip_button(
+                                    ("insp-mk-jump", midx),
+                                    format!("{:.1}s · {}", mk.start_s, mk.label),
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.seek_preview_to_s(cid, st_s, clip_dur, cx);
+                                })),
+                            )
+                            .child(
+                                chip_button(("insp-mk-del", midx), "×", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.delete_marker(cid, mid.clone(), cx);
+                                    }),
+                                ),
+                            ),
+                    );
+                }
+            }
+            p = p.child(mk_card);
+        }
+
+        // 3. Speech Transcript (Whisper)
+        {
+            let mut tr_card = div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(c(BG_ELEVATED))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_label("Transcript (Whisper)"))
+                        .child(
+                            chip_button("q-whisper", "Queue", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.queue_analyzer_for_clip(cid, "speech.whisper", cx);
+                                }),
+                            ),
+                        ),
+                );
+            if let Some(wb) = wb
+                && !wb.transcript.segments.is_empty()
+            {
+                for (tidx, seg) in wb.transcript.segments.iter().take(12).enumerate() {
+                    let st_s = seg.start_s;
+                    tr_card = tr_card.child(
+                        div()
+                            .id(("insp-tr", tidx))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(c(INK_SECONDARY))
+                            .child(format!("[{:.1}s] {}", seg.start_s, seg.text))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.seek_preview_to_s(cid, st_s, clip_dur, cx);
+                            })),
+                    );
+                }
+            } else {
+                tr_card = tr_card.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c(INK_TERTIARY))
+                        .child("No transcript yet — click Queue to transcribe on worker."),
+                );
+            }
+            p = p.child(tr_card);
+        }
+
+        // 4. Visually Similar Clips (CLIP/SigLIP)
+        {
+            let mut sim_card = div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(c(BG_ELEVATED))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_label("Visually Similar"))
+                        .child(
+                            chip_button("q-visual", "Embed", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.queue_analyzer_for_clip(cid, "visual.embed", cx);
+                                }),
+                            ),
+                        ),
+                );
+            if let Some(wb) = wb
+                && !wb.similar.is_empty()
+            {
+                for (sidx, m) in wb.similar.iter().take(6).enumerate() {
+                    let target_cid = m.content_id;
+                    let target_name = snap
+                        .clips
+                        .iter()
+                        .find(|x| x.id == target_cid)
+                        .map_or_else(|| target_cid.to_string()[..10].to_owned(), |x| x.primary.clone());
+                    sim_card = sim_card.child(
+                        chip_button(
+                            ("insp-sim", sidx),
+                            format!("{target_name} · {:.0}% ({:.1}s)", m.score * 100.0, m.time_s),
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_clip(target_cid, cx);
+                        })),
+                    );
+                }
+            } else {
+                sim_card = sim_card.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c(INK_TERTIARY))
+                        .child("No visual embeddings yet — click Embed to index on GPU worker."),
+                );
+            }
+            p = p.child(sim_card);
+        }
+
         if let Some(local) = local_entry {
             p = p.child(
                 div()

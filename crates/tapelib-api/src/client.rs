@@ -365,6 +365,16 @@ impl Client {
         Self::check(r)?.json().map_err(err)
     }
 
+    /// `PUT`s a JSON body and decodes the JSON response.
+    pub fn put_json<B: serde::Serialize + ?Sized, T: serde::de::DeserializeOwned>(
+        &self,
+        p: &str,
+        body: &B,
+    ) -> Result<T> {
+        let r = self.http.put(self.url(p)).json(body).send().map_err(err)?;
+        Self::check(r)?.json().map_err(err)
+    }
+
     /// `DELETE` (admin; refused for agents).
     pub fn delete(&self, p: &str) -> Result<serde_json::Value> {
         let r = self.http.delete(self.url(p)).send().map_err(err)?;

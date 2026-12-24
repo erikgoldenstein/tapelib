@@ -596,6 +596,106 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         }
     }
 
+    // Select Reels (Rough Cuts) panel — export to OTIO/FCP7 or render directly on g0
+    let mut selects_card = panel()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(section_label("Select Reels (Rough Cuts & NLE Export)"));
+    if let Some(snap) = &app.snapshot
+        && !snap.selects.is_empty()
+    {
+        for (ridx, reel) in snap.selects.iter().enumerate() {
+            let rid_otio = reel.id.clone();
+            let rname_otio = reel.name.clone();
+            let rid_xml = reel.id.clone();
+            let rname_xml = reel.name.clone();
+            let rid_ren = reel.id.clone();
+            let rname_ren = reel.name.clone();
+            let rid_del = reel.id.clone();
+            let rname_del = reel.name.clone();
+            selects_card = selects_card.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(c(BG_ELEVATED))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(INK_PRIMARY))
+                                    .child(reel.name.clone()),
+                            )
+                            .child(muted_pill(format!("{} subclips", reel.items.len()))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                secondary_button(("sel-otio", ridx), "Export .otio", busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.export_select_reel(
+                                            rid_otio.clone(),
+                                            rname_otio.clone(),
+                                            "otio",
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                secondary_button(("sel-xml", ridx), "Export FCP7 .xml", busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.export_select_reel(
+                                            rid_xml.clone(),
+                                            rname_xml.clone(),
+                                            "fcp7",
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                primary_button(("sel-render", ridx), "Render Full-Res", busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.render_select_reel(
+                                            rid_ren.clone(),
+                                            rname_ren.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                secondary_button(("sel-del", ridx), "Delete", busy).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.delete_select_reel(
+                                            rid_del.clone(),
+                                            rname_del.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            ),
+                    ),
+            );
+        }
+    } else {
+        selects_card = selects_card.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(c(INK_TERTIARY))
+                .child("No Select reels yet. Use Mark In / Mark Out → + Select Reel in the Library inspector to assemble rough cuts."),
+        );
+    }
+
     // Send timeline & renders section
     let mut edit_card = panel()
         .flex()
@@ -696,6 +796,7 @@ pub fn render(app: &TapelibApp, cx: &mut Context<TapelibApp>) -> AnyElement {
         .child(bench_card)
         .child(project_pools)
         .child(local_list)
+        .child(selects_card)
         .child(edit_card)
         .into_any_element()
 }

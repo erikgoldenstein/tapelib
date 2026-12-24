@@ -229,6 +229,99 @@ pub struct AnalyzersOverview {
     pub analyzers: Vec<AnalyzerInfo>,
 }
 
+/// One indexed speech transcript segment from `GET /v1/contents/{cid}/transcript`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TranscriptSegmentDto {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+}
+
+/// `GET /v1/contents/{cid}/transcript` response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClipTranscriptDto {
+    #[serde(default)]
+    pub segments: Vec<TranscriptSegmentDto>,
+    #[serde(default)]
+    pub visual_tags: Vec<String>,
+    #[serde(default)]
+    pub full_text: String,
+}
+
+/// One visually similar clip match from `GET /v1/contents/{cid}/similar`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualMomentMatchDto {
+    pub content_id: ContentId,
+    pub time_s: f64,
+    pub score: f32,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// One auto-derived scene chapter from `GET /v1/contents/{cid}/chapters`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneChapterDto {
+    pub index: u32,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub duration_s: f64,
+    pub label: String,
+    #[serde(default)]
+    pub camera_mode: String,
+    #[serde(default)]
+    pub has_impact: bool,
+}
+
+/// One timecode-pinned clip marker from `GET /v1/contents/{cid}/markers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipMarkerDto {
+    pub id: String,
+    pub content_id: ContentId,
+    pub start_s: f64,
+    #[serde(default)]
+    pub duration_s: f64,
+    pub label: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+/// One subclip inside a Select reel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectItemDto {
+    #[serde(default)]
+    pub id: String,
+    pub content_id: ContentId,
+    pub start_s: f64,
+    pub end_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One saved Select reel from `GET /v1/selects`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectReelDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub items: Vec<SelectItemDto>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 /// Full snapshot fetched for the desktop UI or NLE bridge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
@@ -245,6 +338,8 @@ pub struct LibrarySnapshot {
     pub workers: WorkersStatus,
     #[serde(default)]
     pub work_overview: WorkOverview,
+    #[serde(default)]
+    pub selects: Vec<SelectReelDto>,
     pub ingests: Vec<IngestStatus>,
     pub projects: Vec<ProjectSent>,
     pub waiting_renders: Vec<ContentId>,
@@ -332,7 +427,23 @@ impl Session {
             .get(&format!("/v1/contents/{content}/transcript"))?)
     }
 
+    pub fn fetch_clip_transcript_typed(&self, content: ContentId) -> Result<ClipTranscriptDto> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/transcript"))?)
+    }
+
     pub fn fetch_clip_similar(&self, content: ContentId, limit: usize) -> Result<serde_json::Value> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/similar?limit={limit}"))?)
+    }
+
+    pub fn fetch_clip_similar_typed(
+        &self,
+        content: ContentId,
+        limit: usize,
+    ) -> Result<Vec<VisualMomentMatchDto>> {
         Ok(self
             .client
             .get(&format!("/v1/contents/{content}/similar?limit={limit}"))?)
@@ -344,7 +455,19 @@ impl Session {
             .get(&format!("/v1/contents/{content}/chapters"))?)
     }
 
+    pub fn fetch_clip_chapters_typed(&self, content: ContentId) -> Result<Vec<SceneChapterDto>> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/chapters"))?)
+    }
+
     pub fn fetch_clip_markers(&self, content: ContentId) -> Result<serde_json::Value> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/markers"))?)
+    }
+
+    pub fn fetch_clip_markers_typed(&self, content: ContentId) -> Result<Vec<ClipMarkerDto>> {
         Ok(self
             .client
             .get(&format!("/v1/contents/{content}/markers"))?)
@@ -360,6 +483,27 @@ impl Session {
             .post_json(&format!("/v1/contents/{content}/markers"), body)?)
     }
 
+    pub fn delete_clip_marker(&self, content: ContentId, marker_id: &str) -> Result<()> {
+        let _ = self.client.delete(&format!(
+            "/v1/contents/{content}/markers/{}",
+            pct_encode(marker_id)
+        ))?;
+        Ok(())
+    }
+
+    pub fn enqueue_analysis(&self, content: ContentId, analyzer: &str, force: bool) -> Result<()> {
+        let _: serde_json::Value = self.client.post_json(
+            "/v1/analysis/jobs",
+            &serde_json::json!({
+                "content": content.to_string(),
+                "analyzer": analyzer,
+                "force": force,
+                "priority": 50
+            }),
+        )?;
+        Ok(())
+    }
+
     pub fn search_clips_json(&self, q: &str, tag: Option<&str>) -> Result<serde_json::Value> {
         let mut path = format!("/v1/clips/search?q={}", pct_encode(q));
         if let Some(t) = tag
@@ -373,6 +517,46 @@ impl Session {
 
     pub fn selects(&self) -> Result<serde_json::Value> {
         Ok(self.client.get("/v1/selects")?)
+    }
+
+    pub fn selects_typed(&self) -> Result<Vec<SelectReelDto>> {
+        Ok(self.client.get("/v1/selects")?)
+    }
+
+    pub fn create_select_reel(
+        &self,
+        name: &str,
+        items: &[SelectItemDto],
+    ) -> Result<SelectReelDto> {
+        Ok(self.client.post_json(
+            "/v1/selects",
+            &serde_json::json!({ "name": name, "items": items }),
+        )?)
+    }
+
+    pub fn update_select_reel_items(
+        &self,
+        reel_id: &str,
+        items: &[SelectItemDto],
+    ) -> Result<SelectReelDto> {
+        Ok(self.client.put_json(
+            &format!("/v1/selects/{}", pct_encode(reel_id)),
+            &serde_json::json!({ "items": items }),
+        )?)
+    }
+
+    pub fn render_select_reel(&self, reel_id: &str) -> Result<ProjectSent> {
+        Ok(self.client.post_json(
+            &format!("/v1/selects/{}/render", pct_encode(reel_id)),
+            &serde_json::json!({}),
+        )?)
+    }
+
+    pub fn delete_select_reel(&self, reel_id: &str) -> Result<()> {
+        let _ = self
+            .client
+            .delete(&format!("/v1/selects/{}", pct_encode(reel_id)))?;
+        Ok(())
     }
 
     pub fn export_select_bytes(&self, reel_id: &str, format: &str) -> Result<Vec<u8>> {
@@ -441,6 +625,7 @@ impl Session {
         let analyzers = self.analyzers_overview().unwrap_or_default();
         let workers = self.workers_status().unwrap_or_default();
         let work_overview = self.work_overview().unwrap_or_default();
+        let selects = self.selects_typed().unwrap_or_default();
         let mut ingests = self.ingests()?;
         ingests.sort_by(|a, b| b.id.cmp(&a.id));
         let projects = self.projects()?;
@@ -455,6 +640,7 @@ impl Session {
             analyzers,
             workers,
             work_overview,
+            selects,
             ingests,
             projects,
             waiting_renders,

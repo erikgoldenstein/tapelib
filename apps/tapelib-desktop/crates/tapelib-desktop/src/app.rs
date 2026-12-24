@@ -32,7 +32,10 @@ use tapelib_workbench::proxy::{
     ProxyColor, ProxyGop, ProxyProgress, ProxyScale, ProxySpec, ProxySwitchReport, ProxyTarget,
     SystemBenchmark,
 };
-use tapelib_workbench::session::{LibrarySnapshot, Session, TagIndex};
+use tapelib_workbench::session::{
+    ClipMarkerDto, ClipTranscriptDto, LibrarySnapshot, SceneChapterDto, SelectItemDto, Session,
+    TagIndex, VisualMomentMatchDto,
+};
 
 use crate::scrub::{
     BoundsKey, BoundsMap, ScrubSprite, bgra_frame_to_render_image, decode_sprite_sheet, x_frac,
@@ -101,6 +104,14 @@ pub struct ActivePreview {
     pub source_label: &'static str,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ClipWorkbenchExtras {
+    pub transcript: ClipTranscriptDto,
+    pub similar: Vec<VisualMomentMatchDto>,
+    pub chapters: Vec<SceneChapterDto>,
+    pub markers: Vec<ClipMarkerDto>,
+}
+
 pub enum BgEvent {
     Snapshot(Box<Result<LibrarySnapshot, String>>),
     TagsUpdated(Result<(TagIndex, String), String>),
@@ -109,7 +120,11 @@ pub enum BgEvent {
     ScrubFrame(ContentId, usize, usize, Arc<RenderImage>),
     Sprite(ContentId, Option<ScrubSprite>),
     ClipAnalysis(ContentId, Result<ClipAnalysis, String>),
-    ClipExtras(ContentId, Option<ClipFields>, Vec<Proposal>),
+    ClipExtras(
+        ContentId,
+        Box<(Option<ClipFields>, Vec<Proposal>, ClipWorkbenchExtras)>,
+    ),
+    ActionDone(Result<String, String>, Option<ContentId>, bool),
     ProposalDecided(ContentId, Result<Proposal, String>),
     PreviewStarted(
         ContentId,
@@ -164,7 +179,10 @@ pub struct TapelibApp {
     pub analysis_in_flight: HashSet<ContentId>,
     pub clip_fields: HashMap<ContentId, ClipFields>,
     pub clip_proposals: HashMap<ContentId, Vec<Proposal>>,
+    pub clip_workbench: HashMap<ContentId, ClipWorkbenchExtras>,
     pub extras_in_flight: HashSet<ContentId>,
+    pub mark_in_s: Option<f64>,
+    pub mark_out_s: Option<f64>,
     pub hover_scrub: Option<HoverScrub>,
     pub inspector_scrub_frac: Option<f32>,
     pub preview_player: Option<ActivePreview>,
@@ -320,7 +338,10 @@ impl TapelibApp {
             analysis_in_flight: HashSet::new(),
             clip_fields: HashMap::new(),
             clip_proposals: HashMap::new(),
+            clip_workbench: HashMap::new(),
             extras_in_flight: HashSet::new(),
+            mark_in_s: None,
+            mark_out_s: None,
             hover_scrub: None,
             inspector_scrub_frac: None,
             preview_player: None,
@@ -563,13 +584,29 @@ impl TapelibApp {
                     }
                 }
             }
-            BgEvent::ClipExtras(cid, fields, proposals) => {
+            BgEvent::ClipExtras(cid, boxed) => {
+                let (fields, proposals, wb) = *boxed;
                 self.extras_in_flight.remove(&cid);
                 if let Some(f) = fields {
                     self.clip_fields.insert(cid, f);
                 }
                 self.clip_proposals.insert(cid, proposals);
+                self.clip_workbench.insert(cid, wb);
             }
+            BgEvent::ActionDone(res, refresh_cid, refresh_snap) => match res {
+                Ok(msg) => {
+                    self.notice = Some(Notice::Info(msg));
+                    if let Some(cid) = refresh_cid {
+                        self.ensure_clip_extras(cid, true);
+                    }
+                    if refresh_snap {
+                        self.refresh_snapshot(cx);
+                    }
+                }
+                Err(e) => {
+                    self.notice = Some(Notice::Error(e));
+                }
+            },
             BgEvent::ProposalDecided(cid, res) => match res {
                 Ok(p) => {
                     self.notice = Some(Notice::Info(format!(
@@ -942,6 +979,8 @@ impl TapelibApp {
         if self.selected_clip != Some(cid) {
             self.selected_clip = Some(cid);
             self.inspector_scrub_frac = None;
+            self.mark_in_s = None;
+            self.mark_out_s = None;
             if self.preview_player.as_ref().is_some_and(|p| p.cid != cid) {
                 self.preview_player = None;
             }
@@ -981,22 +1020,262 @@ impl TapelibApp {
         if self.extras_in_flight.contains(&cid) {
             return;
         }
-        if !force && self.clip_fields.contains_key(&cid) && self.clip_proposals.contains_key(&cid) {
+        if !force
+            && self.clip_fields.contains_key(&cid)
+            && self.clip_proposals.contains_key(&cid)
+            && self.clip_workbench.contains_key(&cid)
+        {
             return;
         }
         self.extras_in_flight.insert(cid);
         let cfg = self.current_cfg();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let (fields, proposals) = match Session::connect(cfg) {
+            let (fields, proposals, wb) = match Session::connect(cfg) {
                 Ok(s) => (
                     s.fetch_clip_fields(cid).ok(),
                     s.fetch_proposals(cid).unwrap_or_default(),
+                    ClipWorkbenchExtras {
+                        transcript: s.fetch_clip_transcript_typed(cid).unwrap_or_default(),
+                        similar: s.fetch_clip_similar_typed(cid, 8).unwrap_or_default(),
+                        chapters: s.fetch_clip_chapters_typed(cid).unwrap_or_default(),
+                        markers: s.fetch_clip_markers_typed(cid).unwrap_or_default(),
+                    },
                 ),
-                Err(_) => (None, Vec::new()),
+                Err(_) => (None, Vec::new(), ClipWorkbenchExtras::default()),
             };
-            let _ = tx.send(BgEvent::ClipExtras(cid, fields, proposals));
+            let _ = tx.send(BgEvent::ClipExtras(cid, Box::new((fields, proposals, wb))));
         });
+    }
+
+    pub fn current_playhead_s(&self, cid: ContentId, duration_s: Option<f64>) -> f64 {
+        if let Some(p) = &self.preview_player
+            && p.cid == cid
+        {
+            return p.position_s.max(0.0);
+        }
+        self.inspector_scrub_frac
+            .zip(duration_s)
+            .map_or(0.0, |(f, d)| (f64::from(f) * d).max(0.0))
+    }
+
+    pub fn seek_preview_to_s(
+        &mut self,
+        cid: ContentId,
+        target_s: f64,
+        duration_s: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        let t = target_s.max(0.0);
+        if let Some(dur) = duration_s
+            && dur > 0.0
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.inspector_scrub_frac = Some((t / dur).clamp(0.0, 1.0) as f32);
+            }
+        }
+        let muted = self.preview_player.as_ref().is_some_and(|p| p.muted);
+        self.start_preview_at(cid, t, muted, cx);
+    }
+
+    pub fn queue_analyzer_for_clip(
+        &mut self,
+        cid: ContentId,
+        analyzer: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.enqueue_analysis(cid, analyzer, true))
+                .map(|()| format!("Queued {analyzer} for clip"))
+                .map_err(|e| format!("Could not queue {analyzer}: {e}"));
+            let _ = tx.send(BgEvent::ActionDone(res, Some(cid), true));
+        });
+        cx.notify();
+    }
+
+    pub fn add_quick_marker(
+        &mut self,
+        cid: ContentId,
+        duration_s: Option<f64>,
+        label: &'static str,
+        color: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let start_s = self.current_playhead_s(cid, duration_s);
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let body = serde_json::json!({
+                "start_s": start_s,
+                "duration_s": 0.0,
+                "label": label,
+                "note": "",
+                "color": color,
+            });
+            let res = Session::connect(cfg)
+                .and_then(|s| s.create_clip_marker(cid, &body))
+                .map(|_| format!("Added '{label}' marker at {start_s:.1}s"))
+                .map_err(|e| format!("Add marker failed: {e}"));
+            let _ = tx.send(BgEvent::ActionDone(res, Some(cid), false));
+        });
+        cx.notify();
+    }
+
+    pub fn delete_marker(&mut self, cid: ContentId, marker_id: String, cx: &mut Context<Self>) {
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.delete_clip_marker(cid, &marker_id))
+                .map(|()| "Removed clip marker".to_owned())
+                .map_err(|e| format!("Remove marker failed: {e}"));
+            let _ = tx.send(BgEvent::ActionDone(res, Some(cid), false));
+        });
+        cx.notify();
+    }
+
+    pub fn set_mark_in(&mut self, cid: ContentId, duration_s: Option<f64>, cx: &mut Context<Self>) {
+        let t = self.current_playhead_s(cid, duration_s);
+        self.mark_in_s = Some(t);
+        if self.mark_out_s.is_some_and(|o| o <= t) {
+            self.mark_out_s = None;
+        }
+        cx.notify();
+    }
+
+    pub fn set_mark_out(
+        &mut self,
+        cid: ContentId,
+        duration_s: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.current_playhead_s(cid, duration_s);
+        self.mark_out_s = Some(t);
+        if self.mark_in_s.is_some_and(|i| i >= t) {
+            self.mark_in_s = Some(0.0);
+        }
+        cx.notify();
+    }
+
+    pub fn add_range_to_select(
+        &mut self,
+        cid: ContentId,
+        start_s: f64,
+        end_s: f64,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let s_clamped = start_s.max(0.0);
+        let e_clamped = if end_s > s_clamped + 0.1 {
+            end_s
+        } else {
+            s_clamped + 3.0
+        };
+        let existing_reel = self
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.selects.first().cloned());
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let item = SelectItemDto {
+                id: String::new(),
+                content_id: cid,
+                start_s: s_clamped,
+                end_s: e_clamped,
+                label: Some(label),
+                note: None,
+            };
+            let res = Session::connect(cfg)
+                .and_then(|s| match existing_reel {
+                    Some(mut reel) => {
+                        reel.items.push(item);
+                        let updated = s.update_select_reel_items(&reel.id, &reel.items)?;
+                        Ok(format!(
+                            "Added {s_clamped:.1}s–{e_clamped:.1}s to Select reel '{}'",
+                            updated.name
+                        ))
+                    }
+                    None => {
+                        let created = s.create_select_reel("Selects", &[item])?;
+                        Ok(format!(
+                            "Created Select reel '{}' with {s_clamped:.1}s–{e_clamped:.1}s",
+                            created.name
+                        ))
+                    }
+                })
+                .map_err(|e| format!("Add to Select reel failed: {e}"));
+            let _ = tx.send(BgEvent::ActionDone(res, None, true));
+        });
+        cx.notify();
+    }
+
+    pub fn export_select_reel(
+        &mut self,
+        reel_id: String,
+        reel_name: String,
+        fmt: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.current_cfg();
+        let out_dir = cfg.proxy_dir.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let ext = if fmt == "fcp7" { "xml" } else { "otio" };
+            let slug: String = reel_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let slug = slug.trim_matches('-');
+            let base = if slug.is_empty() { "selects" } else { slug };
+            let out_path = out_dir.join(format!("{base}.{ext}"));
+            let res = Session::connect(cfg)
+                .and_then(|s| s.export_select_bytes(&reel_id, fmt))
+                .and_then(|bytes| {
+                    std::fs::create_dir_all(&out_dir)?;
+                    std::fs::write(&out_path, bytes)?;
+                    Ok(format!("Exported timeline to {}", out_path.display()))
+                })
+                .map_err(|e| format!("Export failed: {e}"));
+            let _ = tx.send(BgEvent::ActionDone(res, None, false));
+        });
+        cx.notify();
+    }
+
+    pub fn render_select_reel(&mut self, reel_id: String, reel_name: String, cx: &mut Context<Self>) {
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.render_select_reel(&reel_id))
+                .map(|_| format!("Queued full-res render for Select reel '{reel_name}'"))
+                .map_err(|e| format!("Render select failed: {e}"));
+            let _ = tx.send(BgEvent::ActionDone(res, None, true));
+        });
+        cx.notify();
+    }
+
+    pub fn delete_select_reel(&mut self, reel_id: String, reel_name: String, cx: &mut Context<Self>) {
+        let cfg = self.current_cfg();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = Session::connect(cfg)
+                .and_then(|s| s.delete_select_reel(&reel_id))
+                .map(|()| format!("Deleted Select reel '{reel_name}'"))
+                .map_err(|e| format!("Delete select failed: {e}"));
+            let _ = tx.send(BgEvent::ActionDone(res, None, true));
+        });
+        cx.notify();
     }
 
     pub fn accept_proposal(&mut self, cid: ContentId, proposal_id: String, cx: &mut Context<Self>) {

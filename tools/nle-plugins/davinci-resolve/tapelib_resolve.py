@@ -308,11 +308,262 @@ def send_active_resolve_timeline(client: BridgeClient) -> dict:
     return client.send_project(str(out_path), name=name)
 
 
+def get_fusion(resolve):
+    """Returns the Fusion handle for native Resolve UIManager dialogs."""
+    if "fusion" in globals() and globals()["fusion"] is not None:
+        return globals()["fusion"]
+    if resolve is not None:
+        try:
+            return resolve.Fusion()
+        except Exception:
+            return None
+    return None
+
+
+def launch_resolve_ui(client: BridgeClient, resolve) -> None:
+    """Native DaVinci Resolve UIManager dialog (macOS & Linux)."""
+    fusion = get_fusion(resolve)
+    bmd_mod = globals().get("bmd")
+    if bmd_mod is None:
+        try:
+            import DaVinciResolveScript as dvr  # type: ignore
+
+            bmd_mod = getattr(dvr, "bmd", None)
+        except Exception:
+            bmd_mod = None
+    if fusion is None or bmd_mod is None or not hasattr(fusion, "UIManager"):
+        print(json.dumps(client.status(), indent=2))
+        return
+
+    ui = fusion.UIManager
+    disp = bmd_mod.UIDispatcher(ui)
+
+    shoots = client.shoots() or []
+    selects = client.selects() or []
+    state = {
+        "shoots": shoots,
+        "selects": selects,
+        "search_hits": [],
+    }
+
+    win = disp.AddWindow(
+        {
+            "ID": "TapelibWin",
+            "WindowTitle": "Tapelib — Proxy, Search & Select Reels",
+            "Geometry": [140, 120, 680, 560],
+        },
+        [
+            ui.VGroup(
+                {"Spacing": 8},
+                [
+                    ui.Label(
+                        {
+                            "ID": "Header",
+                            "Text": "Tapelib Bridge Connected — Import Proxies, Markers & Select Reels",
+                            "Weight": 0,
+                        }
+                    ),
+                    ui.HGroup(
+                        {"Weight": 0, "Spacing": 6},
+                        [
+                            ui.Label({"Text": "Shoot:", "Weight": 0.2}),
+                            ui.ComboBox({"ID": "ShootCombo", "Weight": 1.0}),
+                            ui.Button({"ID": "BtnImportShoot", "Text": "Import Shoot + Markers", "Weight": 0.45}),
+                        ],
+                    ),
+                    ui.HGroup(
+                        {"Weight": 0, "Spacing": 6},
+                        [
+                            ui.Label({"Text": "Select Reel:", "Weight": 0.2}),
+                            ui.ComboBox({"ID": "SelectCombo", "Weight": 1.0}),
+                            ui.Button({"ID": "BtnImportSelect", "Text": "Import .otio + Proxies", "Weight": 0.45}),
+                        ],
+                    ),
+                    ui.HGroup(
+                        {"Weight": 0, "Spacing": 6},
+                        [
+                            ui.LineEdit(
+                                {
+                                    "ID": "SearchInput",
+                                    "PlaceholderText": 'Search (e.g. said:"hello", visual:sunset, #project)...',
+                                    "Weight": 1.0,
+                                }
+                            ),
+                            ui.Button({"ID": "BtnSearch", "Text": "Search", "Weight": 0.2}),
+                            ui.Button({"ID": "BtnImportHits", "Text": "Import Hits", "Weight": 0.25}),
+                        ],
+                    ),
+                    ui.Tree(
+                        {
+                            "ID": "SearchTree",
+                            "SortingEnabled": True,
+                            "Events": {"ItemDoubleClicked": True},
+                            "Weight": 1.2,
+                        }
+                    ),
+                    ui.HGroup(
+                        {"Weight": 0, "Spacing": 8},
+                        [
+                            ui.Button({"ID": "BtnPushMarkers", "Text": "Push Resolve Markers → Tapelib"}),
+                            ui.Button({"ID": "BtnSendTimeline", "Text": "Export Active Timeline → Render on Tapelib"}),
+                            ui.Button({"ID": "BtnRefresh", "Text": "Refresh"}),
+                        ],
+                    ),
+                    ui.TextEdit(
+                        {
+                            "ID": "StatusLog",
+                            "ReadOnly": True,
+                            "PlaceholderText": "Activity log...",
+                            "Weight": 0.7,
+                        }
+                    ),
+                ],
+            )
+        ],
+    )
+
+    itm = win.GetItems()
+    tree = itm["SearchTree"]
+    tree.SetHeaderLabels(["Clip / File", "Match", "Content ID"])
+    tree.ColumnWidth[0] = 280
+    tree.ColumnWidth[1] = 220
+    tree.ColumnWidth[2] = 140
+
+    def log(msg: str) -> None:
+        cur = itm["StatusLog"].PlainText or ""
+        itm["StatusLog"].PlainText = f"{cur}{msg}\n" if cur else f"{msg}\n"
+
+    def populate_lists() -> None:
+        itm["ShootCombo"].Clear()
+        for s in state["shoots"]:
+            label = s.get("title") or s.get("date") or str(s.get("id", ""))[:12]
+            cnt = len(s.get("clips", [])) if isinstance(s.get("clips"), list) else s.get("count", "")
+            itm["ShootCombo"].AddItem(f"{label} ({cnt} clips)")
+        itm["SelectCombo"].Clear()
+        for r in state["selects"]:
+            rname = r.get("name") or r.get("id", "reel")
+            rcnt = len(r.get("items", [])) if isinstance(r.get("items"), list) else 0
+            itm["SelectCombo"].AddItem(f"{rname} ({rcnt} ranges)")
+
+    populate_lists()
+    log(f"Loaded {len(shoots)} shoot(s) and {len(selects)} select reel(s).")
+
+    def on_close(_ev):
+        disp.ExitLoop()
+
+    def on_refresh(_ev):
+        try:
+            state["shoots"] = client.shoots() or []
+            state["selects"] = client.selects() or []
+            populate_lists()
+            log(f"Refreshed: {len(state['shoots'])} shoots, {len(state['selects'])} select reels.")
+        except Exception as exc:
+            log(f"Refresh error: {exc}")
+
+    def on_import_shoot(_ev):
+        idx = itm["ShootCombo"].CurrentIndex
+        if idx < 0 or idx >= len(state["shoots"]):
+            log("No shoot selected.")
+            return
+        shoot = state["shoots"][idx]
+        sid = str(shoot.get("id", ""))
+        title = shoot.get("title") or sid[:8]
+        try:
+            log(f"Checking out proxies for shoot '{title}'...")
+            rep = client.checkout(shoot_id=sid)
+            res = import_checkout_into_resolve(client, rep, f"Tapelib - {title}")
+            log(f"Imported {res.get('imported_clips', 0)} clips and {res.get('markers_applied', 0)} markers into bin '{res.get('bin')}'.")
+        except Exception as exc:
+            log(f"Import shoot failed: {exc}")
+
+    def on_import_select(_ev):
+        idx = itm["SelectCombo"].CurrentIndex
+        if idx < 0 or idx >= len(state["selects"]):
+            log("No select reel selected.")
+            return
+        reel = state["selects"][idx]
+        rid = str(reel.get("id", ""))
+        try:
+            log(f"Checking out select reel '{reel.get('name', rid)}'...")
+            res = import_select_into_resolve(client, rid)
+            log(
+                f"Imported {res.get('imported_clips', 0)} clips, {res.get('markers_applied', 0)} markers, "
+                f"timeline imported={res.get('timeline_imported')} ({res.get('timeline_path')})."
+            )
+        except Exception as exc:
+            log(f"Import select failed: {exc}")
+
+    def on_search(_ev):
+        q = (itm["SearchInput"].Text or "").strip()
+        if not q:
+            return
+        try:
+            hits = client.search(q) or []
+            state["search_hits"] = hits
+            tree.Clear()
+            for h in hits[:60]:
+                row = tree.NewItem()
+                clip = h.get("clip", h)
+                row.Text[0] = str(clip.get("primary") or clip.get("name") or h.get("content_id", ""))
+                row.Text[1] = str(h.get("snippet") or h.get("reason") or h.get("score") or "")
+                row.Text[2] = str(clip.get("id") or h.get("content_id") or "")
+                tree.AddTopLevelItem(row)
+            log(f"Search '{q}' returned {len(hits)} hit(s).")
+        except Exception as exc:
+            log(f"Search error: {exc}")
+
+    def on_import_hits(_ev):
+        cids = []
+        for h in state["search_hits"][:40]:
+            clip = h.get("clip", h)
+            cid = clip.get("id") or h.get("content_id")
+            if cid and cid not in cids:
+                cids.append(str(cid))
+        if not cids:
+            log("Run a search first to import matching clips.")
+            return
+        try:
+            q = (itm["SearchInput"].Text or "Search").strip()[:24]
+            rep = client.checkout(contents=cids)
+            res = import_checkout_into_resolve(client, rep, f"Tapelib Search - {q}")
+            log(f"Imported {res.get('imported_clips', 0)} search hit(s) and {res.get('markers_applied', 0)} markers.")
+        except Exception as exc:
+            log(f"Import hits failed: {exc}")
+
+    def on_push_markers(_ev):
+        try:
+            res = push_resolve_markers_to_tapelib(client)
+            log(f"Pushed {res.get('pushed_markers', 0)} new marker(s) from Resolve to Tapelib.")
+        except Exception as exc:
+            log(f"Push markers failed: {exc}")
+
+    def on_send_timeline(_ev):
+        try:
+            res = send_active_resolve_timeline(client)
+            log(f"Queued full-res render on Tapelib: {json.dumps(res)}")
+        except Exception as exc:
+            log(f"Send timeline failed: {exc}")
+
+    win.On.TapelibWin.Close = on_close
+    win.On.BtnRefresh.Clicked = on_refresh
+    win.On.BtnImportShoot.Clicked = on_import_shoot
+    win.On.BtnImportSelect.Clicked = on_import_select
+    win.On.BtnSearch.Clicked = on_search
+    win.On.BtnImportHits.Clicked = on_import_hits
+    win.On.BtnPushMarkers.Clicked = on_push_markers
+    win.On.BtnSendTimeline.Clicked = on_send_timeline
+
+    win.Show()
+    disp.RunLoop()
+    win.Hide()
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Tapelib DaVinci Resolve Bridge CLI")
+    ap = argparse.ArgumentParser(description="Tapelib DaVinci Resolve Bridge CLI & UI")
     ap.add_argument("--bridge-json", type=Path, default=None, help="Override tapelib-bridge.json path")
     sub = ap.add_subparsers(dest="cmd")
 
+    sub.add_parser("ui", help="Launch native DaVinci Resolve UIManager dialog")
     sub.add_parser("status", help="Show Tapelib bridge status")
     sub.add_parser("shoots", help="List Tapelib shoots")
     sub.add_parser("selects", help="List Tapelib Select reels")
@@ -333,7 +584,15 @@ def main() -> None:
     args = ap.parse_args()
     client = BridgeClient(args.bridge_json)
 
-    if args.cmd in (None, "status"):
+    if args.cmd == "ui":
+        launch_resolve_ui(client, get_resolve())
+    elif args.cmd is None:
+        resolve = get_resolve()
+        if resolve is not None and get_fusion(resolve) is not None:
+            launch_resolve_ui(client, resolve)
+        else:
+            print(json.dumps(client.status(), indent=2))
+    elif args.cmd == "status":
         print(json.dumps(client.status(), indent=2))
     elif args.cmd == "shoots":
         print(json.dumps(client.shoots(), indent=2))
