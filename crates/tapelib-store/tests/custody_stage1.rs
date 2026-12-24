@@ -267,3 +267,144 @@ fn bug1d_adopt_sealed_rehashes_and_journals_unknown_sealed_ingest() {
     assert!(a.read_only().is_none(), "{:?}", a.read_only());
     assert_eq!(a.catalog().sealed_contents().unwrap().len(), 8);
 }
+
+/// Bug 2A: identical repeated offer entries are idempotent no-ops (browser pause/resume safe),
+/// while conflicting duplicate paths are rejected cleanly without locking the archive.
+#[test]
+fn bug2a_duplicate_offer_identical_noop_and_conflicting_rejected() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+
+    let id = a
+        .begin(
+            "card",
+            tapelib_core::ingest::CarrierFacts::default(),
+            AgentClock::default(),
+            true,
+        )
+        .unwrap();
+    a.scanned(
+        id,
+        tapelib_core::ingest::WalkAccounting {
+            walked: 1,
+            files: 1,
+            dirs: 0,
+            symlinks: 0,
+            errors: 0,
+            excluded: 0,
+        },
+        vec![],
+    )
+    .unwrap();
+
+    let payload = b"clip-one-bytes";
+    let d1 = tapelib_io::digests_of(payload);
+    let o1 = tapelib_core::wire::Offered {
+        path: b"DCIM/CLIP.MOV".to_vec(),
+        size: payload.len() as u64,
+        mtime_ns: Some(1_700_000_000_000_000_000),
+        digests: Some(d1),
+        error: None,
+    };
+
+    // First offer + identical retry via append=true must be a no-op (not duplicate!).
+    a.offer_batch(id, vec![o1.clone()], false).unwrap();
+    a.offer_batch(id, vec![o1.clone()], true).unwrap();
+
+    // Conflicting duplicate path (different content) must be rejected cleanly.
+    let d2 = tapelib_io::digests_of(b"different-bytes!");
+    let o_conflict = tapelib_core::wire::Offered {
+        path: b"DCIM/CLIP.MOV".to_vec(),
+        size: 16,
+        mtime_ns: Some(1_700_000_000_000_000_000),
+        digests: Some(d2),
+        error: None,
+    };
+    let err = a.offer_batch(id, vec![o_conflict], true);
+    assert!(err.is_err(), "conflicting duplicate offer path must be rejected");
+    assert!(a.read_only().is_none(), "archive must stay writable");
+
+    // Upload the single unique content and stage -> must succeed without UNIQUE constraint error!
+    a.receive(d1.id, 0, &payload[..]).unwrap();
+    let manifest = a.staged(id).unwrap();
+    assert_eq!(manifest.files.len(), 1);
+    assert!(a.read_only().is_none());
+}
+
+/// Bug 2B: if catalog apply fails inside `record()`, nothing is written to the journal, the
+/// archive stays writable, and deleting + rebuilding the catalog succeeds cleanly.
+#[test]
+fn bug2b_catalog_apply_failure_does_not_poison_journal_or_lock_archive() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let id;
+    let payload = b"dup-test-bytes";
+    let d = tapelib_io::digests_of(payload);
+    {
+        let mut a = open(&root);
+        id = a
+            .begin(
+                "card",
+                tapelib_core::ingest::CarrierFacts::default(),
+                AgentClock::default(),
+                true,
+            )
+            .unwrap();
+        a.scanned(
+            id,
+            tapelib_core::ingest::WalkAccounting {
+                walked: 2,
+                files: 2,
+                dirs: 0,
+                symlinks: 0,
+                errors: 0,
+                excluded: 0,
+            },
+            vec![],
+        )
+        .unwrap();
+        let entry = tapelib_core::wire::Offered {
+            path: b"DCIM/DUP.MOV".to_vec(),
+            size: payload.len() as u64,
+            mtime_ns: None,
+            digests: Some(d),
+            error: None,
+        };
+        a.offer(id, vec![entry.clone()]).unwrap();
+        a.receive(d.id, 0, &payload[..]).unwrap();
+        // Inject a raw duplicate into staging offer.json so staged() directly exercises record()'s
+        // SQLite-before-journal transactional boundary!
+        let offer_path = root.join(format!("staging/ingests/{id}/offer.json"));
+        std::fs::write(
+            &offer_path,
+            serde_json::to_vec(&vec![entry.clone(), entry]).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let mut a = open(&root);
+    let seq_before = a.journal_seq();
+    let res = a.staged(id);
+    assert!(
+        res.is_err(),
+        "duplicate manifest paths must fail catalog apply"
+    );
+    assert_eq!(
+        a.journal_seq(),
+        seq_before,
+        "failed catalog apply must NOT append to the journal"
+    );
+    assert!(
+        a.read_only().is_none(),
+        "archive must stay writable after rejected event, got: {:?}",
+        a.read_only()
+    );
+    drop(a);
+
+    // Deleting catalog and reopening must succeed cleanly with zero journal poisoning!
+    std::fs::remove_dir_all(root.join("catalog")).unwrap();
+    let a2 = open(&root);
+    assert!(a2.read_only().is_none(), "{:?}", a2.read_only());
+    assert_eq!(a2.journal_seq(), seq_before);
+}

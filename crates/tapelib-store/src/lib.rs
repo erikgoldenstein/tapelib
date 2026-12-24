@@ -357,7 +357,14 @@ impl Archive {
         Ok(a)
     }
 
-    /// Appends to the journal, then applies to the catalog (S2.1).
+    /// Validates and applies the event in an open SQLite transaction, durably appends + fsyncs
+    /// to the journal, then commits SQLite.
+    ///
+    /// - If catalog projection rejects the event: SQLite rolls back, nothing is journaled, and
+    ///   the archive stays writable.
+    /// - If journal append fails: SQLite rolls back and the archive enters read-only mode.
+    /// - If SQLite commit fails after journal append: the archive enters read-only mode so
+    ///   replay catches up on the next open.
     fn record<P: Serialize>(&mut self, kind: &str, payload: &P) -> Result<u64> {
         if let Some(why) = &self.read_only {
             return Err(Error::ReadOnly(why.clone()));
@@ -367,37 +374,49 @@ impl Archive {
             Some(r) => format!("{} for {r}", self.cfg.actor),
             None => self.cfg.actor.clone(),
         };
-        let appended = match self.journal.append_at(now, &actor, kind, payload) {
-            Ok(a) => a,
-            Err(e) => {
-                // Once a journal write fails (e.g. full disk), surface read-only immediately in
-                // health and metrics instead of hiding it behind the journal's internal flag.
-                self.read_only = Some(format!("journal write failed: {e}"));
-                return Err(e.into());
-            }
-        };
-        // Read the entry back as written (the catalog consumes journal entries only).
         let raw =
             serde_json::value::to_raw_value(payload).map_err(tapelib_journal::Error::Payload)?;
-        let entry = tapelib_journal::Entry {
+        let next_seq = self.journal.last_seq() + 1;
+        let mut entry = tapelib_journal::Entry {
             v: tapelib_journal::VERSION,
-            seq: appended.seq,
+            seq: next_seq,
             ts: now,
-            actor,
+            actor: actor.clone(),
             kind: kind.to_owned(),
             payload: raw,
             prev: String::new(),
-            hash: appended.hash,
-            pos: appended.pos,
+            hash: String::new(),
+            pos: tapelib_journal::Position {
+                file: String::new(),
+                start: 0,
+                end: 0,
+            },
         };
-        if let Err(e) = self.catalog.apply(&entry) {
-            // The journal already moved ahead; refuse further writes until restarted/rebuilt.
-            self.read_only = Some(format!(
-                "catalog projection failed after journal seq {}: {e}",
-                appended.seq
-            ));
-            return Err(e.into());
-        }
+        let journal = &mut self.journal;
+        let appended = match self
+            .catalog
+            .apply_with_commit(&entry, || journal.append_at(now, &actor, kind, payload))
+        {
+            Ok(a) => a,
+            Err(tapelib_catalog::ApplyWithCommitError::BeforePersist(e)) => {
+                // Catalog rejected the event BEFORE touching the journal: archive stays writable!
+                return Err(e.into());
+            }
+            Err(tapelib_catalog::ApplyWithCommitError::Persist(e)) => {
+                self.read_only = Some(format!("journal write failed: {e}"));
+                return Err(e.into());
+            }
+            Err(tapelib_catalog::ApplyWithCommitError::Commit { appended, source }) => {
+                self.read_only = Some(format!(
+                    "catalog commit failed after journal seq {}: {source}",
+                    appended.seq
+                ));
+                return Err(source.into());
+            }
+        };
+        entry.seq = appended.seq;
+        entry.hash = appended.hash;
+        entry.pos = appended.pos;
         if let Some(f) = &self.on_event {
             f(&entry);
         }
@@ -593,6 +612,32 @@ impl Archive {
         for f in &files {
             check_path(&f.path)?;
         }
+        // Merge existing offers (when append=true) with incoming files: an identical repeated
+        // path entry is an idempotent no-op (safe across browser pause/resume retries); a
+        // conflicting duplicate path is rejected before mutating state or writing offer.json.
+        let mut combined: Vec<Offered> = if append {
+            self.offers.get(&id).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut by_path: BTreeMap<Vec<u8>, usize> = combined
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.path.clone(), i))
+            .collect();
+        for f in &files {
+            if let Some(&idx) = by_path.get(&f.path) {
+                if &combined[idx] != f {
+                    return Err(Error::BadPath(format!(
+                        "conflicting duplicate path in offer: {}",
+                        String::from_utf8_lossy(&f.path)
+                    )));
+                }
+                continue;
+            }
+            by_path.insert(f.path.clone(), combined.len());
+            combined.push(f.clone());
+        }
         let mut missing = BTreeSet::new();
         for f in &files {
             if let Some(d) = f.digests
@@ -602,13 +647,6 @@ impl Archive {
                 missing.insert(d.id);
             }
         }
-        let combined = if append {
-            let mut prev = self.offers.remove(&id).unwrap_or_default();
-            prev.extend(files);
-            prev
-        } else {
-            files
-        };
         let d = self.ingest_state_dir(id);
         write_durable(
             &d,
@@ -668,15 +706,27 @@ impl Archive {
                 expected: "scanned",
             });
         };
+        let carrier_backup = s.carrier.clone();
+        let walk_backup = s.state().walk;
         let st = s.staged(manifest.clone());
         let st = self.failing(id, st)?;
-        self.record(
+        if let Err(e) = self.record(
             kind::STAGED,
             &event::Staged {
                 ingest: id,
                 manifest: manifest.clone(),
             },
-        )?;
+        ) {
+            // If record() rejected the event before persisting to the journal, restore Scanned
+            // in memory so the ingest stays recoverable without restarting.
+            if self.read_only.is_none()
+                && let Ok(restored) = core_ingest::Ingest::detect(id, carrier_backup, true)
+                    .and_then(|d| d.scanned(walk_backup))
+            {
+                self.open.insert(id, Open::Scanned(restored));
+            }
+            return Err(e);
+        }
         self.open.insert(id, Open::Staged(st));
         Ok(manifest)
     }

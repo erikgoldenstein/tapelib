@@ -193,6 +193,21 @@ fn ts(t: Timestamp) -> String {
     t.strftime("%Y-%m-%dT%H:%M:%S%.9fZ").to_string()
 }
 
+/// Failure stage of [`Catalog::apply_with_commit`].
+#[derive(Debug)]
+pub enum ApplyWithCommitError<E> {
+    /// Applying the event inside the SQLite transaction failed before `persist` was called.
+    /// The SQLite transaction was rolled back and the journal was not modified.
+    BeforePersist(Error),
+    /// Persisting the event to the journal failed; the SQLite transaction was rolled back.
+    Persist(E),
+    /// The journal persisted the event, but committing the SQLite transaction failed.
+    Commit {
+        appended: Box<tapelib_journal::Appended>,
+        source: Error,
+    },
+}
+
 impl Catalog {
     /// A read-only connection beside the writer (WAL: it sees every committed entry and never
     /// blocks the writer). Queries only; `apply` fails.
@@ -297,6 +312,73 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Validates and applies `tentative` inside an open SQLite transaction, then calls `persist`
+    /// to durably append to the journal, writes checkpoint metadata using the persisted hash and
+    /// position, and commits SQLite.
+    ///
+    /// If `apply_in` fails, SQLite rolls back and `persist` is never called, so an invalid event
+    /// can never poison the append-only journal.
+    pub fn apply_with_commit<E, F>(
+        &mut self,
+        tentative: &Entry,
+        persist: F,
+    ) -> std::result::Result<tapelib_journal::Appended, ApplyWithCommitError<E>>
+    where
+        F: FnOnce() -> std::result::Result<tapelib_journal::Appended, E>,
+    {
+        let last = self
+            .last_seq()
+            .map_err(ApplyWithCommitError::BeforePersist)?;
+        if tentative.seq != last + 1 {
+            return Err(ApplyWithCommitError::BeforePersist(Error::OutOfOrder {
+                catalog: last,
+                entry: tentative.seq,
+            }));
+        }
+        let tx = self
+            .db
+            .transaction()
+            .map_err(|e| ApplyWithCommitError::BeforePersist(e.into()))?;
+        apply_in(&tx, tentative).map_err(ApplyWithCommitError::BeforePersist)?;
+
+        let appended = persist().map_err(ApplyWithCommitError::Persist)?;
+
+        let finish = || -> Result<()> {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('seq', ?1)",
+                [appended.seq.to_string()],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('hash', ?1)",
+                [&appended.hash],
+            )?;
+            let max_v: u32 = tx
+                .query_row("SELECT value FROM meta WHERE key='max_v'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('max_v', ?1)",
+                [max_v.max(tentative.v).to_string()],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('pos', ?1)",
+                [json(&appended.pos)?],
+            )?;
+            tx.commit()?;
+            Ok(())
+        };
+        if let Err(source) = finish() {
+            return Err(ApplyWithCommitError::Commit {
+                appended: Box::new(appended),
+                source,
+            });
+        }
+        Ok(appended)
     }
 
     /// The journal position the catalog has applied up to, to open the journal from.
