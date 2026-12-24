@@ -135,6 +135,133 @@ pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
     r
 }
 
+/// Extracts the ingest sort key (`YYYYMMDD-HHMMSS_<ulid>`) from a relative archive path like
+/// `originals/ingests/20261224-120000_01.../files/...` so newer ingests sort first.
+fn ingest_sort_key(path: &str) -> &str {
+    let mut parts = path.split('/');
+    let _orig = parts.next();
+    let _group = parts.next();
+    parts.next().unwrap_or(path)
+}
+
+/// Verifies a copy of the archive tree in place, **newest ingests first**, reporting in
+/// incremental batches of `batch_size` files and rotating `--sample` via `sample_offset`.
+///
+/// Hard-linked duplicate inodes are hashed once. Every batch invokes `on_batch(ok, failed, uncached)`.
+pub fn verify_tree_batched<E>(
+    tree: &Path,
+    list: &str,
+    ids_text: &str,
+    sample: usize,
+    sample_offset: usize,
+    batch_size: usize,
+    mut on_batch: impl FnMut(&[ContentId], &[ContentId], bool) -> Result<(), E>,
+) -> Result<DrillReport, E> {
+    let sample = sample.max(1);
+    let offset = sample_offset % sample;
+    let batch_size = batch_size.max(1);
+
+    let mut path_to_cid: BTreeMap<String, ContentId> = BTreeMap::new();
+    for line in ids_text.lines() {
+        let Some((id_s, rel)) = line.split_once("  ") else {
+            continue;
+        };
+        let rel = rel.replace("\\n", "\n").replace("\\\\", "\\");
+        if let Ok(cid) = id_s.parse::<ContentId>() {
+            path_to_cid.insert(rel, cid);
+        }
+    }
+
+    let mut entries = parse_b3sum(list);
+    // Newest ingests first so recently replicated cards reach SafeToFormat immediately instead
+    // of waiting behind terabytes of older footage.
+    entries.sort_by(|a, b| {
+        ingest_sort_key(&b.1)
+            .cmp(ingest_sort_key(&a.1))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let mut r = DrillReport {
+        source: tree.display().to_string(),
+        uncached: true,
+        ..DrillReport::default()
+    };
+    let mut seen_ok = BTreeSet::new();
+    let mut inode_cache: BTreeMap<(u64, u64), std::result::Result<(ContentId, bool), String>> =
+        BTreeMap::new();
+
+    let mut batch_ok: Vec<ContentId> = Vec::new();
+    let mut batch_failed: Vec<ContentId> = Vec::new();
+    let mut batch_uncached = true;
+    let mut batch_count = 0usize;
+
+    for (i, (hex, path)) in entries.into_iter().enumerate() {
+        if sample > 1 && i % sample != offset {
+            continue;
+        }
+        let full = tree.join(&path);
+        let key = fs::metadata(&full).ok().map(|m| (m.dev(), m.ino()));
+        let check = if let Some(k) = key
+            && let Some(cached) = inode_cache.get(&k)
+        {
+            cached.clone()
+        } else {
+            let computed = match hash_uncached(&full) {
+                Ok(u) => {
+                    r.bytes += u.digests.id.size;
+                    Ok((u.digests.id, u.is_guaranteed()))
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            if let Some(k) = key {
+                inode_cache.insert(k, computed.clone());
+            }
+            computed
+        };
+        match check {
+            Ok((cid, guaranteed))
+                if blake3::Hash::from_bytes(cid.blake3).to_hex().as_str() == hex =>
+            {
+                r.restored += 1;
+                r.uncached &= guaranteed;
+                batch_uncached &= guaranteed;
+                if seen_ok.insert(cid) {
+                    r.ok.push(cid);
+                    batch_ok.push(cid);
+                }
+            }
+            Ok(_) => {
+                r.failed.push(format!("{path}: bytes differ"));
+                if let Some(&cid) = path_to_cid.get(&path)
+                    && !batch_failed.contains(&cid)
+                {
+                    batch_failed.push(cid);
+                }
+            }
+            Err(e) => {
+                r.failed.push(format!("{path}: {e}"));
+                if let Some(&cid) = path_to_cid.get(&path)
+                    && !batch_failed.contains(&cid)
+                {
+                    batch_failed.push(cid);
+                }
+            }
+        }
+        batch_count += 1;
+        if batch_count >= batch_size && (!batch_ok.is_empty() || !batch_failed.is_empty()) {
+            on_batch(&batch_ok, &batch_failed, batch_uncached)?;
+            batch_ok.clear();
+            batch_failed.clear();
+            batch_uncached = true;
+            batch_count = 0;
+        }
+    }
+    if !batch_ok.is_empty() || !batch_failed.is_empty() {
+        on_batch(&batch_ok, &batch_failed, batch_uncached)?;
+    }
+    Ok(r)
+}
+
 fn unescape(p: &str) -> String {
     let mut out = String::with_capacity(p.len());
     let mut it = p.chars();

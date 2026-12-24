@@ -529,6 +529,7 @@ fn run(cli: Cli) -> R {
             identity,
         } => {
             let list = std::fs::read_to_string(from.join("fixity/hashlist.b3"))?;
+            let ids = std::fs::read_to_string(from.join("fixity/hashlist.ids")).unwrap_or_default();
             let tmp;
             let scratch = if let Some(t) = to {
                 t
@@ -537,8 +538,9 @@ fn run(cli: Cli) -> R {
                 tmp.path().to_owned()
             };
             let r = restore_drill(&from, &list, &scratch, sample.max(1))?;
+            let failed = tapelib_store::drill::failed_ids(&ids, &r);
             print(
-                &serde_json::json!({ "source": r.source, "restored": r.restored, "bytes": r.bytes, "failed": r.failed }),
+                &serde_json::json!({ "source": r.source, "restored": r.restored, "bytes": r.bytes, "failed": r.failed, "uncached": r.uncached }),
             );
             if let (Some(loc), Some(url), Some(tls), Some(who)) =
                 (location, server, tls_dir, identity)
@@ -553,9 +555,9 @@ fn run(cli: Cli) -> R {
                     location: loc,
                     method: Method::Drill,
                     ok: r.ok.clone(),
-                    failed: vec![],
+                    failed,
                     tool: format!("tapelib {} restore-drill", env!("CARGO_PKG_VERSION")),
-                    uncached: true,
+                    uncached: r.uncached,
                 })?;
             }
             if !r.failed.is_empty() {

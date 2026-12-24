@@ -256,8 +256,10 @@ def push_resolve_markers_to_tapelib(client: BridgeClient) -> dict:
     by_tag = {}
     for c in clips_index:
         cid = str(c.get("id", ""))
-        if len(cid) >= 16:
-            by_tag[cid[:16].lower()] = cid
+        # ContentId format is `blake3-s<size>-<64-hex>`; asset tag is the first 16 hex chars of the digest.
+        digest_hex = cid.rsplit("-", 1)[-1]
+        if len(digest_hex) >= 16:
+            by_tag[digest_hex[:16].lower()] = cid
 
     mp = proj.GetMediaPool()
     folder = mp.GetCurrentFolder()

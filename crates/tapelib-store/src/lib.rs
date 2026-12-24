@@ -696,6 +696,24 @@ impl Archive {
                 missing.insert(d.id);
             }
         }
+        // FMEA T2 free-space precheck: refuse before copying if missing content bytes exceed
+        // available filesystem space on staging/objects (resumable once space is freed).
+        let needed_bytes: u64 = missing.iter().map(|c| c.size).sum();
+        if needed_bytes > 0
+            && let Ok(vfs) = rustix::fs::statvfs(self.objects())
+        {
+            #[allow(clippy::useless_conversion)]
+            let avail = u64::from(vfs.f_bavail).saturating_mul(u64::from(vfs.f_frsize));
+            if needed_bytes > avail {
+                return Err(Error::Failed(core_ingest::Failure {
+                    reason: format!(
+                        "insufficient free space: need {needed_bytes} bytes, only {avail} bytes available"
+                    ),
+                    resumable: true,
+                    paths: vec![],
+                }));
+            }
+        }
         let d = self.ingest_state_dir(id);
         write_durable(
             &d,

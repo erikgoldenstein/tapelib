@@ -9,6 +9,12 @@ groups:
       - alert: TapelibReadOnly
         expr: tapelib_read_only == 1
         annotations: { summary: "Archive is read-only (journal damage or unknown events); see runbooks/catalog-corrupt.md" }
+      - alert: TapelibJournalDamaged
+        expr: tapelib_journal_damaged == 1
+        annotations: { summary: "Journal hash chain damage detected during fixity check; stop writes and inspect immediately" }
+      - alert: TapelibSealChanged
+        expr: tapelib_seal_changed > 0
+        annotations: { summary: "{{ $value }} sealed original(s) changed stat or lost snapshot since seal; see runbooks/fixity-failure.md" }
       - alert: TapelibFixityFailed
         expr: tapelib_location_failed_contents > 0
         annotations: { summary: "Contents failed verification at {{ $labels.location }}; see runbooks/fixity-failure.md" }

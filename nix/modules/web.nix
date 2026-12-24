@@ -57,24 +57,28 @@ in
     services.nginx = {
       enable = true;
       recommendedProxySettings = true;
+      # Evaluate adminGroup via an http-level `map` (lazily evaluated at proxy_set_header time,
+      # AFTER `auth_request_set $tapelib_groups` runs in the access phase — unlike rewrite-phase `if`).
+      appendHttpConfig = lib.optionalString (cfg.auth.enable && cfg.auth.adminGroup != null) ''
+        map $tapelib_groups $tapelib_role {
+          default "reader";
+          "~*(^|,)\\s*${cfg.auth.adminGroup}\\s*(,|$)" "";
+        }
+      '';
       virtualHosts.${cfg.hostName} = {
         root = cfg.package;
         extraConfig = ''
           # The signed-in person, for tapelib-server's journal (`tls.trusted_proxies` there must
           # name this host's certificate). Empty without forward auth; never what the client sent.
           set $tapelib_user "";
+        '' + lib.optionalString (!(cfg.auth.enable && cfg.auth.adminGroup != null)) ''
           set $tapelib_role "";
-        '' + lib.optionalString cfg.auth.enable (''
+        '' + lib.optionalString cfg.auth.enable ''
           auth_request ${authz};
           auth_request_set $tapelib_user $upstream_http_remote_user;
           auth_request_set $tapelib_groups $upstream_http_remote_groups;
           error_page 401 =302 ${cfg.auth.portal}?rd=$scheme://$http_host$request_uri;
-        '' + lib.optionalString (cfg.auth.adminGroup != null) ''
-          set $tapelib_role "reader";
-          if ($tapelib_groups ~* "(^|,)\\s*${cfg.auth.adminGroup}\\s*(,|$)") {
-            set $tapelib_role "";
-          }
-        '');
+        '';
         locations = {
           # Single-page app: unknown paths are client routes.
           "/".tryFiles = "$uri /index.html";

@@ -612,3 +612,79 @@ fn bug4b_repair_does_not_rebaseline_unrelated_files() {
         "seal-check re-hash must fail UNRELATED.MOV: {report:?}"
     );
 }
+
+/// High 5: verify_tree_batched verifies newest ingests first, reports in incremental batches,
+/// and rotates sample offset so all slices cover the whole archive.
+#[test]
+fn high5_verifier_batched_newest_first_and_rotating_sample() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let c1_ids: Vec<tapelib_core::id::ContentId>;
+    let c2_ids: Vec<tapelib_core::id::ContentId>;
+    {
+        let mut a = open(&root);
+        let c1 = make_card(&t.path().join("card1"), "OLD", 3);
+        ingest(&mut a, &c1);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let c2 = make_card(&t.path().join("card2"), "NEW", 3);
+        ingest(&mut a, &c2);
+        c1_ids = (0..3)
+            .map(|i| tapelib_io::digests_of(format!("payload-OLD-{i}").as_bytes()).id)
+            .collect();
+        c2_ids = (0..3)
+            .map(|i| tapelib_io::digests_of(format!("payload-NEW-{i}").as_bytes()).id)
+            .collect();
+        a.export_hash_list().unwrap();
+    }
+    let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+    let ids = std::fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
+
+    // Batch size 3 -> batch 0 must contain the NEWEST ingest first!
+    let mut batches: Vec<Vec<tapelib_core::id::ContentId>> = Vec::new();
+    let r = tapelib_store::drill::verify_tree_batched(
+        &root,
+        &list,
+        &ids,
+        1,
+        0,
+        3,
+        |ok, failed, _uncached| -> Result<(), ()> {
+            assert!(failed.is_empty());
+            batches.push(ok.to_vec());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(r.restored, 6);
+    assert_eq!(batches.len(), 2, "expected 2 incremental batches");
+    for cid in &c2_ids {
+        assert!(
+            batches[0].contains(cid),
+            "newest ingest must be verified in first batch: {:?}",
+            batches[0]
+        );
+    }
+    for cid in &c1_ids {
+        assert!(batches[1].contains(cid));
+    }
+
+    // Rotating --sample 3 across offsets 0, 1, 2 must cover ALL 6 distinct files!
+    let mut covered = std::collections::BTreeSet::new();
+    for offset in 0..3 {
+        let sr = tapelib_store::drill::verify_tree_batched(
+            &root,
+            &list,
+            &ids,
+            3,
+            offset,
+            10,
+            |ok, _, _| -> Result<(), ()> {
+                covered.extend(ok.iter().copied());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sr.restored, 2);
+    }
+    assert_eq!(covered.len(), 6, "rotating sample must cover all files");
+}

@@ -20,6 +20,13 @@ let
       me:
         displayname: "Me"
         password: "$hash"
+        groups:
+          - admins
+      viewer:
+        displayname: "Viewer"
+        password: "$hash"
+        groups:
+          - viewers
     YML
   '';
   tls = { onlySSL = true; sslCertificate = "${pki}/https.pem"; sslCertificateKey = "${pki}/https.key"; };
@@ -54,7 +61,10 @@ pkgs.testers.runNixOSTest {
       package = tapelib-web;
       hostName = "tapelib.test";
       server = { ca = "${pki}/ca.pem"; certificate = "${pki}/web.pem"; key = "${pki}/web.key"; };
-      auth.portal = "https://auth.tapelib.test/";
+      auth = {
+        portal = "https://auth.tapelib.test/";
+        adminGroup = "admins";
+      };
     };
     services.nginx.virtualHosts."tapelib.test" = tls;
     services.nginx.virtualHosts."auth.tapelib.test" = tls // {
@@ -98,16 +108,18 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_open_port(9091)
     machine.wait_for_open_port(7443)
 
-    with subtest("signed out: the page and the API send you to the sign-in portal"):
-        for path in ("/", "/v1/health", "/v1/shoots"):
-            out = machine.succeed(f"{c} -o /dev/null -w '%{{http_code}} %{{redirect_url}}' https://tapelib.test{path}")
-            assert out.startswith("302 https://auth.tapelib.test/?rd=https://tapelib.test"), out
+    with subtest("signed out: the page redirects to sign-in and /v1 returns 401 JSON"):
+        out = machine.succeed(f"{c} -o /dev/null -w '%{{http_code}} %{{redirect_url}}' https://tapelib.test/")
+        assert out.startswith("302 https://auth.tapelib.test/?rd=https://tapelib.test"), out
+        for path in ("/v1/health", "/v1/shoots"):
+            code = machine.succeed(f"{c} -o /dev/null -w '%{{http_code}}' https://tapelib.test{path}")
+            assert code.strip() == "401", (path, code)
 
     with subtest("a wrong password is refused"):
         code = machine.succeed(f"{c} -o /dev/null -w '%{{http_code}}' -H 'content-type: application/json' -d '{{\"username\":\"me\",\"password\":\"nope\"}}' https://auth.tapelib.test/api/firstfactor")
         assert code.strip() == "401", code
         out = machine.succeed(f"{c} -o /dev/null -w '%{{http_code}}' -c /tmp/bad -b /tmp/bad https://tapelib.test/v1/health")
-        assert out.strip() == "302", out
+        assert out.strip() == "401", out
 
     with subtest("signed in: page and API through the proxy, as the web host's certificate"):
         machine.succeed(f"{c} -f -c /tmp/jar -H 'content-type: application/json' -d '{{\"username\":\"me\",\"password\":\"tapelib-test\"}}' https://auth.tapelib.test/api/firstfactor")
@@ -128,5 +140,14 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("grep -q 'event: journal' /tmp/events && grep -q cam-a /tmp/events", timeout=20)
         events = machine.succeed("cat /tmp/events")
         assert "for user:me via admin:web" in events and "mallory" not in events, events
+
+    with subtest("adminGroup downgrades non-admin users to reader while keeping admins writable"):
+        machine.succeed(f"{c} -f -c /tmp/viewer-jar -H 'content-type: application/json' -d '{{\"username\":\"viewer\",\"password\":\"tapelib-test\"}}' https://auth.tapelib.test/api/firstfactor")
+        vh = json.loads(machine.succeed(f"{c} -f -b /tmp/viewer-jar https://tapelib.test/v1/health"))
+        assert vh["you"] == "reader:web", vh
+        assert json.loads(machine.succeed(f"{c} -f -b /tmp/viewer-jar https://tapelib.test/v1/shoots")) == []
+        body = json.dumps({"device": "cam-b", "from": "2026-07-14T10:00:00", "to": None, "offset": "PT5S", "tz": "UTC", "source": "user"})
+        code = machine.succeed(f"{c} -o /dev/null -w '%{{http_code}}' -b /tmp/viewer-jar -H 'content-type: application/json' -d '{body}' https://tapelib.test/v1/clock-periods")
+        assert code.strip() == "403", f"non-admin must be denied writes (403), got {code}"
   '';
 }
