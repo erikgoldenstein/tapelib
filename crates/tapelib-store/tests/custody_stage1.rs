@@ -478,6 +478,10 @@ chattr +F "$d/ci"
         .status()
         .is_ok_and(|s| s.success());
     if !can_mount_casefold {
+        assert!(
+            std::env::var("TAPELIB_REQUIRE_CASEFOLD_MOUNT").as_deref() != Ok("1"),
+            "TAPELIB_REQUIRE_CASEFOLD_MOUNT=1 is set, but kernel casefold tmpfs mount failed"
+        );
         // Inside a restricted build sandbox (e.g. Nix `buildRustPackage`), `unshare`/`mount`/`chattr`
         // cannot create a casefold tmpfs; S1.4 collision & `place` hash-mismatch unit tests in
         // `tapelib-store` still run unconditionally.
@@ -727,4 +731,634 @@ fn high5_verifier_batched_newest_first_and_rotating_sample() {
         assert_eq!(sr.restored, 2);
     }
     assert_eq!(covered.len(), 6, "rotating sample must cover all files");
+}
+
+// ── Review-driven regression tests ───────────────────────────────────────────────────────────
+
+/// Critical #1a: adopt_sealed must refuse empty, truncated, or wrong-ingest-ID SEALED markers.
+#[test]
+fn review1a_adopt_refuses_empty_truncated_or_bad_id_sealed_marker() {
+    let t = tempfile::tempdir().unwrap();
+    let src_root = t.path().join("src");
+    let sealed_dir = {
+        let mut a = open(&src_root);
+        let c = make_card(&t.path().join("card"), "M", 2);
+        ingest(&mut a, &c).dir
+    };
+    let good_sealed =
+        std::fs::read_to_string(src_root.join("originals").join(&sealed_dir).join("SEALED"))
+            .unwrap();
+
+    for (label, bad_marker) in [
+        ("empty", String::new()),
+        (
+            "truncated_one_line",
+            good_sealed.lines().next().unwrap().to_owned() + "\n",
+        ),
+        (
+            "missing_mhl_line",
+            good_sealed.lines().take(2).collect::<Vec<_>>().join("\n") + "\n",
+        ),
+        (
+            "wrong_ingest_id",
+            format!(
+                "{}\n{}\n",
+                tapelib_core::id::IngestId::new(jiff::Timestamp::now()),
+                good_sealed.lines().skip(1).collect::<Vec<_>>().join("\n")
+            ),
+        ),
+    ] {
+        let dst = t.path().join(format!("dst_{label}"));
+        copy_dir_recursive(&src_root.join("originals"), &dst.join("originals"));
+        let marker_path = dst.join("originals").join(&sealed_dir).join("SEALED");
+        std::fs::write(&marker_path, bad_marker).unwrap();
+
+        let res = Archive::adopt_sealed(cfg(&dst), Box::new(NoImmutability), Arc::new(SystemClock));
+        assert!(
+            res.is_err(),
+            "adopt_sealed must refuse {label} SEALED marker"
+        );
+    }
+}
+
+/// Critical #1b: adopt_sealed must refuse incorrect MHL digest, missing ascmhl/, and empty manifest.
+#[test]
+fn review1b_adopt_refuses_mhl_mismatch_missing_ascmhl_and_empty_manifest() {
+    let t = tempfile::tempdir().unwrap();
+    let src_root = t.path().join("src");
+    let sealed_dir = {
+        let mut a = open(&src_root);
+        let c = make_card(&t.path().join("card"), "H", 2);
+        ingest(&mut a, &c).dir
+    };
+
+    // Case 1: Tamper with MHL digest line in SEALED marker -> refused.
+    {
+        let dst = t.path().join("dst_bad_mhl_digest");
+        copy_dir_recursive(&src_root.join("originals"), &dst.join("originals"));
+        let marker_path = dst.join("originals").join(&sealed_dir).join("SEALED");
+        let raw = std::fs::read_to_string(&marker_path).unwrap();
+        let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+        lines[2] = format!("mhl blake3 {}", "0".repeat(64));
+        std::fs::write(&marker_path, lines.join("\n") + "\n").unwrap();
+        assert!(
+            Archive::adopt_sealed(cfg(&dst), Box::new(NoImmutability), Arc::new(SystemClock))
+                .is_err(),
+            "adopt_sealed must refuse incorrect MHL digest"
+        );
+    }
+
+    // Case 2: Remove ascmhl/ directory -> refused.
+    {
+        let dst = t.path().join("dst_no_mhl");
+        copy_dir_recursive(&src_root.join("originals"), &dst.join("originals"));
+        std::fs::remove_dir_all(dst.join("originals").join(&sealed_dir).join("ascmhl")).unwrap();
+        assert!(
+            Archive::adopt_sealed(cfg(&dst), Box::new(NoImmutability), Arc::new(SystemClock))
+                .is_err(),
+            "adopt_sealed must refuse missing ascmhl/ directory"
+        );
+    }
+
+    // Case 3: Empty manifest.jsonl (even with matching SEALED manifest digest) -> refused.
+    {
+        let dst = t.path().join("dst_empty_manifest");
+        copy_dir_recursive(&src_root.join("originals"), &dst.join("originals"));
+        let dir = dst.join("originals").join(&sealed_dir);
+        std::fs::write(dir.join("manifest.jsonl"), b"").unwrap();
+        let empty_b3 = blake3::hash(b"").to_hex().to_string();
+        let marker_path = dir.join("SEALED");
+        let raw = std::fs::read_to_string(&marker_path).unwrap();
+        let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+        lines[1] = format!("manifest blake3 {empty_b3}");
+        std::fs::write(&marker_path, lines.join("\n") + "\n").unwrap();
+        assert!(
+            Archive::adopt_sealed(cfg(&dst), Box::new(NoImmutability), Arc::new(SystemClock))
+                .is_err(),
+            "adopt_sealed must refuse empty manifest"
+        );
+    }
+}
+
+/// Critical #1c: adopt_sealed must refuse an ingest with a missing deduplicated holder, and
+/// succeed when adopting both the holder ingest and the deduplicating ingest together.
+#[test]
+fn review1c_adopt_refuses_missing_dedup_holder_and_accepts_valid_chain() {
+    let t = tempfile::tempdir().unwrap();
+    let src_root = t.path().join("src");
+    let card_dir = t.path().join("card");
+    let card = make_card(&card_dir, "D", 2);
+    let (_dir1, dir2) = {
+        let mut a = open(&src_root);
+        let s1 = ingest(&mut a, &card);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Add a new file on the same card so ingest 2 holds 1 new file and deduplicates 2 from ingest 1.
+        std::fs::write(card_dir.join("DCIM/100/D_extra.MOV"), b"payload-extra").unwrap();
+        let s2 = ingest(&mut a, &card);
+        (s1.dir, s2.dir)
+    };
+
+    // Copying ONLY ingest 2 without ingest 1 (the deduplicated holder) must be REFUSED.
+    {
+        let dst_missing = t.path().join("dst_missing_holder");
+        copy_dir_recursive(
+            &src_root.join("originals").join(&dir2),
+            &dst_missing.join("originals").join(&dir2),
+        );
+        let res = Archive::adopt_sealed(
+            cfg(&dst_missing),
+            Box::new(NoImmutability),
+            Arc::new(SystemClock),
+        );
+        assert!(
+            res.is_err(),
+            "adopt_sealed must refuse ingest whose deduplicated holder is missing"
+        );
+    }
+
+    // Copying BOTH ingest 1 and ingest 2 together validates chronologically and SUCCEEDS.
+    {
+        let dst_both = t.path().join("dst_both");
+        copy_dir_recursive(&src_root.join("originals"), &dst_both.join("originals"));
+        let rep = Archive::adopt_sealed(
+            cfg(&dst_both),
+            Box::new(NoImmutability),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        assert_eq!(rep.adopted.len(), 2);
+        let a = open(&dst_both);
+        assert!(a.read_only().is_none());
+        assert_eq!(a.catalog().sealed_contents().unwrap().len(), 3);
+    }
+}
+
+/// Critical #2: adopt_sealed must enforce read-only permissions (0444) and call immutability
+/// `protect()` so ZFS/immutability snapshots are created and recorded in the `seal` event.
+#[test]
+fn review2_adopt_enforces_immutability_and_read_only_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    struct RecordingImmutability(Arc<Mutex<Vec<String>>>);
+    impl tapelib_ports::Immutability for RecordingImmutability {
+        fn name(&self) -> &'static str {
+            "zfs-mock"
+        }
+        fn protect(&self, _dir: &Path, label: &str) -> std::io::Result<Option<String>> {
+            let snap = format!("tank/tapelib/originals@{label}");
+            self.0.lock().unwrap().push(snap.clone());
+            Ok(Some(snap))
+        }
+        fn effective(&self) -> bool {
+            true
+        }
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    let src_root = t.path().join("src");
+    let sealed = {
+        let mut a = open(&src_root);
+        let c = make_card(&t.path().join("card"), "Z", 2);
+        ingest(&mut a, &c)
+    };
+
+    let dst = t.path().join("dst");
+    copy_dir_recursive(&src_root.join("originals"), &dst.join("originals"));
+    // Make restored original files writable before adoption (simulating rsync/copy restore).
+    let restored_file = dst
+        .join("originals")
+        .join(&sealed.dir)
+        .join("files/DCIM/100/Z_00.MOV");
+    let mut p = std::fs::metadata(&restored_file).unwrap().permissions();
+    p.set_mode(0o644);
+    std::fs::set_permissions(&restored_file, p).unwrap();
+
+    let snaps = Arc::new(Mutex::new(Vec::new()));
+    let rep = Archive::adopt_sealed(
+        cfg(&dst),
+        Box::new(RecordingImmutability(Arc::clone(&snaps))),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    assert_eq!(rep.adopted.len(), 1);
+
+    let recorded = snaps.lock().unwrap();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "immutability.protect() must be called during adoption"
+    );
+    let expected_snap = format!("tank/tapelib/originals@seal-{}", sealed.ingest);
+    assert_eq!(recorded[0], expected_snap);
+
+    // Restored files must be made read-only (0444).
+    let mode = std::fs::metadata(&restored_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o444, "adopted originals must be read-only");
+
+    // Snapshot name must be persisted in the journal/catalog `seal` event.
+    let a = open(&dst);
+    let stored_snap: Option<String> = a
+        .catalog()
+        .connection()
+        .query_row(
+            "SELECT snapshot FROM ingests WHERE id = ?1",
+            [sealed.ingest.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_snap.as_deref(),
+        Some(expected_snap.as_str()),
+        "adopted seal event must record immutability snapshot"
+    );
+}
+
+/// Critical #3: duplicate content split across verification batches must ALWAYS report failure
+/// and NEVER publish success, in BOTH traversal orders (corrupt-then-valid AND valid-then-corrupt).
+#[test]
+fn review3_batched_verification_failure_dominates_across_batches_and_orders() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = tempfile::tempdir().unwrap();
+    let payload = b"duplicate-clip-bytes-across-batches";
+    let cid = tapelib_io::digests_of(payload).id;
+
+    for corrupt_first in [true, false] {
+        let root = t.path().join(format!("nas_{corrupt_first}"));
+        let card_dir = t.path().join(format!("card_{corrupt_first}"));
+        std::fs::create_dir_all(card_dir.join("A")).unwrap();
+        std::fs::create_dir_all(card_dir.join("Z")).unwrap();
+        std::fs::write(card_dir.join("A/first.mov"), payload).unwrap();
+        std::fs::write(card_dir.join("Z/second.mov"), payload).unwrap();
+
+        let sealed_dir = {
+            let mut a = open(&root);
+            let src = FolderSource::new(&card_dir, "dup").assume_read_only();
+            let s = ingest(&mut a, &src);
+            a.export_hash_list().unwrap();
+            s.dir
+        };
+
+        // Replace one of the two duplicate paths with a distinct corrupt inode (leaving the other intact).
+        let target = if corrupt_first {
+            root.join("originals")
+                .join(&sealed_dir)
+                .join("files/A/first.mov")
+        } else {
+            root.join("originals")
+                .join(&sealed_dir)
+                .join("files/Z/second.mov")
+        };
+        let bad_tmp = target.with_extension("bad");
+        std::fs::write(&bad_tmp, b"CORRUPTED-DUPLICATE-BYTES-000000000").unwrap();
+        let mut perms = std::fs::metadata(&bad_tmp).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&bad_tmp, perms).unwrap();
+        std::fs::rename(&bad_tmp, &target).unwrap();
+
+        let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+        let ids = std::fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
+
+        // Batch size 1 forces A/first.mov and Z/second.mov into SEPARATE batches!
+        let mut all_ok = Vec::new();
+        let mut all_failed = Vec::new();
+        let report = tapelib_store::drill::verify_tree_batched(
+            &root,
+            &list,
+            &ids,
+            1,
+            0,
+            1,
+            |ok, failed, _uncached| -> Result<(), ()> {
+                all_ok.extend_from_slice(ok);
+                all_failed.extend_from_slice(failed);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(
+            all_failed.contains(&cid),
+            "corrupt_first={corrupt_first}: failure must be reported for {cid}"
+        );
+        assert!(
+            !all_ok.contains(&cid),
+            "corrupt_first={corrupt_first}: damaged duplicate must NEVER emit ok in any batch: {all_ok:?}"
+        );
+        assert!(
+            !report.ok.contains(&cid),
+            "corrupt_first={corrupt_first}: report.ok must not contain damaged content"
+        );
+    }
+}
+
+/// High #4: when an ingest's baseline file is damaged/unreadable and only one file is repaired,
+/// unrelated corrupted files must stay untrusted (NOT legitimized into the new baseline).
+#[test]
+fn review4_damaged_baseline_partial_repair_keeps_unrelated_files_untrusted() {
+    use std::os::unix::fs::PermissionsExt;
+    use tapelib_store::fixity::{Policy as FixityPolicy, RunOptions};
+
+    let t = tempfile::tempdir().unwrap();
+    let card_dir = t.path().join("card");
+    std::fs::create_dir_all(card_dir.join("DCIM")).unwrap();
+    let p1 = b"file-one-payload-alpha";
+    let p2 = b"file-two-payload-bravo";
+    std::fs::write(card_dir.join("DCIM/ONE.MOV"), p1).unwrap();
+    std::fs::write(card_dir.join("DCIM/TWO.MOV"), p2).unwrap();
+    let good1 = t.path().join("good_one.mov");
+    std::fs::write(&good1, p1).unwrap();
+    let cid1 = tapelib_io::digests_of(p1).id;
+    let cid2 = tapelib_io::digests_of(p2).id;
+
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let src = FolderSource::new(&card_dir, "card").assume_read_only();
+    let sealed = ingest(&mut a, &src);
+
+    // Corrupt BOTH files AND corrupt the stat baseline JSON file.
+    for name in ["DCIM/ONE.MOV", "DCIM/TWO.MOV"] {
+        let p = a.originals().join(&sealed.dir).join("files").join(name);
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&p, perms).unwrap();
+        std::fs::write(&p, b"CORRUPTED-BYTES-XXXXXX").unwrap();
+    }
+    let baseline = root
+        .join("fixity/baseline")
+        .join(format!("{}.json", sealed.dir.replace('/', "_")));
+    std::fs::write(&baseline, b"{not valid json").unwrap();
+
+    // Repair ONLY ONE.MOV -> baseline must record ONLY ONE.MOV, leaving TWO.MOV untrusted!
+    a.repair(cid1, &good1).unwrap();
+
+    // Next seal check MUST flag TWO.MOV as changed/untrusted and detect its corruption!
+    let rep = a
+        .fixity(
+            &FixityPolicy::default(),
+            &RunOptions {
+                seal_check: true,
+                full: false,
+                sample: false,
+                everything: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        rep.seal_changed.iter().any(|(c, _)| *c == cid2),
+        "unrelated TWO.MOV must remain untrusted after partial repair with damaged baseline: {:?}",
+        rep.seal_changed
+    );
+    assert!(
+        rep.failed.iter().any(|(c, _)| *c == cid2),
+        "unrelated TWO.MOV corruption must be caught by seal check: {:?}",
+        rep.failed
+    );
+    assert!(
+        !rep.failed.iter().any(|(c, _)| *c == cid1),
+        "repaired ONE.MOV should verify cleanly"
+    );
+}
+
+/// High (replication): replicate must fail if the source journal is missing while sealed ingests
+/// exist, and must NEVER publish dst/journal/ if a journal-referenced sealed original is missing.
+#[test]
+fn review5_replicate_fails_on_missing_journal_and_never_publishes_journal_before_originals() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let sealed = {
+        let mut a = open(&src);
+        let c = make_card(&t.path().join("card"), "R", 2);
+        ingest(&mut a, &c)
+    };
+
+    // Case 1: Source has sealed originals but missing journal/ -> replicate MUST fail!
+    {
+        let broken_src = t.path().join("src_no_journal");
+        copy_dir_recursive(&src.join("originals"), &broken_src.join("originals"));
+        let dst = t.path().join("dst_no_journal");
+        assert!(
+            replicate(&broken_src, &dst).is_err(),
+            "replicate must refuse to succeed when source journal is missing"
+        );
+    }
+
+    // Case 2: Source journal claims a sealed ingest whose SEALED folder is missing on src ->
+    // replicate MUST fail AND dst/journal/ must NOT have been published!
+    {
+        let partial_src = t.path().join("src_missing_original");
+        copy_dir_recursive(&src.join("journal"), &partial_src.join("journal"));
+        std::fs::create_dir_all(partial_src.join("originals/ingests")).unwrap();
+        let dst = t.path().join("dst_missing_original");
+        let res = replicate(&partial_src, &dst);
+        assert!(
+            res.is_err(),
+            "replicate must fail when journal references missing sealed ingest {}",
+            sealed.dir
+        );
+        assert!(
+            !dst.join("journal").exists(),
+            "dst/journal/ must NOT be published before all referenced sealed originals are copied"
+        );
+    }
+}
+
+/// High (adoption resume) + Medium (source_reread): if a restored journal already contains an
+/// earlier state (`ingest.detected` / `ingest.scanned` / `ingest.staged`) for an unknown sealed
+/// ingest on disk, `adopt_sealed` resumes from that state without colliding on `UNIQUE(ingest)`
+/// and records `source_reread == 0`.
+#[test]
+fn review6_adopt_resumes_already_detected_ingest_and_records_zero_source_reread() {
+    let t = tempfile::tempdir().unwrap();
+    let nas = t.path().join("nas");
+    let card_dir = t.path().join("card");
+    let card = make_card(&card_dir, "P", 2);
+
+    let sealed = {
+        let mut a = open(&nas);
+        ingest(&mut a, &card)
+    };
+    let ingest_id = sealed.ingest;
+    let sealed_dir = sealed.dir;
+
+    // Truncate the journal immediately after `ingest.detected` (simulating a restored older
+    // journal that already recorded `ingest.detected` before the NAS failed) and delete catalog.
+    let mut jfiles = Vec::new();
+    for y in std::fs::read_dir(nas.join("journal")).unwrap() {
+        let yp = y.unwrap().path();
+        if yp.is_dir() {
+            for f in std::fs::read_dir(&yp).unwrap() {
+                let fp = f.unwrap().path();
+                if fp.extension().is_some_and(|e| e == "jsonl") {
+                    jfiles.push(fp);
+                }
+            }
+        }
+    }
+    jfiles.sort();
+    let mut kept = false;
+    for jf in jfiles {
+        let raw = std::fs::read_to_string(&jf).unwrap();
+        let mut out = String::new();
+        for line in raw.lines() {
+            out.push_str(line);
+            out.push('\n');
+            if line.contains("\"kind\":\"ingest.detected\"") {
+                kept = true;
+                break;
+            }
+        }
+        std::fs::write(&jf, out).unwrap();
+        if kept {
+            break;
+        }
+    }
+    assert!(kept, "expected ingest.detected entry in journal");
+    std::fs::remove_dir_all(nas.join("catalog")).unwrap();
+
+    // Opening sees the sealed folder with state="detected" -> read-only, untouched.
+    {
+        let a = open(&nas);
+        assert!(
+            a.read_only().is_some_and(|w| w.contains(&sealed_dir)),
+            "expected unknown sealed read-only reason mentioning {sealed_dir}, got {:?}",
+            a.read_only()
+        );
+    }
+
+    // `adopt_sealed` must resume cleanly from `detected` without UNIQUE(ingest) failure!
+    let rep =
+        Archive::adopt_sealed(cfg(&nas), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap();
+    assert_eq!(rep.adopted.len(), 1);
+    assert_eq!(rep.adopted[0].ingest, ingest_id);
+
+    // Verify journaled `ingest.verified` event recorded `source_reread == 0` and archive is writable.
+    let a = open(&nas);
+    assert!(a.read_only().is_none());
+    let mut verified_source_reread = None;
+    tapelib_journal::replay(&nas.join("journal"), |entry| {
+        if entry.kind == tapelib_core::event::kind::VERIFIED {
+            let v: tapelib_core::event::Verified =
+                serde_json::from_str(entry.payload.get()).unwrap();
+            if v.ingest == ingest_id {
+                verified_source_reread = Some(v.source_reread);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        verified_source_reread,
+        Some(0),
+        "adoption must record source_reread == 0 since original carrier was not re-read"
+    );
+}
+
+/// Medium (non-UTF-8 repair): duplicate files with non-UTF-8 raw Unix filenames must repair
+/// cleanly and update the stat baseline so subsequent seal checks pass without false alarms.
+#[test]
+fn review7_non_utf8_duplicate_filenames_repair_and_baseline_succeed() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use tapelib_store::fixity::{Policy as FixityPolicy, RunOptions};
+
+    let t = tempfile::tempdir().unwrap();
+    let card_dir = t.path().join("card");
+    std::fs::create_dir_all(card_dir.join("DCIM")).unwrap();
+    std::fs::create_dir_all(card_dir.join("PRIVATE")).unwrap();
+
+    let raw_a = OsStr::from_bytes(b"clip_\xff_a.mov");
+    let raw_b = OsStr::from_bytes(b"clip_\xfe_b.mov");
+    let payload = b"non-utf8-duplicate-footage-bytes";
+    std::fs::write(card_dir.join("DCIM").join(raw_a), payload).unwrap();
+    std::fs::write(card_dir.join("PRIVATE").join(raw_b), payload).unwrap();
+    let good = t.path().join("good.mov");
+    std::fs::write(&good, payload).unwrap();
+    let cid = tapelib_io::digests_of(payload).id;
+
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let src = FolderSource::new(&card_dir, "nonutf8").assume_read_only();
+    let sealed = ingest(&mut a, &src);
+
+    let path_a = a
+        .originals()
+        .join(&sealed.dir)
+        .join("files/DCIM")
+        .join(raw_a);
+    let path_b = a
+        .originals()
+        .join(&sealed.dir)
+        .join("files/PRIVATE")
+        .join(raw_b);
+
+    // Corrupt shared inode in place.
+    let mut perms = std::fs::metadata(&path_a).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&path_a, perms).unwrap();
+    std::fs::write(&path_a, b"CORRUPTED-NON-UTF8-BYTES-0000000").unwrap();
+
+    // Repair must succeed (no ENOENT from lossy UTF-8 conversion!) and fix BOTH paths.
+    a.repair(cid, &good).unwrap();
+    assert_eq!(std::fs::read(&path_a).unwrap(), payload);
+    assert_eq!(std::fs::read(&path_b).unwrap(), payload);
+
+    // Seal check must pass cleanly with zero seal_changed or failed entries!
+    let rep = a
+        .fixity(
+            &FixityPolicy::default(),
+            &RunOptions {
+                seal_check: true,
+                full: false,
+                sample: false,
+                everything: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        rep.seal_changed.is_empty(),
+        "non-UTF-8 baseline must match after repair: {:?}",
+        rep.seal_changed
+    );
+    assert!(
+        rep.failed.is_empty(),
+        "non-UTF-8 repair must verify cleanly"
+    );
+}
+
+/// Medium (restore drill offset + failure dominance): restore_drill_offset rotates across slices
+/// and excludes content IDs that failed on any duplicate path from `ok`.
+#[test]
+fn review8_restore_drill_respects_sample_offset_and_failure_dominates() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    {
+        let mut a = open(&root);
+        let c = make_card(&t.path().join("card"), "DR", 4);
+        ingest(&mut a, &c);
+        a.export_hash_list().unwrap();
+    }
+    let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+
+    // Rotating sample=2 across offsets 0 and 1 must cover all 4 distinct files.
+    let mut covered = std::collections::BTreeSet::new();
+    for offset in 0..2 {
+        let scratch = t.path().join(format!("scratch_{offset}"));
+        let r =
+            tapelib_store::drill::restore_drill_offset(&root, &list, &scratch, 2, offset).unwrap();
+        assert_eq!(r.restored, 2);
+        assert!(r.failed.is_empty());
+        covered.extend(r.ok);
+    }
+    assert_eq!(
+        covered.len(),
+        4,
+        "restore_drill_offset must rotate across slices"
+    );
 }

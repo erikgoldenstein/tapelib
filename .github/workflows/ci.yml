@@ -22,6 +22,8 @@ jobs:
       - name: clippy
         run: nix develop -c cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: tests (oracles from the dev shell)
+        env:
+          TAPELIB_REQUIRE_CASEFOLD_MOUNT: "1"
         run: nix develop -c cargo nextest run --workspace --locked
       - name: cargo deny
         run: nix develop -c cargo deny check

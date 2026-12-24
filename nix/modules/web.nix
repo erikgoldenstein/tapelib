@@ -59,12 +59,18 @@ in
       recommendedProxySettings = true;
       # Evaluate adminGroup via an http-level `map` (lazily evaluated at proxy_set_header time,
       # AFTER `auth_request_set $tapelib_groups` runs in the access phase — unlike rewrite-phase `if`).
-      appendHttpConfig = lib.optionalString (cfg.auth.enable && cfg.auth.adminGroup != null) ''
-        map $tapelib_groups $tapelib_role {
-          default "reader";
-          "~*(^|,)\\s*${cfg.auth.adminGroup}\\s*(,|$)" "";
-        }
-      '';
+      # Escape PCRE metacharacters first, then escape backslashes/quotes for nginx's quoted key.
+      appendHttpConfig = lib.optionalString (cfg.auth.enable && cfg.auth.adminGroup != null) (
+        let
+          escapedGroup = lib.replaceStrings [ "\\" "\"" ] [ "\\\\" "\\\"" ] (lib.escapeRegex cfg.auth.adminGroup);
+        in
+        ''
+          map $tapelib_groups $tapelib_role {
+            default "reader";
+            "~*(^|,)\\s*${escapedGroup}\\s*(,|$)" "";
+          }
+        ''
+      );
       virtualHosts.${cfg.hostName} = {
         root = cfg.package;
         extraConfig = ''

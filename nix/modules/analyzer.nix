@@ -1,5 +1,9 @@
 # NixOS module: local GPU/CPU semantic analyzer workers for Tapelib
 # (`speech.whisper` ASR + `visual.embed` CLIP/SigLIP + live text-to-vector encoder).
+#
+# Note: `speech.whisper` and `visual.embed` are opt-in on tapelib-server. Add
+# `analysis.enabled_analyzers = [ "speech.whisper" "visual.embed" ];` to
+# `services.tapelib-server.settings` on the NAS so jobs are scheduled for these workers.
 { config, lib, pkgs, ... }:
 
 let

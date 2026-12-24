@@ -21,12 +21,12 @@ let
         displayname: "Me"
         password: "$hash"
         groups:
-          - admins
+          - tapelib.admins
       viewer:
         displayname: "Viewer"
         password: "$hash"
         groups:
-          - viewers
+          - tapelibXadmins
     YML
   '';
   tls = { onlySSL = true; sslCertificate = "${pki}/https.pem"; sslCertificateKey = "${pki}/https.key"; };
@@ -63,7 +63,7 @@ pkgs.testers.runNixOSTest {
       server = { ca = "${pki}/ca.pem"; certificate = "${pki}/web.pem"; key = "${pki}/web.key"; };
       auth = {
         portal = "https://auth.tapelib.test/";
-        adminGroup = "admins";
+        adminGroup = "tapelib.admins";
       };
     };
     services.nginx.virtualHosts."tapelib.test" = tls;

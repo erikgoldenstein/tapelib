@@ -84,7 +84,16 @@ tape rebuild-catalog --root /srv/tapelib
 
 ### 6. GPU Semantic Search (`g0`)
 
-Enable the NixOS module `inputs.tapelib.nixosModules.analyzer` on your GPU host (`g0`) to run:
+`speech.whisper` and `visual.embed` are **opt-in** by default so servers without GPU workers do not accumulate unclaimed jobs. To schedule them automatically:
+
+1. Enable them in `server.toml` on your NAS (`s0`):
+
+```toml
+[analysis]
+enabled_analyzers = ["speech.whisper", "visual.embed"]
+```
+
+2. Enable the NixOS module `inputs.tapelib.nixosModules.analyzer` on your GPU host (`g0`) to run:
 
 - **`speech.whisper`** (`faster-whisper` on CUDA, auto-skipping silent FPV `.ts` clips, idle VRAM unload).
 - **`visual.embed`** (`open_clip` `ViT-B-16-SigLIP` keyframes + live `POST /encode-text` HTTP endpoint for real-time natural-language visual search like `visual:lake sunset` or `said:"takeoff"`).
