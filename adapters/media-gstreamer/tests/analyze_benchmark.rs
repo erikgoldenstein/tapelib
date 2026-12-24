@@ -767,6 +767,7 @@ fn lake_clip_only_genuine_shake_is_detected() {
 
 /// Renders and evaluates the comprehensive **16-Chapter All-Categories Edge-Case Reel (48 s)**.
 #[test]
+#[ignore = "slow benchmark; runs in nightly"]
 fn all_categories_16_chapter_benchmark_reel() {
     tapelib_media_gstreamer::init().unwrap();
     let landscape = WorldCanvas::landscape();
@@ -1237,6 +1238,7 @@ fn render_real_crf44_frames(landscape: &WorldCanvas, n_frames: usize) -> Vec<Vec
 ///   18. Smooth vertical tilt + intentional smooth Dutch-angle roll (motion, zero shake!)
 ///   19. Fast intentional snap/crash-zoom `1.0x -> 2.2x` on locked tripod (zero shake/impact!)
 #[test]
+#[ignore = "slow benchmark; runs in nightly"]
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 fn hard_adversarial_19_chapter_benchmark_reel() {
     tapelib_media_gstreamer::init().unwrap();
@@ -1965,6 +1967,7 @@ fn render_window_framed_lake(
 ///    - Identical telephoto-jitter footage at 59 s (6 fps) vs 61 s (3 fps) must produce matching
 ///      shake scores within `0.15` (proving native micro-pairs eliminate cadence-cliff drift!).
 #[test]
+#[ignore = "slow benchmark; runs in nightly"]
 #[allow(clippy::similar_names)]
 fn window_water_ood_and_cadence_invariance_suite() {
     tapelib_media_gstreamer::init().unwrap();

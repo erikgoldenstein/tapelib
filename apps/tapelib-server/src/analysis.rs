@@ -70,6 +70,9 @@ impl AnalysisRuntime {
             visual_embed_manifest(),
         ];
         for m in &mut registry {
+            if cfg.analysis.enabled_analyzers.iter().any(|e| e == &m.id) {
+                m.enabled = true;
+            }
             if cfg.analysis.disabled_analyzers.iter().any(|d| d == &m.id) {
                 m.enabled = false;
             }

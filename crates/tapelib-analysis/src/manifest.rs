@@ -284,7 +284,7 @@ pub fn speech_whisper_manifest() -> AnalyzerManifest {
         media_classes: vec![MediaClass::Video, MediaClass::Audio],
         privacy: PrivacyClass::Local,
         compute: ComputeClass::GpuPreferred,
-        enabled: true,
+        enabled: false,
         input: InputSpec {
             stream: StreamKind::Audio,
             rendition: RenditionKind::AudioOnly,
@@ -316,7 +316,7 @@ pub fn visual_embed_manifest() -> AnalyzerManifest {
         media_classes: vec![MediaClass::Video, MediaClass::Image],
         privacy: PrivacyClass::Local,
         compute: ComputeClass::GpuPreferred,
-        enabled: true,
+        enabled: false,
         input: InputSpec {
             stream: StreamKind::Video,
             rendition: RenditionKind::SampledFrames,

@@ -23,3 +23,5 @@ jobs:
         env:
           TAPELIB_SCALE_FILES: "50000"
         run: nix develop -c cargo test --release --locked -p tapelib-store --test ingest -- --ignored --nocapture
+      - name: media analysis multi-chapter benchmarks
+        run: nix develop -c cargo test --release --locked -p tapelib-media-gstreamer --test analyze_benchmark -- --ignored --nocapture

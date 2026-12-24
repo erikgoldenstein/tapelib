@@ -189,7 +189,11 @@ pub struct Analysis {
     /// Per-kind annotation auto-apply policies (`suggest` | `fill-missing` | `auto`).
     #[serde(default)]
     pub policies: tapelib_analysis::policy::AnalysisPolicyConfig,
-    /// Built-in analyzer IDs to disable from automatic scheduling (e.g. `["speech.whisper"]`).
+    /// Built-in opt-in analyzer IDs to enable for automatic scheduling
+    /// (e.g. `["speech.whisper", "visual.embed"]` when GPU analyzer workers are deployed).
+    #[serde(default)]
+    pub enabled_analyzers: Vec<String>,
+    /// Built-in analyzer IDs to disable from automatic scheduling (e.g. `["clip-quality"]`).
     #[serde(default)]
     pub disabled_analyzers: Vec<String>,
     /// Optional live CLIP/SigLIP text-to-vector encoder endpoint (e.g. `"http://10.0.10.240:18443/encode-text"`).
@@ -210,6 +214,7 @@ impl Default for Analysis {
             analyzers: Vec::new(),
             workers: std::collections::BTreeMap::new(),
             policies: tapelib_analysis::policy::AnalysisPolicyConfig::default(),
+            enabled_analyzers: Vec::new(),
             disabled_analyzers: Vec::new(),
             visual_text_encoder_url: None,
             visual_text_encoder_token: None,
