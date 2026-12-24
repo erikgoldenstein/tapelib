@@ -11,14 +11,23 @@ until this runbook is done.
 3. Restore the archive tree from the replica: `zfs send` the latest replicated snapshot of
    every dataset back (pull it from the replica host), or copy the offline disk with
    `tape replicate --root <offline-disk> --to <new root>` if the replica is gone too.
+   (`tape replicate` copies sealed `originals/`, a consistent verified prefix of `journal/`,
+   and `fixity/` hash lists.)
 4. Check the restored tree before anything else:
    `tape restore-drill --from <new root> --sample 1` (every file against the signed hash
    list; `minisign -V -p hashlist.pub -m fixity/hashlist.b3` with the key you kept).
 5. Rebuild the catalog from the restored journal *(server stopped)*:
    `tape rebuild-catalog --root <new root> --replace`.
-6. Start the server. Agents sync their travel stores home; re-ingest every card still at
+6. If the restored `originals/` contains sealed ingests that are newer than the restored
+   `journal/` (for example, `syncoid` snapshotted `originals` slightly after `journal`, or an
+   older backup predated journal replication), `tapelib-server` will leave those folders
+   untouched and open **read-only**. Verify every file against its `manifest.jsonl` and adopt
+   those ingests into the journal *(server stopped)*:
+   `tape adopt-sealed --config /etc/tapelib/server.toml`.
+7. Start the server. Agents sync their travel stores home; re-ingest every card still at
    hand (re-ingest is idempotent: known contents add provenance, nothing is duplicated).
-7. Run a full fixity pass *(server stopped)*: `tape verify --config … --all`.
+8. Run a full fixity pass *(server stopped)*: `tape verify --config … --all`.
 
-**Done when:** `tapelib_contents_by_level` has nothing below `SafeToFormat` that you can still
-re-ingest, and `tapelib_location_failed_contents` is 0 everywhere.
+**Done when:** `tapelib_read_only` is 0, `tapelib_contents_by_level` has nothing below
+`SafeToFormat` that you can still re-ingest, and `tapelib_location_failed_contents` is 0
+everywhere.

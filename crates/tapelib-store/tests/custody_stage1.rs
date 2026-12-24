@@ -1,0 +1,269 @@
+//! Stage 1 custody regression tests: every bug reproduced first, then verified fixed.
+#![allow(
+    clippy::unwrap_used,
+    clippy::many_single_char_names,
+    clippy::assert_is_empty
+)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use jiff::SignedDuration;
+use tapelib_core::event::AgentClock;
+use tapelib_core::protection::{FailureDomain, Location, Policy};
+use tapelib_ports::{NoImmutability, SystemClock};
+use tapelib_source_folder::FolderSource;
+use tapelib_store::{Archive, Config, replicate::replicate};
+
+fn cfg(root: &Path) -> Config {
+    Config {
+        root: root.to_owned(),
+        location: Location {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age: SignedDuration::from_hours(24 * 7),
+        },
+        store_kind: "local".into(),
+        actor: "test".into(),
+        policy: Policy::default(),
+    }
+}
+
+fn open(root: &Path) -> Archive {
+    Archive::open(cfg(root), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap()
+}
+
+fn make_card(dir: &Path, prefix: &str, count: usize) -> FolderSource {
+    for i in 0..count {
+        let p = dir.join(format!("DCIM/100/{prefix}_{i:02}.MOV"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, format!("payload-{prefix}-{i}")).unwrap();
+    }
+    FolderSource::new(dir, prefix).assume_read_only()
+}
+
+fn ingest(a: &mut Archive, src: &dyn tapelib_ports::Source) -> tapelib_core::wire::Sealed {
+    tapelib_ingest::ingest(&mut [a], src, &AgentClock::default())
+        .unwrap()
+        .remove(0)
+}
+
+fn count_original_files(root: &Path) -> usize {
+    fn walk(dir: &Path, n: &mut usize) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, n);
+            } else if p.is_file() {
+                *n += 1;
+            }
+        }
+    }
+    let mut total = 0;
+    for group in ["ingests", "imports"] {
+        let g = root.join("originals").join(group);
+        let Ok(rd) = std::fs::read_dir(&g) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let files_dir = e.path().join("files");
+            if files_dir.is_dir() {
+                walk(&files_dir, &mut total);
+            }
+        }
+    }
+    total
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap() {
+        let e = e.unwrap();
+        let from = e.path();
+        let to = dst.join(e.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+/// Bug 1A: replicate -> offline disk -> replicate to new root -> open must preserve all 18 files
+/// AND the journal so the restored archive opens writable with full catalog state.
+#[test]
+fn bug1a_replicate_restore_open_preserves_all_files_and_journal() {
+    let t = tempfile::tempdir().unwrap();
+    let src_root = t.path().join("nas");
+    let disk = t.path().join("offline-disk");
+    let restored = t.path().join("restored-nas");
+
+    {
+        let mut a = open(&src_root);
+        let c1 = make_card(&t.path().join("card1"), "A", 9);
+        let c2 = make_card(&t.path().join("card2"), "B", 9);
+        ingest(&mut a, &c1);
+        ingest(&mut a, &c2);
+        assert_eq!(count_original_files(&src_root), 18);
+    }
+
+    replicate(&src_root, &disk).unwrap();
+    assert_eq!(count_original_files(&disk), 18);
+
+    replicate(&disk, &restored).unwrap();
+    assert_eq!(count_original_files(&restored), 18);
+
+    // Opening the restored archive must keep every original and replay the replicated journal.
+    let a = open(&restored);
+    assert_eq!(
+        count_original_files(&restored),
+        18,
+        "Archive::open must NEVER delete restored sealed originals"
+    );
+    assert!(
+        a.read_only().is_none(),
+        "restored archive with replicated journal should open writable, got: {:?}",
+        a.read_only()
+    );
+    assert_eq!(a.catalog().sealed_contents().unwrap().len(), 18);
+}
+
+/// Bug 1B: restoring an older journal with a newer sealed ingest on disk must NEVER delete the
+/// newer sealed ingest; it must leave it in place, report it, and open read-only.
+#[test]
+fn bug1b_older_journal_leaves_unknown_sealed_ingest_intact_and_opens_read_only() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let saved_journal = t.path().join("saved-journal");
+
+    let s2_dir: PathBuf;
+    {
+        let mut a = open(&root);
+        let c1 = make_card(&t.path().join("card1"), "A", 9);
+        ingest(&mut a, &c1);
+        copy_dir_recursive(&root.join("journal"), &saved_journal);
+
+        let c2 = make_card(&t.path().join("card2"), "B", 9);
+        let s2 = ingest(&mut a, &c2);
+        s2_dir = a.originals().join(&s2.dir);
+        assert_eq!(count_original_files(&root), 18);
+    }
+
+    // Restore older journal and delete catalog so card 2 is unknown to the journal.
+    std::fs::remove_dir_all(root.join("journal")).unwrap();
+    copy_dir_recursive(&saved_journal, &root.join("journal"));
+    std::fs::remove_dir_all(root.join("catalog")).unwrap();
+
+    let a = open(&root);
+    assert!(
+        s2_dir.join("SEALED").is_file(),
+        "unknown SEALED ingest folder must remain intact on disk"
+    );
+    assert_eq!(
+        count_original_files(&root),
+        18,
+        "all 18 files (card 1 + unknown sealed card 2) must remain on disk"
+    );
+    assert!(
+        a.read_only().is_some(),
+        "archive with unknown sealed ingest must open read-only"
+    );
+    assert!(
+        a.recovery_notes.iter().any(|n| n.contains("sealed")),
+        "recovery notes must report unknown sealed ingest: {:?}",
+        a.recovery_notes
+    );
+}
+
+/// Bug 1C: unsealed leftovers (without SEALED) are moved to originals/quarantine/ rather than
+/// deleted.
+#[test]
+fn bug1c_unsealed_leftover_is_quarantined_not_deleted() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    {
+        let mut a = open(&root);
+        let c1 = make_card(&t.path().join("card1"), "A", 2);
+        ingest(&mut a, &c1);
+    }
+
+    // Simulate a stray unsealed `.sealing-*` directory and an unsealed final directory.
+    let bogus_id = tapelib_core::id::IngestId::new(jiff::Timestamp::now());
+    let leftover = root
+        .join("originals/ingests")
+        .join(format!("20260101-000000_{bogus_id}"));
+    std::fs::create_dir_all(leftover.join("files")).unwrap();
+    std::fs::write(leftover.join("files/partial.bin"), b"partial data").unwrap();
+
+    let a = open(&root);
+    assert!(a.read_only().is_none(), "{:?}", a.read_only());
+    assert!(!leftover.exists(), "unsealed leftover moved out of ingests/");
+    let qdir = root.join("originals/quarantine");
+    assert!(qdir.is_dir(), "quarantine directory must exist");
+    let entries: Vec<_> = std::fs::read_dir(&qdir)
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(entries.len(), 1, "leftover must be preserved in quarantine/");
+    assert_eq!(
+        std::fs::read(entries[0].path().join("files/partial.bin")).unwrap(),
+        b"partial data"
+    );
+}
+
+/// Bug 1D: explicit admin `adopt_sealed` re-hashes unknown sealed ingests against manifest.jsonl,
+/// refuses tampered files, and journals verified ones so the archive reopens writable.
+#[test]
+fn bug1d_adopt_sealed_rehashes_and_journals_unknown_sealed_ingest() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let saved_journal = t.path().join("saved-journal");
+    let s2_dir: PathBuf;
+    {
+        let mut a = open(&root);
+        let c1 = make_card(&t.path().join("card1"), "A", 4);
+        ingest(&mut a, &c1);
+        copy_dir_recursive(&root.join("journal"), &saved_journal);
+
+        let c2 = make_card(&t.path().join("card2"), "B", 4);
+        let s2 = ingest(&mut a, &c2);
+        s2_dir = a.originals().join(&s2.dir);
+    }
+
+    // Restore older journal and wipe catalog.
+    std::fs::remove_dir_all(root.join("journal")).unwrap();
+    copy_dir_recursive(&saved_journal, &root.join("journal"));
+    std::fs::remove_dir_all(root.join("catalog")).unwrap();
+
+    // Tamper one file inside s2 first -> adopt_sealed MUST refuse and leave archive read-only!
+    let target_file = s2_dir.join("files/DCIM/100/B_00.MOV");
+    let orig_bytes = std::fs::read(&target_file).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&target_file).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&target_file, perms).unwrap();
+    }
+    std::fs::write(&target_file, b"CORRUPTED-BYTES!!").unwrap();
+    let err = Archive::adopt_sealed(cfg(&root), Box::new(NoImmutability), Arc::new(SystemClock));
+    assert!(
+        err.is_err(),
+        "adopt_sealed must refuse tampered bytes: {err:?}"
+    );
+
+    // Restore good bytes -> adopt_sealed verifies and journals card 2 cleanly!
+    std::fs::write(&target_file, orig_bytes).unwrap();
+    let report =
+        Archive::adopt_sealed(cfg(&root), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap();
+    assert_eq!(report.adopted.len(), 1);
+    assert_eq!(report.adopted[0].files, 4);
+
+    // Reopening now succeeds writable with all 8 contents cataloged!
+    let a = open(&root);
+    assert!(a.read_only().is_none(), "{:?}", a.read_only());
+    assert_eq!(a.catalog().sealed_contents().unwrap().len(), 8);
+}

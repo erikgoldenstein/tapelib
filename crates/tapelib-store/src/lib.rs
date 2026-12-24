@@ -54,7 +54,7 @@ use tapelib_journal::Journal;
 use tapelib_ports::{Clock, Immutability};
 
 pub use failpoint::{ALL as FAILPOINTS, Failpoints, failpoint};
-pub use seal::ingest_dir_name;
+pub use seal::{AdoptReport, AdoptedIngest, ingest_dir_name};
 pub use tapelib_core::wire::{Offered, Report, Sealed, SourceEvidence};
 
 #[derive(Debug, thiserror::Error)]
@@ -185,6 +185,8 @@ pub struct Archive {
     open: BTreeMap<IngestId, Open>,
     offers: BTreeMap<IngestId, Vec<Offered>>,
     read_only: Option<String>,
+    /// Sealed ingest directories found on disk with no matching journal state (kept intact).
+    pub(crate) unknown_sealed: Vec<String>,
     /// Journal damage observed by the latest fixity run (exposed in health & metrics).
     pub(crate) journal_damage: Option<String>,
     /// Count of breached seals observed by the latest fixity run (exposed in health & metrics).
@@ -333,6 +335,7 @@ impl Archive {
             open: BTreeMap::new(),
             offers: BTreeMap::new(),
             read_only,
+            unknown_sealed: Vec::new(),
             journal_damage: None,
             seal_changed: 0,
             _lock: lock,

@@ -585,6 +585,40 @@ pub fn open_archive(cfg: &Config) -> Result<Archive, Error> {
     Ok(a)
 }
 
+/// Verifies and adopts unknown `SEALED` ingest directories on disk into the journal (server stopped).
+pub fn adopt_sealed_archive(cfg: &Config) -> Result<tapelib_store::AdoptReport, Error> {
+    let immutability: Box<dyn Immutability> = match cfg.immutability.as_str() {
+        "zfs" => Box::new(
+            tapelib_immutability_zfs::Zfs::detect(&cfg.root.join("originals")).map_err(|e| {
+                Error::Io {
+                    path: cfg.root.clone(),
+                    source: e,
+                }
+            })?,
+        ),
+        _ => Box::new(NoImmutability),
+    };
+    let loc = Location {
+        id: cfg.location.id.clone(),
+        device: cfg.location.device.clone(),
+        domain: cfg.location.domain,
+        max_age: SignedDuration::from_hours(24 * cfg.location.max_age_days),
+    };
+    Archive::adopt_sealed(
+        StoreConfig {
+            root: cfg.root.clone(),
+            location: loc,
+            store_kind: cfg.location.store.clone(),
+            actor: format!("tapelib-server@{}", cfg.location.device),
+            policy: Policy {
+                numcopies: cfg.numcopies,
+            },
+        },
+        immutability,
+        Arc::new(SystemClock),
+    )
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(
     info(

@@ -44,6 +44,11 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Verify and adopt unknown SEALED ingest directories on disk into the journal (server stopped).
+    AdoptSealed {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Where a content is, and its protection level (read-only, from the catalog).
     Whereis {
         #[arg(long)]
@@ -448,6 +453,11 @@ fn run(cli: Cli) -> R {
             tapelib_api::pki::issue(&dir, role, &name, &host, &out)?;
         }
         Cmd::RebuildCatalog { root, replace } => rebuild(&root, replace)?,
+        Cmd::AdoptSealed { config } => {
+            let cfg = server_cfg(&config)?;
+            let r = tapelib_server::adopt_sealed_archive(&cfg)?;
+            print(&r);
+        }
         Cmd::Verify { config, all } => {
             let cfg = server_cfg(&config)?;
             let mut a = tapelib_server::open_archive(&cfg)?;

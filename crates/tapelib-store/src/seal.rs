@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tapelib_core::event::{self, Method, kind};
 use tapelib_core::id::{ContentId, IngestId};
-use tapelib_core::ingest::{Manifest, Stored};
+use tapelib_core::ingest::{CarrierFacts, Manifest, ManifestFile, Stored, WalkAccounting};
 use tapelib_core::protection::Verification;
 use tapelib_io::durable::{create_dir_all_durable, fsync_dir, write_durable};
 use tapelib_io::hash_uncached;
@@ -51,6 +51,131 @@ fn path_json(p: &[u8]) -> serde_json::Value {
         Ok(s) => serde_json::Value::String(s.to_owned()),
         Err(_) => serde_json::json!({ "b64": base64::engine::general_purpose::STANDARD.encode(p) }),
     }
+}
+
+#[derive(Deserialize)]
+struct ManifestLineIn {
+    path: serde_json::Value,
+    size: u64,
+    #[serde(default)]
+    mtime_ns: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    xxh64: Option<String>,
+    #[serde(default)]
+    stored: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn parse_path_json(v: &serde_json::Value) -> Result<Vec<u8>> {
+    if let Some(s) = v.as_str() {
+        return Ok(s.as_bytes().to_vec());
+    }
+    if let Some(b64) = v.get("b64").and_then(serde_json::Value::as_str) {
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| Error::BadPath(format!("invalid base64 path in manifest: {e}")));
+    }
+    Err(Error::BadPath("manifest line has invalid path field".into()))
+}
+
+fn parse_manifest_jsonl(id: IngestId, bytes: &[u8]) -> Result<Manifest> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| Error::BadPath(format!("manifest.jsonl is not UTF-8: {e}")))?;
+    let mut files = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: ManifestLineIn = serde_json::from_str(trimmed).map_err(|e| {
+            Error::BadPath(format!("manifest.jsonl line {} invalid JSON: {e}", idx + 1))
+        })?;
+        let path = parse_path_json(&parsed.path)?;
+        crate::check_path(&path)?;
+        let mtime_ns = parsed
+            .mtime_ns
+            .as_deref()
+            .map(str::parse::<i128>)
+            .transpose()
+            .map_err(|e| Error::BadPath(format!("manifest line {} bad mtime_ns: {e}", idx + 1)))?;
+        let content = parsed
+            .content
+            .as_deref()
+            .map(str::parse::<ContentId>)
+            .transpose()
+            .map_err(|e| Error::BadPath(format!("manifest line {} bad content: {e}", idx + 1)))?;
+        let xxh64 = parsed
+            .xxh64
+            .as_deref()
+            .map(|h| u64::from_str_radix(h, 16))
+            .transpose()
+            .map_err(|e| Error::BadPath(format!("manifest line {} bad xxh64: {e}", idx + 1)))?;
+        let stored = match parsed.stored.as_deref() {
+            None => None,
+            Some(s) => {
+                let holder: IngestId = s.parse().map_err(|e| {
+                    Error::BadPath(format!("manifest line {} bad stored id: {e}", idx + 1))
+                })?;
+                if holder == id {
+                    Some(Stored::Here)
+                } else {
+                    Some(Stored::In(holder))
+                }
+            }
+        };
+        files.push(ManifestFile {
+            path,
+            size: parsed.size,
+            mtime_ns,
+            content,
+            xxh64,
+            stored,
+            error: parsed.error,
+        });
+    }
+    Ok(Manifest { files })
+}
+
+/// Moves an unsealed leftover directory to `originals/quarantine/` on the same dataset instead
+/// of deleting it (Safety Rule 1: unknown never means deleted).
+pub(crate) fn quarantine_tree(originals: &Path, src: &Path) -> io::Result<PathBuf> {
+    let qdir = originals.join("quarantine");
+    create_dir_all_durable(&qdir)?;
+    let leaf = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("leftover");
+    let mut dst = qdir.join(leaf);
+    let mut suffix = 1u32;
+    while dst.exists() {
+        dst = qdir.join(format!("{leaf}-{suffix}"));
+        suffix += 1;
+    }
+    fs::rename(src, &dst)?;
+    if let Some(parent) = src.parent() {
+        let _ = fsync_dir(parent);
+    }
+    fsync_dir(&qdir)?;
+    Ok(dst)
+}
+
+/// One unknown sealed ingest verified and adopted into the journal by [`Archive::adopt_sealed`].
+#[derive(Debug, Clone, Serialize)]
+pub struct AdoptedIngest {
+    pub ingest: IngestId,
+    pub dir: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub uncached: bool,
+}
+
+/// Summary returned by [`Archive::adopt_sealed`].
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct AdoptReport {
+    pub adopted: Vec<AdoptedIngest>,
 }
 
 fn manifest_jsonl(id: IngestId, m: &Manifest) -> Vec<u8> {
@@ -363,7 +488,17 @@ impl Archive {
         );
         write_durable(&dir, "SEALED", marker.as_bytes()).map_err(io_at(&dir))?;
         if final_dir.exists() {
-            let _ = remove_tree(&final_dir);
+            if final_dir.join("SEALED").exists() {
+                return Err(Error::BadPath(format!(
+                    "refusing to overwrite existing SEALED ingest directory {}",
+                    final_dir.display()
+                )));
+            }
+            let moved = quarantine_tree(&self.originals(), &final_dir).map_err(io_at(&final_dir))?;
+            self.recovery_notes.push(format!(
+                "{id}: quarantined pre-existing unsealed folder to {}",
+                moved.display()
+            ));
         }
         fs::rename(&dir, &final_dir).map_err(io_at(&final_dir))?;
         fsync_dir(&group_dir).map_err(io_at(&group_dir))?;
@@ -504,10 +639,13 @@ impl Archive {
         Ok(())
     }
 
-    /// S2.3: a directory with `SEALED` but no `seal` event is completed; one without `SEALED`
-    /// is removed (its contents are still in staging); verified ingests are then sealed.
+    /// S2.3: a directory with `SEALED` matching an open `Verified` ingest is completed; an
+    /// unknown directory containing `SEALED` (not in the journal) is left untouched and forces
+    /// read-only mode; unsealed leftovers without `SEALED` are moved to `originals/quarantine/`
+    /// rather than deleted. Travel-store interrupted reclaims (`reclaimed`) may still delete.
     pub(crate) fn finish_interrupted_seals(&mut self) -> Result<()> {
         let mut dirs: Vec<(IngestId, &'static str, String)> = Vec::new();
+        let mut unknown_sealed: Vec<String> = Vec::new();
         for group in ["ingests", "imports"] {
             let base = self.originals().join(group);
             let Ok(rd) = fs::read_dir(&base) else {
@@ -517,20 +655,41 @@ impl Archive {
                 let n = e.file_name().to_string_lossy().into_owned();
                 if let Some(target_name) = n.strip_prefix(".sealing-") {
                     let temp_dir = e.path();
-                    if let Some(id) = target_name
+                    let parsed_id = target_name
                         .split_once('_')
-                        .and_then(|(_, i)| i.parse::<IngestId>().ok())
-                        && temp_dir.join("SEALED").exists()
-                        && matches!(self.open.get(&id), Some(Open::Verified(_)))
-                    {
-                        let final_dir = base.join(target_name);
-                        if !final_dir.exists() && fs::rename(&temp_dir, &final_dir).is_ok() {
-                            let _ = fsync_dir(&base);
-                            dirs.push((id, group, target_name.to_owned()));
-                            continue;
-                        }
+                        .and_then(|(_, i)| i.parse::<IngestId>().ok());
+                    let state = match parsed_id {
+                        Some(id) => self.catalog.ingest(id)?.map(|r| r.state),
+                        None => None,
+                    };
+                    if state.as_deref() == Some("reclaimed") {
+                        let _ = remove_tree(&temp_dir);
+                        continue;
                     }
-                    let _ = remove_tree(&temp_dir);
+                    if temp_dir.join("SEALED").exists() {
+                        if let Some(id) = parsed_id
+                            && matches!(self.open.get(&id), Some(Open::Verified(_)))
+                        {
+                            let final_dir = base.join(target_name);
+                            if !final_dir.exists() && fs::rename(&temp_dir, &final_dir).is_ok() {
+                                let _ = fsync_dir(&base);
+                                dirs.push((id, group, target_name.to_owned()));
+                                continue;
+                            }
+                        }
+                        let rel = format!("{group}/{n}");
+                        unknown_sealed.push(rel.clone());
+                        self.recovery_notes.push(format!(
+                            "unknown sealed staging folder left in place (not in journal): {rel}"
+                        ));
+                        continue;
+                    }
+                    let moved = quarantine_tree(&self.originals(), &temp_dir)
+                        .map_err(io_at(&temp_dir))?;
+                    self.recovery_notes.push(format!(
+                        "quarantined unsealed staging folder {group}/{n} to {}",
+                        moved.display()
+                    ));
                     continue;
                 }
                 if let Some(id) = n
@@ -541,6 +700,7 @@ impl Archive {
                 }
             }
         }
+        dirs.sort_by(|a, b| a.2.cmp(&b.2));
         for (id, group, name) in dirs {
             let base = self.originals().join(group);
             let state = self.catalog.ingest(id)?.map(|r| r.state);
@@ -555,46 +715,61 @@ impl Archive {
                 continue;
             }
             let dir = base.join(&name);
-            if dir.join("SEALED").exists() && matches!(self.open.get(&id), Some(Open::Verified(_)))
-            {
-                let Some(Open::Verified(v)) = self.open.remove(&id) else {
-                    continue;
-                };
-                let manifest = v.state().manifest.clone();
-                let mj = fs::read(dir.join("manifest.jsonl")).map_err(io_at(&dir))?;
-                let gens = tapelib_mhl::read_chain(&dir.join("ascmhl"))?;
-                let mhl = gens
-                    .last()
-                    .map(|g| fs::read(dir.join("ascmhl").join(&g.path)))
-                    .transpose()
-                    .map_err(io_at(&dir))?
-                    .unwrap_or_default();
-                let here: Vec<ContentId> = manifest
-                    .files
-                    .iter()
-                    .filter(|f| f.stored == Some(Stored::Here))
-                    .filter_map(|f| f.content)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                self.complete_seal(
-                    id,
-                    &format!("{group}/{name}"),
-                    &manifest,
-                    &here,
-                    None,
-                    &blake3::hash(&mj).to_hex(),
-                    &blake3::hash(&mhl).to_hex(),
-                )?;
-                self.recovery_notes
-                    .push(format!("{id}: completed an interrupted seal"));
+            if dir.join("SEALED").exists() {
+                if matches!(self.open.get(&id), Some(Open::Verified(_))) {
+                    let Some(Open::Verified(v)) = self.open.remove(&id) else {
+                        continue;
+                    };
+                    let manifest = v.state().manifest.clone();
+                    let mj = fs::read(dir.join("manifest.jsonl")).map_err(io_at(&dir))?;
+                    let gens = tapelib_mhl::read_chain(&dir.join("ascmhl"))?;
+                    let mhl = gens
+                        .last()
+                        .map(|g| fs::read(dir.join("ascmhl").join(&g.path)))
+                        .transpose()
+                        .map_err(io_at(&dir))?
+                        .unwrap_or_default();
+                    let here: Vec<ContentId> = manifest
+                        .files
+                        .iter()
+                        .filter(|f| f.stored == Some(Stored::Here))
+                        .filter_map(|f| f.content)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    self.complete_seal(
+                        id,
+                        &format!("{group}/{name}"),
+                        &manifest,
+                        &here,
+                        None,
+                        &blake3::hash(&mj).to_hex(),
+                        &blake3::hash(&mhl).to_hex(),
+                    )?;
+                    self.recovery_notes
+                        .push(format!("{id}: completed an interrupted seal"));
+                } else {
+                    let rel = format!("{group}/{name}");
+                    unknown_sealed.push(rel.clone());
+                    self.recovery_notes.push(format!(
+                        "{id}: unknown sealed ingest on disk not in journal, left untouched: {rel}"
+                    ));
+                }
             } else {
-                make_writable(&dir).map_err(io_at(&dir))?;
-                fs::remove_dir_all(&dir).map_err(io_at(&dir))?;
-                fsync_dir(&base).map_err(io_at(&base))?;
-                self.recovery_notes
-                    .push(format!("{id}: rolled back an unfinished seal"));
+                let moved = quarantine_tree(&self.originals(), &dir).map_err(io_at(&dir))?;
+                self.recovery_notes.push(format!(
+                    "{id}: quarantined unsealed leftover to {}",
+                    moved.display()
+                ));
             }
+        }
+        if !unknown_sealed.is_empty() {
+            let joined = unknown_sealed.join(", ");
+            self.unknown_sealed = unknown_sealed;
+            self.read_only = Some(format!(
+                "unknown sealed ingest(s) on disk not in journal: {joined} (run `tape adopt-sealed` to verify and journal them)"
+            ));
+            return Ok(());
         }
         let verified: Vec<IngestId> = self
             .open
@@ -612,6 +787,243 @@ impl Archive {
         }
         // Objects of contents sealed before a crash during cleanup.
         self.cleanup_staging()
+    }
+
+    /// Explicit admin command: verifies every unknown sealed ingest on disk against its
+    /// `manifest.jsonl` (re-hashing every stored file uncached) and journals it so the archive
+    /// can resume writable operation without losing restored originals.
+    pub fn adopt_sealed(
+        cfg: crate::Config,
+        immutability: Box<dyn tapelib_ports::Immutability>,
+        clock: std::sync::Arc<dyn tapelib_ports::Clock>,
+    ) -> Result<AdoptReport> {
+        struct VerifiedAdoption {
+            id: IngestId,
+            rel_dir: String,
+            manifest: Manifest,
+            here: Vec<ContentId>,
+            bytes: u64,
+            uncached: bool,
+            manifest_blake3: String,
+            mhl_blake3: String,
+            source_kind: String,
+            carrier: CarrierFacts,
+        }
+
+        let mut a = Self::open(cfg, immutability, clock)?;
+        if a.unknown_sealed.is_empty() {
+            if let Some(why) = &a.read_only {
+                return Err(Error::ReadOnly(why.clone()));
+            }
+            return Ok(AdoptReport::default());
+        }
+        // Ensure read_only is ONLY due to unknown sealed ingests (never override journal damage
+        // or unknown future schema versions!).
+        if let Some(why) = &a.read_only
+            && !why.starts_with("unknown sealed ingest")
+        {
+            return Err(Error::ReadOnly(why.clone()));
+        }
+
+        let candidates = std::mem::take(&mut a.unknown_sealed);
+        let mut report = AdoptReport::default();
+
+        // Validate EVERY unknown sealed ingest completely BEFORE journaling any of them.
+        let mut ready: Vec<VerifiedAdoption> = Vec::new();
+        for rel in &candidates {
+            let dir = a.originals().join(rel);
+            let leaf = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Error::BadPath(format!("bad sealed dir name: {rel}")))?;
+            let clean_leaf = leaf.strip_prefix(".sealing-").unwrap_or(leaf);
+            let id: IngestId = clean_leaf
+                .split_once('_')
+                .and_then(|(_, i)| i.parse().ok())
+                .ok_or_else(|| Error::BadPath(format!("cannot parse ingest ID from {rel}")))?;
+
+            let sealed_marker = fs::read_to_string(dir.join("SEALED")).map_err(io_at(&dir))?;
+            let mj = fs::read(dir.join("manifest.jsonl")).map_err(io_at(&dir))?;
+            let manifest_blake3 = blake3::hash(&mj).to_hex().to_string();
+            for line in sealed_marker.lines() {
+                if let Some(expected_mb3) = line.strip_prefix("manifest blake3 ")
+                    && expected_mb3.trim() != manifest_blake3
+                {
+                    return Err(Error::BadPath(format!(
+                        "{rel}: SEALED manifest blake3 mismatch (expected {}, got {manifest_blake3})",
+                        expected_mb3.trim()
+                    )));
+                }
+            }
+
+            let manifest = parse_manifest_jsonl(id, &mj)?;
+            let mut here_set = BTreeSet::new();
+            let mut bytes = 0u64;
+            let mut uncached = true;
+            for f in &manifest.files {
+                if f.stored != Some(Stored::Here) {
+                    continue;
+                }
+                let Some(expected) = f.content else {
+                    continue;
+                };
+                let p = dir.join("files").join(std::ffi::OsStr::from_bytes(&f.path));
+                let hashed = hash_uncached(&p).map_err(io_at(&p))?;
+                if hashed.digests.id != expected {
+                    return Err(Error::Mismatch {
+                        expected,
+                        got: hashed.digests.id,
+                    });
+                }
+                uncached &= hashed.is_guaranteed();
+                bytes += expected.size;
+                here_set.insert(expected);
+            }
+
+            let mhl_blake3 = if dir.join("ascmhl").is_dir() {
+                let gens = tapelib_mhl::read_chain(&dir.join("ascmhl"))?;
+                let mhl = gens
+                    .last()
+                    .map(|g| fs::read(dir.join("ascmhl").join(&g.path)))
+                    .transpose()
+                    .map_err(io_at(&dir))?
+                    .unwrap_or_default();
+                blake3::hash(&mhl).to_hex().to_string()
+            } else {
+                String::new()
+            };
+
+            let (source_kind, carrier) = fs::read(dir.join("report.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Report>(&b).ok())
+                .map_or_else(
+                    || ("adopt".to_owned(), CarrierFacts::default()),
+                    |r| (r.source_kind, r.carrier),
+                );
+
+            // If this came from a `.sealing-*` directory that had SEALED, move it to final name.
+            let final_rel = if leaf.starts_with(".sealing-") {
+                let group = rel.split_once('/').map_or("ingests", |(g, _)| g);
+                let target = a.originals().join(group).join(clean_leaf);
+                if target.exists() {
+                    rel.clone()
+                } else {
+                    fs::rename(&dir, &target).map_err(io_at(&target))?;
+                    if let Some(parent) = target.parent() {
+                        let _ = fsync_dir(parent);
+                    }
+                    format!("{group}/{clean_leaf}")
+                }
+            } else {
+                rel.clone()
+            };
+
+            ready.push(VerifiedAdoption {
+                id,
+                rel_dir: final_rel,
+                manifest,
+                here: here_set.into_iter().collect(),
+                bytes,
+                uncached,
+                manifest_blake3,
+                mhl_blake3,
+                source_kind,
+                carrier,
+            });
+        }
+
+        // All candidate folders verified cleanly; clear the unknown-sealed read-only guard and
+        // journal each adopted ingest.
+        a.read_only = None;
+        a.declare_location()?;
+        for item in ready {
+            let file_count = item.manifest.files.len() as u64;
+            let unreadable = item
+                .manifest
+                .files
+                .iter()
+                .filter(|f| f.content.is_none())
+                .count() as u64;
+            let walk = WalkAccounting {
+                walked: file_count,
+                files: file_count.saturating_sub(unreadable),
+                dirs: 0,
+                symlinks: 0,
+                errors: unreadable,
+                excluded: 0,
+            };
+            a.record(
+                kind::DETECTED,
+                &event::Detected {
+                    ingest: item.id,
+                    source_kind: item.source_kind,
+                    carrier: item.carrier,
+                    agent: event::AgentClock {
+                        agent: a.cfg.actor.clone(),
+                        synchronized: None,
+                        offset_ms: None,
+                    },
+                },
+            )?;
+            a.record(
+                kind::SCANNED,
+                &event::Scanned {
+                    ingest: item.id,
+                    walk,
+                    collisions: vec![],
+                },
+            )?;
+            a.record(
+                kind::STAGED,
+                &event::Staged {
+                    ingest: item.id,
+                    manifest: item.manifest.clone(),
+                },
+            )?;
+            a.record(
+                kind::VERIFIED,
+                &event::Verified {
+                    ingest: item.id,
+                    store_reread: item.here.len(),
+                    source_reread: item.manifest.files.len(),
+                    camera_checksums: 0,
+                    reduced_guarantee: (!item.uncached)
+                        .then(|| "adoption read-back could not bypass page cache".into()),
+                },
+            )?;
+            a.record(
+                kind::SEAL,
+                &event::Seal {
+                    ingest: item.id,
+                    dir: item.rel_dir.clone(),
+                    manifest_blake3: item.manifest_blake3,
+                    mhl_blake3: item.mhl_blake3,
+                    snapshot: None,
+                },
+            )?;
+            if !item.here.is_empty() {
+                a.record(
+                    kind::VERIFICATION,
+                    &event::Verification {
+                        location: a.cfg.location.id.clone(),
+                        method: Method::Full,
+                        ok: item.here.clone(),
+                        failed: vec![],
+                        tool: format!("tapelib-store {} adopt-sealed", env!("CARGO_PKG_VERSION")),
+                        uncached: item.uncached,
+                    },
+                )?;
+            }
+            a.finish_sealed(&item.rel_dir)?;
+            report.adopted.push(AdoptedIngest {
+                ingest: item.id,
+                dir: item.rel_dir,
+                files: item.manifest.files.len(),
+                bytes: item.bytes,
+                uncached: item.uncached,
+            });
+        }
+        Ok(report)
     }
 }
 
