@@ -45,6 +45,11 @@ in
         example = "https://auth.home.arpa/";
         description = "Sign-in page; gets `rd=<the requested URL>`.";
       };
+      adminGroup = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional forward-auth Remote-Groups entry required for admin writes; signed-in users outside this group are downgraded to `X-Tapelib-Role: reader` (view-only).";
+      };
     };
   };
 
@@ -58,17 +63,32 @@ in
           # The signed-in person, for tapelib-server's journal (`tls.trusted_proxies` there must
           # name this host's certificate). Empty without forward auth; never what the client sent.
           set $tapelib_user "";
-        '' + lib.optionalString cfg.auth.enable ''
+          set $tapelib_role "";
+        '' + lib.optionalString cfg.auth.enable (''
           auth_request ${authz};
           auth_request_set $tapelib_user $upstream_http_remote_user;
+          auth_request_set $tapelib_groups $upstream_http_remote_groups;
           error_page 401 =302 ${cfg.auth.portal}?rd=$scheme://$http_host$request_uri;
-        '';
+        '' + lib.optionalString (cfg.auth.adminGroup != null) ''
+          set $tapelib_role "reader";
+          if ($tapelib_groups ~* "(^|,)\\s*${cfg.auth.adminGroup}\\s*(,|$)") {
+            set $tapelib_role "";
+          }
+        '');
         locations = {
           # Single-page app: unknown paths are client routes.
           "/".tryFiles = "$uri /index.html";
+          "@api_unauthorized" = lib.mkIf cfg.auth.enable {
+            extraConfig = ''
+              default_type application/json;
+              return 401 '{"code":"unauthorized","message":"Session expired — please sign in again."}';
+            '';
+          };
           "/v1/" = {
             proxyPass = cfg.server.url;
-            extraConfig = ''
+            extraConfig = (lib.optionalString cfg.auth.enable ''
+              error_page 401 = @api_unauthorized;
+            '') + ''
               proxy_ssl_certificate ${cfg.server.certificate};
               proxy_ssl_certificate_key ${cfg.server.key};
               proxy_ssl_trusted_certificate ${cfg.server.ca};
@@ -77,6 +97,7 @@ in
               proxy_ssl_server_name on;
               proxy_ssl_name ${cfg.server.name};
               proxy_set_header X-Tapelib-User $tapelib_user;
+              proxy_set_header X-Tapelib-Role $tapelib_role;
               # Uploads (project files) stream through; SSE must not be buffered.
               client_max_body_size 0;
               proxy_request_buffering off;

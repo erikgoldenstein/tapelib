@@ -817,3 +817,85 @@ fn large_verifications_and_project_uploads_succeed() {
         "3 MiB project upload must not return 413 Payload Too Large: {err}"
     );
 }
+
+/// Regression tests for least-privilege agent isolation and render failure reporting.
+#[test]
+fn agent_isolation_and_render_failure_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    pki::issue(&pki, Some(Role::Agent), "laptop2", &[], &pki.join("laptop2")).unwrap();
+    pki::issue(&pki, Some(Role::Worker), "gpu0", &[], &pki.join("gpu0")).unwrap();
+    let srv = start(dir.path(), &pki);
+
+    let mut laptop1 = client(&pki, "laptop", &srv);
+    let laptop2 = client(&pki, "laptop2", &srv);
+    let reader = client(&pki, "tv", &srv);
+    let worker = client(&pki, "gpu0", &srv);
+
+    // Ingest one small card from laptop1.
+    let src = card(&dir.path().join("card"));
+    let _sealed = tapelib_ingest::ingest(
+        &mut [&mut laptop1 as &mut dyn Target],
+        &src,
+        &AgentClock::default(),
+    )
+    .unwrap()
+    .remove(0);
+    let cid = ContentId::of(b"clip one");
+
+    // Least privilege: Role::Agent cannot bulk-read raw originals, while Role::Reader can.
+    let agent_dl = laptop1
+        .get_bytes(&format!("/v1/contents/{cid}"))
+        .unwrap_err()
+        .to_string();
+    assert!(agent_dl.contains("403"), "expected 403 for agent GET original: {agent_dl}");
+    assert_eq!(reader.get_bytes(&format!("/v1/contents/{cid}")).unwrap(), b"clip one");
+
+    // Least privilege: laptop2 cannot mutate an ingest opened by laptop1.
+    let opened: serde_json::Value = laptop1
+        .post_json(
+            "/v1/ingests",
+            &tapelib_api::Begin {
+                source_kind: "folder".into(),
+                carrier: tapelib_core::ingest::CarrierFacts {
+                    source_kind: "folder".into(),
+                    filesystem: Some("ext4".into()),
+                    label: Some("card2".into()),
+                    volume_serial: None,
+                    sd_cid: None,
+                },
+                agent: AgentClock::default(),
+                read_only: true,
+            },
+        )
+        .unwrap();
+    let ingest_id = opened["id"].as_str().unwrap();
+    let hijack = laptop2
+        .post_json::<_, serde_json::Value>(
+            &format!("/v1/ingests/{ingest_id}/fail"),
+            &tapelib_core::ingest::Failure {
+                reason: "hijack".into(),
+                resumable: false,
+                paths: vec![],
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(hijack.contains("403"), "expected 403 for cross-agent ingest mutation: {hijack}");
+
+    // Render worker reports a render failure -> surfaced in GET /v1/renders/failures.
+    let failed: tapelib_server::RenderFailure = worker
+        .post_json(
+            &format!("/v1/renders/{cid}/fail"),
+            &tapelib_server::RenderFailReq {
+                error: "missing VA-API codec".into(),
+                tool: "tapelib-render / gstreamer".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(failed.attempts, 1);
+    let failures: Vec<tapelib_server::RenderFailure> = reader.get("/v1/renders/failures").unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].project, cid);
+    assert_eq!(failures[0].error, "missing VA-API codec");
+}

@@ -1102,6 +1102,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/renders/failures": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["render_failures"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/renders/{id}": {
         parameters: {
             query?: never;
@@ -1112,6 +1128,22 @@ export interface paths {
         get: operations["get_render"];
         put: operations["put_render"];
         post: operations["add_render"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/renders/{id}/fail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["fail_render"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2666,6 +2698,21 @@ export interface components {
             ext: string;
             made: unknown;
             tool: string;
+        };
+        /** @description Request body for `POST /v1/renders/{id}/fail`. */
+        RenderFailReq: {
+            error: string;
+            tool?: string;
+        };
+        /** @description One recorded render failure for a project. */
+        RenderFailure: {
+            /** Format: int32 */
+            attempts: number;
+            error: string;
+            failed_at: string;
+            project: components["schemas"]["ContentId"];
+            tool: string;
+            worker: string;
         };
         /**
          * @description Which media rendition an analyzer prefers or requires.
@@ -5480,7 +5527,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Projects without a render */
+            /** @description Projects without a render (excluding permanently failed or cooling-down jobs) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -5938,6 +5985,35 @@ export interface operations {
             };
         };
     };
+    render_failures: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Projects whose render failed on a render worker */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RenderFailure"][];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_render: {
         parameters: {
             query?: never;
@@ -6028,6 +6104,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RenderCreated"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    fail_render: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project content ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenderFailReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RenderFailure"];
                 };
             };
             /** @description Error */

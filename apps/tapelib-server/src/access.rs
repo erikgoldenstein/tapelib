@@ -73,6 +73,7 @@ pub const WRITES: &[(&str, &str, &[Role])] = &[
     ("POST", "/v1/proposals/{id}/reject", &[]),
     ("POST", "/v1/renders/{id}", &[Worker]),
     ("PUT", "/v1/renders/{id}", &[Worker]),
+    ("POST", "/v1/renders/{id}/fail", &[Worker]),
     ("POST", "/v1/shoot-decisions", &[]),
     // Agents may add tags; removing them is admin-only (checked in the handler: Inv. 10).
     ("POST", "/v1/tags", &[Agent]),
@@ -92,6 +93,14 @@ pub fn allowed(role: Role, method: &Method, template: &str) -> bool {
         return ANALYZER_ROUTES
             .iter()
             .any(|(m, t)| *m == method.as_str() && *t == template);
+    }
+    // Least privilege: agents upload new originals and may read derived proxies/metadata,
+    // but cannot bulk-download arbitrary raw originals from the archive.
+    if role == Role::Agent
+        && (method == Method::GET || method == Method::HEAD)
+        && template == "/v1/contents/{cid}"
+    {
+        return false;
     }
     if role == Role::Admin || method == Method::GET || method == Method::HEAD {
         return true;
@@ -156,6 +165,10 @@ mod tests {
         assert!(!allowed(Agent, &post, "/v1/views"));
         assert!(!allowed(Role::Reader, &post, "/v1/tags"));
         assert!(allowed(Worker, &Method::PUT, "/v1/derived/{cid}/{recipe}"));
+        assert!(allowed(Worker, &Method::POST, "/v1/renders/{id}/fail"));
+        assert!(!allowed(Agent, &Method::GET, "/v1/contents/{cid}"));
+        assert!(allowed(Role::Reader, &Method::GET, "/v1/contents/{cid}"));
+        assert!(allowed(Worker, &Method::GET, "/v1/contents/{cid}"));
         assert!(!allowed(Worker, &Method::PUT, "/v1/contents/{cid}"));
         assert!(!allowed(Verifier, &Method::DELETE, "/v1/contents/{cid}"));
         assert!(allowed(Role::Reader, &Method::GET, "/v1/hashlist"));

@@ -2960,7 +2960,7 @@
         "operationId": "render_jobs",
         "responses": {
           "200": {
-            "description": "Projects without a render",
+            "description": "Projects without a render (excluding permanently failed or cooling-down jobs)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3567,6 +3567,39 @@
         }
       }
     },
+    "/v1/renders/failures": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "render_failures",
+        "responses": {
+          "200": {
+            "description": "Projects whose render failed on a render worker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RenderFailure"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/renders/{id}": {
       "get": {
         "tags": [
@@ -3696,6 +3729,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RenderCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/renders/{id}/fail": {
+      "post": {
+        "tags": [
+          "edit"
+        ],
+        "operationId": "fail_render",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenderFailReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenderFailure"
                 }
               }
             }
@@ -8368,6 +8451,55 @@
           },
           "made": {},
           "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "RenderFailReq": {
+        "type": "object",
+        "description": "Request body for `POST /v1/renders/{id}/fail`.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "RenderFailure": {
+        "type": "object",
+        "description": "One recorded render failure for a project.",
+        "required": [
+          "project",
+          "error",
+          "tool",
+          "worker",
+          "failed_at",
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "error": {
+            "type": "string"
+          },
+          "failed_at": {
+            "type": "string"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "worker": {
             "type": "string"
           }
         }

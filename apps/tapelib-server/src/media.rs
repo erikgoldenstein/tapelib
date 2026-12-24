@@ -39,6 +39,65 @@ use tokio_util::io::ReaderStream;
 
 use crate::{ApiFailure, api_err};
 
+/// Unprivileged `(uid, gid)` to drop to for child media-decoding processes when `tapelib-server`
+/// runs as root (e.g. for ZFS snapshot/hold management). Resolved once from `/etc/passwd` using
+/// `TAPELIB_MEDIA_USER` (default `tapelib`) with zero extra dependencies.
+fn media_drop_ids() -> Option<(u32, u32)> {
+    static IDS: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *IDS.get_or_init(|| {
+        // Only drop privileges when actually running with effective UID 0.
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let is_root = status
+            .lines()
+            .find(|l| l.starts_with("Uid:"))
+            .and_then(|l| l.split_whitespace().nth(2))
+            .is_some_and(|euid| euid == "0");
+        if !is_root {
+            return None;
+        }
+        let target = std::env::var("TAPELIB_MEDIA_USER").unwrap_or_else(|_| "tapelib".into());
+        if target.is_empty() || target == "root" {
+            return None;
+        }
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        for line in passwd.lines() {
+            let mut parts = line.split(':');
+            let user = parts.next()?;
+            if user == target {
+                let _pw = parts.next()?;
+                let uid = parts.next()?.parse::<u32>().ok()?;
+                let gid = parts.next()?.parse::<u32>().ok()?;
+                if uid != 0 {
+                    tracing::info!(
+                        "media subprocess privilege drop enabled: user={target} uid={uid} gid={gid}"
+                    );
+                    return Some((uid, gid));
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Builds a child `tape` media command, dropping root privileges to the unprivileged `tapelib`
+/// user whenever the server runs as root so GStreamer/FFmpeg codecs never execute as UID 0.
+pub(crate) fn media_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    if let Some((uid, gid)) = media_drop_ids() {
+        cmd.uid(uid).gid(gid);
+    }
+    cmd
+}
+
+/// Hands ownership of a per-invocation scratch directory to the unprivileged media user when
+/// privilege drop is active, so child `tape` decoders can write temp outputs there and nowhere
+/// else.
+pub(crate) fn chown_for_media(path: &Path) {
+    if let Some((uid, gid)) = media_drop_ids() {
+        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+    }
+}
+
 /// Cached on-demand preview sprite sheet (JPEG bytes + tile grid metadata).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SpriteMeta {
@@ -371,7 +430,7 @@ async fn run_inspect_subprocess(rt: &MediaRuntime, path: &Path) -> Result<MediaI
         .await
         .map_err(|_| "inspection pool unavailable".to_owned())?;
     let bin = tapelib_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = media_command(&bin);
     cmd.arg("inspect")
         .arg(path)
         .env("ORC_CODE", "backup")
@@ -465,7 +524,7 @@ pub async fn live_stream_response(
         })?;
 
     let bin = tapelib_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = media_command(&bin);
     cmd.arg("live-stream")
         .arg(path)
         .arg("--quality")
@@ -626,7 +685,7 @@ pub async fn poster_response(
                 )
             })?;
         let bin = tapelib_binary();
-        let mut cmd = Command::new(&bin);
+        let mut cmd = media_command(&bin);
         cmd.arg("poster")
             .arg(path)
             .arg("--width")
@@ -744,7 +803,7 @@ pub async fn sprite_response(
             std::process::id()
         ));
         let bin = tapelib_binary();
-        let mut cmd = Command::new(&bin);
+        let mut cmd = media_command(&bin);
         cmd.arg("sprite")
             .arg(path)
             .arg("--out")
@@ -895,7 +954,7 @@ pub async fn scrub_stream_response(
         })?;
 
     let bin = tapelib_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = media_command(&bin);
     cmd.arg("scrub-stream")
         .arg(path)
         .arg("--width")
@@ -988,7 +1047,7 @@ pub async fn run_host_analysis(
         std::process::id()
     ));
     let bin = tapelib_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = media_command(&bin);
     cmd.arg("analyze")
         .arg(path)
         .arg("--out")

@@ -37,7 +37,6 @@ use tapelib_store::analysis::{
     AnalysisError, AnalysisRevision, AnalysisStore, AnalyzerQueueCounts, CompletionMeta, FailKind,
     JobStatusRow, PublishedRun, RunRow,
 };
-use tokio::process::Command;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
 use crate::config::{AnalysisExecutor, Config};
@@ -1465,8 +1464,11 @@ pub async fn run_host_clip_quality(
 }
 
 async fn run_tape_analyze_jsonl(src: &Path, out_jsonl: &Path) -> Result<CompletionMeta, String> {
+    if let Some(parent) = out_jsonl.parent() {
+        crate::media::chown_for_media(parent);
+    }
     let bin = tapelib_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = crate::media::media_command(&bin);
     cmd.arg("analyze")
         .arg(src)
         .arg("--format")
@@ -1515,8 +1517,9 @@ async fn run_prepare_input(
     spec: &tapelib_analysis::manifest::InputSpec,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    crate::media::chown_for_media(out_dir);
     let bin = tapelib_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = crate::media::media_command(&bin);
     cmd.arg("prepare-input")
         .arg("--source")
         .arg(src)

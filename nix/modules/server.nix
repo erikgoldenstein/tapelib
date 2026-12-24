@@ -24,7 +24,11 @@ in
     useZfs = (cfg.settings.immutability or "none") == "zfs";
     hasGraphics = config.hardware.graphics.enable or false;
   in {
-    users.users.tapelib = { isSystemUser = true; group = "tapelib"; };
+    users.users.tapelib = {
+      isSystemUser = true;
+      group = "tapelib";
+      extraGroups = [ "video" "render" ];
+    };
     users.groups.tapelib = { };
     environment.etc."tapelib/server.toml".source = toml.generate "server.toml" cfg.settings;
     environment.systemPackages = [ cfg.package ];

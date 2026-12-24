@@ -1068,13 +1068,29 @@ fn checkout(
         (None, Some(cs)) => cs,
         (None, None) => return Err("--shoot or --contents".into()),
     };
-    let q = match target {
-        Some(t) if !t.is_empty() => {
-            format!("/v1/checkout?contents={contents}&target={t}&recipes={recipes}")
-        }
-        _ => format!("/v1/checkout?contents={contents}&recipes={recipes}"),
-    };
-    let co: tapelib_store::projects::Checkout = c.get(&q)?;
+    let content_ids: Vec<tapelib_core::id::ContentId> = contents
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<tapelib_core::id::ContentId>()
+                .map_err(|_| format!("bad content id: {s}"))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let recipe_list: Vec<String> = recipes
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let co: tapelib_store::projects::Checkout = c.post_json(
+        "/v1/checkout",
+        &serde_json::json!({
+            "contents": content_ids,
+            "target": target.filter(|t| !t.is_empty()),
+            "recipes": (!recipe_list.is_empty()).then_some(recipe_list),
+        }),
+    )?;
     std::fs::create_dir_all(out)?;
     let old: Option<tapelib_store::projects::Checkout> = std::fs::read(out.join("manifest.json"))
         .ok()

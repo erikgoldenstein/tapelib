@@ -269,7 +269,17 @@ impl Worker {
         for id in jobs {
             match self.job(id) {
                 Ok(()) => p.rendered += 1,
-                Err(e) => p.errors.push(format!("{id}: {e}")),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let _ = self.client.post_json::<_, serde_json::Value>(
+                        &format!("/v1/renders/{id}/fail"),
+                        &serde_json::json!({
+                            "error": msg,
+                            "tool": format!("{TOOL} / {}", self.renderer.name()),
+                        }),
+                    );
+                    p.errors.push(format!("{id}: {msg}"));
+                }
             }
         }
         Ok(p)
@@ -280,32 +290,35 @@ impl Worker {
         let dir = self.cfg.scratch.join(id.to_string());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let mut originals = BTreeMap::new();
-        for c in &plan.assets {
-            let p = dir.join(c.to_string());
-            self.client.download(&format!("/v1/contents/{c}"), &p)?;
-            originals.insert(*c, p);
-        }
-        let out = dir.join(format!("render.{}", self.renderer.ext()));
-        let started = Instant::now();
-        let mut made = self.renderer.render(&plan, &originals, &out)?;
-        let job_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-        let total_ms = self.used_compute_ms.fetch_add(job_ms, Ordering::Relaxed) + job_ms;
-        let job_ms_s = job_ms.to_string();
-        let total_ms_s = total_ms.to_string();
-        made["project"] = serde_json::json!(id);
-        made["assets"] = serde_json::json!(plan.assets);
-        self.client.put_file(&format!("/v1/renders/{id}"), &out)?;
-        self.client.post_json_with_headers::<_, serde_json::Value>(
-            &format!("/v1/renders/{id}"),
-            &serde_json::json!({ "ext": self.renderer.ext(), "made": made, "tool": format!("{TOOL} / {}", self.renderer.name()) }),
-            &[
-                ("x-tapelib-job-ms", &job_ms_s),
-                ("x-tapelib-worker-used-ms", &total_ms_s),
-            ],
-        )?;
+        let res = (|| -> Res<()> {
+            let mut originals = BTreeMap::new();
+            for c in &plan.assets {
+                let p = dir.join(c.to_string());
+                self.client.download(&format!("/v1/contents/{c}"), &p)?;
+                originals.insert(*c, p);
+            }
+            let out = dir.join(format!("render.{}", self.renderer.ext()));
+            let started = Instant::now();
+            let mut made = self.renderer.render(&plan, &originals, &out)?;
+            let job_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+            let total_ms = self.used_compute_ms.fetch_add(job_ms, Ordering::Relaxed) + job_ms;
+            let job_ms_s = job_ms.to_string();
+            let total_ms_s = total_ms.to_string();
+            made["project"] = serde_json::json!(id);
+            made["assets"] = serde_json::json!(plan.assets);
+            self.client.put_file(&format!("/v1/renders/{id}"), &out)?;
+            self.client.post_json_with_headers::<_, serde_json::Value>(
+                &format!("/v1/renders/{id}"),
+                &serde_json::json!({ "ext": self.renderer.ext(), "made": made, "tool": format!("{TOOL} / {}", self.renderer.name()) }),
+                &[
+                    ("x-tapelib-job-ms", &job_ms_s),
+                    ("x-tapelib-worker-used-ms", &total_ms_s),
+                ],
+            )?;
+            Ok(())
+        })();
         let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
+        res
     }
 
     pub fn run(&self, max_passes: Option<usize>) -> Res<()> {

@@ -422,21 +422,12 @@ impl Session {
         target: Option<tapelib_media_gstreamer::proxy::ProxyTarget>,
         recipes: &[String],
     ) -> Result<Checkout> {
-        let c_str = contents
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut q = format!("/v1/checkout?contents={c_str}");
-        if let Some(t) = target {
-            q.push_str("&target=");
-            q.push_str(t.slug());
-        }
-        if !recipes.is_empty() {
-            q.push_str("&recipes=");
-            q.push_str(&recipes.join(","));
-        }
-        Ok(self.client.get(&q)?)
+        let body = serde_json::json!({
+            "contents": contents,
+            "target": target.map(|t| t.slug()),
+            "recipes": (!recipes.is_empty()).then_some(recipes),
+        });
+        Ok(self.client.post_json("/v1/checkout", &body)?)
     }
 
     /// Fetches a clip's thumbnail, preferring the prebuilt `thumb` derivative and falling back

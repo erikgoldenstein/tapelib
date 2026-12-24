@@ -21,7 +21,7 @@ use serde::Deserialize;
 use tapelib_core::id::ContentId;
 use tapelib_media::MediaInspection;
 use tokio::io::AsyncReadExt as _;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 use crate::media::{MediaRuntime, inspect_isolated, tapelib_binary};
 use crate::{ApiFailure, api_err};
@@ -557,8 +557,9 @@ pub async fn segment_response(
                     }
                 };
 
+                crate::media::chown_for_media(&sess.dir);
                 let bin = tapelib_binary();
-                let mut cmd = Command::new(&bin);
+                let mut cmd = crate::media::media_command(&bin);
                 cmd.arg("hls-stream")
                     .arg(path)
                     .arg("--quality")

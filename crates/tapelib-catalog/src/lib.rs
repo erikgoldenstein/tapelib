@@ -753,6 +753,24 @@ impl Catalog {
         Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
     }
 
+    /// The owning agent name recorded on an ingest's `detected` event.
+    pub fn ingest_agent(&self, id: IngestId) -> Result<Option<String>> {
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT agent FROM ingests WHERE id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| {
+            serde_json::from_str::<event::AgentClock>(&s)
+                .map(|c| c.agent)
+                .ok()
+                .or(Some(s))
+        }))
+    }
+
     /// Direct project tags assigned to a single content (sorted).
     pub fn tags_for(&self, c: ContentId) -> Result<Vec<String>> {
         let mut st = self

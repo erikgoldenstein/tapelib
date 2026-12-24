@@ -84,6 +84,125 @@ pub struct AppState {
     pub workers: Arc<WorkerTracker>,
     /// Live operational/error log ring buffer merged into `GET /v1/jobs/overview`.
     pub live_log: Arc<worklog::LiveLog>,
+    /// Recent render failures reported by render workers (`POST /v1/renders/{id}/fail`),
+    /// persisted to `derived/render_failures.json` so failed jobs surface in the UI instead of
+    /// retrying silently forever.
+    pub render_failures: Arc<RenderFailureTracker>,
+}
+
+/// One recorded render failure for a project.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct RenderFailure {
+    pub project: ContentId,
+    pub error: String,
+    pub tool: String,
+    pub worker: String,
+    pub failed_at: String,
+    pub attempts: u32,
+}
+
+/// Request body for `POST /v1/renders/{id}/fail`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct RenderFailReq {
+    pub error: String,
+    #[serde(default)]
+    pub tool: String,
+}
+
+/// Tracks render failures per project (backed by `derived/render_failures.json`) with retry
+/// backoff so permanently failing renders stop re-downloading originals every 30 s.
+#[derive(Debug)]
+pub struct RenderFailureTracker {
+    path: std::path::PathBuf,
+    entries: Mutex<std::collections::BTreeMap<ContentId, RenderFailure>>,
+}
+
+impl RenderFailureTracker {
+    fn open(root: &Path) -> Self {
+        let path = root.join("derived/render_failures.json");
+        let entries = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn save_locked(path: &Path, map: &std::collections::BTreeMap<ContentId, RenderFailure>) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            if let Ok(bytes) = serde_json::to_vec_pretty(map) {
+                let tmp = parent.join(format!(".render_failures.{}.tmp", std::process::id()));
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                }
+            }
+        }
+    }
+
+    pub fn record(&self, project: ContentId, error: String, tool: String, worker: String) -> RenderFailure {
+        let mut g = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let attempts = g.get(&project).map_or(1, |prev| prev.attempts.saturating_add(1));
+        let entry = RenderFailure {
+            project,
+            error,
+            tool,
+            worker,
+            failed_at: jiff::Timestamp::now().to_string(),
+            attempts,
+        };
+        g.insert(project, entry.clone());
+        Self::save_locked(&self.path, &g);
+        entry
+    }
+
+    pub fn clear(&self, project: ContentId) {
+        let mut g = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.remove(&project).is_some() {
+            Self::save_locked(&self.path, &g);
+        }
+    }
+
+    pub fn list(&self) -> Vec<RenderFailure> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns true if `project` should be skipped right now because it has permanently failed
+    /// (>= 3 attempts) or is still inside its retry cooldown window.
+    pub fn should_skip(&self, project: ContentId) -> bool {
+        let g = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(f) = g.get(&project) else {
+            return false;
+        };
+        if f.attempts >= 3 {
+            return true;
+        }
+        let Ok(ts) = f.failed_at.parse::<jiff::Timestamp>() else {
+            return false;
+        };
+        let elapsed_s = jiff::Timestamp::now()
+            .duration_since(ts)
+            .as_secs()
+            .max(0);
+        let cooldown_s = if f.attempts == 1 { 60 } else { 300 };
+        elapsed_s < cooldown_s
+    }
 }
 
 /// Tracks worker nodes seen over mTLS (`CN = worker:<name>`), without touching the archive lock.
@@ -347,10 +466,20 @@ type ApiResult<T> = Result<Json<T>, ApiFailure>;
 
 fn poisoned<T>(_: T) -> ApiFailure {
     api_err(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "poisoned",
         "archive lock poisoned",
     )
+}
+
+fn schedule_exit_on_poison() {
+    tracing::error!("archive lock is poisoned; exiting so the supervisor can restart cleanly");
+    if cfg!(not(test)) && std::env::var_os("TAPELIB_NO_EXIT_ON_POISON").is_none() {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::process::exit(1);
+        });
+    }
 }
 
 /// Runs `f` with the archive locked exclusively on a blocking thread.
@@ -362,7 +491,10 @@ async fn with_archive<T: Send + 'static>(
     let snap = st.snapshot.clone();
     let actor = ACTOR.try_with(Clone::clone).ok();
     tokio::task::spawn_blocking(move || {
-        let mut g = a.lock().map_err(poisoned)?;
+        let Ok(mut g) = a.lock() else {
+            schedule_exit_on_poison();
+            return Err(poisoned(()));
+        };
         g.set_request_actor(actor);
         let r = f(&mut g);
         g.set_request_actor(None);
@@ -435,7 +567,14 @@ pub fn open_archive(cfg: &Config) -> Result<Archive, Error> {
     for l in &cfg.locations {
         let l2 = loc(l);
         if !known.contains(&l2) {
-            a.declare(l2, &l.store)?;
+            if a.read_only().is_some() {
+                tracing::warn!(
+                    "skipping declaration of location {} because archive is read-only",
+                    l2.id
+                );
+            } else {
+                a.declare(l2, &l.store)?;
+            }
         }
     }
     Ok(a)
@@ -470,9 +609,7 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(jobs_overview))
         .routes(routes!(begin, list))
         .routes(routes!(status))
-        .routes(routes!(scanned))
         .routes(routes!(staged))
-        .routes(routes!(verify))
         .routes(routes!(seal))
         .routes(routes!(fail))
         .routes(routes!(manifest))
@@ -526,18 +663,22 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(metrics))
         .routes(routes!(events))
         .routes(routes!(views))
-        .routes(routes!(checkout, checkout_post))
         .routes(routes!(project_plan))
         .routes(routes!(render_jobs))
+        .routes(routes!(render_failures))
+        .routes(routes!(fail_render))
         .routes(routes!(get_render, put_render, add_render))
         .routes(routes!(enroll_ca))
         .routes(routes!(enroll_create_token))
         .routes(routes!(enroll_redeem))
         .merge(
             OpenApiRouter::new()
+                .routes(routes!(scanned))
                 .routes(routes!(offer))
+                .routes(routes!(verify))
                 .routes(routes!(have))
                 .routes(routes!(verifications))
+                .routes(routes!(checkout, checkout_post))
                 .routes(routes!(send_project, projects))
                 .layer(axum::extract::DefaultBodyLimit::max(64 << 20)),
         )
@@ -575,7 +716,7 @@ pub fn router(state: AppState) -> Router {
 /// When online enrollment is enabled (`tls.ca_key` configured), `GET /v1/enroll/ca` and
 /// `POST /v1/enroll/redeem` are reachable without a client cert (protected by CA fingerprint
 /// pinning and a single-use 128-bit token).
-async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -> Response {
+async fn authorize(State(st): State<AppState>, mut req: Request<Body>, next: Next) -> Response {
     // The route template axum matched (never a prefix of the raw path): see `access`.
     let Some(route) = req
         .extensions()
@@ -612,6 +753,8 @@ async fn authorize(State(st): State<AppState>, req: Request<Body>, next: Next) -
         )
         .into_response();
     }
+    let peer = effective_peer(&st.cfg, &peer, req.headers());
+    req.extensions_mut().insert(peer.clone());
     let allowed = is_enroll_public || access::allowed(peer.role, &m, path);
     if !allowed {
         tracing::warn!(
@@ -715,6 +858,14 @@ async fn jobs_overview(
 #[utoipa::path(get, path = "/v1/health", tag = "ops", responses((status = 200, body = Health), (status = "default", description = "Error", body = ApiError)))]
 async fn health(State(st): State<AppState>, Extension(peer): Extension<Peer>) -> ApiResult<Health> {
     // Never waits for the archive: a long write must not make the server look dead.
+    // Do surface a poisoned archive lock immediately as 503 so orchestrators restart it.
+    if st.archive.is_poisoned() {
+        return Err(api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "poisoned",
+            "archive lock poisoned",
+        ));
+    }
     let s = st.snapshot.get();
     Ok(Json(Health {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -751,14 +902,36 @@ async fn begin(
     Ok(Json(serde_json::json!({ "id": id.to_string() })))
 }
 
+/// Least-privilege ingest ownership check: `Role::Agent` may only mutate ingests that it
+/// opened itself (`ingests.agent == peer.name`). Admins remain unrestricted.
+fn ensure_ingest_owner(a: &Archive, id: IngestId, peer: &Peer) -> Result<(), ApiFailure> {
+    if peer.role != Role::Agent {
+        return Ok(());
+    }
+    match a.catalog().ingest_agent(id).map_err(Error::from)? {
+        Some(owner) if owner == peer.name => Ok(()),
+        Some(owner) => Err(api_err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("ingest {id} belongs to agent {owner}, not {}", peer.name),
+        )),
+        None => Ok(()),
+    }
+}
+
 #[utoipa::path(post, path = "/v1/ingests/{id}/scanned", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = ScannedBody, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn scanned(
     State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
     UrlPath(id): UrlPath<String>,
     Json(b): Json<ScannedBody>,
 ) -> ApiResult<serde_json::Value> {
     let id = ingest_id(&id)?;
-    with_archive(&st, move |a| Ok(a.scanned(id, b.walk, b.collisions)?)).await?;
+    with_archive(&st, move |a| {
+        ensure_ingest_owner(a, id, &peer)?;
+        Ok(a.scanned(id, b.walk, b.collisions)?)
+    })
+    .await?;
     Ok(Json(serde_json::json!({})))
 }
 
@@ -773,6 +946,7 @@ struct OfferQuery {
 #[utoipa::path(post, path = "/v1/ingests/{id}/offer", tag = "ingest", params(("id" = String, Path, description = "Ingest ID"), OfferQuery), request_body = Vec<Offered>, responses((status = 200, description = "Contents the server still needs", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
 async fn offer(
     State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<OfferQuery>,
     Json(files): Json<Vec<Offered>>,
@@ -780,7 +954,11 @@ async fn offer(
     let id = ingest_id(&id)?;
     let append = q.append.unwrap_or(false);
     Ok(Json(
-        with_archive(&st, move |a| Ok(a.offer_batch(id, files, append)?)).await?,
+        with_archive(&st, move |a| {
+            ensure_ingest_owner(a, id, &peer)?;
+            Ok(a.offer_batch(id, files, append)?)
+        })
+        .await?,
     ))
 }
 
@@ -823,23 +1001,33 @@ async fn upload(
 #[utoipa::path(post, path = "/v1/ingests/{id}/staged", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, description = "`{files}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn staged(
     State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<serde_json::Value> {
     let id = ingest_id(&id)?;
-    let m = with_archive(&st, move |a| Ok(a.staged(id)?)).await?;
+    let m = with_archive(&st, move |a| {
+        ensure_ingest_owner(a, id, &peer)?;
+        Ok(a.staged(id)?)
+    })
+    .await?;
     Ok(Json(serde_json::json!({ "files": m.files.len() })))
 }
 
 #[utoipa::path(post, path = "/v1/ingests/{id}/verify", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = SourceEvidence, responses((status = 200, description = "`{reduced_guarantee}`", body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn verify(
     State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
     UrlPath(id): UrlPath<String>,
     Json(ev): Json<SourceEvidence>,
 ) -> ApiResult<serde_json::Value> {
     let id = ingest_id(&id)?;
     // Plan under the archive lock, hash every staged file uncached WITHOUT holding the lock,
     // then record the verified state under the lock.
-    let plan = with_archive(&st, move |a| Ok(a.plan_verify(id, &ev)?)).await?;
+    let plan = with_archive(&st, move |a| {
+        ensure_ingest_owner(a, id, &peer)?;
+        Ok(a.plan_verify(id, &ev)?)
+    })
+    .await?;
     let outcome = tokio::task::spawn_blocking(move || plan.execute())
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
@@ -850,10 +1038,12 @@ async fn verify(
 #[utoipa::path(post, path = "/v1/ingests/{id}/seal", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), responses((status = 200, body = tapelib_core::wire::Sealed), (status = "default", description = "Error", body = ApiError)))]
 async fn seal(
     State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<tapelib_core::wire::Sealed> {
     let id = ingest_id(&id)?;
     let s = with_archive(&st, move |a| {
+        ensure_ingest_owner(a, id, &peer)?;
         let s = a.seal(id)?;
         // Library facts follow custody; a probe failure never fails the seal.
         if let Err(e) = a.probe_new() {
@@ -869,11 +1059,16 @@ async fn seal(
 #[utoipa::path(post, path = "/v1/ingests/{id}/fail", tag = "ingest", params(("id" = String, Path, description = "Ingest ID")), request_body = tapelib_core::ingest::Failure, responses((status = 200, body = serde_json::Value), (status = "default", description = "Error", body = ApiError)))]
 async fn fail(
     State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
     UrlPath(id): UrlPath<String>,
     Json(f): Json<tapelib_core::ingest::Failure>,
 ) -> ApiResult<serde_json::Value> {
     let id = ingest_id(&id)?;
-    with_archive(&st, move |a| Ok(a.fail(id, &f)?)).await?;
+    with_archive(&st, move |a| {
+        ensure_ingest_owner(a, id, &peer)?;
+        Ok(a.fail(id, &f)?)
+    })
+    .await?;
     Ok(Json(serde_json::json!({})))
 }
 
@@ -972,7 +1167,11 @@ async fn override_format(
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<serde_json::Value> {
     let id = ingest_id(&id)?;
-    let level = with_archive(&st, move |a| Ok(a.override_format(id, &peer.name)?)).await?;
+    let level = with_archive(&st, move |a| {
+        ensure_ingest_owner(a, id, &peer)?;
+        Ok(a.override_format(id, &peer.name)?)
+    })
+    .await?;
     Ok(Json(serde_json::json!({ "level_at_override": level })))
 }
 
@@ -1170,6 +1369,7 @@ pub async fn serve(
         revocations,
         workers: Arc::default(),
         live_log: Arc::default(),
+        render_failures: Arc::new(RenderFailureTracker::open(&cfg.root)),
     };
     // Prewarm the indexed library memo in the background so the very first clip open is instant.
     {
@@ -2275,11 +2475,12 @@ async fn send_project(
     Query(q): Query<SendQ>,
     body: axum::body::Bytes,
 ) -> ApiResult<tapelib_core::event::ProjectSent> {
-    with_archive(&st, move |a| {
+    let sent = with_archive(&st, move |a| {
         Ok(a.add_project(&q.format, &q.name, &body, &peer.name)?)
     })
-    .await
-    .map(Json)
+    .await?;
+    st.render_failures.clear(sent.project);
+    Ok(Json(sent))
 }
 
 #[utoipa::path(get, path = "/v1/projects", tag = "edit", responses((status = 200, body = Vec<tapelib_core::event::ProjectSent>), (status = "default", description = "Error", body = ApiError)))]
@@ -2306,9 +2507,48 @@ async fn project_plan(
         .map(Json)
 }
 
-#[utoipa::path(get, path = "/v1/jobs/renders", tag = "edit", responses((status = 200, description = "Projects without a render", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
+#[utoipa::path(get, path = "/v1/jobs/renders", tag = "edit", responses((status = 200, description = "Projects without a render (excluding permanently failed or cooling-down jobs)", body = Vec<ContentId>), (status = "default", description = "Error", body = ApiError)))]
 async fn render_jobs(State(st): State<AppState>) -> ApiResult<Vec<ContentId>> {
-    with_archive(&st, |a| Ok(a.render_jobs()?)).await.map(Json)
+    let jobs = with_archive(&st, |a| Ok(a.render_jobs()?)).await?;
+    let eligible = jobs
+        .into_iter()
+        .filter(|id| !st.render_failures.should_skip(*id))
+        .collect();
+    Ok(Json(eligible))
+}
+
+#[utoipa::path(get, path = "/v1/renders/failures", tag = "edit", responses((status = 200, description = "Projects whose render failed on a render worker", body = Vec<RenderFailure>), (status = "default", description = "Error", body = ApiError)))]
+async fn render_failures(State(st): State<AppState>) -> ApiResult<Vec<RenderFailure>> {
+    Ok(Json(st.render_failures.list()))
+}
+
+#[utoipa::path(post, path = "/v1/renders/{id}/fail", tag = "edit", params(("id" = String, Path, description = "Project content ID")), request_body = RenderFailReq, responses((status = 200, body = RenderFailure), (status = "default", description = "Error", body = ApiError)))]
+async fn fail_render(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    UrlPath(id): UrlPath<String>,
+    Json(req): Json<RenderFailReq>,
+) -> ApiResult<RenderFailure> {
+    let c = content_id(&id)?;
+    let tool = if req.tool.trim().is_empty() {
+        "tapelib-render".to_owned()
+    } else {
+        req.tool
+    };
+    let entry = st
+        .render_failures
+        .record(c, req.error.clone(), tool.clone(), peer.name.clone());
+    st.live_log.push(
+        "error",
+        "render",
+        format!("worker:{}", peer.name),
+        format!(
+            "Render failed for project {c} (attempt {}): {}",
+            entry.attempts, entry.error
+        ),
+        Some(tool),
+    );
+    Ok(Json(entry))
 }
 
 #[utoipa::path(get, path = "/v1/renders/{id}", tag = "edit", params(("id" = String, Path, description = "Project content ID")), responses((status = 200, description = "The render's bytes", content_type = "application/octet-stream", body = Vec<u8>), (status = "default", description = "Error", body = ApiError)))]
@@ -2362,9 +2602,9 @@ async fn add_render(
     Json(d): Json<RenderDone>,
 ) -> ApiResult<tapelib_core::event::RenderCreated> {
     let c = content_id(&id)?;
-    with_archive(&st, move |a| Ok(a.add_render(c, &d.ext, d.made, &d.tool)?))
-        .await
-        .map(Json)
+    let created = with_archive(&st, move |a| Ok(a.add_render(c, &d.ext, d.made, &d.tool)?)).await?;
+    st.render_failures.clear(c);
+    Ok(Json(created))
 }
 
 /// Prometheus text format (scrape with a reader certificate).
@@ -2899,6 +3139,27 @@ tokio::task_local! {
 
 /// The header a trusted proxy sets to the signed-in person's name.
 pub const USER_HEADER: &str = "x-tapelib-user";
+/// Optional header a trusted proxy with an admin certificate may set (`reader` / `viewer`) to
+/// downgrade a web user's request to read-only viewer privileges. Never upgrades a lower role.
+pub const ROLE_HEADER: &str = "x-tapelib-role";
+
+fn effective_peer(cfg: &Config, peer: &Peer, headers: &axum::http::HeaderMap) -> Peer {
+    if peer.role == Role::Admin
+        && cfg.tls.trusted_proxies.contains(&peer.name)
+        && headers
+            .get(ROLE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|r| r.eq_ignore_ascii_case("reader") || r.eq_ignore_ascii_case("viewer"))
+    {
+        return Peer {
+            role: Role::Reader,
+            name: peer.name.clone(),
+            serial: peer.serial.clone(),
+        };
+    }
+    peer.clone()
+}
 
 /// The request's actor: the certificate, and the signed-in person when a trusted proxy names
 /// one. A name from anyone else, or not made of `[A-Za-z0-9._@+-]` (at most 64), is ignored.
