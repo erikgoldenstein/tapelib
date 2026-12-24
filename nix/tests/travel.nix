@@ -12,6 +12,7 @@ let
     tape pki init --dir $out --name test
     tape pki issue --dir $out --name nas --host nas --out $out/server
     tape pki issue --dir $out --name laptop --role agent --out $out/laptop
+    tape pki issue --dir $out --name replica --role verifier --out $out/replica
     tape pki issue --dir $out --name me --role admin --out $out/admin
     chmod a+r $out/*
   '';
@@ -19,6 +20,7 @@ let
   travelLocations = [
     { id = "laptop/disk"; device = "laptop"; domain = "travel"; max_age_days = 30; store = "travel"; }
     { id = "laptop/ssd"; device = "ssd-1"; domain = "travel"; max_age_days = 30; store = "travel"; }
+    { id = "replica"; device = "replica"; domain = "offsite"; max_age_days = 30; store = "replica"; }
   ];
 in
 pkgs.testers.runNixOSTest {
@@ -191,9 +193,22 @@ pkgs.testers.runNixOSTest {
         assert json.loads(laptop.succeed(f"{agent} sync")) == [], "a second sync sends nothing"
         lv = levels()
         assert lv["SafeToFormat"] == 5, lv
+        # Without a verified replica, reclaiming both travel stores would leave only 1 copy on nas.
+        # Reclaim may remove laptop/disk (leaving nas + laptop/ssd = SafeToFormat), but must keep
+        # laptop/ssd until another independent verified copy exists.
         gone = json.loads(laptop.succeed(f"{agent} reclaim"))
-        print("reclaimed", gone)
-        assert gone, gone
+        print("reclaimed without replica", gone)
+        assert gone and all(x.startswith("laptop/disk:") for x in gone), gone
+        assert laptop.succeed("find /var/lib/tapelib-travel/originals -type f -name '*.mov' | wc -l").strip() == "0"
+        assert laptop.succeed("find /mnt/vault/tapelib/originals -type f -name '*.mov' | wc -l").strip() == "5"
+        assert levels()["SafeToFormat"] == 5, levels()
+        # Once a replica copy is replicated and independently verified, laptop/ssd is also reclaimed.
+        nas.succeed("tape replicate --root /srv/tapelib --to /srv/replica")
+        nas.succeed("tapelib-verifier --tree /srv/replica --location replica --server https://nas:7443 --ca ${pki}/ca.pem --cert ${pki}/replica.pem --key ${pki}/replica.key")
+        assert levels()["Archived"] == 5, levels()
+        gone2 = json.loads(laptop.succeed(f"{agent} reclaim"))
+        print("reclaimed after replica", gone2)
+        assert gone2 and all(x.startswith("laptop/ssd:") for x in gone2), gone2
         for s, root in stores.items():
             left = laptop.succeed(f"find {root}/originals -type f -name '*.mov' | wc -l").strip()
             assert left == "0", (s, left)
