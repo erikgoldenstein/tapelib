@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tapelib_io::durable::{create_dir_all_durable, fsync_dir};
@@ -16,6 +18,7 @@ use tapelib_io::durable::{create_dir_all_durable, fsync_dir};
 use crate::{Error, Result, io_at};
 
 const JOURNAL_GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Report {
@@ -27,31 +30,81 @@ pub struct Report {
     pub journal_entries: u64,
 }
 
-fn copy_file(from: &Path, to: &Path, r: &mut Report) -> Result<()> {
-    let len = fs::metadata(from).map_err(io_at(from))?.len();
+fn temp_staging_path(dst_root: &Path, dir: &Path) -> PathBuf {
+    let tmp_dir = dst_root.join(".tapelib-replicate-tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("part-{}-{seq}", std::process::id());
+    if create_dir_all_durable(&tmp_dir).is_ok() {
+        return tmp_dir.join(name);
+    }
+    dir.join(format!(".tapelib-tmp-{name}"))
+}
+
+fn restore_ro_mode(from_meta: &fs::Metadata, to: &Path) {
+    if from_meta.permissions().mode() & 0o222 == 0 {
+        let mut p = from_meta.permissions();
+        p.set_mode(0o444);
+        let _ = fs::set_permissions(to, p);
+    }
+}
+
+fn copy_file(dst_root: &Path, from: &Path, to: &Path, r: &mut Report) -> Result<()> {
+    let from_meta = fs::metadata(from).map_err(io_at(from))?;
+    let len = from_meta.len();
     if fs::metadata(to).is_ok_and(|m| m.len() == len) {
+        restore_ro_mode(&from_meta, to);
         r.present += 1;
         return Ok(());
     }
     let dir = to.parent().unwrap_or(to);
     create_dir_all_durable(dir).map_err(io_at(dir))?;
-    let part = dir.join(format!(
-        ".{}.part",
-        to.file_name().and_then(|n| n.to_str()).unwrap_or("x")
-    ));
-    // Not `fs::copy`: it gives the `.part` the original's read-only mode, and an interrupted
-    // copy then leaves a `.part` the next run cannot overwrite (a Samba share enforces that
-    // even for root). Our own handle stays writable and also sets the mtime.
+    let part = temp_staging_path(dst_root, dir);
+    // Not `fs::copy`: it gives the temp file the original's read-only mode, and an interrupted
+    // copy then leaves a read-only temp file the next run cannot overwrite (a Samba share enforces
+    // that even for root). Our own handle stays writable, sets mtime, renames into place, and then
+    // restores read-only mode on the final destination.
     let _ = fs::remove_file(&part);
     let mut src = fs::File::open(from).map_err(io_at(from))?;
     let mut f = fs::File::create(&part).map_err(io_at(&part))?;
     std::io::copy(&mut src, &mut f).map_err(io_at(&part))?;
-    if let Ok(m) = src.metadata().and_then(|m| m.modified()) {
+    if let Ok(m) = from_meta.modified() {
         let _ = f.set_modified(m);
     }
     f.sync_all().map_err(io_at(&part))?;
     drop(f);
-    fs::rename(&part, to).map_err(io_at(to))?;
+    if fs::rename(&part, to).is_err() {
+        // Fallback when `.tapelib-replicate-tmp` is on a different mount than `to` (EXDEV).
+        let local_part = dir.join(format!(
+            ".tapelib-part-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&local_part);
+        let mut s2 = fs::File::open(&part).map_err(io_at(&part))?;
+        let mut f2 = fs::File::create(&local_part).map_err(io_at(&local_part))?;
+        std::io::copy(&mut s2, &mut f2).map_err(io_at(&local_part))?;
+        if let Ok(m) = from_meta.modified() {
+            let _ = f2.set_modified(m);
+        }
+        f2.sync_all().map_err(io_at(&local_part))?;
+        drop(f2);
+        let _ = fs::remove_file(&part);
+        fs::rename(&local_part, to).map_err(io_at(to))?;
+    }
+    restore_ro_mode(&from_meta, to);
+    // Clean up any legacy orphaned `.<name>.part` left by an older interrupted copier (only if
+    // the source tree does not legitimately contain a carrier file of that exact name).
+    if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
+        let legacy_name = format!(".{name}.part");
+        let legacy_part = dir.join(&legacy_name);
+        if legacy_part.is_file() && !from.with_file_name(&legacy_name).exists() {
+            if let Ok(mut p) = fs::metadata(&legacy_part).map(|m| m.permissions()) {
+                p.set_mode(0o644);
+                let _ = fs::set_permissions(&legacy_part, p);
+            }
+            let _ = fs::remove_file(&legacy_part);
+        }
+    }
     fsync_dir(dir).map_err(io_at(dir))?;
     r.copied_files += 1;
     r.copied_bytes += len;
@@ -75,27 +128,37 @@ fn write_atomic_bytes(to: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn walk_tree(dir: &Path, dirs_out: &mut Vec<PathBuf>, files_out: &mut Vec<PathBuf>) -> Result<()> {
+    dirs_out.push(dir.to_owned());
     for e in fs::read_dir(dir).map_err(io_at(dir))? {
         let e = e.map_err(io_at(dir))?;
         let t = e.file_type().map_err(io_at(dir))?;
         if t.is_dir() {
-            walk(&e.path(), out)?;
+            walk_tree(&e.path(), dirs_out, files_out)?;
         } else if t.is_file() {
-            out.push(e.path());
+            files_out.push(e.path());
         }
     }
     Ok(())
 }
 
 fn copy_sealed_ingest_dir(src: &Path, dst: &Path, dir: &Path, r: &mut Report) -> Result<()> {
+    let mut dirs = Vec::new();
     let mut files = Vec::new();
-    walk(dir, &mut files)?;
-    // SEALED last: a half-copied ingest never looks complete on the target.
-    files.sort_by_key(|f| f.file_name().is_some_and(|n| n == "SEALED"));
+    walk_tree(dir, &mut dirs, &mut files)?;
+    // Preserve empty directories (e.g. `files/` on a 100%-deduplicated second import) durably
+    // before writing the root `SEALED` marker.
+    for d in dirs {
+        let rel = d.strip_prefix(src).unwrap_or(&d);
+        let target = dst.join(rel);
+        create_dir_all_durable(&target).map_err(io_at(&target))?;
+    }
+    // Exact root `SEALED` marker last (never confuse a legitimate carrier file `files/SEALED`!).
+    let root_marker = dir.join("SEALED");
+    files.sort_by_key(|f| *f == root_marker);
     for f in files {
         let rel = f.strip_prefix(src).unwrap_or(&f);
-        copy_file(&f, &dst.join(rel), r)?;
+        copy_file(dst, &f, &dst.join(rel), r)?;
     }
     r.ingests += 1;
     Ok(())
@@ -250,12 +313,59 @@ fn read_verified_journal(src: &Path, has_sealed_ingests: bool) -> Result<Verifie
     })
 }
 
+/// Ensures that if `dst/journal/` already exists, it is an exact byte-for-byte prefix of
+/// `src_journal`. Refuses older or divergent source journals so replication can never roll back
+/// or destroy backup history.
+fn verify_dst_journal_is_prefix(dst: &Path, src_journal: &VerifiedJournal) -> Result<()> {
+    let dst_jdir = dst.join("journal");
+    if !dst_jdir.exists() {
+        return Ok(());
+    }
+    let dst_journal = read_verified_journal(dst, false)?;
+    if dst_journal.entries == 0 && dst_journal.files.is_empty() {
+        return Ok(());
+    }
+    if src_journal.entries < dst_journal.entries {
+        return Err(Error::BadPath(format!(
+            "refusing to roll back destination journal: destination has {} entries, source only has {}",
+            dst_journal.entries, src_journal.entries
+        )));
+    }
+    let src_map: BTreeMap<&Path, &[u8]> = src_journal
+        .files
+        .iter()
+        .map(|(p, b)| (p.as_path(), b.as_slice()))
+        .collect();
+    for (idx, (dst_rel, dst_bytes)) in dst_journal.files.iter().enumerate() {
+        let Some(&src_bytes) = src_map.get(dst_rel.as_path()) else {
+            return Err(Error::BadPath(format!(
+                "refusing to overwrite destination journal: {} exists on destination but not on source",
+                dst_rel.display()
+            )));
+        };
+        let is_last = idx + 1 == dst_journal.files.len();
+        let ok = if is_last {
+            src_bytes.starts_with(dst_bytes)
+        } else {
+            src_bytes == dst_bytes.as_slice()
+        };
+        if !ok {
+            return Err(Error::BadPath(format!(
+                "refusing to overwrite divergent destination journal at {}",
+                dst_rel.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Copies every sealed ingest of `src` (an archive root) to `dst`, a consistent verified prefix
 /// of `journal/` covering every copied ingest, and the hash lists. Ingests without `SEALED`
 /// (in progress, interrupted) are skipped.
 ///
 /// Publication order guarantees crash-recoverability: every sealed original referenced by the
-/// verified journal prefix is durably copied to `dst` BEFORE any `dst/journal/` file is written.
+/// verified journal prefix is durably copied to `dst` BEFORE any `dst/journal/` file is written,
+/// and an existing `dst/journal/` must be an exact prefix of `src/journal/` (preventing rollback).
 pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
     let mut r = Report::default();
     let mut copied_dirs: BTreeSet<String> = BTreeSet::new();
@@ -277,8 +387,10 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
         }
     }
 
-    // Verify the source journal prefix in memory BEFORE writing any journal file to `dst`.
+    // Verify the source journal prefix in memory BEFORE writing any journal file to `dst`,
+    // and ensure `dst/journal/` (if present) is an exact prefix of `src/journal/`.
     let journal = read_verified_journal(src, !copied_dirs.is_empty())?;
+    verify_dst_journal_is_prefix(dst, &journal)?;
 
     // Pass 2: copy any ingest sealed concurrently between Pass 1 and reading the journal, so
     // `dst` holds every non-reclaimed sealed ingest referenced by `journal` BEFORE publishing it.
@@ -298,7 +410,7 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
     }
 
     // Pass 3: publish the verified journal prefix only now that all referenced originals exist
-    // durably on `dst`.
+    // durably on `dst` and destination prefix continuity was verified.
     for (rel, verified_buf) in &journal.files {
         let target = dst.join(rel);
         let already_same = fs::read(&target).is_ok_and(|existing| existing == *verified_buf);
@@ -312,6 +424,8 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
         r.journal_files += 1;
     }
     r.journal_entries = journal.entries;
+
+    let _ = fs::remove_dir_all(dst.join(".tapelib-replicate-tmp"));
 
     for f in [
         "hashlist.b3",
@@ -327,7 +441,7 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
             let to = dst.join("fixity").join(f);
             let tmp = dst.join("fixity").join(format!(".{f}.tmp"));
             let _ = fs::remove_file(&tmp);
-            copy_file(&from, &tmp, &mut r)?;
+            copy_file(dst, &from, &tmp, &mut r)?;
             fs::rename(&tmp, &to).map_err(io_at(&to))?;
             if let Some(parent) = to.parent() {
                 fsync_dir(parent).map_err(io_at(parent))?;
