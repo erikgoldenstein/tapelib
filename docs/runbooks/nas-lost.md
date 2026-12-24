@@ -13,11 +13,14 @@ until this runbook is done.
    `tape replicate --root <offline-disk> --to <new root>` if the replica is gone too.
    (`tape replicate` copies sealed `originals/`, a consistent verified prefix of `journal/`,
    and `fixity/` hash lists.)
-4. Check the restored tree before anything else:
-   `tape restore-drill --from <new root> --sample 1` (every file against the signed hash
-   list; `minisign -V -p hashlist.pub -m fixity/hashlist.b3` with the key you kept).
+4. Authenticate the restored hash lists with your separately retained public key before trusting them, then run a restore drill before reconnecting agents:
+   `minisign -V -p /path/to/saved/hashlist.pub -m <new root>/fixity/hashlist.b3`
+   `minisign -V -p /path/to/saved/hashlist.pub -m <new root>/fixity/hashlist.ids`
+   `tape restore-drill --from <new root> --sample 1`
 5. Rebuild the catalog from the restored journal *(server stopped)*:
    `tape rebuild-catalog --root <new root> --replace`.
+   Note: until Stage 1.5 journals selects, markers, and LUTs, restore any human-authored
+   `derived/workbench/` and `derived/luts/` files from your secondary backup as well.
 6. If the restored `originals/` contains sealed ingests that are newer than the restored
    `journal/` (for example, `syncoid` snapshotted `originals` slightly after `journal`, or an
    older backup predated journal replication), `tapelib-server` will leave those folders

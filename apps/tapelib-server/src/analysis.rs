@@ -456,6 +456,23 @@ pub async fn enqueue_analysis(
     Json(req): Json<EnqueueAnalysisReq>,
 ) -> Result<Response, ApiFailure> {
     let cid = content_id(&req.content)?;
+    let manifest = st.analysis.manifest(&req.analyzer).ok_or_else(|| {
+        api_err(
+            StatusCode::NOT_FOUND,
+            "unknown-analyzer",
+            format!("no registered analyzer {:?}", req.analyzer),
+        )
+    })?;
+    if !manifest.enabled {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "analyzer-disabled",
+            format!(
+                "analyzer {:?} is disabled; enable it under [analysis] enabled_analyzers in server.toml",
+                req.analyzer
+            ),
+        ));
+    }
     let key = st.analysis.key_for(cid, &req.analyzer).ok_or_else(|| {
         api_err(
             StatusCode::NOT_FOUND,

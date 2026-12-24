@@ -68,15 +68,26 @@ Install the NLE plugins while `tapelib-desktop` is running:
 ### 4. First SD Card Ingest & Safe-to-Format Check
 
 1. Insert a camera SD card (`udisks2` on Linux, `/Volumes` + `diskutil` on macOS).
-2. Open **SD Cards** in `tapelib-desktop` (or run `tapelib-agent ingest --source <mount>`).
+2. Open **SD Cards** in `tapelib-desktop` (or run `tapelib-agent --config /etc/tapelib/agent.toml ingest /mnt/card`).
 3. Tapelib hashes every file, checks deduplication, uploads new files resumably, independently re-hashes on the server, and seals the ingest.
-4. Format the card only once its status reaches **Safe to Format** (verified on at least `numcopies` independent failure domains).
+4. Format the card only once its status reaches **Safe to Format** (verified on at least `numcopies` independent devices, including at least one copy in `home`; **Archived** additionally requires an offsite / non-`home`, non-`travel` failure domain).
 
 ### 5. First Replica Verification & Restore Drill
 
 ```bash
-# Verify a replica copy independently and report signed verification results to s0
-tapelib-verifier --config /etc/tapelib/verifier.toml
+# Verify a replica copy independently and report verification results to s0 over mTLS
+# (checking the signed hash list with --public)
+tapelib-verifier \
+  --tree /backup/tapelib \
+  --location replica \
+  --public /etc/tapelib/hashlist.pub \
+  --server https://nas:7443 \
+  --ca /etc/tapelib/ca.pem \
+  --cert /etc/tapelib/replica.pem \
+  --key /etc/tapelib/replica.key
+
+# Run a real restore drill into scratch space against the signed hash list
+tape restore-drill --from /backup/tapelib --sample 1
 
 # Verify that the SQLite catalog is 100% rebuildable from the append-only journal
 tape rebuild-catalog --root /srv/tapelib
