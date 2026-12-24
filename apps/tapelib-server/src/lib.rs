@@ -10,6 +10,7 @@ pub mod enroll;
 pub mod fixity;
 pub mod hls;
 pub mod media;
+pub mod workbench;
 pub mod worklog;
 
 use std::net::SocketAddr;
@@ -641,6 +642,13 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(analysis::content_transcript))
         .routes(routes!(analysis::content_similar))
         .routes(routes!(analysis::clips_search_visual))
+        .routes(routes!(workbench::content_chapters))
+        .routes(routes!(workbench::get_markers, workbench::create_marker))
+        .routes(routes!(workbench::remove_marker))
+        .routes(routes!(workbench::list_selects, workbench::create_select))
+        .routes(routes!(workbench::update_select, workbench::delete_select))
+        .routes(routes!(workbench::export_select))
+        .routes(routes!(workbench::render_select))
         .routes(routes!(analysis::list_proposals))
         .routes(routes!(analysis::accept_proposal))
         .routes(routes!(analysis::reject_proposal))

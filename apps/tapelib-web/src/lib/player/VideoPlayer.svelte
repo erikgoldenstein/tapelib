@@ -4,6 +4,7 @@
 		lutUrl,
 		type AnalysisExecutor,
 		type ClipAnalysis,
+		type ClipMarker,
 		type LutEntry,
 		type ResolvedLut,
 		type SegmentObservation
@@ -40,7 +41,8 @@
 		onAnalyzeNow,
 		luts = [],
 		defaultLut = null,
-		initialTime = null
+		initialTime = null,
+		markers = []
 	}: {
 		config: PlayerConfig;
 		analysis?: ClipAnalysis | null;
@@ -50,7 +52,19 @@
 		luts?: LutEntry[];
 		defaultLut?: ResolvedLut | null;
 		initialTime?: number | null;
+		markers?: ClipMarker[];
 	} = $props();
+
+	const MARKER_HEX: Record<string, string> = {
+		RED: '#e5484d',
+		ORANGE: '#f76b15',
+		YELLOW: '#f5d90a',
+		GREEN: '#30a46c',
+		CYAN: '#00a2c7',
+		BLUE: '#3b82f6',
+		PURPLE: '#8e4ec6',
+		MAGENTA: '#d6409f'
+	};
 
 	let hoveredSeg = $state<SegmentObservation | null>(null);
 	let activeLens = $state<SelectLensId>('cinematic-smooth');
@@ -365,6 +379,23 @@
 				{/if}
 			{/each}
 			<div class="track-played" style={`width:${playedPct}%`}></div>
+			{#if ctrl.duration > 0 && markers.length > 0}
+				{#each markers as mk (mk.id)}
+					{@const left = Math.max(0, Math.min(100, (mk.start_s / ctrl.duration) * 100))}
+					<button
+						type="button"
+						class="track-marker"
+						style={`left:${left}%;background:${MARKER_HEX[(mk.color ?? 'BLUE').toUpperCase()] ?? '#3b82f6'}`}
+						title={`${fmtDuration(mk.start_s)} · ${mk.label}${mk.note ? ` — ${mk.note}` : ''}`}
+						aria-label={`Jump to marker ${mk.label} at ${fmtDuration(mk.start_s)}`}
+						onpointerdown={(e) => e.stopPropagation()}
+						onclick={(e) => {
+							e.stopPropagation();
+							ctrl.seekTo(mk.start_s);
+						}}
+					></button>
+				{/each}
+			{/if}
 			<div class="track-thumb" style={`left:${playedPct}%`}></div>
 
 			{#if hoverTime !== null && hoverRatio !== null}
@@ -1056,6 +1087,21 @@
 </div>
 
 <style>
+	.track-marker {
+		position: absolute;
+		top: 50%;
+		width: 9px;
+		height: 15px;
+		padding: 0;
+		border: 1.5px solid #10100f;
+		border-radius: 3px;
+		transform: translate(-50%, -50%);
+		z-index: 4;
+		cursor: pointer;
+	}
+	.track-marker:hover {
+		transform: translate(-50%, -50%) scale(1.2);
+	}
 	.player-shell {
 		display: grid;
 		gap: 0.45rem;

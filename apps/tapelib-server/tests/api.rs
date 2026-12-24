@@ -899,3 +899,96 @@ fn agent_isolation_and_render_failure_reporting() {
     assert_eq!(failures[0].project, cid);
     assert_eq!(failures[0].error, "missing VA-API codec");
 }
+
+/// End-to-end test for Selects reels, timecode markers, OTIO/FCP7 XML export, and select-to-render.
+#[test]
+fn selects_markers_export_otio_fcp7_and_submit_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    let srv = start(dir.path(), &pki);
+    let mut agent = client(&pki, "laptop", &srv);
+    let admin = client(&pki, "me", &srv);
+
+    let src = card(&dir.path().join("card"));
+    let _sealed = tapelib_ingest::ingest(
+        &mut [&mut agent as &mut dyn Target],
+        &src,
+        &AgentClock::default(),
+    )
+    .unwrap()
+    .remove(0);
+    let cid = ContentId::of(b"clip one");
+
+    // 1. Pin a timecode marker on the clip.
+    let marker: tapelib_store::selects::ClipMarker = admin
+        .post_json(
+            &format!("/v1/contents/{cid}/markers"),
+            &serde_json::json!({
+                "start_s": 2.5,
+                "duration_s": 0.0,
+                "label": "Hero frame",
+                "note": "Use as opening shot",
+                "color": "GREEN"
+            }),
+        )
+        .unwrap();
+    assert_eq!(marker.color, "GREEN");
+    let listed: Vec<tapelib_store::selects::ClipMarker> = admin
+        .get(&format!("/v1/contents/{cid}/markers"))
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].label, "Hero frame");
+
+    // 2. Create a Select reel containing a trimmed range of cid.
+    let reel: tapelib_store::selects::SelectReel = admin
+        .post_json(
+            "/v1/selects",
+            &serde_json::json!({
+                "name": "Morning Highlights",
+                "fps": 25.0,
+                "items": [{
+                    "id": "",
+                    "content_id": cid,
+                    "start_s": 1.0,
+                    "end_s": 5.0,
+                    "label": "Intro pan"
+                }]
+            }),
+        )
+        .unwrap();
+    assert_eq!(reel.items.len(), 1);
+
+    // 3. Export as OTIO and FCP7 XML and verify both embed __vl-<tag> and the Hero frame marker.
+    let tag = tapelib_edit::asset_tag(&cid);
+    let otio_bytes = admin
+        .get_bytes(&format!("/v1/selects/{}/export?format=otio", reel.id))
+        .unwrap();
+    let otio_str = String::from_utf8(otio_bytes).unwrap();
+    assert!(otio_str.contains(&format!("__vl-{tag}")), "OTIO missing asset tag: {otio_str}");
+    assert!(otio_str.contains("Hero frame"), "OTIO missing marker: {otio_str}");
+
+    let xml_bytes = admin
+        .get_bytes(&format!("/v1/selects/{}/export?format=fcp7", reel.id))
+        .unwrap();
+    let xml_str = String::from_utf8(xml_bytes).unwrap();
+    assert!(xml_str.contains(&format!("__vl-{tag}")), "FCP7 XML missing asset tag: {xml_str}");
+    assert!(xml_str.contains("Hero frame"), "FCP7 XML missing marker: {xml_str}");
+
+    // 4. Submit select reel directly to full-res render queue!
+    let sent: tapelib_core::event::ProjectSent = admin
+        .post_json(
+            &format!("/v1/selects/{}/render", reel.id),
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    assert_eq!(sent.name, "Morning Highlights");
+    assert_eq!(sent.assets, vec![cid]);
+    let jobs: Vec<ContentId> = admin.get("/v1/jobs/renders").unwrap();
+    assert!(jobs.contains(&sent.project), "select render must appear in /v1/jobs/renders");
+
+    // 5. Cleanup marker and reel.
+    admin
+        .delete(&format!("/v1/contents/{cid}/markers/{}", marker.id))
+        .unwrap();
+    admin.delete(&format!("/v1/selects/{}", reel.id)).unwrap();
+}

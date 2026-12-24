@@ -5,6 +5,7 @@
 
 pub mod conform;
 pub mod edl;
+pub mod export;
 pub mod fcp7;
 pub mod otio;
 pub mod tc;

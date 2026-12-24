@@ -62,6 +62,13 @@ export type VisualTagSummary = S['VisualTagSummary'];
 export type ContentTranscriptResponse = S['ContentTranscriptResponse'];
 export type VisualMomentMatch = S['VisualMomentMatch'];
 export type VisualSearchRequest = S['VisualSearchRequest'];
+export type SceneChapter = S['SceneChapter'];
+export type SelectItem = S['SelectItem'];
+export type SelectReel = S['SelectReel'];
+export type ClipMarker = S['ClipMarker'];
+export type CreateSelectReelReq = S['CreateSelectReelReq'];
+export type UpdateSelectReelReq = S['UpdateSelectReelReq'];
+export type CreateMarkerReq = S['CreateMarkerReq'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -143,6 +150,45 @@ export const api = {
 		) as Promise<VisualMomentMatch[]>,
 	searchVisual: (body: VisualSearchRequest) =>
 		ok(client.POST('/v1/clips/search/visual', { body })) as Promise<VisualMomentMatch[]>,
+	clipChapters: (cid: string) =>
+		ok(
+			client.GET('/v1/contents/{cid}/chapters', {
+				params: { path: { cid } }
+			})
+		) as Promise<SceneChapter[]>,
+	clipMarkers: (cid: string) =>
+		ok(
+			client.GET('/v1/contents/{cid}/markers', {
+				params: { path: { cid } }
+			})
+		) as Promise<ClipMarker[]>,
+	createMarker: (cid: string, body: CreateMarkerReq) =>
+		ok(
+			client.POST('/v1/contents/{cid}/markers', {
+				params: { path: { cid } },
+				body
+			})
+		) as Promise<ClipMarker>,
+	deleteMarker: (cid: string, marker_id: string) =>
+		ok(
+			client.DELETE('/v1/contents/{cid}/markers/{marker_id}', {
+				params: { path: { cid, marker_id } }
+			})
+		),
+	selects: () => ok(client.GET('/v1/selects')) as Promise<SelectReel[]>,
+	createSelect: (body: CreateSelectReelReq) =>
+		ok(client.POST('/v1/selects', { body })) as Promise<SelectReel>,
+	updateSelect: (id: string, body: UpdateSelectReelReq) =>
+		ok(
+			client.PUT('/v1/selects/{id}', {
+				params: { path: { id } },
+				body
+			})
+		) as Promise<SelectReel>,
+	deleteSelect: (id: string) =>
+		ok(client.DELETE('/v1/selects/{id}', { params: { path: { id } } })),
+	renderSelect: (id: string) =>
+		ok(client.POST('/v1/selects/{id}/render', { params: { path: { id } } })) as Promise<Project>,
 	proposals: (content?: string, status?: ProposalStatus) =>
 		ok(
 			client.GET('/v1/proposals', {
@@ -312,6 +358,10 @@ export const scrubStreamUrl = (content: string, width = 240, frames = 20) =>
 
 /** Raw .cube 3D LUT download URL. */
 export const lutUrl = (id: string) => `/v1/luts/${id}`;
+
+/** Export URL for a Select reel as OpenTimelineIO (.otio) or FCP7 XML (.xml). */
+export const selectExportUrl = (id: string, format: 'otio' | 'fcp7' = 'otio') =>
+	`/v1/selects/${encodeURIComponent(id)}/export?format=${format}`;
 
 export interface Metrics {
 	contents: number;

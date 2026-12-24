@@ -239,6 +239,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/contents/{cid}/chapters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/contents/{cid}/chapters`: auto-derived scene chapters from `clip-quality` analysis. */
+        get: operations["content_chapters"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/contents/{cid}/fields": {
         parameters: {
             query?: never;
@@ -302,6 +319,41 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/markers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/contents/{cid}/markers`: lists timecode-pinned markers and notes on one clip. */
+        get: operations["get_markers"];
+        put?: never;
+        /** `POST /v1/contents/{cid}/markers`: pins a new timecode marker / review note on one clip. */
+        post: operations["create_marker"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/markers/{marker_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** `DELETE /v1/contents/{cid}/markers/{marker_id}`: deletes a marker from a clip. */
+        delete: operations["remove_marker"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1204,6 +1256,82 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/selects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/selects`: lists all saved Select reels (newest updated first). */
+        get: operations["list_selects"];
+        put?: never;
+        /** `POST /v1/selects`: creates a new Select reel. */
+        post: operations["create_select"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/selects/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** `PUT /v1/selects/{id}`: updates a Select reel's name, fps, or ordered subclips. */
+        put: operations["update_select"];
+        post?: never;
+        /** `DELETE /v1/selects/{id}`: removes a Select reel. */
+        delete: operations["delete_select"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/selects/{id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /v1/selects/{id}/export`: exports a Select reel as `.otio` or FCP7 `.xml` (with Tapelib
+         *     `__vl-<tag>` media references and embedded clip markers).
+         */
+        get: operations["export_select"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/selects/{id}/render": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /v1/selects/{id}/render`: builds an OTIO timeline from a Select reel and submits it
+         *     directly as a Tapelib render project so render workers conform and render full-res originals.
+         */
+        post: operations["render_select"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/shoot-decisions": {
         parameters: {
             query?: never;
@@ -1857,6 +1985,20 @@ export interface components {
             project: components["schemas"]["ResolvedField_String"];
             tags: string[];
         };
+        /** @description One timecode-pinned marker / review note attached to a clip. */
+        ClipMarker: {
+            author: string;
+            color?: string;
+            content_id: components["schemas"]["ContentId"];
+            created_at: string;
+            /** Format: double */
+            duration_s?: number;
+            id: string;
+            label: string;
+            note?: string;
+            /** Format: double */
+            start_s: number;
+        };
         /** @description One clip returned by `GET /v1/clips/search` with its tags and proxy status. */
         ClipSearchHit: {
             clip: components["schemas"]["Clip"];
@@ -2065,6 +2207,21 @@ export interface components {
             end_us: number;
             /** Format: int64 */
             start_us: number;
+        };
+        CreateMarkerReq: {
+            color?: string;
+            /** Format: double */
+            duration_s?: number;
+            label: string;
+            note?: string;
+            /** Format: double */
+            start_s: number;
+        };
+        CreateSelectReelReq: {
+            /** Format: double */
+            fps?: number | null;
+            items?: components["schemas"]["SelectItem"][];
+            name: string;
         };
         /** @description `POST /v1/enroll/tokens` request body (Admin only). */
         CreateTokenReq: {
@@ -2878,6 +3035,28 @@ export interface components {
             collisions: number[][][];
             walk: components["schemas"]["WalkAccounting"];
         };
+        /** @description One auto-derived browsable scene chapter / shot slice from `clip-quality` analysis. */
+        SceneChapter: {
+            camera_mode: string;
+            /** Format: double */
+            duration_s: number;
+            /** Format: double */
+            end_s: number;
+            has_impact: boolean;
+            /** Format: int32 */
+            index: number;
+            label: string;
+            /** Format: float */
+            mean_exposure: number;
+            /** Format: float */
+            mean_motion: number;
+            /** Format: float */
+            mean_shake: number;
+            /** Format: float */
+            mean_sharpness: number;
+            /** Format: double */
+            start_s: number;
+        };
         /** @description The outcome of a seal. */
         Sealed: {
             dir: string;
@@ -3101,6 +3280,27 @@ export interface components {
              */
             zoom_rate?: number | null;
         };
+        /** @description One trimmed subclip inside a [`SelectReel`]. */
+        SelectItem: {
+            content_id: components["schemas"]["ContentId"];
+            /** Format: double */
+            end_s: number;
+            id: string;
+            label?: string | null;
+            note?: string | null;
+            /** Format: double */
+            start_s: number;
+        };
+        /** @description A named collection of ordered subclips ready to export to `.otio`/`.xml` or render on a worker. */
+        SelectReel: {
+            created_at: string;
+            /** Format: double */
+            fps?: number | null;
+            id: string;
+            items?: components["schemas"]["SelectItem"][];
+            name: string;
+            updated_at: string;
+        };
         /** @description Which temporal portion of the asset an analyzer inspects. */
         SelectionSpec: {
             /** @enum {string} */
@@ -3302,6 +3502,12 @@ export interface components {
          * @enum {string}
          */
         UnobservableReason: "nonrigid" | "featureless" | "too-fast" | "signal-loss" | "overlay";
+        UpdateSelectReelReq: {
+            /** Format: double */
+            fps?: number | null;
+            items?: components["schemas"]["SelectItem"][] | null;
+            name?: string | null;
+        };
         /** @description Live inference result for a pending upload (before or after hashing). */
         UploadCardInference: {
             camera?: components["schemas"]["CameraInference"] | null;
@@ -4092,6 +4298,36 @@ export interface operations {
             };
         };
     };
+    content_chapters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneChapter"][];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     content_fields: {
         parameters: {
             query?: never;
@@ -4224,6 +4460,110 @@ export interface operations {
                 };
             };
             /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_markers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClipMarker"][];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    create_marker: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMarkerReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClipMarker"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    remove_marker: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+                /** @description Marker ID */
+                marker_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             default: {
                 headers: {
                     [name: string]: unknown;
@@ -6347,6 +6687,224 @@ export interface operations {
                 };
             };
             /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_selects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectReel"][];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    create_select: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSelectReelReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectReel"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    update_select: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Select reel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSelectReelReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectReel"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_select: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Select reel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    export_select: {
+        parameters: {
+            query?: {
+                /** @description Timeline format: `otio` (default) or `fcp7` (`xml`). */
+                format?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Select reel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Exported OTIO or FCP7 XML timeline */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    render_select: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Select reel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectSent"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             default: {
                 headers: {
                     [name: string]: unknown;

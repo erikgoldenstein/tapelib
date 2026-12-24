@@ -759,6 +759,49 @@
         }
       }
     },
+    "/v1/contents/{cid}/chapters": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`GET /v1/contents/{cid}/chapters`: auto-derived scene chapters from `clip-quality` analysis.",
+        "operationId": "content_chapters",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SceneChapter"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/contents/{cid}/fields": {
       "get": {
         "tags": [
@@ -952,6 +995,153 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/markers": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`GET /v1/contents/{cid}/markers`: lists timecode-pinned markers and notes on one clip.",
+        "operationId": "get_markers",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ClipMarker"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`POST /v1/contents/{cid}/markers`: pins a new timecode marker / review note on one clip.",
+        "operationId": "create_marker",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMarkerReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClipMarker"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/markers/{marker_id}": {
+      "delete": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`DELETE /v1/contents/{cid}/markers/{marker_id}`: deletes a marker from a clip.",
+        "operationId": "remove_marker",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "marker_id",
+            "in": "path",
+            "description": "Marker ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
             "content": {
               "application/json": {
                 "schema": {
@@ -3941,6 +4131,287 @@
         }
       }
     },
+    "/v1/selects": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "summary": "`GET /v1/selects`: lists all saved Select reels (newest updated first).",
+        "operationId": "list_selects",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SelectReel"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "edit"
+        ],
+        "summary": "`POST /v1/selects`: creates a new Select reel.",
+        "operationId": "create_select",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSelectReelReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelectReel"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/selects/{id}": {
+      "put": {
+        "tags": [
+          "edit"
+        ],
+        "summary": "`PUT /v1/selects/{id}`: updates a Select reel's name, fps, or ordered subclips.",
+        "operationId": "update_select",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Select reel ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSelectReelReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelectReel"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "edit"
+        ],
+        "summary": "`DELETE /v1/selects/{id}`: removes a Select reel.",
+        "operationId": "delete_select",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Select reel ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/selects/{id}/export": {
+      "get": {
+        "tags": [
+          "edit"
+        ],
+        "summary": "`GET /v1/selects/{id}/export`: exports a Select reel as `.otio` or FCP7 `.xml` (with Tapelib\n`__vl-<tag>` media references and embedded clip markers).",
+        "operationId": "export_select",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Select reel ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "Timeline format: `otio` (default) or `fcp7` (`xml`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exported OTIO or FCP7 XML timeline",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/selects/{id}/render": {
+      "post": {
+        "tags": [
+          "edit"
+        ],
+        "summary": "`POST /v1/selects/{id}/render`: builds an OTIO timeline from a Select reel and submits it\ndirectly as a Tapelib render project so render workers conform and render full-res originals.",
+        "operationId": "render_select",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Select reel ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSent"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/shoot-decisions": {
       "post": {
         "tags": [
@@ -5959,6 +6430,49 @@
           }
         }
       },
+      "ClipMarker": {
+        "type": "object",
+        "description": "One timecode-pinned marker / review note attached to a clip.",
+        "required": [
+          "id",
+          "content_id",
+          "start_s",
+          "label",
+          "author",
+          "created_at"
+        ],
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "color": {
+            "type": "string"
+          },
+          "content_id": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "duration_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "start_s": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "ClipSearchHit": {
         "type": "object",
         "description": "One clip returned by `GET /v1/clips/search` with its tags and proxy status.",
@@ -6616,6 +7130,56 @@
           "start_us": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "CreateMarkerReq": {
+        "type": "object",
+        "required": [
+          "start_s",
+          "label"
+        ],
+        "properties": {
+          "color": {
+            "type": "string"
+          },
+          "duration_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "label": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "start_s": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "CreateSelectReelReq": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelectItem"
+            }
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
@@ -9008,6 +9572,67 @@
           }
         }
       },
+      "SceneChapter": {
+        "type": "object",
+        "description": "One auto-derived browsable scene chapter / shot slice from `clip-quality` analysis.",
+        "required": [
+          "index",
+          "start_s",
+          "end_s",
+          "duration_s",
+          "label",
+          "mean_sharpness",
+          "mean_exposure",
+          "mean_motion",
+          "mean_shake",
+          "has_impact",
+          "camera_mode"
+        ],
+        "properties": {
+          "camera_mode": {
+            "type": "string"
+          },
+          "duration_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "end_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "has_impact": {
+            "type": "boolean"
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string"
+          },
+          "mean_exposure": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_motion": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_shake": {
+            "type": "number",
+            "format": "float"
+          },
+          "mean_sharpness": {
+            "type": "number",
+            "format": "float"
+          },
+          "start_s": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "Sealed": {
         "type": "object",
         "description": "The outcome of a seal.",
@@ -9408,6 +10033,81 @@
             ],
             "format": "float",
             "description": "Signed logarithmic zoom rate `d(ln s)/dt` in `s⁻¹` (`+0.35` ≈ 2× zoom-in over 2 s,\n`-0.35` ≈ 2× zoom-out over 2 s, `0.0` = steady focal length)."
+          }
+        }
+      },
+      "SelectItem": {
+        "type": "object",
+        "description": "One trimmed subclip inside a [`SelectReel`].",
+        "required": [
+          "id",
+          "content_id",
+          "start_s",
+          "end_s"
+        ],
+        "properties": {
+          "content_id": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "end_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start_s": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "SelectReel": {
+        "type": "object",
+        "description": "A named collection of ordered subclips ready to export to `.otio`/`.xml` or render on a worker.",
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "id": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelectItem"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
           }
         }
       },
@@ -10160,6 +10860,33 @@
           "signal-loss",
           "overlay"
         ]
+      },
+      "UpdateSelectReelReq": {
+        "type": "object",
+        "properties": {
+          "fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "items": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/SelectItem"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "UploadCardInference": {
         "type": "object",

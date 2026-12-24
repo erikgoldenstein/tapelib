@@ -24,6 +24,7 @@ pub mod luts;
 pub mod metrics;
 pub mod projects;
 pub mod replicate;
+pub mod selects;
 pub mod sign;
 pub mod views;
 

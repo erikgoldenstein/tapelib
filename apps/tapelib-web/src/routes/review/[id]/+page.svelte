@@ -9,10 +9,13 @@
 		type AnalysisExecutor,
 		type ClipAnalysis,
 		type ClipFields,
+		type ClipMarker,
 		type ContentMetadata,
 		type ContentTranscriptResponse,
 		type LutCatalog,
 		type Proposal,
+		type SceneChapter,
+		type SelectReel,
 		type VisualMomentMatch
 	} from '#lib/api.ts';
 	import { live } from '#lib/live.svelte.ts';
@@ -41,9 +44,96 @@
 	let clipProposals = $state<Proposal[]>([]);
 	let transcript = $state<ContentTranscriptResponse | null>(null);
 	let similarClips = $state<VisualMomentMatch[]>([]);
+	let chapters = $state<SceneChapter[]>([]);
+	let markers = $state<ClipMarker[]>([]);
+	let selectReels = $state<SelectReel[]>([]);
+	let targetReelId = $state('');
+	let newReelName = $state('');
+	let markInS = $state<number | null>(null);
+	let markOutS = $state<number | null>(null);
+	let selectLabel = $state('');
+	let selectNotice = $state('');
+	let markerLabel = $state('');
+	let markerNote = $state('');
+	let markerColor = $state('BLUE');
+	let markerError = $state('');
 	let transcriptQuery = $state('');
 	let queueNotice = $state('');
 	let playerRef = $state<{ seekTo: (t: number) => void; currentTime: () => number } | null>(null);
+
+	const MARKER_COLORS = ['BLUE', 'GREEN', 'YELLOW', 'ORANGE', 'RED', 'PURPLE', 'CYAN', 'MAGENTA'];
+
+	function fmtTc(sec: number): string {
+		const s = Math.max(0, sec);
+		const m = Math.floor(s / 60);
+		const rem = (s % 60).toFixed(1).padStart(4, '0');
+		return `${m}:${rem}`;
+	}
+
+	async function addMarkerAtPlayhead() {
+		if (!id || !markerLabel.trim()) return;
+		markerError = '';
+		const t = playerRef?.currentTime() ?? 0;
+		try {
+			const created = await api.createMarker(id, {
+				start_s: Number(t.toFixed(2)),
+				duration_s: 0,
+				label: markerLabel.trim(),
+				note: markerNote.trim(),
+				color: markerColor
+			});
+			markers = [...markers, created].sort((a, b) => a.start_s - b.start_s);
+			markerLabel = '';
+			markerNote = '';
+		} catch (e) {
+			markerError = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	async function removeClipMarker(markerId: string) {
+		if (!id) return;
+		markerError = '';
+		try {
+			await api.deleteMarker(id, markerId);
+			markers = markers.filter((m) => m.id !== markerId);
+		} catch (e) {
+			markerError = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	async function addRangeToSelects(startS: number, endS: number, labelText?: string) {
+		if (!id) return;
+		const lo = Math.max(0, Math.min(startS, endS));
+		const hi = Math.max(lo + 0.2, Math.max(startS, endS));
+		selectNotice = '';
+		try {
+			const item = {
+				id: '',
+				content_id: id,
+				start_s: Number(lo.toFixed(2)),
+				end_s: Number(hi.toFixed(2)),
+				label: (labelText ?? selectLabel).trim() || displayName
+			};
+			let reel = selectReels.find((r) => r.id === targetReelId);
+			if (!reel) {
+				const name = newReelName.trim() || 'Selects Reel';
+				reel = await api.createSelect({ name, items: [item] });
+				selectReels = [reel, ...selectReels];
+				targetReelId = reel.id;
+				newReelName = '';
+			} else {
+				const updated = await api.updateSelect(reel.id, {
+					items: [...(reel.items ?? []), item]
+				});
+				selectReels = selectReels.map((r) => (r.id === updated.id ? updated : r));
+				reel = updated;
+			}
+			selectLabel = '';
+			selectNotice = `Added ${fmtTc(lo)}–${fmtTc(hi)} to "${reel.name}" (${(reel.items ?? []).length} clips). Export on Proxies & Edit.`;
+		} catch (e) {
+			selectNotice = e instanceof Error ? e.message : String(e);
+		}
+	}
 	const initialTime = $derived.by(() => {
 		const raw = page.url.searchParams.get('t');
 		if (!raw) return null;
@@ -118,12 +208,15 @@
 	async function refreshAnalysisAndProposals(expectedGen = loadGen) {
 		const targetId = id;
 		if (!targetId) return;
-		const [a, f, p, tr, sim] = await Promise.all([
+		const [a, f, p, tr, sim, ch, mk, reels] = await Promise.all([
 			api.clipAnalysis(targetId).catch(() => null),
 			api.clipFields(targetId).catch(() => null),
 			api.proposals(targetId).catch(() => [] as Proposal[]),
 			api.clipTranscript(targetId).catch(() => null),
-			api.clipSimilar(targetId).catch(() => [] as VisualMomentMatch[])
+			api.clipSimilar(targetId).catch(() => [] as VisualMomentMatch[]),
+			api.clipChapters(targetId).catch(() => [] as SceneChapter[]),
+			api.clipMarkers(targetId).catch(() => [] as ClipMarker[]),
+			api.selects().catch(() => [] as SelectReel[])
 		]);
 		if (expectedGen !== loadGen || id !== targetId) return;
 		if (a) analysis = a;
@@ -131,6 +224,10 @@
 		clipProposals = p;
 		transcript = tr;
 		similarClips = sim;
+		chapters = ch;
+		markers = mk;
+		selectReels = reels;
+		if (!targetReelId && reels.length > 0) targetReelId = reels[0].id;
 	}
 
 	async function load(forceInspect = false) {
@@ -408,6 +505,7 @@
 			luts={lutCatalog?.luts ?? []}
 			defaultLut={meta?.resolved_lut ?? null}
 			{initialTime}
+			{markers}
 		/>
 	{:else if loading}
 		<p class="muted">Inspecting media…</p>
@@ -421,6 +519,111 @@
 
 {#if meta}
 	<div class="meta-grid" data-testid="metadata-inspector">
+		<!-- Scene Chapters & Subclip Selects -->
+		<section class="panel meta-card" data-testid="chapters-selects-panel">
+			<div class="card-head">
+				<h2>Scene Chapters &amp; Selects</h2>
+				<a class="small-text" href="/edit">Open Select Reels →</a>
+			</div>
+			<div class="select-bar">
+				<button type="button" class="small" onclick={() => (markInS = playerRef?.currentTime() ?? 0)}>
+					In: {markInS != null ? fmtTc(markInS) : '—'}
+				</button>
+				<button type="button" class="small" onclick={() => (markOutS = playerRef?.currentTime() ?? 0)}>
+					Out: {markOutS != null ? fmtTc(markOutS) : '—'}
+				</button>
+				<select bind:value={targetReelId} aria-label="Target select reel">
+					<option value="">+ New reel…</option>
+					{#each selectReels as r (r.id)}
+						<option value={r.id}>{r.name} ({(r.items ?? []).length})</option>
+					{/each}
+				</select>
+				{#if !targetReelId}
+					<input type="text" bind:value={newReelName} placeholder="Reel name" aria-label="New reel name" />
+				{/if}
+				<input type="text" bind:value={selectLabel} placeholder="Subclip label (optional)" aria-label="Subclip label" />
+				<button
+					type="button"
+					class="primary small"
+					disabled={markInS == null || markOutS == null || Math.abs(markOutS - markInS) < 0.1}
+					onclick={() => markInS != null && markOutS != null && addRangeToSelects(markInS, markOutS)}
+				>
+					+ Add Select
+				</button>
+			</div>
+			{#if selectNotice}
+				<p class="muted small-text">{selectNotice}</p>
+			{/if}
+			{#if chapters.length > 0}
+				<div class="chapter-grid">
+					{#each chapters as ch (ch.index)}
+						<div class="chapter-card">
+							<button
+								type="button"
+								class="chapter-thumb"
+								onclick={() => playerRef?.seekTo(ch.start_s)}
+								title={`Jump to ${ch.label} (${fmtTc(ch.start_s)} – ${fmtTc(ch.end_s)})`}
+							>
+								<img src={posterUrl(id, (ch.start_s + ch.end_s) * 0.5, 220)} alt="" loading="lazy" />
+								<span class="sim-badge tabular">{fmtTc(ch.start_s)} · {ch.duration_s.toFixed(1)}s</span>
+							</button>
+							<div class="chapter-meta">
+								<span class="chapter-title">{ch.label}</span>
+								<button
+									type="button"
+									class="small"
+									onclick={() => addRangeToSelects(ch.start_s, ch.end_s, `${displayName} · ${ch.label}`)}
+								>
+									+ Select
+								</button>
+							</div>
+						</div>
+					{/each}
+				</div>
+			{:else}
+				<p class="muted small-text">Analyze clip quality to auto-slice scene chapters, or mark In/Out above.</p>
+			{/if}
+		</section>
+
+		<!-- Timecode Markers & Review Notes -->
+		<section class="panel meta-card" data-testid="markers-panel">
+			<div class="card-head">
+				<h2>Timecode Markers &amp; Notes</h2>
+				<span class="pill-muted tabular">{markers.length}</span>
+			</div>
+			<form class="marker-form" onsubmit={(e) => { e.preventDefault(); addMarkerAtPlayhead(); }}>
+				<select bind:value={markerColor} aria-label="Marker color">
+					{#each MARKER_COLORS as c (c)}
+						<option value={c}>{c}</option>
+					{/each}
+				</select>
+				<input type="text" bind:value={markerLabel} placeholder="Marker title at playhead…" aria-label="Marker title" />
+				<input type="text" bind:value={markerNote} placeholder="Note (optional)" aria-label="Marker note" />
+				<button type="submit" class="primary small" disabled={!markerLabel.trim()}>Pin Marker</button>
+			</form>
+			{#if markerError}
+				<p class="error small-text" role="alert">{markerError}</p>
+			{/if}
+			{#if markers.length > 0}
+				<ul class="transcript-list">
+					{#each markers as mk (mk.id)}
+						<li>
+							<button type="button" class="ts-jump tabular" onclick={() => playerRef?.seekTo(mk.start_s)}>
+								{fmtTc(mk.start_s)}
+							</button>
+							<span class="marker-dot" data-color={mk.color}></span>
+							<span class="ts-text">
+								<strong>{mk.label}</strong>{#if mk.note} — {mk.note}{/if}
+							</span>
+							<button type="button" class="tag-x" aria-label={`Delete marker ${mk.label}`} onclick={() => removeClipMarker(mk.id)}>×</button>
+						</li>
+					{/each}
+				</ul>
+			{:else}
+				<p class="muted small-text">No timecode markers yet. Markers export directly to OTIO &amp; FCP7 XML for Resolve/Premiere.</p>
+			{/if}
+		</section>
+
 		<!-- Semantic Speech Transcript & Visual Similarity -->
 		<section class="panel meta-card" data-testid="semantic-panel">
 			<div class="card-head">
@@ -1035,6 +1238,22 @@
 {/if}
 
 <style>
+	.select-bar, .marker-form { display: flex; gap: 0.4rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.6rem; }
+	.select-bar input, .marker-form input { flex: 1 1 120px; min-width: 110px; font-size: 0.84rem; }
+	.chapter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0.55rem; }
+	.chapter-card { border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--elevated); }
+	.chapter-thumb { position: relative; display: block; width: 100%; padding: 0; border: 0; border-radius: 0; aspect-ratio: 16 / 9; background: #10100f; }
+	.chapter-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+	.chapter-meta { display: flex; align-items: center; justify-content: space-between; gap: 0.3rem; padding: 0.3rem 0.45rem; font-size: 0.78rem; }
+	.chapter-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+	.marker-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #3b82f6; }
+	.marker-dot[data-color='RED'] { background: #e5484d; }
+	.marker-dot[data-color='ORANGE'] { background: #f76b15; }
+	.marker-dot[data-color='YELLOW'] { background: #f5d90a; }
+	.marker-dot[data-color='GREEN'] { background: #30a46c; }
+	.marker-dot[data-color='CYAN'] { background: #00a2c7; }
+	.marker-dot[data-color='PURPLE'] { background: #8e4ec6; }
+	.marker-dot[data-color='MAGENTA'] { background: #d6409f; }
 	.semantic-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 	.tag-row { display: flex; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.6rem; }
 	.transcript-filter { width: 100%; margin-bottom: 0.5rem; font-size: 0.85rem; }
