@@ -415,7 +415,7 @@
         "tags": [
           "library"
         ],
-        "summary": "`POST /v1/clips/search/visual`: semantic visual search over indexed CLIP/SigLIP keyframe\nembeddings (by vector) or indexed visual captions/tags (by text).",
+        "summary": "`POST /v1/clips/search/visual`: semantic visual search over indexed CLIP/SigLIP keyframe\nembeddings (by vector, live text encoder, or indexed captions/tags).",
         "operationId": "clips_search_visual",
         "requestBody": {
           "content": {

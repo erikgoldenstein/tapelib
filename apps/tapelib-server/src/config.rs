@@ -184,6 +184,16 @@ pub struct Analysis {
     /// Per-kind annotation auto-apply policies (`suggest` | `fill-missing` | `auto`).
     #[serde(default)]
     pub policies: tapelib_analysis::policy::AnalysisPolicyConfig,
+    /// Built-in analyzer IDs to disable from automatic scheduling (e.g. `["speech.whisper"]`).
+    #[serde(default)]
+    pub disabled_analyzers: Vec<String>,
+    /// Optional live CLIP/SigLIP text-to-vector encoder endpoint (e.g. `"http://10.0.10.240:18443/encode-text"`).
+    /// When set, natural-language `visual:"..."` queries encode to a vector and run cosine similarity search.
+    #[serde(default)]
+    pub visual_text_encoder_url: Option<String>,
+    /// Optional Bearer token sent to `visual_text_encoder_url`.
+    #[serde(default)]
+    pub visual_text_encoder_token: Option<String>,
 }
 
 impl Default for Analysis {
@@ -195,6 +205,9 @@ impl Default for Analysis {
             analyzers: Vec::new(),
             workers: std::collections::BTreeMap::new(),
             policies: tapelib_analysis::policy::AnalysisPolicyConfig::default(),
+            disabled_analyzers: Vec::new(),
+            visual_text_encoder_url: None,
+            visual_text_encoder_token: None,
         }
     }
 }

@@ -69,6 +69,11 @@ impl AnalysisRuntime {
             speech_whisper_manifest(),
             visual_embed_manifest(),
         ];
+        for m in &mut registry {
+            if cfg.analysis.disabled_analyzers.iter().any(|d| d == &m.id) {
+                m.enabled = false;
+            }
+        }
         for m in &cfg.analysis.analyzers {
             if AnalyzerManifest::is_valid_id(&m.id) && !registry.iter().any(|x| x.id == m.id) {
                 registry.push(m.clone());
@@ -177,6 +182,13 @@ impl AnalysisRuntime {
                 let probe_val = probes.get(&clip.id).map(|(_, v)| v);
                 let mc = classify_media(&clip.primary, probe_val);
                 if !m.media_classes.contains(&mc) {
+                    continue;
+                }
+                // Smart audio scheduling: skip silent clips (e.g. HDZero FPV .ts) for audio-only
+                // analyzers like `speech.whisper` so workers never waste cycles on silent footage.
+                if m.input.rendition == RenditionKind::AudioOnly
+                    && !clip_likely_has_audio(&clip.primary, probe_val)
+                {
                     continue;
                 }
                 let key = AnalysisKey {
@@ -992,8 +1004,72 @@ pub struct VisualSearchRequest {
     pub limit: Option<usize>,
 }
 
+/// Calls the optional configured live CLIP/SigLIP text-to-vector encoder endpoint (e.g. on `g0`),
+/// returning `(model_id, normalized_vector)` within 3 seconds, or `None` if unconfigured/offline.
+pub async fn encode_visual_query_text(
+    cfg: &Config,
+    text: &str,
+) -> Option<(String, Vec<f32>)> {
+    #[derive(Deserialize)]
+    struct EncResp {
+        model: String,
+        vector: Vec<f32>,
+    }
+    let url = cfg.analysis.visual_text_encoder_url.as_deref()?.trim();
+    if url.is_empty() || text.trim().is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let mut req = client.post(url).json(&serde_json::json!({ "text": text }));
+    if let Some(tok) = cfg.analysis.visual_text_encoder_token.as_deref()
+        && !tok.trim().is_empty()
+    {
+        req = req.bearer_auth(tok.trim());
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: EncResp = resp.json().await.ok()?;
+    (!parsed.vector.is_empty()).then_some((parsed.model, parsed.vector))
+}
+
+/// Heuristic audio-track check used by smart auto-scheduling to skip silent FPV `.ts` clips
+/// when queuing `speech.whisper` jobs.
+fn clip_likely_has_audio(path: &str, probe: Option<&serde_json::Value>) -> bool {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str());
+    if ext.is_some_and(|e| {
+        e.eq_ignore_ascii_case("wav")
+            || e.eq_ignore_ascii_case("mp3")
+            || e.eq_ignore_ascii_case("m4a")
+            || e.eq_ignore_ascii_case("flac")
+            || e.eq_ignore_ascii_case("opus")
+    }) {
+        return true;
+    }
+    let is_ts = ext.is_some_and(|e| e.eq_ignore_ascii_case("ts"));
+    if let Some(fields) = probe.and_then(|p| p.get("fields")) {
+        if let Some(has_audio) = fields.get("has_audio").and_then(serde_json::Value::as_bool) {
+            return has_audio;
+        }
+        if fields.get("audio_codec").and_then(serde_json::Value::as_str).is_some()
+            || fields.get("audio_channels").and_then(serde_json::Value::as_u64).is_some_and(|c| c > 0)
+            || fields.get("audio_rate").and_then(serde_json::Value::as_u64).is_some_and(|r| r > 0)
+        {
+            return true;
+        }
+        if is_ts {
+            return false;
+        }
+    }
+    !is_ts
+}
+
 /// `POST /v1/clips/search/visual`: semantic visual search over indexed CLIP/SigLIP keyframe
-/// embeddings (by vector) or indexed visual captions/tags (by text).
+/// embeddings (by vector, live text encoder, or indexed captions/tags).
 #[utoipa::path(post, path = "/v1/clips/search/visual", tag = "library", request_body = VisualSearchRequest, responses((status = 200, body = Vec<VisualMomentMatch>), (status = "default", body = ApiError)))]
 pub async fn clips_search_visual(
     State(st): State<AppState>,
@@ -1001,6 +1077,13 @@ pub async fn clips_search_visual(
 ) -> ApiResult<Vec<VisualMomentMatch>> {
     let limit = req.limit.unwrap_or(24).clamp(1, 100);
     let min_score = req.min_score.unwrap_or(0.15);
+    let live_encoded = if req.vector.as_ref().is_none_or(Vec::is_empty)
+        && let Some(text) = req.text.as_deref()
+    {
+        encode_visual_query_text(&st.cfg, text).await
+    } else {
+        None
+    };
     let analysis = st.analysis.clone();
     let matches = tokio::task::spawn_blocking(move || -> Result<Vec<VisualMomentMatch>, ApiFailure> {
         let store = analysis.store.lock().map_err(|_| {
@@ -1016,6 +1099,15 @@ pub async fn clips_search_visual(
             return store
                 .search_visual_by_vector(vec, req.model.as_deref(), None, min_score, limit)
                 .map_err(map_analysis_err);
+        }
+        if let Some((enc_model, enc_vec)) = live_encoded {
+            let filter_model = req.model.as_deref().or(Some(enc_model.as_str()));
+            let vec_hits = store
+                .search_visual_by_vector(&enc_vec, filter_model, None, min_score, limit)
+                .map_err(map_analysis_err)?;
+            if !vec_hits.is_empty() {
+                return Ok(vec_hits);
+            }
         }
         if let Some(text) = req.text.as_deref()
             && !text.trim().is_empty()
@@ -1793,4 +1885,29 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip_likely_has_audio;
+    use serde_json::json;
+
+    #[test]
+    fn smart_audio_scheduling_skips_silent_fpv_ts() {
+        assert!(!clip_likely_has_audio("HDZ_0001.TS", None));
+        assert!(!clip_likely_has_audio(
+            "HDZ_0002.ts",
+            Some(&json!({"fields": {"width": 1280, "height": 720}}))
+        ));
+        assert!(clip_likely_has_audio(
+            "HDZ_0003.ts",
+            Some(&json!({"fields": {"audio_codec": "aac"}}))
+        ));
+        assert!(clip_likely_has_audio("C0001.MP4", None));
+        assert!(clip_likely_has_audio("interview.WAV", None));
+        assert!(!clip_likely_has_audio(
+            "timelapse.MP4",
+            Some(&json!({"fields": {"has_audio": false}}))
+        ));
+    }
 }

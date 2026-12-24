@@ -161,7 +161,7 @@ export interface paths {
         put?: never;
         /**
          * `POST /v1/clips/search/visual`: semantic visual search over indexed CLIP/SigLIP keyframe
-         *     embeddings (by vector) or indexed visual captions/tags (by text).
+         *     embeddings (by vector, live text encoder, or indexed captions/tags).
          */
         post: operations["clips_search_visual"];
         delete?: never;

@@ -20,6 +20,7 @@
         tapelib-proxybench = pkgs.callPackage ./nix/pkgs/tapelib-proxybench.nix { };
         tapelib-roundtrip = pkgs.callPackage ./nix/pkgs/tapelib-roundtrip.nix { };
         tapelib = pkgs.callPackage ./nix/pkgs/tapelib.nix { inherit (self.packages.${system}) ascmhl; };
+        tapelib-analyzers = pkgs.callPackage ./nix/pkgs/tapelib-analyzers.nix { };
         tapelib-web = pkgs.callPackage ./nix/pkgs/tapelib-web.nix { };
         tapelib-desktop = pkgs.callPackage ./nix/pkgs/tapelib-desktop.nix { };
         card-images = pkgs.callPackage ./nix/pkgs/card-images.nix {
@@ -283,6 +284,7 @@
         agent = ./nix/modules/agent.nix;
         replica = ./nix/modules/replica.nix;
         worker = ./nix/modules/worker.nix;
+        analyzer = ./nix/modules/analyzer.nix;
         web = ./nix/modules/web.nix;
       };
 

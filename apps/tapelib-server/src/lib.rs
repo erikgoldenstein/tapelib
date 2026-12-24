@@ -2061,6 +2061,14 @@ async fn clips_search(
     State(st): State<AppState>,
     Query(q): Query<media::ClipSearchQuery>,
 ) -> ApiResult<Vec<media::ClipSearchHit>> {
+    let parsed_top = tapelib_organize::search::parse_query(&q.q);
+    let live_visual_vec = if parsed_top.similar_to.is_none() && !parsed_top.visual_terms.is_empty()
+    {
+        let joined = parsed_top.visual_terms.join(" ");
+        analysis::encode_visual_query_text(&st.cfg, &joined).await
+    } else {
+        None
+    };
     let memo = st.library.clone();
     let analysis_rt = st.analysis.clone();
     with_reader(&st, move |c| {
@@ -2097,10 +2105,20 @@ async fn clips_search(
                         semantic.visual_hits.insert(m.content_id, m);
                     }
                 }
-            } else if !parsed.visual_terms.is_empty()
-                && let Ok(vh) = s.search_visual_by_text(&parsed.visual_terms)
-            {
-                semantic.visual_hits = vh;
+            } else if !parsed.visual_terms.is_empty() {
+                if let Some((enc_model, enc_vec)) = live_visual_vec
+                    && let Ok(vec_hits) =
+                        s.search_visual_by_vector(&enc_vec, Some(&enc_model), None, 0.14, 100)
+                {
+                    for m in vec_hits {
+                        semantic.visual_hits.insert(m.content_id, m);
+                    }
+                }
+                if let Ok(vh) = s.search_visual_by_text(&parsed.visual_terms) {
+                    for (cid, m) in vh {
+                        semantic.visual_hits.entry(cid).or_insert(m);
+                    }
+                }
             }
         }
         Ok(media::search_clips(

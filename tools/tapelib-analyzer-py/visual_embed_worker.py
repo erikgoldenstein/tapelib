@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 """
-Tapelib Local Semantic Visual Embedding Analyzer Worker (`visual.embed` v1).
+Tapelib Local Semantic Visual Embedding Analyzer Worker (`visual.embed` v1)
++ Live Text-to-Vector Query Encoder Server (`--serve-text-encoder host:port`).
 
 Connects over HTTPS + mTLS (`Role::Analyzer` or `Role::Worker`), claims `visual.embed` jobs,
 downloads server-prepared sampled keyframes (`input-0.frames.jsonl`), computes L2-normalized
 CLIP/SigLIP embeddings + zero-shot visual concept tags, and uploads validated
 `visual.embedding@1` and `visual.tag@1` observations back to Tapelib.
 
-Also supports `--encode-text "sunset over lake"` to emit a normalized query vector JSON payload
-for `POST /v1/clips/search/visual`.
+In `--daemon` mode with `--serve-text-encoder 0.0.0.0:18443`, the same process also serves
+`POST /encode-text` (`{"text": "sunset over lake"}` -> `{"model": "...", "vector": [...]}`)
+and `GET /health` using the shared GPU model with optional `--idle-unload-s` VRAM unloading.
 """
 
 import argparse
 import base64
+import gc
 import io
 import json
 import math
 import ssl
+import threading
 import time
 import urllib.parse
 import urllib.request
-from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_CONCEPTS = [
     "sunset",
@@ -147,6 +151,13 @@ class OpenClipEmbedder:
             results.append(([round(float(x), 6) for x in vec], top_tags))
         return results
 
+    def unload(self) -> None:
+        del self.model
+        del self.concept_feats
+        gc.collect()
+        if self.device == "cuda" and self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
+
 
 class ColorHistEmbedder:
     """Zero-ML lightweight 48-dim RGB histogram fallback (for CPU-only environments or tests)."""
@@ -155,7 +166,7 @@ class ColorHistEmbedder:
         self.model_id = "color-hist-48"
 
     def encode_text(self, _text: str) -> list[float]:
-        raise RuntimeError("--encode-text requires open_clip backend")
+        raise RuntimeError("text encoding requires open_clip backend")
 
     def encode_jpegs(self, jpegs: list[bytes]) -> list[tuple[list[float], list[tuple[str, float]]]]:
         try:
@@ -175,25 +186,117 @@ class ColorHistEmbedder:
                     bins[16 + g // 16] += 1.0
                     bins[32 + b // 16] += 1.0
             else:
-                # Deterministic byte-distribution fallback when Pillow is absent.
                 for idx, byte in enumerate(raw):
                     bins[idx % 48] += float(byte) / 255.0
             results.append((l2_norm(bins), []))
         return results
 
-
-def build_embedder(backend: str, model: str, pretrained: str, device: str):
-    if backend == "color-hist":
-        return ColorHistEmbedder()
-    if backend == "open-clip":
-        return OpenClipEmbedder(model, pretrained, device, DEFAULT_CONCEPTS)
-    try:
-        return OpenClipEmbedder(model, pretrained, device, DEFAULT_CONCEPTS)
-    except ImportError:
-        return ColorHistEmbedder()
+    def unload(self) -> None:
+        pass
 
 
-def run_once(base_url: str, ctx: ssl.SSLContext, analyzer_id: str, embedder) -> bool:
+class ManagedEmbedder:
+    """Thread-safe lazy loader + idle GPU VRAM unloader shared between worker loop and HTTP server."""
+
+    def __init__(self, backend: str, model: str, pretrained: str, device: str, idle_unload_s: float):
+        self.backend = backend
+        self.model = model
+        self.pretrained = pretrained
+        self.device = device
+        self.idle_unload_s = max(0.0, idle_unload_s)
+        self._lock = threading.Lock()
+        self._inner = None
+        self._last_used = 0.0
+        self.model_id = f"{model}:{pretrained}" if backend != "color-hist" else "color-hist-48"
+
+    def _ensure_loaded_locked(self):
+        if self._inner is None:
+            if self.backend == "color-hist":
+                self._inner = ColorHistEmbedder()
+            elif self.backend == "open-clip":
+                self._inner = OpenClipEmbedder(self.model, self.pretrained, self.device, DEFAULT_CONCEPTS)
+            else:
+                try:
+                    self._inner = OpenClipEmbedder(self.model, self.pretrained, self.device, DEFAULT_CONCEPTS)
+                except ImportError:
+                    self._inner = ColorHistEmbedder()
+            self.model_id = self._inner.model_id
+        self._last_used = time.monotonic()
+        return self._inner
+
+    def encode_text(self, text: str) -> tuple[str, list[float]]:
+        with self._lock:
+            emb = self._ensure_loaded_locked()
+            return emb.model_id, emb.encode_text(text)
+
+    def encode_jpegs(self, jpegs: list[bytes]) -> tuple[str, list[tuple[list[float], list[tuple[str, float]]]]]:
+        with self._lock:
+            emb = self._ensure_loaded_locked()
+            return emb.model_id, emb.encode_jpegs(jpegs)
+
+    def maybe_unload(self) -> None:
+        if self.idle_unload_s <= 0.0:
+            return
+        with self._lock:
+            if self._inner is not None and (time.monotonic() - self._last_used) >= self.idle_unload_s:
+                self._inner.unload()
+                self._inner = None
+
+
+def start_text_encoder_server(bind: str, managed: ManagedEmbedder, token: str | None):
+    host, _, port_s = bind.rpartition(":")
+    host = host or "127.0.0.1"
+    port = int(port_s)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send_json(200, {"ok": True, "model": managed.model_id})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/encode-text":
+                self._send_json(404, {"error": "not found"})
+                return
+            if token:
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {token}":
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 65536:
+                    self._send_json(400, {"error": "invalid body length"})
+                    return
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                text = str(body.get("text", "")).strip()
+                if not text:
+                    self._send_json(400, {"error": "empty text"})
+                    return
+                model_id, vec = managed.encode_text(text)
+                self._send_json(200, {"model": model_id, "vector": vec})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True, name="tapelib-text-encoder")
+    t.start()
+    return srv
+
+
+def run_once(base_url: str, ctx: ssl.SSLContext, analyzer_id: str, managed: ManagedEmbedder) -> bool:
     base = base_url.rstrip("/")
     claim = request_json(
         ctx,
@@ -227,7 +330,7 @@ def run_once(base_url: str, ctx: ssl.SSLContext, analyzer_id: str, embedder) -> 
         if not jpegs:
             raise RuntimeError("sampled-frames input contained zero frames")
 
-        encoded = embedder.encode_jpegs(jpegs)
+        model_id, encoded = managed.encode_jpegs(jpegs)
         obs = []
         for t_us, (vec, top_tags) in zip(timestamps, encoded):
             tag_names = [label for label, _ in top_tags]
@@ -238,7 +341,7 @@ def run_once(base_url: str, ctx: ssl.SSLContext, analyzer_id: str, embedder) -> 
                     "start_us": t_us,
                     "end_us": t_us,
                     "payload": {
-                        "model": embedder.model_id,
+                        "model": model_id,
                         "dim": len(vec),
                         "vector": vec,
                         "tags": tag_names,
@@ -317,6 +420,22 @@ def main() -> None:
     ap.add_argument("--pretrained", default="webli", help="open_clip pretrained tag")
     ap.add_argument("--device", default="auto", help="cuda or cpu")
     ap.add_argument(
+        "--idle-unload-s",
+        type=float,
+        default=600.0,
+        help="Unload GPU model after this many idle seconds (0 disables unloading)",
+    )
+    ap.add_argument(
+        "--serve-text-encoder",
+        default=None,
+        help="Optional host:port to serve live POST /encode-text queries (e.g. 0.0.0.0:18443)",
+    )
+    ap.add_argument(
+        "--text-encoder-token",
+        default=None,
+        help="Optional Bearer token required by POST /encode-text",
+    )
+    ap.add_argument(
         "--encode-text",
         default=None,
         help="Encode one text query to a JSON vector for POST /v1/clips/search/visual and exit",
@@ -325,27 +444,40 @@ def main() -> None:
     ap.add_argument("--interval", type=float, default=15.0, help="Idle poll interval in seconds")
     args = ap.parse_args()
 
-    embedder = build_embedder(args.backend, args.model, args.pretrained, args.device)
+    managed = ManagedEmbedder(args.backend, args.model, args.pretrained, args.device, args.idle_unload_s)
     if args.encode_text is not None:
-        vec = embedder.encode_text(args.encode_text)
-        print(json.dumps({"model": embedder.model_id, "vector": vec}))
+        model_id, vec = managed.encode_text(args.encode_text)
+        print(json.dumps({"model": model_id, "vector": vec}))
         return
 
+    if args.serve_text_encoder:
+        start_text_encoder_server(args.serve_text_encoder, managed, args.text_encoder_token)
+
     if not (args.server and args.ca and args.cert and args.key):
-        ap.error("--server, --ca, --cert, and --key are required unless --encode-text is set")
+        if args.serve_text_encoder:
+            while True:
+                time.sleep(args.interval)
+                managed.maybe_unload()
+        ap.error("--server, --ca, --cert, and --key are required unless --encode-text or --serve-text-encoder is set")
 
     ctx = make_ssl_context(args.ca, args.cert, args.key)
     processed = 0
     while True:
         did_work = False
-        while run_once(args.server, ctx, args.analyzer_id, embedder):
-            processed += 1
-            did_work = True
+        try:
+            while run_once(args.server, ctx, args.analyzer_id, managed):
+                processed += 1
+                did_work = True
+        except Exception as exc:
+            if not args.daemon:
+                raise
+            print(f"visual_embed_worker error: {exc}", flush=True)
         if not args.daemon:
             break
         if not did_work:
+            managed.maybe_unload()
             time.sleep(args.interval)
-    print(json.dumps({"processed": processed, "model": embedder.model_id}))
+    print(json.dumps({"processed": processed, "model": managed.model_id}))
 
 
 if __name__ == "__main__":

@@ -171,6 +171,7 @@ fn start_server(dir: &Path, pki: &Path) -> Server {
             analyzers: external_manifests(),
             workers,
             policies: tapelib_analysis::policy::AnalysisPolicyConfig::default(),
+            ..Analysis::default()
         },
         locations: vec![],
     };

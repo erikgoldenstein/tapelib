@@ -9,6 +9,7 @@ Whisper transcription (`faster-whisper`, `whisper-cli`, or `whisper` CLI), and u
 """
 
 import argparse
+import gc
 import json
 import math
 import shutil
@@ -21,6 +22,24 @@ import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
+
+_FASTER_WHISPER_CACHE: dict[str, object] = {"key": None, "model": None, "last_used": 0.0}
+
+
+def maybe_unload_faster_whisper(idle_unload_s: float) -> None:
+    if idle_unload_s <= 0.0 or _FASTER_WHISPER_CACHE["model"] is None:
+        return
+    if (time.monotonic() - float(_FASTER_WHISPER_CACHE["last_used"])) >= idle_unload_s:
+        _FASTER_WHISPER_CACHE["model"] = None
+        _FASTER_WHISPER_CACHE["key"] = None
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def make_ssl_context(ca: str, cert: str, key: str) -> ssl.SSLContext:
@@ -56,7 +75,12 @@ def transcribe_faster_whisper(
     from faster_whisper import WhisperModel  # type: ignore
 
     compute = "float16" if device == "cuda" else "int8"
-    model = WhisperModel(model_name, device=device, compute_type=compute)
+    cache_key = (model_name, device, compute)
+    if _FASTER_WHISPER_CACHE["key"] != cache_key or _FASTER_WHISPER_CACHE["model"] is None:
+        _FASTER_WHISPER_CACHE["model"] = WhisperModel(model_name, device=device, compute_type=compute)
+        _FASTER_WHISPER_CACHE["key"] = cache_key
+    _FASTER_WHISPER_CACHE["last_used"] = time.monotonic()
+    model = _FASTER_WHISPER_CACHE["model"]
     segments, info = model.transcribe(
         str(wav_path),
         language=language,
@@ -303,20 +327,32 @@ def main() -> None:
     ap.add_argument("--language", default=None, help="Optional ISO-639-1 language hint (e.g. en, de)")
     ap.add_argument("--daemon", action="store_true", help="Poll continuously instead of exiting when idle")
     ap.add_argument("--interval", type=float, default=15.0, help="Idle poll interval in seconds")
+    ap.add_argument(
+        "--idle-unload-s",
+        type=float,
+        default=600.0,
+        help="Unload cached faster-whisper GPU model after this many idle seconds (0 disables)",
+    )
     args = ap.parse_args()
 
     ctx = make_ssl_context(args.ca, args.cert, args.key)
     processed = 0
     while True:
         did_work = False
-        while run_once(
-            args.server, ctx, args.analyzer_id, args.backend, args.model, args.device, args.language
-        ):
-            processed += 1
-            did_work = True
+        try:
+            while run_once(
+                args.server, ctx, args.analyzer_id, args.backend, args.model, args.device, args.language
+            ):
+                processed += 1
+                did_work = True
+        except Exception as exc:
+            if not args.daemon:
+                raise
+            print(f"whisper_worker error: {exc}", flush=True)
         if not args.daemon:
             break
         if not did_work:
+            maybe_unload_faster_whisper(args.idle_unload_s)
             time.sleep(args.interval)
     print(json.dumps({"processed": processed}))
 
