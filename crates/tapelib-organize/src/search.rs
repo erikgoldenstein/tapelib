@@ -88,10 +88,15 @@ pub struct ParsedQuery {
     /// Optional named intent lens (`cinematic`, `static`, `action`, `crash`, `clean`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens: Option<String>,
-    /// Spoken phrases extracted for audio/transcript search (evaluated when audio analysis exists;
-    /// reported transparently in `notes` until audio analysis is enabled).
+    /// Spoken phrases extracted for audio/transcript search (evaluated against indexed Whisper transcripts).
     #[serde(default)]
     pub speech_phrases: Vec<String>,
+    /// Semantic visual scene/concept terms (`visual:"sunset"`, `scene:lake`, `looks:forest`).
+    #[serde(default)]
+    pub visual_terms: Vec<String>,
+    /// Optional content ID (or prefix) to find visually similar clips (`similar:<cid>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similar_to: Option<String>,
     /// Parts of the query that were not used or have caveats (ambiguous dates, pending audio analysis).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -110,6 +115,8 @@ impl ParsedQuery {
             && !self.impacts_only
             && self.lens.is_none()
             && self.speech_phrases.is_empty()
+            && self.visual_terms.is_empty()
+            && self.similar_to.is_none()
     }
 
     #[must_use]
@@ -630,6 +637,26 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
         }
         let low = clean.to_ascii_lowercase();
 
+        // Explicit semantic visual prefix (`visual:"sunset over lake"`, `scene:water`, `looks:...`)
+        if let Some(rest) = low
+            .strip_prefix("visual:")
+            .or_else(|| low.strip_prefix("scene:"))
+            .or_else(|| low.strip_prefix("looks:"))
+        {
+            let term = rest.trim().to_owned();
+            if !term.is_empty() {
+                out.visual_terms.push(term);
+            }
+            continue;
+        }
+        if let Some(rest) = low.strip_prefix("similar:") {
+            let id = rest.trim();
+            if !id.is_empty() {
+                out.similar_to = Some(id.to_owned());
+            }
+            continue;
+        }
+
         // Explicit speech / transcript prefix (`said:"i was there"`, `speech:...`, `transcript:...`)
         if let Some(rest) = low
             .strip_prefix("said:")
@@ -722,7 +749,7 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
 
     for phrase in &out.speech_phrases {
         out.notes.push(format!(
-            "speech \"{phrase}\": audio transcript analysis is a planned later feature (date, camera, and visual metric filters applied)"
+            "speech \"{phrase}\": searches clips indexed by speech.whisper (audio transcript analysis)"
         ));
     }
 

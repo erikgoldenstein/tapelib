@@ -286,6 +286,12 @@ enum Cmd {
         /// Optional tail window in seconds.
         #[arg(long)]
         tail_s: Option<u32>,
+        /// Target sampling rate in milli-Hz for `sampled-frames` (e.g. 500 = 0.5 fps).
+        #[arg(long)]
+        fps_milli: Option<u32>,
+        /// Maximum frames to extract for `sampled-frames`.
+        #[arg(long)]
+        max_frames: Option<u32>,
     },
     /// Report the detected hardware/software H.264 video decoder and encoder backends.
     Hw,
@@ -756,6 +762,8 @@ fn run(cli: Cli) -> R {
             channels,
             head_s,
             tail_s,
+            fps_milli,
+            max_frames,
         } => {
             tapelib_media_gstreamer::init()?;
             let rend = match rendition.as_str() {
@@ -764,23 +772,35 @@ fn run(cli: Cli) -> R {
                 "sampled-frames" => tapelib_analysis::manifest::RenditionKind::SampledFrames,
                 _ => tapelib_analysis::manifest::RenditionKind::Original,
             };
-            let selection = match (head_s, tail_s) {
-                (Some(h), Some(t)) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
-                    head_s: h,
-                    tail_s: t,
-                },
-                (Some(h), None) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
-                    head_s: h,
-                    tail_s: 0,
-                },
-                (None, Some(t)) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
-                    head_s: 0,
-                    tail_s: t,
-                },
-                (None, None) => tapelib_analysis::manifest::SelectionSpec::Full,
+            let selection = if rend == tapelib_analysis::manifest::RenditionKind::SampledFrames {
+                tapelib_analysis::manifest::SelectionSpec::Sampled {
+                    fps_milli: fps_milli.unwrap_or(500),
+                    max_frames: max_frames.unwrap_or(32),
+                }
+            } else {
+                match (head_s, tail_s) {
+                    (Some(h), Some(t)) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
+                        head_s: h,
+                        tail_s: t,
+                    },
+                    (Some(h), None) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
+                        head_s: h,
+                        tail_s: 0,
+                    },
+                    (None, Some(t)) => tapelib_analysis::manifest::SelectionSpec::HeadTail {
+                        head_s: 0,
+                        tail_s: t,
+                    },
+                    (None, None) => tapelib_analysis::manifest::SelectionSpec::Full,
+                }
+            };
+            let stream = if rend == tapelib_analysis::manifest::RenditionKind::SampledFrames {
+                tapelib_analysis::manifest::StreamKind::Video
+            } else {
+                tapelib_analysis::manifest::StreamKind::Audio
             };
             let spec = tapelib_analysis::manifest::InputSpec {
-                stream: tapelib_analysis::manifest::StreamKind::Audio,
+                stream,
                 rendition: rend,
                 selection,
                 sample_rate,

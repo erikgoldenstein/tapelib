@@ -13,7 +13,7 @@ use crate::manifest::{AnalyzerManifest, FieldType, OutputSchemaSpec, is_builtin_
 use crate::observation::{
     AUDIO_ENERGY_SCHEMA, LENS_FOCAL_EQUIV_SCHEMA, MARKER_DETECTED_SCHEMA, ObservationEnvelope,
     QUALITY_IMPACT_SCHEMA, QUALITY_SEGMENT_SCHEMA, QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA,
-    SPEECH_SEGMENT_SCHEMA,
+    SPEECH_SEGMENT_SCHEMA, VISUAL_EMBEDDING_SCHEMA, VISUAL_TAG_SCHEMA,
 };
 
 /// Operational safety limits enforced while streaming `observations.jsonl`.
@@ -478,6 +478,67 @@ fn validate_builtin_payload(
             if text.len() > 64 * 1024 {
                 return Err("speech.segment@1 text exceeds 64 KiB".into());
             }
+            Ok(())
+        }
+        (k, s) if (k, s) == VISUAL_EMBEDDING_SCHEMA => {
+            let model = obj
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "visual.embedding@1 requires string field \"model\"".to_owned())?;
+            if model.is_empty() || model.len() > 128 {
+                return Err("visual.embedding@1 model must be 1..=128 bytes".into());
+            }
+            let dim = obj
+                .get("dim")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "visual.embedding@1 requires integer field \"dim\"".to_owned())?;
+            if !(16..=4096).contains(&dim) {
+                return Err(format!("visual.embedding@1 dim must be in 16..=4096, got {dim}"));
+            }
+            let vec = obj
+                .get("vector")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "visual.embedding@1 requires array field \"vector\"".to_owned())?;
+            if vec.len() as u64 != dim {
+                return Err(format!(
+                    "visual.embedding@1 vector length {} does not match dim {dim}",
+                    vec.len()
+                ));
+            }
+            for v in vec {
+                let Some(f) = v.as_f64() else {
+                    return Err("visual.embedding@1 vector entries must be numbers".into());
+                };
+                if !f.is_finite() {
+                    return Err("visual.embedding@1 vector entries must be finite".into());
+                }
+            }
+            if let Some(cap) = obj.get("caption").and_then(serde_json::Value::as_str)
+                && cap.len() > 4096
+            {
+                return Err("visual.embedding@1 caption exceeds 4 KiB".into());
+            }
+            if let Some(tags) = obj.get("tags").and_then(serde_json::Value::as_array) {
+                if tags.len() > 64 {
+                    return Err("visual.embedding@1 tags exceeds 64 items".into());
+                }
+                for t in tags {
+                    if t.as_str().is_none_or(|s| s.is_empty() || s.len() > 128) {
+                        return Err("visual.embedding@1 tags must be non-empty strings <= 128 bytes".into());
+                    }
+                }
+            }
+            Ok(())
+        }
+        (k, s) if (k, s) == VISUAL_TAG_SCHEMA => {
+            let label = obj
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "visual.tag@1 requires string field \"label\"".to_owned())?;
+            if label.is_empty() || label.len() > 128 {
+                return Err("visual.tag@1 label must be 1..=128 bytes".into());
+            }
+            req_unit_f64("score")?;
             Ok(())
         }
         (k, s) if (k, s) == MARKER_DETECTED_SCHEMA => {

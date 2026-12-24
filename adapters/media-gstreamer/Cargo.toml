@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-pbutils = "0.25"

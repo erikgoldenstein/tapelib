@@ -57,6 +57,11 @@ export type LutRule = S['LutRule'];
 export type LutCatalog = S['LutCatalog'];
 export type ResolvedLut = S['ResolvedLut'];
 export type RenderFailure = S['RenderFailure'];
+export type TranscriptSegment = S['TranscriptSegment'];
+export type VisualTagSummary = S['VisualTagSummary'];
+export type ContentTranscriptResponse = S['ContentTranscriptResponse'];
+export type VisualMomentMatch = S['VisualMomentMatch'];
+export type VisualSearchRequest = S['VisualSearchRequest'];
 
 export const LEVELS: Level[] = ['None', 'Ingested', 'TravelSafe', 'SafeToFormat', 'Archived'];
 
@@ -124,6 +129,20 @@ export const api = {
 				params: { path: { cid }, ...(analyzer ? { query: { analyzer } } : {}) }
 			})
 		) as Promise<ContentObservationsResponse>,
+	clipTranscript: (cid: string) =>
+		ok(
+			client.GET('/v1/contents/{cid}/transcript', {
+				params: { path: { cid } }
+			})
+		) as Promise<ContentTranscriptResponse>,
+	clipSimilar: (cid: string, at_s?: number, limit = 8) =>
+		ok(
+			client.GET('/v1/contents/{cid}/similar', {
+				params: { path: { cid }, query: { ...(at_s != null ? { at_s } : {}), limit } }
+			})
+		) as Promise<VisualMomentMatch[]>,
+	searchVisual: (body: VisualSearchRequest) =>
+		ok(client.POST('/v1/clips/search/visual', { body })) as Promise<VisualMomentMatch[]>,
 	proposals: (content?: string, status?: ProposalStatus) =>
 		ok(
 			client.GET('/v1/proposals', {

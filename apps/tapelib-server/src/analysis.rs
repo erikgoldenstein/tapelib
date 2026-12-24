@@ -20,6 +20,7 @@ use tapelib_analysis::interpreter::{
 use tapelib_analysis::key::{AnalysisKey, compute_params_hash};
 use tapelib_analysis::manifest::{
     AnalyzerManifest, PrivacyClass, RenditionKind, classify_media, clip_quality_manifest,
+    speech_whisper_manifest, visual_embed_manifest,
 };
 use tapelib_analysis::observation::{CoverageInfo, ObservationEnvelope, TimelineMapping};
 use tapelib_analysis::policy::{PolicyOutcome, evaluate_policy};
@@ -35,7 +36,7 @@ use tapelib_organize::resolve::ClipFields;
 use tapelib_store::analysis::legacy::QualityRepository;
 use tapelib_store::analysis::{
     AnalysisError, AnalysisRevision, AnalysisStore, AnalyzerQueueCounts, CompletionMeta, FailKind,
-    JobStatusRow, PublishedRun, RunRow,
+    JobStatusRow, PublishedRun, RunRow, TranscriptSegment, VisualMomentMatch,
 };
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -63,7 +64,11 @@ impl AnalysisRuntime {
         store.clean_abandoned_staging();
         let _ = store.rebuild_from_disk();
 
-        let mut registry = vec![clip_quality_manifest()];
+        let mut registry = vec![
+            clip_quality_manifest(),
+            speech_whisper_manifest(),
+            visual_embed_manifest(),
+        ];
         for m in &cfg.analysis.analyzers {
             if AnalyzerManifest::is_valid_id(&m.id) && !registry.iter().any(|x| x.id == m.id) {
                 registry.push(m.clone());
@@ -749,11 +754,46 @@ pub async fn get_job_input(
             }
             stream_file(prepared_file, &headers).await
         }
-        RenditionKind::SampledFrames => Err(api_err(
-            StatusCode::NOT_IMPLEMENTED,
-            "unsupported-rendition",
-            "sampled-frames preparation not implemented yet",
-        )),
+        RenditionKind::SampledFrames => {
+            if idx != 0 {
+                return Err(api_err(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    "prepared input index missing",
+                ));
+            }
+            let prepared_file = prep_dir.join("input-0.frames.jsonl");
+            if !prepared_file.is_file() {
+                let _permit = st
+                    .analysis
+                    .input_permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        api_err(StatusCode::SERVICE_UNAVAILABLE, "busy", "input prep busy")
+                    })?;
+                if !prepared_file.is_file() {
+                    run_prepare_input(&orig_path, &manifest.input, &prep_dir)
+                        .await
+                        .map_err(|e| {
+                            api_err(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                "input-preparation-failed",
+                                e,
+                            )
+                        })?;
+                }
+            }
+            if !prepared_file.is_file() {
+                return Err(api_err(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    "prepared sampled-frames input missing",
+                ));
+            }
+            stream_file(prepared_file, &headers).await
+        }
     }
 }
 
@@ -842,6 +882,162 @@ pub async fn fail_job(
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// One zero-shot visual concept tag summary for a clip.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct VisualTagSummary {
+    pub label: String,
+    pub score: f32,
+}
+
+/// Response for `GET /v1/contents/{cid}/transcript`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ContentTranscriptResponse {
+    pub content_id: ContentId,
+    pub segments: Vec<TranscriptSegment>,
+    #[serde(default)]
+    pub visual_tags: Vec<VisualTagSummary>,
+}
+
+/// `GET /v1/contents/{cid}/transcript`: returns indexed Whisper speech segments and visual tags.
+#[utoipa::path(get, path = "/v1/contents/{cid}/transcript", tag = "contents", params(("cid" = String, Path, description = "Content ID")), responses((status = 200, body = ContentTranscriptResponse), (status = "default", body = ApiError)))]
+pub async fn content_transcript(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+) -> ApiResult<ContentTranscriptResponse> {
+    let cid = content_id(&cid)?;
+    let analysis = st.analysis.clone();
+    let resp = tokio::task::spawn_blocking(move || -> Result<ContentTranscriptResponse, ApiFailure> {
+        let store = analysis.store.lock().map_err(|_| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock",
+                "analysis store poisoned",
+            )
+        })?;
+        let segments = store.transcript_for(cid).map_err(map_analysis_err)?;
+        let visual_tags = store
+            .visual_tags_for(cid)
+            .map_err(map_analysis_err)?
+            .into_iter()
+            .map(|(label, score)| VisualTagSummary { label, score })
+            .collect();
+        Ok(ContentTranscriptResponse {
+            content_id: cid,
+            segments,
+            visual_tags,
+        })
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SimilarQuery {
+    /// Optional timestamp in seconds inside the source clip to match against.
+    #[serde(default)]
+    pub at_s: Option<f64>,
+    /// Maximum number of similar clips to return (default 12, max 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /v1/contents/{cid}/similar`: finds visually similar clips using indexed CLIP/SigLIP embeddings.
+#[utoipa::path(get, path = "/v1/contents/{cid}/similar", tag = "contents", params(("cid" = String, Path, description = "Content ID"), SimilarQuery), responses((status = 200, body = Vec<VisualMomentMatch>), (status = "default", body = ApiError)))]
+pub async fn content_similar(
+    State(st): State<AppState>,
+    UrlPath(cid): UrlPath<String>,
+    Query(q): Query<SimilarQuery>,
+) -> ApiResult<Vec<VisualMomentMatch>> {
+    let cid = content_id(&cid)?;
+    let limit = q.limit.unwrap_or(12).clamp(1, 50);
+    let analysis = st.analysis.clone();
+    let matches = tokio::task::spawn_blocking(move || -> Result<Vec<VisualMomentMatch>, ApiFailure> {
+        let store = analysis.store.lock().map_err(|_| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock",
+                "analysis store poisoned",
+            )
+        })?;
+        store
+            .similar_to_content(cid, q.at_s, limit)
+            .map_err(map_analysis_err)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+    Ok(Json(matches))
+}
+
+/// Request body for `POST /v1/clips/search/visual`.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct VisualSearchRequest {
+    /// Optional L2-normalized (or raw) CLIP/SigLIP text or image query vector.
+    #[serde(default)]
+    pub vector: Option<Vec<f32>>,
+    /// Optional natural-language visual query matched against indexed captions/tags.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optional embedding model filter (e.g. `siglip-base-patch16-384`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Minimum cosine similarity score (default 0.15).
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    /// Maximum number of clips to return (default 24, max 100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `POST /v1/clips/search/visual`: semantic visual search over indexed CLIP/SigLIP keyframe
+/// embeddings (by vector) or indexed visual captions/tags (by text).
+#[utoipa::path(post, path = "/v1/clips/search/visual", tag = "library", request_body = VisualSearchRequest, responses((status = 200, body = Vec<VisualMomentMatch>), (status = "default", body = ApiError)))]
+pub async fn clips_search_visual(
+    State(st): State<AppState>,
+    Json(req): Json<VisualSearchRequest>,
+) -> ApiResult<Vec<VisualMomentMatch>> {
+    let limit = req.limit.unwrap_or(24).clamp(1, 100);
+    let min_score = req.min_score.unwrap_or(0.15);
+    let analysis = st.analysis.clone();
+    let matches = tokio::task::spawn_blocking(move || -> Result<Vec<VisualMomentMatch>, ApiFailure> {
+        let store = analysis.store.lock().map_err(|_| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock",
+                "analysis store poisoned",
+            )
+        })?;
+        if let Some(vec) = req.vector.as_deref()
+            && !vec.is_empty()
+        {
+            return store
+                .search_visual_by_vector(vec, req.model.as_deref(), None, min_score, limit)
+                .map_err(map_analysis_err);
+        }
+        if let Some(text) = req.text.as_deref()
+            && !text.trim().is_empty()
+        {
+            let mut list: Vec<VisualMomentMatch> = store
+                .search_visual_by_text(&[text.to_owned()])
+                .map_err(map_analysis_err)?
+                .into_values()
+                .collect();
+            list.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.content_id.cmp(&b.content_id))
+            });
+            list.truncate(limit);
+            return Ok(list);
+        }
+        Ok(Vec::new())
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))??;
+    Ok(Json(matches))
 }
 
 /// `GET /v1/contents/{cid}/observations`: lists active analyzer runs + optional observation stream.
@@ -1538,11 +1734,23 @@ async fn run_prepare_input(
     if let Some(ch) = spec.channels {
         cmd.arg("--channels").arg(ch.to_string());
     }
-    if let tapelib_analysis::manifest::SelectionSpec::HeadTail { head_s, tail_s } = spec.selection {
-        cmd.arg("--head-s")
-            .arg(head_s.to_string())
-            .arg("--tail-s")
-            .arg(tail_s.to_string());
+    match spec.selection {
+        tapelib_analysis::manifest::SelectionSpec::HeadTail { head_s, tail_s } => {
+            cmd.arg("--head-s")
+                .arg(head_s.to_string())
+                .arg("--tail-s")
+                .arg(tail_s.to_string());
+        }
+        tapelib_analysis::manifest::SelectionSpec::Sampled {
+            fps_milli,
+            max_frames,
+        } => {
+            cmd.arg("--fps-milli")
+                .arg(fps_milli.to_string())
+                .arg("--max-frames")
+                .arg(max_frames.to_string());
+        }
+        tapelib_analysis::manifest::SelectionSpec::Full => {}
     }
     cmd.env("ORC_CODE", "backup")
         .stdin(Stdio::null())

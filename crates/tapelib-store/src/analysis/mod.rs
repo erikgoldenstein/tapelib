@@ -144,6 +144,54 @@ CREATE INDEX IF NOT EXISTS analysis_proposals_content
   ON analysis_proposals(content_id, status);
 CREATE INDEX IF NOT EXISTS analysis_proposals_semantic
   ON analysis_proposals(semantic_key);
+
+CREATE TABLE IF NOT EXISTS speech_segments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  content_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  start_us INTEGER NOT NULL,
+  end_us INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  language TEXT,
+  speaker TEXT,
+  confidence REAL
+) STRICT;
+CREATE INDEX IF NOT EXISTS speech_segments_content
+  ON speech_segments(content_id, start_us);
+CREATE VIRTUAL TABLE IF NOT EXISTS speech_fts USING fts5(
+  content_id UNINDEXED,
+  start_us UNINDEXED,
+  end_us UNINDEXED,
+  text,
+  tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS visual_embeddings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  content_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  time_us INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  vector_blob BLOB NOT NULL,
+  caption TEXT,
+  tags_json TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS visual_embeddings_content
+  ON visual_embeddings(content_id, time_us);
+
+CREATE TABLE IF NOT EXISTS visual_tags (
+  content_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  time_us INTEGER NOT NULL,
+  label TEXT NOT NULL,
+  score REAL NOT NULL,
+  category TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS visual_tags_content
+  ON visual_tags(content_id, time_us);
+CREATE INDEX IF NOT EXISTS visual_tags_label
+  ON visual_tags(label);
 ";
 
 /// Monotonic revision + epoch identifying the current visible state of `derived/analysis.db`.
@@ -152,6 +200,35 @@ CREATE INDEX IF NOT EXISTS analysis_proposals_semantic
 pub struct AnalysisRevision {
     pub epoch: String,
     pub revision: u64,
+}
+
+/// One indexed speech transcript segment (from `speech.segment@1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TranscriptSegment {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+/// One semantic visual match (from `visual.embedding@1` cosine similarity or `visual.tag@1` / caption).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct VisualMomentMatch {
+    pub content_id: ContentId,
+    pub time_s: f64,
+    pub score: f32,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// One claimed job lease handed to a worker (or host subprocess).
@@ -788,6 +865,17 @@ impl AnalysisStore {
         let obs_abs = self.root.join(&obs_rel);
         fs::rename(&staged, &obs_abs).map_err(io_err(&obs_abs))?;
 
+        // Parse semantic observations (`speech.segment@1`, `visual.embedding@1`, `visual.tag@1`)
+        // before opening the write transaction so FTS5 and vector indexes stay in lockstep.
+        let semantic_obs = if validated.kind_counts.contains_key("speech.segment@1")
+            || validated.kind_counts.contains_key("visual.embedding@1")
+            || validated.kind_counts.contains_key("visual.tag@1")
+        {
+            read_observations_file(&obs_abs).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let manifest = RunManifest {
             schema: 1,
             run_id: run_id.clone(),
@@ -938,6 +1026,10 @@ impl AnalysisStore {
                     &completed_at,
                 ],
             )?;
+        }
+
+        if !semantic_obs.is_empty() {
+            index_semantic_observations_tx(&tx, lease.key.content_id, &run_id, &semantic_obs)?;
         }
 
         tx.execute(
@@ -1366,6 +1458,10 @@ impl AnalysisStore {
         tx.execute("DELETE FROM analysis_runs", [])?;
         tx.execute("DELETE FROM analysis_kinds", [])?;
         tx.execute("DELETE FROM analysis_summaries", [])?;
+        tx.execute("DELETE FROM speech_segments", [])?;
+        tx.execute("DELETE FROM speech_fts", [])?;
+        tx.execute("DELETE FROM visual_embeddings", [])?;
+        tx.execute("DELETE FROM visual_tags", [])?;
 
         let count = discovered.len();
         for (ptr, manifest, manifest_rel, obs_rel, obs) in discovered {
@@ -1432,6 +1528,7 @@ impl AnalysisStore {
                     )?;
                 }
             }
+            index_semantic_observations_tx(&tx, manifest.key.content_id, &manifest.run_id, &obs)?;
             tx.execute(
                 "INSERT OR REPLACE INTO analysis_jobs(
                     key, content_id, analyzer_id, analyzer_version, params_hash,
@@ -1455,6 +1552,585 @@ impl AnalysisStore {
         self.clean_abandoned_staging();
         Ok(count)
     }
+
+    /// Returns the timestamped speech transcript for one clip, ordered chronologically.
+    pub fn transcript_for(&self, cid: ContentId) -> Result<Vec<TranscriptSegment>> {
+        let mut st = self.db.prepare(
+            "SELECT start_us, end_us, text, language, speaker, confidence
+             FROM speech_segments
+             WHERE content_id = ?1
+             ORDER BY start_us ASC, id ASC",
+        )?;
+        let rows = st.query_map([cid.to_string()], |r| {
+            let start_us: i64 = r.get(0)?;
+            let end_us: i64 = r.get(1)?;
+            Ok(TranscriptSegment {
+                #[allow(clippy::cast_precision_loss)]
+                start_s: (start_us as f64 / 1_000_000.0).max(0.0),
+                #[allow(clippy::cast_precision_loss)]
+                end_s: (end_us as f64 / 1_000_000.0).max(0.0),
+                text: r.get(2)?,
+                language: r.get(3)?,
+                speaker: r.get(4)?,
+                confidence: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Whether at least one clip has an indexed speech transcript in `derived/analysis.db`.
+    pub fn has_any_transcripts(&self) -> Result<bool> {
+        let found: Option<i64> = self
+            .db
+            .query_row("SELECT 1 FROM speech_segments LIMIT 1", [], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Concatenated full transcript text per clip (used for strict compound search filtering).
+    pub fn all_transcript_texts(&self) -> Result<HashMap<ContentId, String>> {
+        let mut st = self.db.prepare(
+            "SELECT content_id, text FROM speech_segments ORDER BY content_id, start_us ASC, id ASC",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out: HashMap<ContentId, String> = HashMap::new();
+        for row in rows {
+            let (cid_s, text) = row?;
+            if let Ok(cid) = cid_s.parse::<ContentId>() {
+                let entry = out.entry(cid).or_default();
+                if !entry.is_empty() {
+                    entry.push(' ');
+                }
+                entry.push_str(&text);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Searches indexed speech transcripts via FTS5 + exact phrase verification, returning
+    /// matching timestamped segments grouped by `ContentId`.
+    pub fn search_speech_hits(
+        &self,
+        phrases: &[String],
+    ) -> Result<HashMap<ContentId, Vec<TranscriptSegment>>> {
+        let mut out: HashMap<ContentId, Vec<TranscriptSegment>> = HashMap::new();
+        let cleaned: Vec<String> = phrases
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(out);
+        }
+
+        // Build an FTS5 match query for the first phrase's alphanumeric tokens to narrow candidates,
+        // then verify exact case-insensitive substring match against `speech_segments`.
+        let fts_tokens: Vec<String> = cleaned[0]
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .collect();
+
+        let candidate_cids: Vec<String> = if fts_tokens.is_empty() {
+            let mut st = self
+                .db
+                .prepare("SELECT DISTINCT content_id FROM speech_segments")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        } else {
+            let fts_q = fts_tokens.join(" ");
+            let mut st = self
+                .db
+                .prepare("SELECT DISTINCT content_id FROM speech_fts WHERE speech_fts MATCH ?1")?;
+            let rows = st.query_map([&fts_q], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+
+        for cid_s in candidate_cids {
+            let Ok(cid) = cid_s.parse::<ContentId>() else {
+                continue;
+            };
+            let segs = self.transcript_for(cid)?;
+            let full = segs
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if !cleaned.iter().all(|p| full.contains(p)) {
+                continue;
+            }
+            let mut matched: Vec<TranscriptSegment> = segs
+                .iter()
+                .filter(|s| {
+                    let low = s.text.to_ascii_lowercase();
+                    cleaned.iter().any(|p| low.contains(p))
+                })
+                .cloned()
+                .collect();
+            // Handle phrases spanning adjacent segments by including the first segment if needed.
+            if matched.is_empty()
+                && let Some(first) = segs.into_iter().next()
+            {
+                matched.push(first);
+            }
+            out.insert(cid, matched);
+        }
+        Ok(out)
+    }
+
+    /// Searches indexed `visual.embedding@1` keyframes by cosine similarity against `query_vec`,
+    /// returning the best-matching timestamp per clip, sorted descending by score.
+    pub fn search_visual_by_vector(
+        &self,
+        query_vec: &[f32],
+        model_filter: Option<&str>,
+        exclude: Option<ContentId>,
+        min_score: f32,
+        limit: usize,
+    ) -> Result<Vec<VisualMomentMatch>> {
+        if query_vec.is_empty() {
+            return Ok(Vec::new());
+        }
+        let qnorm = l2_normalize(query_vec);
+        if qnorm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dim = i64::try_from(qnorm.len()).unwrap_or(0);
+        let mut st = self.db.prepare(
+            "SELECT content_id, time_us, model, vector_blob, caption, tags_json
+             FROM visual_embeddings
+             WHERE dim = ?1 AND (?2 IS NULL OR model = ?2)",
+        )?;
+        let rows = st.query_map(params![dim, model_filter], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut best_by_cid: HashMap<ContentId, VisualMomentMatch> = HashMap::new();
+        for row in rows {
+            let (cid_s, pos_us, model, blob, caption, tags_json) = row?;
+            let Ok(cid) = cid_s.parse::<ContentId>() else {
+                continue;
+            };
+            if exclude == Some(cid) {
+                continue;
+            }
+            let Some(score) = dot_f32_le(&qnorm, &blob) else {
+                continue;
+            };
+            if score < min_score {
+                continue;
+            }
+            let replace = best_by_cid
+                .get(&cid)
+                .is_none_or(|prev| score > prev.score);
+            if replace {
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                #[allow(clippy::cast_precision_loss)]
+                let time_s = (pos_us as f64 / 1_000_000.0).max(0.0);
+                best_by_cid.insert(
+                    cid,
+                    VisualMomentMatch {
+                        content_id: cid,
+                        time_s,
+                        score,
+                        model,
+                        caption,
+                        tags,
+                    },
+                );
+            }
+        }
+        let mut matches: Vec<VisualMomentMatch> = best_by_cid.into_values().collect();
+        matches.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.content_id.cmp(&b.content_id))
+        });
+        matches.truncate(limit.clamp(1, 200));
+        Ok(matches)
+    }
+
+    /// Finds visually similar clips to `cid` (using either the nearest keyframe to `at_s` or the
+    /// L2-normalized mean embedding across `cid`'s keyframes).
+    pub fn similar_to_content(
+        &self,
+        cid: ContentId,
+        at_s: Option<f64>,
+        limit: usize,
+    ) -> Result<Vec<VisualMomentMatch>> {
+        let mut st = self.db.prepare(
+            "SELECT time_us, model, dim, vector_blob
+             FROM visual_embeddings
+             WHERE content_id = ?1
+             ORDER BY time_us ASC",
+        )?;
+        let rows: Vec<(i64, String, usize, Vec<u8>)> = st
+            .query_map([cid.to_string()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let model = rows[0].1.clone();
+        let dim = rows[0].2;
+        if dim == 0 {
+            return Ok(Vec::new());
+        }
+        let query_vec = if let Some(target_s) = at_s {
+            #[allow(clippy::cast_possible_truncation)]
+            let target_us = (target_s.max(0.0) * 1_000_000.0).round() as i64;
+            let nearest = rows
+                .iter()
+                .filter(|(_, m, d, _)| *m == model && *d == dim)
+                .min_by_key(|(t, _, _, _)| (t - target_us).abs());
+            nearest
+                .map(|(_, _, _, blob)| decode_f32_le(blob))
+                .unwrap_or_default()
+        } else {
+            let mut mean = vec![0.0f32; dim];
+            let mut n = 0usize;
+            for (_, m, d, blob) in &rows {
+                if *m != model || *d != dim {
+                    continue;
+                }
+                let v = decode_f32_le(blob);
+                if v.len() == dim {
+                    for (acc, &x) in mean.iter_mut().zip(&v) {
+                        *acc += x;
+                    }
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                Vec::new()
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                let inv = 1.0 / (n as f32);
+                for acc in &mut mean {
+                    *acc *= inv;
+                }
+                mean
+            }
+        };
+        self.search_visual_by_vector(&query_vec, Some(&model), Some(cid), 0.05, limit)
+    }
+
+    /// Text search across indexed visual captions and zero-shot visual concept tags (`visual.tag@1`
+    /// and `visual.embedding@1` captions/tags).
+    pub fn search_visual_by_text(
+        &self,
+        terms: &[String],
+    ) -> Result<HashMap<ContentId, VisualMomentMatch>> {
+        let needles: Vec<String> = terms
+            .iter()
+            .flat_map(|t| t.split_whitespace())
+            .map(|w| w.trim().to_ascii_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut out: HashMap<ContentId, VisualMomentMatch> = HashMap::new();
+        if needles.is_empty() {
+            return Ok(out);
+        }
+
+        // 1. Check `visual_embeddings` captions + tags_json
+        {
+            let mut st = self.db.prepare(
+                "SELECT content_id, time_us, model, caption, tags_json FROM visual_embeddings",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (cid_s, pos_us, model, caption, tags_json) = row?;
+                let Ok(cid) = cid_s.parse::<ContentId>() else {
+                    continue;
+                };
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                let hay = format!(
+                    "{} {}",
+                    caption.as_deref().unwrap_or(""),
+                    tags.join(" ")
+                )
+                .to_ascii_lowercase();
+                let matched = needles.iter().filter(|n| hay.contains(n.as_str())).count();
+                if matched == 0 {
+                    continue;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let score = matched as f32 / needles.len() as f32;
+                let replace = out.get(&cid).is_none_or(|prev| score > prev.score);
+                if replace {
+                    #[allow(clippy::cast_precision_loss)]
+                    let time_s = (pos_us as f64 / 1_000_000.0).max(0.0);
+                    out.insert(
+                        cid,
+                        VisualMomentMatch {
+                            content_id: cid,
+                            time_s,
+                            score,
+                            model,
+                            caption,
+                            tags,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 2. Check `visual_tags` zero-shot labels
+        {
+            let mut st = self.db.prepare(
+                "SELECT content_id, time_us, label, score FROM visual_tags",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })?;
+            let mut by_cid: HashMap<ContentId, (i64, f32, Vec<String>, usize)> = HashMap::new();
+            for row in rows {
+                let (cid_s, time_us, label, score) = row?;
+                let Ok(cid) = cid_s.parse::<ContentId>() else {
+                    continue;
+                };
+                let low = label.to_ascii_lowercase();
+                let hits = needles.iter().filter(|n| low.contains(n.as_str())).count();
+                if hits == 0 {
+                    continue;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let s = (score as f32).clamp(0.0, 1.0);
+                let entry = by_cid.entry(cid).or_insert((time_us, 0.0, Vec::new(), 0));
+                if s > entry.1 {
+                    entry.0 = time_us;
+                    entry.1 = s;
+                }
+                if !entry.2.contains(&label) {
+                    entry.2.push(label);
+                }
+                entry.3 = entry.3.max(hits);
+            }
+            for (cid, (time_us, best_score, labels, hits)) in by_cid {
+                #[allow(clippy::cast_precision_loss)]
+                let combined = (hits as f32 / needles.len() as f32) * 0.6 + best_score * 0.4;
+                let replace = out.get(&cid).is_none_or(|prev| combined > prev.score);
+                if replace {
+                    #[allow(clippy::cast_precision_loss)]
+                    let time_s = (time_us as f64 / 1_000_000.0).max(0.0);
+                    out.insert(
+                        cid,
+                        VisualMomentMatch {
+                            content_id: cid,
+                            time_s,
+                            score: combined,
+                            model: "visual.tag".into(),
+                            caption: None,
+                            tags: labels,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists distinct visual concept tags indexed for one clip (sorted by best score descending).
+    pub fn visual_tags_for(&self, cid: ContentId) -> Result<Vec<(String, f32)>> {
+        let mut st = self.db.prepare(
+            "SELECT label, MAX(score) as max_score
+             FROM visual_tags
+             WHERE content_id = ?1
+             GROUP BY label
+             ORDER BY max_score DESC, label ASC
+             LIMIT 24",
+        )?;
+        let rows = st.query_map([cid.to_string()], |r| {
+            #[allow(clippy::cast_possible_truncation)]
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)? as f32))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+fn l2_normalize(v: &[f32]) -> Vec<f32> {
+    let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    v.iter().map(|&x| (f64::from(x) / norm) as f32).collect()
+}
+
+fn encode_f32_le(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn decode_f32_le(blob: &[u8]) -> Vec<f32> {
+    let (chunks, _) = blob.as_chunks::<4>();
+    chunks.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+fn dot_f32_le(qnorm: &[f32], blob: &[u8]) -> Option<f32> {
+    if blob.len() != qnorm.len() * 4 {
+        return None;
+    }
+    let (chunks, _) = blob.as_chunks::<4>();
+    let mut acc = 0.0f64;
+    for (&q, chunk) in qnorm.iter().zip(chunks) {
+        let v = f32::from_le_bytes(*chunk);
+        acc += f64::from(q) * f64::from(v);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(acc as f32)
+}
+
+fn read_observations_file(path: &Path) -> Result<Vec<ObservationEnvelope>> {
+    let text = fs::read_to_string(path).map_err(io_err(path))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(env) = serde_json::from_str::<ObservationEnvelope>(line) {
+            out.push(env);
+        }
+    }
+    Ok(out)
+}
+
+fn index_semantic_observations_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cid: ContentId,
+    run_id: &str,
+    obs: &[ObservationEnvelope],
+) -> Result<()> {
+    let cid_s = cid.to_string();
+    let has_speech = obs
+        .iter()
+        .any(|o| (o.kind.as_str(), o.schema) == tapelib_analysis::observation::SPEECH_SEGMENT_SCHEMA);
+    let has_embed = obs.iter().any(|o| {
+        (o.kind.as_str(), o.schema) == tapelib_analysis::observation::VISUAL_EMBEDDING_SCHEMA
+    });
+    let has_tags = obs
+        .iter()
+        .any(|o| (o.kind.as_str(), o.schema) == tapelib_analysis::observation::VISUAL_TAG_SCHEMA);
+
+    if has_speech {
+        tx.execute("DELETE FROM speech_segments WHERE content_id = ?1", [&cid_s])?;
+        tx.execute("DELETE FROM speech_fts WHERE content_id = ?1", [&cid_s])?;
+        for o in obs {
+            if (o.kind.as_str(), o.schema)
+                != tapelib_analysis::observation::SPEECH_SEGMENT_SCHEMA
+            {
+                continue;
+            }
+            let Ok(seg) =
+                serde_json::from_value::<tapelib_analysis::observation::SpeechSegment>(o.payload.clone())
+            else {
+                continue;
+            };
+            let text = seg.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let start_us = o.start_us.unwrap_or(0);
+            let end_us = o.end_us.unwrap_or(start_us);
+            tx.execute(
+                "INSERT INTO speech_segments(content_id, run_id, start_us, end_us, text, language, speaker, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![&cid_s, run_id, start_us, end_us, text, seg.language, seg.speaker, o.confidence],
+            )?;
+            tx.execute(
+                "INSERT INTO speech_fts(content_id, start_us, end_us, text) VALUES (?1, ?2, ?3, ?4)",
+                params![&cid_s, start_us, end_us, text],
+            )?;
+        }
+    }
+
+    if has_embed {
+        tx.execute("DELETE FROM visual_embeddings WHERE content_id = ?1", [&cid_s])?;
+        for o in obs {
+            if (o.kind.as_str(), o.schema)
+                != tapelib_analysis::observation::VISUAL_EMBEDDING_SCHEMA
+            {
+                continue;
+            }
+            let Ok(emb) = serde_json::from_value::<tapelib_analysis::observation::VisualEmbedding>(
+                o.payload.clone(),
+            ) else {
+                continue;
+            };
+            let norm = l2_normalize(&emb.vector);
+            if norm.is_empty() {
+                continue;
+            }
+            let time_us = o.start_us.unwrap_or(0);
+            let blob = encode_f32_le(&norm);
+            let tags_json = serde_json::to_string(&emb.tags)?;
+            tx.execute(
+                "INSERT INTO visual_embeddings(content_id, run_id, time_us, model, dim, vector_blob, caption, tags_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &cid_s,
+                    run_id,
+                    time_us,
+                    &emb.model,
+                    i64::try_from(norm.len()).unwrap_or(0),
+                    blob,
+                    emb.caption,
+                    tags_json,
+                ],
+            )?;
+        }
+    }
+
+    if has_tags {
+        tx.execute("DELETE FROM visual_tags WHERE content_id = ?1", [&cid_s])?;
+        for o in obs {
+            if (o.kind.as_str(), o.schema) != tapelib_analysis::observation::VISUAL_TAG_SCHEMA {
+                continue;
+            }
+            let Ok(tag) =
+                serde_json::from_value::<tapelib_analysis::observation::VisualTag>(o.payload.clone())
+            else {
+                continue;
+            };
+            let time_us = o.start_us.unwrap_or(0);
+            tx.execute(
+                "INSERT INTO visual_tags(content_id, run_id, time_us, label, score, category)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&cid_s, run_id, time_us, tag.label.trim(), f64::from(tag.score), tag.category],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn walk_active_pointers(
@@ -1803,5 +2479,154 @@ mod tests {
             sums_after.get(&cid.to_string()).unwrap()["version"],
             cur_ver
         );
+    }
+
+    #[test]
+    fn speech_fts5_and_visual_embeddings_index_search_and_survive_db_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AnalysisStore::open(dir.path()).unwrap();
+        let speech_m = tapelib_analysis::manifest::speech_whisper_manifest();
+        let visual_m = tapelib_analysis::manifest::visual_embed_manifest();
+
+        let cid_lake = ContentId::of(b"lake-sunset-clip");
+        let cid_fpv = ContentId::of(b"fpv-drone-clip");
+
+        // 1. Publish Whisper transcript on cid_lake
+        let skey = AnalysisKey {
+            content_id: cid_lake,
+            analyzer_id: speech_m.id.clone(),
+            analyzer_version: speech_m.version,
+            params_hash: "p1".into(),
+        };
+        store.enqueue(&skey, 10, false).unwrap();
+        let claim = store.claim_specific(&skey, "w-whisper", 60).unwrap().unwrap();
+        let speech_jsonl = concat!(
+            "{\"kind\":\"speech.segment\",\"schema\":1,\"start_us\":1000000,\"end_us\":4200000,\"confidence\":0.95,\"payload\":{\"text\":\"Look at that sunset, I was there yesterday\",\"language\":\"en\"}}\n",
+            "{\"kind\":\"speech.segment\",\"schema\":1,\"start_us\":5000000,\"end_us\":7000000,\"payload\":{\"text\":\"The water is completely calm\",\"language\":\"en\"}}\n"
+        );
+        store
+            .stage_result(
+                &claim.storage_key,
+                "w-whisper",
+                &claim.lease_token,
+                speech_jsonl.as_bytes(),
+            )
+            .unwrap();
+        store
+            .complete(
+                &claim.storage_key,
+                "w-whisper",
+                &claim.lease_token,
+                &speech_m,
+                CompletionMeta {
+                    duration_us: Some(8_000_000),
+                    ..CompletionMeta::default()
+                },
+                Some(8_000_000),
+                None,
+                &[],
+            )
+            .unwrap();
+
+        // 2. Publish visual embeddings + zero-shot tags on both clips (16-dim orthogonal basis).
+        let publish_visual = |store: &mut AnalysisStore, cid: ContentId, vec: Vec<f32>, tag: &str| {
+            let vkey = AnalysisKey {
+                content_id: cid,
+                analyzer_id: visual_m.id.clone(),
+                analyzer_version: visual_m.version,
+                params_hash: "v1".into(),
+            };
+            store.enqueue(&vkey, 10, false).unwrap();
+            let c = store.claim_specific(&vkey, "w-clip", 60).unwrap().unwrap();
+            let line1 = serde_json::json!({
+                "kind": "visual.embedding",
+                "schema": 1,
+                "start_us": 2_000_000,
+                "end_us": 2_000_000,
+                "payload": {
+                    "model": "siglip-test",
+                    "dim": 16,
+                    "vector": vec,
+                    "caption": format!("a shot of {tag}"),
+                    "tags": [tag]
+                }
+            });
+            let line2 = serde_json::json!({
+                "kind": "visual.tag",
+                "schema": 1,
+                "start_us": 2_000_000,
+                "end_us": 2_000_000,
+                "confidence": 0.91,
+                "payload": {
+                    "label": tag,
+                    "score": 0.91,
+                    "category": "zero-shot"
+                }
+            });
+            let body = format!("{line1}\n{line2}\n");
+            store
+                .stage_result(&c.storage_key, "w-clip", &c.lease_token, body.as_bytes())
+                .unwrap();
+            store
+                .complete(
+                    &c.storage_key,
+                    "w-clip",
+                    &c.lease_token,
+                    &visual_m,
+                    CompletionMeta {
+                        duration_us: Some(6_000_000),
+                        sampled_frames: Some(1),
+                        ..CompletionMeta::default()
+                    },
+                    Some(6_000_000),
+                    None,
+                    &[],
+                )
+                .unwrap();
+        };
+
+        let mut v_lake = vec![0.0f32; 16];
+        v_lake[0] = 1.0;
+        let mut v_fpv = vec![0.0f32; 16];
+        v_fpv[1] = 1.0;
+        publish_visual(&mut store, cid_lake, v_lake.clone(), "sunset lake");
+        publish_visual(&mut store, cid_fpv, v_fpv.clone(), "fpv drone");
+
+        // Verify FTS5 speech search + exact phrase matching + timestamps.
+        let hits = store.search_speech_hits(&["i was there".into()]).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[&cid_lake].len(), 1);
+        assert!((hits[&cid_lake][0].start_s - 1.0).abs() < 1e-3);
+
+        // Verify cosine vector search & visual text search.
+        let vec_hits = store
+            .search_visual_by_vector(&v_lake, Some("siglip-test"), None, 0.5, 10)
+            .unwrap();
+        assert_eq!(vec_hits.len(), 1);
+        assert_eq!(vec_hits[0].content_id, cid_lake);
+        assert!(vec_hits[0].score > 0.99);
+
+        let text_hits = store.search_visual_by_text(&["sunset".into()]).unwrap();
+        assert!(text_hits.contains_key(&cid_lake));
+        assert!(!text_hits.contains_key(&cid_fpv));
+
+        // Delete derived/analysis.db and verify rebuild_from_disk restores both FTS5 and vectors!
+        drop(store);
+        fs::remove_file(dir.path().join("derived/analysis.db")).unwrap();
+        let mut rebuilt = AnalysisStore::open(dir.path()).unwrap();
+        rebuilt.rebuild_from_disk().unwrap();
+        assert_eq!(rebuilt.transcript_for(cid_lake).unwrap().len(), 2);
+        assert_eq!(
+            rebuilt
+                .search_speech_hits(&["i was there".into()])
+                .unwrap()
+                .len(),
+            1
+        );
+        let rebuilt_vec = rebuilt
+            .search_visual_by_vector(&v_fpv, Some("siglip-test"), None, 0.5, 10)
+            .unwrap();
+        assert_eq!(rebuilt_vec.len(), 1);
+        assert_eq!(rebuilt_vec[0].content_id, cid_fpv);
     }
 }

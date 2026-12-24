@@ -39,7 +39,8 @@
 		analyzing = false,
 		onAnalyzeNow,
 		luts = [],
-		defaultLut = null
+		defaultLut = null,
+		initialTime = null
 	}: {
 		config: PlayerConfig;
 		analysis?: ClipAnalysis | null;
@@ -48,6 +49,7 @@
 		onAnalyzeNow?: (force?: boolean) => void;
 		luts?: LutEntry[];
 		defaultLut?: ResolvedLut | null;
+		initialTime?: number | null;
 	} = $props();
 
 	let hoveredSeg = $state<SegmentObservation | null>(null);
@@ -202,6 +204,24 @@
 	});
 
 	const effectiveTime = $derived(dragging ? dragTime : ctrl.currentTime);
+	let appliedInitialKey = '';
+	$effect(() => {
+		if (initialTime != null && Number.isFinite(initialTime) && initialTime > 0) {
+			const key = `${config.contentId}:${initialTime.toFixed(2)}`;
+			if (key !== appliedInitialKey) {
+				appliedInitialKey = key;
+				ctrl.seekTo(initialTime);
+			}
+		}
+	});
+
+	export function seekTo(timeSec: number) {
+		if (Number.isFinite(timeSec)) ctrl.seekTo(Math.max(0, timeSec));
+	}
+
+	export function currentTime(): number {
+		return ctrl.currentTime;
+	}
 	const playedPct = $derived(
 		ctrl.duration > 0 ? Math.max(0, Math.min(100, (effectiveTime / ctrl.duration) * 100)) : 0
 	);

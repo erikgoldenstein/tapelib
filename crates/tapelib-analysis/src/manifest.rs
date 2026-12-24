@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::observation::{
     AUDIO_ENERGY_SCHEMA, LENS_FOCAL_EQUIV_SCHEMA, MARKER_DETECTED_SCHEMA, QUALITY_IMPACT_SCHEMA,
     QUALITY_SEGMENT_SCHEMA, QUALITY_SEGMENT_V2_SCHEMA, SCENE_CUT_SCHEMA, SPEECH_SEGMENT_SCHEMA,
+    VISUAL_EMBEDDING_SCHEMA, VISUAL_TAG_SCHEMA,
 };
+
+pub const SPEECH_ANALYZER_ID: &str = "speech.whisper";
+pub const VISUAL_EMBED_ANALYZER_ID: &str = "visual.embed";
 
 /// Broad media category used consistently across analysis, derivatives, and views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -268,6 +272,81 @@ pub fn clip_quality_manifest() -> AnalyzerManifest {
     }
 }
 
+/// Built-in manifest for local Whisper/ASR speech transcription (`speech.whisper` v1).
+#[must_use]
+pub fn speech_whisper_manifest() -> AnalyzerManifest {
+    let mut params = BTreeMap::new();
+    params.insert("task".into(), serde_json::Value::String("transcribe".into()));
+    AnalyzerManifest {
+        id: SPEECH_ANALYZER_ID.to_owned(),
+        version: 1,
+        description: "Local Whisper speech-to-text transcription producing timestamped speech.segment@1 observations".into(),
+        media_classes: vec![MediaClass::Video, MediaClass::Audio],
+        privacy: PrivacyClass::Local,
+        compute: ComputeClass::GpuPreferred,
+        enabled: true,
+        input: InputSpec {
+            stream: StreamKind::Audio,
+            rendition: RenditionKind::AudioOnly,
+            selection: SelectionSpec::Full,
+            sample_rate: Some(16_000),
+            channels: Some(1),
+            require_exact_pts: true,
+        },
+        outputs: vec![OutputSchemaSpec {
+            kind: SPEECH_SEGMENT_SCHEMA.0.into(),
+            schema: SPEECH_SEGMENT_SCHEMA.1,
+            required_fields: Vec::new(),
+            allowed_types: BTreeMap::new(),
+        }],
+        parameters: params,
+        model_revision: None,
+    }
+}
+
+/// Built-in manifest for local CLIP/SigLIP semantic visual embeddings (`visual.embed` v1).
+#[must_use]
+pub fn visual_embed_manifest() -> AnalyzerManifest {
+    let mut params = BTreeMap::new();
+    params.insert("sampling".into(), serde_json::Value::String("keyframes-320w".into()));
+    AnalyzerManifest {
+        id: VISUAL_EMBED_ANALYZER_ID.to_owned(),
+        version: 1,
+        description: "Local CLIP/SigLIP keyframe semantic embeddings and zero-shot visual concept tags".into(),
+        media_classes: vec![MediaClass::Video, MediaClass::Image],
+        privacy: PrivacyClass::Local,
+        compute: ComputeClass::GpuPreferred,
+        enabled: true,
+        input: InputSpec {
+            stream: StreamKind::Video,
+            rendition: RenditionKind::SampledFrames,
+            selection: SelectionSpec::Sampled {
+                fps_milli: 500,
+                max_frames: 32,
+            },
+            sample_rate: None,
+            channels: None,
+            require_exact_pts: true,
+        },
+        outputs: vec![
+            OutputSchemaSpec {
+                kind: VISUAL_EMBEDDING_SCHEMA.0.into(),
+                schema: VISUAL_EMBEDDING_SCHEMA.1,
+                required_fields: Vec::new(),
+                allowed_types: BTreeMap::new(),
+            },
+            OutputSchemaSpec {
+                kind: VISUAL_TAG_SCHEMA.0.into(),
+                schema: VISUAL_TAG_SCHEMA.1,
+                required_fields: Vec::new(),
+                allowed_types: BTreeMap::new(),
+            },
+        ],
+        parameters: params,
+        model_revision: None,
+    }
+}
+
 /// Built-in schema identifiers reserved by Tapelib so external manifests cannot weaken
 /// their typed validation rules.
 #[must_use]
@@ -282,6 +361,8 @@ pub fn is_builtin_schema(kind: &str, schema: u32) -> bool {
             || (k, s) == MARKER_DETECTED_SCHEMA
             || (k, s) == AUDIO_ENERGY_SCHEMA
             || (k, s) == LENS_FOCAL_EQUIV_SCHEMA
+            || (k, s) == VISUAL_EMBEDDING_SCHEMA
+            || (k, s) == VISUAL_TAG_SCHEMA
     )
 }
 

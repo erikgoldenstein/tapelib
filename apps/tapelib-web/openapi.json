@@ -335,7 +335,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Clips matching natural-language date/camera/tag search",
+            "description": "Clips matching natural-language date/camera/tag/speech/visual search",
             "content": {
               "application/json": {
                 "schema": {
@@ -399,6 +399,48 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/clips/search/visual": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "`POST /v1/clips/search/visual`: semantic visual search over indexed CLIP/SigLIP keyframe\nembeddings (by vector) or indexed visual captions/tags (by text).",
+        "operationId": "clips_search_visual",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VisualSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VisualMomentMatch"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1178,6 +1220,69 @@
         }
       }
     },
+    "/v1/contents/{cid}/similar": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`GET /v1/contents/{cid}/similar`: finds visually similar clips using indexed CLIP/SigLIP embeddings.",
+        "operationId": "content_similar",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "at_s",
+            "in": "query",
+            "description": "Optional timestamp in seconds inside the source clip to match against.",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of similar clips to return (default 12, max 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VisualMomentMatch"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/contents/{cid}/sprite": {
       "get": {
         "tags": [
@@ -1350,6 +1455,46 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/contents/{cid}/transcript": {
+      "get": {
+        "tags": [
+          "contents"
+        ],
+        "summary": "`GET /v1/contents/{cid}/transcript`: returns indexed Whisper speech segments and visual tags.",
+        "operationId": "content_transcript",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "Content ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContentTranscriptResponse"
+                }
+              }
+            }
+          },
+          "default": {
             "content": {
               "application/json": {
                 "schema": {
@@ -5848,11 +5993,29 @@
               "null"
             ]
           },
+          "speech_hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptSegment"
+            },
+            "description": "Matching timestamped Whisper transcript snippets when the query includes speech phrases."
+          },
           "tags": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "visual_hit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VisualMomentMatch",
+                "description": "Best-matching semantic visual moment when the query includes `visual:` / `similar:`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -6381,6 +6544,31 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/RunRow"
+            }
+          }
+        }
+      },
+      "ContentTranscriptResponse": {
+        "type": "object",
+        "description": "Response for `GET /v1/contents/{cid}/transcript`.",
+        "required": [
+          "content_id",
+          "segments"
+        ],
+        "properties": {
+          "content_id": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptSegment"
+            }
+          },
+          "visual_tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VisualTagSummary"
             }
           }
         }
@@ -8074,12 +8262,19 @@
             },
             "description": "Parts of the query that were not used or have caveats (ambiguous dates, pending audio analysis)."
           },
+          "similar_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional content ID (or prefix) to find visually similar clips (`similar:<cid>`)."
+          },
           "speech_phrases": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Spoken phrases extracted for audio/transcript search (evaluated when audio analysis exists;\nreported transparently in `notes` until audio analysis is enabled)."
+            "description": "Spoken phrases extracted for audio/transcript search (evaluated against indexed Whisper transcripts)."
           },
           "tags": {
             "type": "array",
@@ -8098,6 +8293,13 @@
           "untagged_only": {
             "type": "boolean",
             "description": "Only return clips with zero tags."
+          },
+          "visual_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Semantic visual scene/concept terms (`visual:\"sunset\"`, `scene:lake`, `looks:forest`)."
           }
         }
       },
@@ -9716,6 +9918,47 @@
           }
         }
       },
+      "TranscriptSegment": {
+        "type": "object",
+        "description": "One indexed speech transcript segment (from `speech.segment@1`).",
+        "required": [
+          "start_s",
+          "end_s",
+          "text"
+        ],
+        "properties": {
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "end_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "speaker": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "TransferReport": {
         "type": "object",
         "required": [
@@ -10301,6 +10544,108 @@
           "xmp": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "VisualMomentMatch": {
+        "type": "object",
+        "description": "One semantic visual match (from `visual.embedding@1` cosine similarity or `visual.tag@1` / caption).",
+        "required": [
+          "content_id",
+          "time_s",
+          "score",
+          "model"
+        ],
+        "properties": {
+          "caption": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content_id": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "model": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number",
+            "format": "float"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "time_s": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "VisualSearchRequest": {
+        "type": "object",
+        "description": "Request body for `POST /v1/clips/search/visual`.",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Maximum number of clips to return (default 24, max 100).",
+            "minimum": 0
+          },
+          "min_score": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Minimum cosine similarity score (default 0.15)."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional embedding model filter (e.g. `siglip-base-patch16-384`)."
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional natural-language visual query matched against indexed captions/tags."
+          },
+          "vector": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "Optional L2-normalized (or raw) CLIP/SigLIP text or image query vector."
+          }
+        }
+      },
+      "VisualTagSummary": {
+        "type": "object",
+        "description": "One zero-shot visual concept tag summary for a clip.",
+        "required": [
+          "label",
+          "score"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number",
+            "format": "float"
           }
         }
       },

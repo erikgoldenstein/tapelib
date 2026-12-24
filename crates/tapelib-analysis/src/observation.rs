@@ -18,6 +18,42 @@ pub const SPEECH_SEGMENT_SCHEMA: (&str, u32) = ("speech.segment", 1);
 pub const MARKER_DETECTED_SCHEMA: (&str, u32) = ("marker.detected", 1);
 pub const AUDIO_ENERGY_SCHEMA: (&str, u32) = ("audio.energy", 1);
 pub const LENS_FOCAL_EQUIV_SCHEMA: (&str, u32) = crate::lens::LENS_FOCAL_EQUIV_SCHEMA;
+pub const VISUAL_EMBEDDING_SCHEMA: (&str, u32) = ("visual.embedding", 1);
+pub const VISUAL_TAG_SCHEMA: (&str, u32) = ("visual.tag", 1);
+
+/// Typed payload for `speech.segment@1` observations (local Whisper/ASR transcription).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SpeechSegment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+}
+
+/// Typed payload for `visual.embedding@1` observations (local CLIP / SigLIP keyframe embeddings).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct VisualEmbedding {
+    pub model: String,
+    pub dim: u32,
+    pub vector: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Typed payload for `visual.tag@1` zero-shot visual concept tags.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct VisualTag {
+    pub label: String,
+    pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
 
 /// One validated observation line in `observations.jsonl`.
 ///

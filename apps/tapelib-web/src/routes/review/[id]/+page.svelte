@@ -10,8 +10,10 @@
 		type ClipAnalysis,
 		type ClipFields,
 		type ContentMetadata,
+		type ContentTranscriptResponse,
 		type LutCatalog,
-		type Proposal
+		type Proposal,
+		type VisualMomentMatch
 	} from '#lib/api.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import {
@@ -37,6 +39,33 @@
 	let analysis = $state<ClipAnalysis | null>(null);
 	let clipFields = $state<ClipFields | null>(null);
 	let clipProposals = $state<Proposal[]>([]);
+	let transcript = $state<ContentTranscriptResponse | null>(null);
+	let similarClips = $state<VisualMomentMatch[]>([]);
+	let transcriptQuery = $state('');
+	let queueNotice = $state('');
+	let playerRef = $state<{ seekTo: (t: number) => void; currentTime: () => number } | null>(null);
+	const initialTime = $derived.by(() => {
+		const raw = page.url.searchParams.get('t');
+		if (!raw) return null;
+		const v = Number(raw);
+		return Number.isFinite(v) && v >= 0 ? v : null;
+	});
+	const filteredTranscript = $derived.by(() => {
+		const segs = transcript?.segments ?? [];
+		const q = transcriptQuery.trim().toLowerCase();
+		if (!q) return segs;
+		return segs.filter((s) => s.text.toLowerCase().includes(q));
+	});
+	async function queueSemanticAnalyzer(analyzer: 'speech.whisper' | 'visual.embed') {
+		if (!id) return;
+		queueNotice = '';
+		try {
+			await api.enqueueAnalysis(id, analyzer, true);
+			queueNotice = `Queued ${analyzer} job for worker execution.`;
+		} catch (e) {
+			queueNotice = e instanceof Error ? e.message : String(e);
+		}
+	}
 	let proposalBusy = $state<string | null>(null);
 	let analysisMode = $state<AnalysisExecutor>('both');
 	let analyzing = $state(false);
@@ -89,15 +118,19 @@
 	async function refreshAnalysisAndProposals(expectedGen = loadGen) {
 		const targetId = id;
 		if (!targetId) return;
-		const [a, f, p] = await Promise.all([
+		const [a, f, p, tr, sim] = await Promise.all([
 			api.clipAnalysis(targetId).catch(() => null),
 			api.clipFields(targetId).catch(() => null),
-			api.proposals(targetId).catch(() => [] as Proposal[])
+			api.proposals(targetId).catch(() => [] as Proposal[]),
+			api.clipTranscript(targetId).catch(() => null),
+			api.clipSimilar(targetId).catch(() => [] as VisualMomentMatch[])
 		]);
 		if (expectedGen !== loadGen || id !== targetId) return;
 		if (a) analysis = a;
 		if (f) clipFields = f;
 		clipProposals = p;
+		transcript = tr;
+		similarClips = sim;
 	}
 
 	async function load(forceInspect = false) {
@@ -366,6 +399,7 @@
 <section class="panel player-panel" aria-label="Video player" data-testid="player-panel">
 	{#if playerConfig}
 		<VideoPlayer
+			bind:this={playerRef}
 			config={playerConfig}
 			{analysis}
 			{analysisMode}
@@ -373,6 +407,7 @@
 			onAnalyzeNow={runAnalyzeNow}
 			luts={lutCatalog?.luts ?? []}
 			defaultLut={meta?.resolved_lut ?? null}
+			{initialTime}
 		/>
 	{:else if loading}
 		<p class="muted">Inspecting media…</p>
@@ -386,6 +421,80 @@
 
 {#if meta}
 	<div class="meta-grid" data-testid="metadata-inspector">
+		<!-- Semantic Speech Transcript & Visual Similarity -->
+		<section class="panel meta-card" data-testid="semantic-panel">
+			<div class="card-head">
+				<h2>Speech Transcript &amp; Visual Concepts</h2>
+				<div class="semantic-actions">
+					<button type="button" class="small" onclick={() => queueSemanticAnalyzer('speech.whisper')}>
+						Transcribe (Whisper)
+					</button>
+					<button type="button" class="small" onclick={() => queueSemanticAnalyzer('visual.embed')}>
+						Embed Visuals (CLIP)
+					</button>
+				</div>
+			</div>
+			{#if queueNotice}
+				<p class="muted small-text">{queueNotice}</p>
+			{/if}
+			{#if transcript?.visual_tags?.length}
+				<div class="tag-row">
+					{#each transcript.visual_tags as vt (vt.label)}
+						<a
+							class="chip link-chip"
+							href={`/?q=${encodeURIComponent(`visual:${vt.label}`)}`}
+							title={`Zero-shot visual confidence ${Math.round(vt.score * 100)}%`}
+						>
+							{vt.label} ({Math.round(vt.score * 100)}%)
+						</a>
+					{/each}
+				</div>
+			{/if}
+			{#if transcript?.segments?.length}
+				<input
+					type="search"
+					class="transcript-filter"
+					bind:value={transcriptQuery}
+					placeholder="Filter transcript…"
+					aria-label="Filter transcript"
+				/>
+				<ul class="transcript-list">
+					{#each filteredTranscript as seg, idx (idx)}
+						<li>
+							<button
+								type="button"
+								class="ts-jump tabular"
+								onclick={() => playerRef?.seekTo(seg.start_s)}
+							>
+								{Math.floor(seg.start_s / 60)}:{String(Math.floor(seg.start_s % 60)).padStart(2, '0')}
+							</button>
+							<span class="ts-text">{seg.text}</span>
+						</li>
+					{/each}
+				</ul>
+			{:else}
+				<p class="muted small-text">
+					No transcript indexed yet. Run <code>whisper_worker.py</code> or click <strong>Transcribe (Whisper)</strong> to queue it.
+				</p>
+			{/if}
+
+			{#if similarClips.length > 0}
+				<h3>Visually similar clips</h3>
+				<div class="similar-strip">
+					{#each similarClips as sim (sim.content_id)}
+						<a
+							class="similar-card"
+							href={`/review/${sim.content_id}?t=${sim.time_s.toFixed(1)}`}
+							title={`${Math.round(sim.score * 100)}% visual match at ${sim.time_s.toFixed(1)}s`}
+						>
+							<img src={posterUrl(sim.content_id, sim.time_s, 220)} alt="" loading="lazy" />
+							<span class="sim-badge tabular">{Math.round(sim.score * 100)}%</span>
+						</a>
+					{/each}
+				</div>
+			{/if}
+		</section>
+
 		<!-- Modular Analysis Proposals & Field Candidates -->
 		{#if clipProposals.length > 0 || clipFields}
 			<section class="panel meta-card" data-testid="proposals-and-fields">
@@ -926,6 +1035,18 @@
 {/if}
 
 <style>
+	.semantic-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+	.tag-row { display: flex; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.6rem; }
+	.transcript-filter { width: 100%; margin-bottom: 0.5rem; font-size: 0.85rem; }
+	.transcript-list { list-style: none; padding: 0; margin: 0; max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 0.3rem; }
+	.transcript-list li { display: flex; align-items: baseline; gap: 0.5rem; font-size: 0.86rem; }
+	.ts-jump { padding: 0.08rem 0.4rem; font-size: 0.78rem; color: var(--accent); flex-shrink: 0; }
+	.ts-text { color: var(--ink); line-height: 1.35; }
+	.similar-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 0.45rem; margin-top: 0.35rem; }
+	.similar-card { position: relative; display: block; border-radius: 6px; overflow: hidden; border: 1px solid var(--border); aspect-ratio: 16 / 9; background: #10100f; }
+	.similar-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+	.sim-badge { position: absolute; right: 4px; bottom: 4px; padding: 1px 5px; border-radius: 4px; font-size: 0.7rem; font-weight: 600; background: rgba(0, 0, 0, 0.78); color: #fff; }
+	.small-text { font-size: 0.82rem; }
 	.crumbs { display: flex; gap: 0.4rem; align-items: center; margin-bottom: 0.6rem; font-size: 0.9rem; }
 	.clip-head { margin-bottom: 1rem; }
 	.title-row { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }

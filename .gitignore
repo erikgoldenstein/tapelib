@@ -13,3 +13,6 @@
 *.WAV
 *.jpg
 *.JPG
+
+__pycache__/
+*.pyc

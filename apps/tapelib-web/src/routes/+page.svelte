@@ -413,7 +413,7 @@
 			type="search"
 			bind:value={searchQuery}
 			aria-label="Search clips"
-			placeholder='Search (e.g. overexposed shaking footage on 19.12.2026 from dji where "i was there" is said · shake:>=45 · #project)'
+			placeholder='Search (e.g. said:"i was there" · visual:sunset · similar:<id> · overexposed shaking · shake:>=45 · #project)'
 		/>
 		<button type="submit" class="primary">Search</button>
 		{#if searchQuery || activeProjectTag || searchHits !== null}
@@ -559,6 +559,23 @@
 								</div>
 								<div class="muted small-text tabular">
 									F {Math.round(qa.mean_sharpness * 100)}% · E {Math.round(qa.mean_exposure * 100)}% · M {Math.round((qa.mean_motion ?? 0) * 100)}% · Shake {Math.round((qa.max_shake ?? (1 - qa.mean_stability)) * 100)}%{#if qa.mean_artifacts != null} · Art {Math.round(qa.mean_artifacts * 100)}%{/if}
+								</div>
+							{/if}
+							{#if h.speech_hits?.length}
+								<div class="semantic-hits">
+									{#each h.speech_hits.slice(0, 2) as sh, si (si)}
+										<a class="mini-tag speech-hit" href={`${clipHref(h.clip.id)}${clipHref(h.clip.id).includes('?') ? '&' : '?'}t=${sh.start_s.toFixed(1)}`}>
+											💬 {Math.floor(sh.start_s / 60)}:{String(Math.floor(sh.start_s % 60)).padStart(2, '0')} “{sh.text.slice(0, 68)}{sh.text.length > 68 ? '…' : ''}”
+										</a>
+									{/each}
+								</div>
+							{/if}
+							{#if h.visual_hit}
+								<div class="semantic-hits">
+									<a class="mini-tag visual-hit" href={`${clipHref(h.clip.id)}${clipHref(h.clip.id).includes('?') ? '&' : '?'}t=${h.visual_hit.time_s.toFixed(1)}`}>
+										👁 {Math.round(h.visual_hit.score * 100)}% @ {Math.floor(h.visual_hit.time_s / 60)}:{String(Math.floor(h.visual_hit.time_s % 60)).padStart(2, '0')}
+										{#if h.visual_hit.tags?.length} · {h.visual_hit.tags.slice(0, 3).join(', ')}{/if}
+									</a>
 								</div>
 							{/if}
 							{#if h.tags.length}
@@ -1216,6 +1233,9 @@
 	.results-head, .batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 	.small-text { font-size: 0.82rem; margin: 0; }
 	.clip-tags { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.2rem; }
+	.semantic-hits { display: flex; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.25rem; }
+	.speech-hit { color: #b8dcff; border-color: rgba(138, 180, 224, 0.45); text-decoration: none; }
+	.visual-hit { color: #c7f0c2; border-color: rgba(126, 204, 120, 0.45); text-decoration: none; }
 	.mini-tag { font-size: 0.75rem; padding: 0.05rem 0.4rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
 	.untag { border: none; background: none; padding: 0 0 0 0.25rem; color: inherit; font-size: 0.8rem; cursor: pointer; }
 	.parsed { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }

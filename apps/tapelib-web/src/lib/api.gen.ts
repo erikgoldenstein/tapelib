@@ -150,6 +150,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/clips/search/visual": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /v1/clips/search/visual`: semantic visual search over indexed CLIP/SigLIP keyframe
+         *     embeddings (by vector) or indexed visual captions/tags (by text).
+         */
+        post: operations["clips_search_visual"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/clock-periods": {
         parameters: {
             query?: never;
@@ -352,6 +372,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/contents/{cid}/similar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/contents/{cid}/similar`: finds visually similar clips using indexed CLIP/SigLIP embeddings. */
+        get: operations["content_similar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/contents/{cid}/sprite": {
         parameters: {
             query?: never;
@@ -392,6 +429,23 @@ export interface paths {
             cookie?: never;
         };
         get: operations["content_stream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/contents/{cid}/transcript": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/contents/{cid}/transcript`: returns indexed Whisper speech segments and visual tags. */
+        get: operations["content_transcript"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1809,7 +1863,10 @@ export interface components {
             proxy_recipes: string[];
             shoot_id?: components["schemas"]["ContentId"] | null;
             shoot_name?: string | null;
+            /** @description Matching timestamped Whisper transcript snippets when the query includes speech phrases. */
+            speech_hits?: components["schemas"]["TranscriptSegment"][];
             tags: string[];
+            visual_hit?: components["schemas"]["VisualMomentMatch"] | null;
         };
         /** @description Canonical resolution-independent clip transform (static values + optional keyframes). */
         ClipTransform: {
@@ -1985,6 +2042,12 @@ export interface components {
             content: string;
             observations?: components["schemas"]["ObservationEnvelope"][] | null;
             runs: components["schemas"]["RunRow"][];
+        };
+        /** @description Response for `GET /v1/contents/{cid}/transcript`. */
+        ContentTranscriptResponse: {
+            content_id: components["schemas"]["ContentId"];
+            segments: components["schemas"]["TranscriptSegment"][];
+            visual_tags?: components["schemas"]["VisualTagSummary"][];
         };
         /** @description Explicit timeline coverage recorded on every published `RunManifest`. */
         CoverageInfo: {
@@ -2566,10 +2629,9 @@ export interface components {
             metrics?: components["schemas"]["MetricConstraint"][];
             /** @description Parts of the query that were not used or have caveats (ambiguous dates, pending audio analysis). */
             notes?: string[];
-            /**
-             * @description Spoken phrases extracted for audio/transcript search (evaluated when audio analysis exists;
-             *     reported transparently in `notes` until audio analysis is enabled).
-             */
+            /** @description Optional content ID (or prefix) to find visually similar clips (`similar:<cid>`). */
+            similar_to?: string | null;
+            /** @description Spoken phrases extracted for audio/transcript search (evaluated against indexed Whisper transcripts). */
             speech_phrases?: string[];
             /** @description Project/tag filters (evaluated with hierarchical inheritance). */
             tags: string[];
@@ -2577,6 +2639,8 @@ export interface components {
             terms: string[];
             /** @description Only return clips with zero tags. */
             untagged_only: boolean;
+            /** @description Semantic visual scene/concept terms (`visual:"sunset"`, `scene:lake`, `looks:forest`). */
+            visual_terms?: string[];
         };
         /** @description One job queue summary for the Settings & Workers dashboard. */
         PendingJobQueue: {
@@ -3174,6 +3238,18 @@ export interface components {
              */
             source_start_us: number;
         };
+        /** @description One indexed speech transcript segment (from `speech.segment@1`). */
+        TranscriptSegment: {
+            /** Format: double */
+            confidence?: number | null;
+            /** Format: double */
+            end_s: number;
+            language?: string | null;
+            speaker?: string | null;
+            /** Format: double */
+            start_s: number;
+            text: string;
+        };
         TransferReport: {
             /** Format: int64 */
             already_archived_files: number;
@@ -3323,6 +3399,39 @@ export interface components {
             entries: number;
             views: string[];
             xmp: number;
+        };
+        /** @description One semantic visual match (from `visual.embedding@1` cosine similarity or `visual.tag@1` / caption). */
+        VisualMomentMatch: {
+            caption?: string | null;
+            content_id: components["schemas"]["ContentId"];
+            model: string;
+            /** Format: float */
+            score: number;
+            tags?: string[];
+            /** Format: double */
+            time_s: number;
+        };
+        /** @description Request body for `POST /v1/clips/search/visual`. */
+        VisualSearchRequest: {
+            /** @description Maximum number of clips to return (default 24, max 100). */
+            limit?: number | null;
+            /**
+             * Format: float
+             * @description Minimum cosine similarity score (default 0.15).
+             */
+            min_score?: number | null;
+            /** @description Optional embedding model filter (e.g. `siglip-base-patch16-384`). */
+            model?: string | null;
+            /** @description Optional natural-language visual query matched against indexed captions/tags. */
+            text?: string | null;
+            /** @description Optional L2-normalized (or raw) CLIP/SigLIP text or image query vector. */
+            vector?: number[] | null;
+        };
+        /** @description One zero-shot visual concept tag summary for a clip. */
+        VisualTagSummary: {
+            label: string;
+            /** Format: float */
+            score: number;
         };
         /** @description Every walked entry ends up as exactly one of these (S2 `Scanned`). */
         WalkAccounting: {
@@ -3669,7 +3778,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Clips matching natural-language date/camera/tag search */
+            /** @description Clips matching natural-language date/camera/tag/speech/visual search */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3713,6 +3822,37 @@ export interface operations {
                 };
             };
             /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    clips_search_visual: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VisualSearchRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VisualMomentMatch"][];
+                };
+            };
             default: {
                 headers: {
                     [name: string]: unknown;
@@ -4246,6 +4386,41 @@ export interface operations {
             };
         };
     };
+    content_similar: {
+        parameters: {
+            query?: {
+                /** @description Optional timestamp in seconds inside the source clip to match against. */
+                at_s?: number;
+                /** @description Maximum number of similar clips to return (default 12, max 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VisualMomentMatch"][];
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     content_sprite: {
         parameters: {
             query?: {
@@ -4350,6 +4525,36 @@ export interface operations {
                 };
             };
             /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    content_transcript: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Content ID */
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContentTranscriptResponse"];
+                };
+            };
             default: {
                 headers: {
                     [name: string]: unknown;

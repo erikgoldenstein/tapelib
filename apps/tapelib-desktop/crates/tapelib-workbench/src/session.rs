@@ -326,6 +326,18 @@ impl Session {
         Ok(self.client.get(&format!("/v1/contents/{content}/fields"))?)
     }
 
+    pub fn fetch_clip_transcript(&self, content: ContentId) -> Result<serde_json::Value> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/transcript"))?)
+    }
+
+    pub fn fetch_clip_similar(&self, content: ContentId, limit: usize) -> Result<serde_json::Value> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/similar?limit={limit}"))?)
+    }
+
     pub fn fetch_proposals(&self, content: ContentId) -> Result<Vec<Proposal>> {
         Ok(self
             .client

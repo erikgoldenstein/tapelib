@@ -71,7 +71,55 @@ pub fn prepare_input(
             }
             Ok(files)
         }
-        RenditionKind::Original | RenditionKind::ProxyPreferred | RenditionKind::SampledFrames => {
+        RenditionKind::SampledFrames => {
+            use base64::Engine as _;
+            use std::io::Write as _;
+
+            let max_frames = match spec.selection {
+                SelectionSpec::Sampled { max_frames, .. } => max_frames.clamp(1, 64),
+                _ => 24,
+            };
+            let out = out_dir.join("input-0.frames.jsonl");
+            let mut frames: Vec<(i64, u32, u32, Vec<u8>)> = Vec::new();
+            let streamed = crate::derive::stream_scrub_frames(src, 320, max_frames, |f| {
+                #[allow(clippy::cast_possible_truncation)]
+                let t_us = (f.time_s.max(0.0) * 1_000_000.0).round() as i64;
+                frames.push((t_us, f.width, f.height, f.jpeg));
+            });
+            if streamed.is_err() || frames.is_empty() {
+                // Fallback for still images or single-frame clips.
+                let jpeg = crate::live::poster_jpeg(src, None, 320)?;
+                frames.push((0, 320, 0, jpeg));
+            }
+            frames.sort_by_key(|(t, _, _, _)| *t);
+            let mut f = std::fs::File::create(&out)
+                .with_context(|| format!("creating {}", out.display()))?;
+            for (t_us, width, height, jpeg) in &frames {
+                let line = serde_json::json!({
+                    "t_us": t_us,
+                    "width": width,
+                    "height": height,
+                    "jpeg_b64": base64::engine::general_purpose::STANDARD.encode(jpeg),
+                });
+                serde_json::to_writer(&mut f, &line)?;
+                f.write_all(b"\n")?;
+            }
+            f.sync_all()?;
+            #[allow(clippy::cast_possible_truncation)]
+            let end_us = (dur_s > 0.0).then_some((dur_s * 1_000_000.0).round() as i64);
+            Ok(vec![PreparedInputFile {
+                index: 0,
+                path: out,
+                mime: "application/x-ndjson".into(),
+                stream: "video".into(),
+                source_start_us: 0,
+                source_end_us: end_us,
+                sample_rate: None,
+                channels: None,
+                exact_pts: true,
+            }])
+        }
+        RenditionKind::Original | RenditionKind::ProxyPreferred => {
             bail!(
                 "rendition {:?} should be served directly or via dedicated sampler",
                 spec.rendition

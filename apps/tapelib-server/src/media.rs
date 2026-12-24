@@ -29,7 +29,7 @@ use tapelib_organize::cards::{
     CardFileFact, CardSession, IngestCardInput, UploadCardInference, UploadInferRequest,
     infer_cards, infer_upload,
 };
-use tapelib_organize::search::{SearchableClip, matches_clip, parse_query};
+use tapelib_organize::search::{SearchableClip, matches_clip_with_speech_mode, parse_query};
 use tapelib_organize::tags::{TagSummary, build_tag_tree, normalize_tag, tag_matches};
 use tapelib_store::{Archive, Error};
 use tokio::io::AsyncReadExt as _;
@@ -1185,6 +1185,21 @@ pub struct ClipSearchHit {
     pub shoot_id: Option<ContentId>,
     pub shoot_name: Option<String>,
     pub proxy_recipes: Vec<String>,
+    /// Matching timestamped Whisper transcript snippets when the query includes speech phrases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speech_hits: Vec<tapelib_store::analysis::TranscriptSegment>,
+    /// Best-matching semantic visual moment when the query includes `visual:` / `similar:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_hit: Option<tapelib_store::analysis::VisualMomentMatch>,
+}
+
+/// Optional semantic search context loaded from `derived/analysis.db` (`speech.whisper` + `visual.embed`).
+#[derive(Debug, Default)]
+pub struct SemanticSearchContext {
+    pub has_transcripts: bool,
+    pub transcripts: HashMap<ContentId, String>,
+    pub speech_hits: HashMap<ContentId, Vec<tapelib_store::analysis::TranscriptSegment>>,
+    pub visual_hits: HashMap<ContentId, tapelib_store::analysis::VisualMomentMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1330,6 +1345,7 @@ pub fn search_clips(
         String,
         tapelib_core::analysis::ClipAnalysisSummary,
     >,
+    semantic: &SemanticSearchContext,
 ) -> Result<Vec<ClipSearchHit>, Error> {
     let tags_map = cat.tags_by_content()?;
     let probes = cat.probes()?;
@@ -1394,7 +1410,12 @@ pub fn search_clips(
         let make = probe.as_ref().and_then(|p| p.text("make"));
         let model = probe.as_ref().and_then(|p| p.text("model"));
 
-        if !matches_clip(
+        let needs_visual = !parsed.visual_terms.is_empty() || parsed.similar_to.is_some();
+        if needs_visual && !semantic.visual_hits.contains_key(&clip.id) {
+            continue;
+        }
+
+        if !matches_clip_with_speech_mode(
             &parsed,
             &SearchableClip {
                 clip: &clip,
@@ -1404,13 +1425,20 @@ pub fn search_clips(
                 make,
                 model,
                 analysis: analyses.get(&clip.id),
-                transcript: None,
+                transcript: semantic.transcripts.get(&clip.id).map(String::as_str),
             },
+            semantic.has_transcripts,
         ) {
             continue;
         }
 
         let proxy_recipes = proxies_by_cid.get(&clip.id).cloned().unwrap_or_default();
+        let speech_hits = semantic
+            .speech_hits
+            .get(&clip.id)
+            .cloned()
+            .unwrap_or_default();
+        let visual_hit = semantic.visual_hits.get(&clip.id).cloned();
 
         hits.push(ClipSearchHit {
             clip,
@@ -1418,14 +1446,26 @@ pub fn search_clips(
             shoot_id,
             shoot_name,
             proxy_recipes,
+            speech_hits,
+            visual_hit,
         });
     }
-    hits.sort_by(|a, b| {
-        b.clip
-            .time
-            .cmp(&a.clip.time)
-            .then_with(|| a.clip.id.cmp(&b.clip.id))
-    });
+    if !parsed.visual_terms.is_empty() || parsed.similar_to.is_some() {
+        hits.sort_by(|a, b| {
+            let sa = a.visual_hit.as_ref().map_or(0.0, |v| v.score);
+            let sb = b.visual_hit.as_ref().map_or(0.0, |v| v.score);
+            sb.total_cmp(&sa)
+                .then_with(|| b.clip.time.cmp(&a.clip.time))
+                .then_with(|| a.clip.id.cmp(&b.clip.id))
+        });
+    } else {
+        hits.sort_by(|a, b| {
+            b.clip
+                .time
+                .cmp(&a.clip.time)
+                .then_with(|| a.clip.id.cmp(&b.clip.id))
+        });
+    }
     Ok(hits)
 }
 

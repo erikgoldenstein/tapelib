@@ -638,6 +638,9 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(analysis::fail_job))
         .routes(routes!(analysis::content_observations))
         .routes(routes!(analysis::content_fields))
+        .routes(routes!(analysis::content_transcript))
+        .routes(routes!(analysis::content_similar))
+        .routes(routes!(analysis::clips_search_visual))
         .routes(routes!(analysis::list_proposals))
         .routes(routes!(analysis::accept_proposal))
         .routes(routes!(analysis::reject_proposal))
@@ -2045,7 +2048,7 @@ async fn clips_search_parse(
     Json(tapelib_organize::search::parse_query(&q.q))
 }
 
-#[utoipa::path(get, path = "/v1/clips/search", tag = "library", params(media::ClipSearchQuery), responses((status = 200, description = "Clips matching natural-language date/camera/tag search", body = Vec<media::ClipSearchHit>), (status = "default", description = "Error", body = ApiError)))]
+#[utoipa::path(get, path = "/v1/clips/search", tag = "library", params(media::ClipSearchQuery), responses((status = 200, description = "Clips matching natural-language date/camera/tag/speech/visual search", body = Vec<media::ClipSearchHit>), (status = "default", description = "Error", body = ApiError)))]
 async fn clips_search(
     State(st): State<AppState>,
     Query(q): Query<media::ClipSearchQuery>,
@@ -2054,17 +2057,47 @@ async fn clips_search(
     let analysis_rt = st.analysis.clone();
     with_reader(&st, move |c| {
         let o = memo.organized(c)?;
-        let extra = analysis_rt
-            .store
-            .lock()
-            .ok()
-            .and_then(|s| {
-                tapelib_store::analysis::legacy::QualityRepository::new(&s, c)
-                    .all_summaries()
-                    .ok()
-            })
-            .unwrap_or_default();
-        Ok(media::search_clips(c, &o.clips, &o.shoots, &q, &extra)?)
+        let parsed = tapelib_organize::search::parse_query(&q.q);
+        let mut extra = std::collections::BTreeMap::new();
+        let mut semantic = media::SemanticSearchContext::default();
+        if let Ok(s) = analysis_rt.store.lock() {
+            if let Ok(sums) =
+                tapelib_store::analysis::legacy::QualityRepository::new(&s, c).all_summaries()
+            {
+                extra = sums;
+            }
+            if !parsed.speech_phrases.is_empty() {
+                semantic.has_transcripts = s.has_any_transcripts().unwrap_or(false);
+                if semantic.has_transcripts {
+                    semantic.transcripts = s.all_transcript_texts().unwrap_or_default();
+                    semantic.speech_hits = s
+                        .search_speech_hits(&parsed.speech_phrases)
+                        .unwrap_or_default();
+                }
+            }
+            if let Some(sim_prefix) = parsed.similar_to.as_deref() {
+                let target_cid = sim_prefix.parse::<ContentId>().ok().or_else(|| {
+                    o.clips
+                        .iter()
+                        .find(|cl| cl.id.to_string().starts_with(sim_prefix))
+                        .map(|cl| cl.id)
+                });
+                if let Some(tcid) = target_cid
+                    && let Ok(sim) = s.similar_to_content(tcid, None, 100)
+                {
+                    for m in sim {
+                        semantic.visual_hits.insert(m.content_id, m);
+                    }
+                }
+            } else if !parsed.visual_terms.is_empty()
+                && let Ok(vh) = s.search_visual_by_text(&parsed.visual_terms)
+            {
+                semantic.visual_hits = vh;
+            }
+        }
+        Ok(media::search_clips(
+            c, &o.clips, &o.shoots, &q, &extra, &semantic,
+        )?)
     })
     .await
     .map(Json)
