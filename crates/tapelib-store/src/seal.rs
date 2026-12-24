@@ -220,19 +220,31 @@ pub struct NameSemantics {
 }
 
 /// Probes whether `dir`'s filesystem folds ASCII/Unicode case or normalizes Unicode NFD/NFC.
+///
+/// Fails **closed** (assumes both case folding and Unicode normalization) whenever the probe
+/// directory or probe files cannot be created, so collision protection (S1.4) never fails open.
 #[must_use]
 pub(crate) fn probe_name_semantics(dir: &Path) -> NameSemantics {
+    let conservative = NameSemantics {
+        folds_case: true,
+        normalizes_unicode: true,
+    };
     let probe = dir.join(format!(
         ".tapelib-name-probe-{}-{}",
         std::process::id(),
         Timestamp::now().as_nanosecond()
     ));
     if fs::create_dir(&probe).is_err() {
-        return NameSemantics::default();
+        return conservative;
     }
-    let folds_case = fs::write(probe.join("Aa"), b"").is_ok() && probe.join("aa").exists();
-    let normalizes_unicode =
-        fs::write(probe.join("e\u{0301}"), b"").is_ok() && probe.join("\u{00e9}").exists();
+    let folds_case = match fs::write(probe.join("Aa"), b"") {
+        Ok(()) => probe.join("aa").exists(),
+        Err(_) => true,
+    };
+    let normalizes_unicode = match fs::write(probe.join("e\u{0301}"), b"") {
+        Ok(()) => probe.join("\u{00e9}").exists(),
+        Err(_) => true,
+    };
     let _ = fs::remove_dir_all(&probe);
     NameSemantics {
         folds_case,
@@ -358,7 +370,17 @@ impl Archive {
         // midway never exposes a partial folder inside `originals/`.
         let dir = group_dir.join(format!(".sealing-{name}"));
         if dir.exists() {
-            let _ = remove_tree(&dir);
+            if dir.join("SEALED").exists() {
+                return Err(Error::BadPath(format!(
+                    "refusing to overwrite existing SEALED staging directory {}",
+                    dir.display()
+                )));
+            }
+            let moved = quarantine_tree(&self.originals(), &dir).map_err(io_at(&dir))?;
+            self.recovery_notes.push(format!(
+                "{id}: quarantined pre-existing unsealed staging folder to {}",
+                moved.display()
+            ));
         }
         let files_dir = dir.join("files");
 
@@ -584,17 +606,23 @@ impl Archive {
         )
     }
 
-    /// After `SEALED`: read-only modes, immutability, journal, cleanup. Also used on resume.
-    fn complete_seal(
+    /// Shared protection and publication step for both normal sealing and adoption (S2.2):
+    /// enforces read-only permissions, applies immutability protection (e.g. ZFS held snapshot),
+    /// journals `seal` + `verification`, cleans up staging, writes stat baseline, and refreshes
+    /// the exported hash list.
+    #[allow(clippy::too_many_arguments)]
+    fn protect_and_journal_seal(
         &mut self,
         id: IngestId,
         rel_dir: &str,
-        manifest: &Manifest,
         here: &[ContentId],
-        report: Option<Report>,
         manifest_blake3: &str,
         mhl_blake3: &str,
-    ) -> Result<Sealed> {
+        verification_method: Method,
+        verification_tool: String,
+        verification_uncached: bool,
+        always_record_verification: bool,
+    ) -> Result<Option<String>> {
         let dir = self.originals().join(rel_dir);
         make_read_only(&dir.join("files")).map_err(io_at(&dir))?;
         self.failpoints.hit("seal.before_protect")?;
@@ -613,18 +641,21 @@ impl Archive {
                 snapshot: snapshot.clone(),
             },
         )?;
-        self.record_verification(&event::Verification {
-            location: self.cfg.location.id.clone(),
-            method: Method::ReadBack,
-            ok: here.to_vec(),
-            failed: vec![],
-            tool: format!("tapelib-store {}", env!("CARGO_PKG_VERSION")),
-            uncached: true,
-        })?;
+        if always_record_verification || !here.is_empty() {
+            self.record_verification(&event::Verification {
+                location: self.cfg.location.id.clone(),
+                method: verification_method,
+                ok: here.to_vec(),
+                failed: vec![],
+                tool: verification_tool,
+                uncached: verification_uncached,
+            })?;
+        }
+        self.open.remove(&id);
         self.offers.remove(&id);
         self.failpoints.hit("seal.before_cleanup")?;
         self.cleanup_staging()?;
-        // After cleanup: dropping the staging hard link changes the inode's ctime.
+        // After cleanup: dropping any staging hard link changes the inode's ctime.
         self.write_baseline(rel_dir)?;
         // The hash list follows every seal (replicated with the tree; signed when configured).
         // The seal stands either way; a failed export is reported, and the next one catches up.
@@ -632,6 +663,32 @@ impl Archive {
             self.recovery_notes
                 .push(format!("hash-list export after seal {id}: {e}"));
         }
+        Ok(snapshot)
+    }
+
+    /// After `SEALED`: read-only modes, immutability, journal, cleanup. Also used on resume.
+    fn complete_seal(
+        &mut self,
+        id: IngestId,
+        rel_dir: &str,
+        manifest: &Manifest,
+        here: &[ContentId],
+        report: Option<Report>,
+        manifest_blake3: &str,
+        mhl_blake3: &str,
+    ) -> Result<Sealed> {
+        let dir = self.originals().join(rel_dir);
+        let snapshot = self.protect_and_journal_seal(
+            id,
+            rel_dir,
+            here,
+            manifest_blake3,
+            mhl_blake3,
+            Method::ReadBack,
+            format!("tapelib-store {}", env!("CARGO_PKG_VERSION")),
+            true,
+            true,
+        )?;
         let level = self.carrier_level(manifest)?;
         let mut report = match report {
             Some(r) => r,
@@ -860,9 +917,11 @@ impl Archive {
         self.cleanup_staging()
     }
 
-    /// Explicit admin command: verifies every unknown sealed ingest on disk against its
-    /// `manifest.jsonl` (re-hashing every stored file uncached) and journals it so the archive
-    /// can resume writable operation without losing restored originals.
+    /// Explicit admin command: strictly verifies every unknown sealed ingest on disk against
+    /// its `SEALED` marker, `manifest.jsonl`, `ascmhl/` chain, stored files (uncached), and
+    /// deduplicated holders; then applies read-only modes + immutability protection and journals
+    /// the missing transitions so the archive can resume writable operation safely.
+    #[allow(clippy::too_many_lines)]
     pub fn adopt_sealed(
         cfg: crate::Config,
         immutability: Box<dyn tapelib_ports::Immutability>,
@@ -870,7 +929,9 @@ impl Archive {
     ) -> Result<AdoptReport> {
         struct VerifiedAdoption {
             id: IngestId,
-            rel_dir: String,
+            source_rel: String,
+            final_rel: String,
+            existing_state: Option<String>,
             manifest: Manifest,
             here: Vec<ContentId>,
             bytes: u64,
@@ -896,11 +957,32 @@ impl Archive {
             return Err(Error::ReadOnly(why.clone()));
         }
 
-        let candidates = std::mem::take(&mut a.unknown_sealed);
+        let mut candidates = std::mem::take(&mut a.unknown_sealed);
+        // Validate in chronological directory order so earlier ingests are verified before later
+        // ingests that deduplicate (`Stored::In(earlier_id)`) against them.
+        candidates.sort_by(|x, y| {
+            let kx = x
+                .rsplit('/')
+                .next()
+                .unwrap_or(x)
+                .strip_prefix(".sealing-")
+                .unwrap_or(x);
+            let ky = y
+                .rsplit('/')
+                .next()
+                .unwrap_or(y)
+                .strip_prefix(".sealing-")
+                .unwrap_or(y);
+            kx.cmp(ky).then_with(|| x.cmp(y))
+        });
+
         let mut report = AdoptReport::default();
 
-        // Validate EVERY unknown sealed ingest completely BEFORE journaling any of them.
+        // Validate EVERY unknown sealed ingest completely BEFORE renaming or journaling any of them.
         let mut ready: Vec<VerifiedAdoption> = Vec::new();
+        let mut batch_holders: BTreeMap<ContentId, IngestId> = BTreeMap::new();
+        let mut verified_catalog_holders: BTreeSet<(ContentId, IngestId)> = BTreeSet::new();
+
         for rel in &candidates {
             let dir = a.originals().join(rel);
             let leaf = dir
@@ -913,56 +995,138 @@ impl Archive {
                 .and_then(|(_, i)| i.parse().ok())
                 .ok_or_else(|| Error::BadPath(format!("cannot parse ingest ID from {rel}")))?;
 
-            let sealed_marker = fs::read_to_string(dir.join("SEALED")).map_err(io_at(&dir))?;
-            let mj = fs::read(dir.join("manifest.jsonl")).map_err(io_at(&dir))?;
-            let manifest_blake3 = blake3::hash(&mj).to_hex().to_string();
-            for line in sealed_marker.lines() {
-                if let Some(expected_mb3) = line.strip_prefix("manifest blake3 ")
-                    && expected_mb3.trim() != manifest_blake3
-                {
+            let existing_state = a.catalog.ingest(id)?.map(|r| r.state);
+            match existing_state.as_deref() {
+                Some("sealed") => continue,
+                Some("failed" | "reclaimed") => {
                     return Err(Error::BadPath(format!(
-                        "{rel}: SEALED manifest blake3 mismatch (expected {}, got {manifest_blake3})",
-                        expected_mb3.trim()
+                        "{rel}: cannot adopt ingest {id} already in terminal state {}",
+                        existing_state.as_deref().unwrap_or("?")
                     )));
                 }
+                _ => {}
             }
 
+            // 1. Strictly parse SEALED marker: exact 3 lines (ingest ID, manifest blake3, mhl blake3).
+            let sealed_marker = fs::read_to_string(dir.join("SEALED")).map_err(io_at(&dir))?;
+            let (expected_manifest_b3, expected_mhl_b3) =
+                parse_sealed_marker(&sealed_marker, id, rel)?;
+
+            // 2. Verify manifest.jsonl is non-empty and matches SEALED manifest digest.
+            let mj = fs::read(dir.join("manifest.jsonl")).map_err(io_at(&dir))?;
+            if mj.is_empty() {
+                return Err(Error::BadPath(format!(
+                    "{rel}: empty manifest.jsonl cannot be adopted"
+                )));
+            }
+            let manifest_blake3 = blake3::hash(&mj).to_hex().to_string();
+            if manifest_blake3 != expected_manifest_b3 {
+                return Err(Error::BadPath(format!(
+                    "{rel}: SEALED manifest blake3 mismatch (expected {expected_manifest_b3}, got {manifest_blake3})"
+                )));
+            }
             let manifest = parse_manifest_jsonl(id, &mj)?;
+            if manifest.files.is_empty() {
+                return Err(Error::BadPath(format!(
+                    "{rel}: manifest has no entries and cannot be adopted"
+                )));
+            }
+
+            // 3. Require intact ascmhl/ directory with non-empty chain matching SEALED mhl digest.
+            let mhl_dir = dir.join("ascmhl");
+            if !mhl_dir.is_dir() {
+                return Err(Error::BadPath(format!("{rel}: missing ascmhl/ directory")));
+            }
+            let gens = tapelib_mhl::read_chain(&mhl_dir)?;
+            let last_gen = gens.last().ok_or_else(|| {
+                Error::BadPath(format!("{rel}: ascmhl/ chain contains no generations"))
+            })?;
+            let mhl = fs::read(mhl_dir.join(&last_gen.path)).map_err(io_at(&mhl_dir))?;
+            let mhl_blake3 = blake3::hash(&mhl).to_hex().to_string();
+            if mhl_blake3 != expected_mhl_b3 {
+                return Err(Error::BadPath(format!(
+                    "{rel}: SEALED mhl blake3 mismatch (expected {expected_mhl_b3}, got {mhl_blake3})"
+                )));
+            }
+
+            // 4. Verify every Stored::Here file uncached AND every Stored::In deduplicated holder.
             let mut here_set = BTreeSet::new();
             let mut bytes = 0u64;
             let mut uncached = true;
             for f in &manifest.files {
-                if f.stored != Some(Stored::Here) {
-                    continue;
+                match f.stored {
+                    Some(Stored::Here) => {
+                        let expected = f.content.ok_or_else(|| {
+                            Error::BadPath(format!(
+                                "{rel}: Stored::Here entry missing content ID: {}",
+                                String::from_utf8_lossy(&f.path)
+                            ))
+                        })?;
+                        let p = dir.join("files").join(std::ffi::OsStr::from_bytes(&f.path));
+                        let hashed = hash_uncached(&p).map_err(io_at(&p))?;
+                        if hashed.digests.id != expected {
+                            return Err(Error::Mismatch {
+                                expected,
+                                got: hashed.digests.id,
+                            });
+                        }
+                        uncached &= hashed.is_guaranteed();
+                        bytes += expected.size;
+                        here_set.insert(expected);
+                    }
+                    Some(Stored::In(other_id)) => {
+                        let expected = f.content.ok_or_else(|| {
+                            Error::BadPath(format!(
+                                "{rel}: Stored::In({other_id}) entry missing content ID: {}",
+                                String::from_utf8_lossy(&f.path)
+                            ))
+                        })?;
+                        if batch_holders.get(&expected) == Some(&other_id)
+                            || verified_catalog_holders.contains(&(expected, other_id))
+                        {
+                            continue;
+                        }
+                        let Some(h) = a.catalog.holder(expected)? else {
+                            return Err(Error::BadPath(format!(
+                                "{rel}: deduplicated content {expected} references missing holder ingest {other_id}"
+                            )));
+                        };
+                        if h.ingest != other_id {
+                            return Err(Error::BadPath(format!(
+                                "{rel}: deduplicated content {expected} expects holder {other_id}, catalog has {}",
+                                h.ingest
+                            )));
+                        }
+                        let holder_path = a
+                            .originals()
+                            .join(&h.dir)
+                            .join("files")
+                            .join(std::ffi::OsStr::from_bytes(&h.path));
+                        let hashed = hash_uncached(&holder_path).map_err(io_at(&holder_path))?;
+                        if hashed.digests.id != expected {
+                            return Err(Error::Mismatch {
+                                expected,
+                                got: hashed.digests.id,
+                            });
+                        }
+                        uncached &= hashed.is_guaranteed();
+                        verified_catalog_holders.insert((expected, other_id));
+                    }
+                    None => {
+                        // Unreadable file recorded during original scan (`content: None`).
+                        if f.content.is_some() {
+                            return Err(Error::BadPath(format!(
+                                "{rel}: readable manifest entry missing stored location: {}",
+                                String::from_utf8_lossy(&f.path)
+                            )));
+                        }
+                    }
                 }
-                let Some(expected) = f.content else {
-                    continue;
-                };
-                let p = dir.join("files").join(std::ffi::OsStr::from_bytes(&f.path));
-                let hashed = hash_uncached(&p).map_err(io_at(&p))?;
-                if hashed.digests.id != expected {
-                    return Err(Error::Mismatch {
-                        expected,
-                        got: hashed.digests.id,
-                    });
-                }
-                uncached &= hashed.is_guaranteed();
-                bytes += expected.size;
-                here_set.insert(expected);
             }
 
-            let mhl_blake3 = if dir.join("ascmhl").is_dir() {
-                let gens = tapelib_mhl::read_chain(&dir.join("ascmhl"))?;
-                let mhl = gens
-                    .last()
-                    .map(|g| fs::read(dir.join("ascmhl").join(&g.path)))
-                    .transpose()
-                    .map_err(io_at(&dir))?
-                    .unwrap_or_default();
-                blake3::hash(&mhl).to_hex().to_string()
-            } else {
-                String::new()
-            };
+            for &c in &here_set {
+                batch_holders.insert(c, id);
+            }
 
             let (source_kind, carrier) = fs::read(dir.join("report.json"))
                 .ok()
@@ -972,26 +1136,25 @@ impl Archive {
                     |r| (r.source_kind, r.carrier),
                 );
 
-            // If this came from a `.sealing-*` directory that had SEALED, move it to final name.
             let final_rel = if leaf.starts_with(".sealing-") {
                 let group = rel.split_once('/').map_or("ingests", |(g, _)| g);
                 let target = a.originals().join(group).join(clean_leaf);
                 if target.exists() {
-                    rel.clone()
-                } else {
-                    fs::rename(&dir, &target).map_err(io_at(&target))?;
-                    if let Some(parent) = target.parent() {
-                        let _ = fsync_dir(parent);
-                    }
-                    format!("{group}/{clean_leaf}")
+                    return Err(Error::BadPath(format!(
+                        "{rel}: cannot publish staging folder, target {} already exists",
+                        target.display()
+                    )));
                 }
+                format!("{group}/{clean_leaf}")
             } else {
                 rel.clone()
             };
 
             ready.push(VerifiedAdoption {
                 id,
-                rel_dir: final_rel,
+                source_rel: rel.clone(),
+                final_rel,
+                existing_state,
                 manifest,
                 here: here_set.into_iter().collect(),
                 bytes,
@@ -1003,11 +1166,20 @@ impl Archive {
             });
         }
 
-        // All candidate folders verified cleanly; clear the unknown-sealed read-only guard and
-        // journal each adopted ingest.
+        // All candidate folders verified cleanly; clear the unknown-sealed read-only guard,
+        // publish any `.sealing-*` dirs, enforce immutability + permissions, and journal each one.
         a.read_only = None;
         a.declare_location()?;
         for item in ready {
+            if item.source_rel != item.final_rel {
+                let src_dir = a.originals().join(&item.source_rel);
+                let dst_dir = a.originals().join(&item.final_rel);
+                fs::rename(&src_dir, &dst_dir).map_err(io_at(&dst_dir))?;
+                if let Some(parent) = dst_dir.parent() {
+                    let _ = fsync_dir(parent);
+                }
+            }
+
             let file_count = item.manifest.files.len() as u64;
             let unreadable = item
                 .manifest
@@ -1023,72 +1195,72 @@ impl Archive {
                 errors: unreadable,
                 excluded: 0,
             };
-            a.record(
-                kind::DETECTED,
-                &event::Detected {
-                    ingest: item.id,
-                    source_kind: item.source_kind,
-                    carrier: item.carrier,
-                    agent: event::AgentClock {
-                        agent: a.cfg.actor.clone(),
-                        synchronized: None,
-                        offset_ms: None,
-                    },
-                },
-            )?;
-            a.record(
-                kind::SCANNED,
-                &event::Scanned {
-                    ingest: item.id,
-                    walk,
-                    collisions: vec![],
-                },
-            )?;
-            a.record(
-                kind::STAGED,
-                &event::Staged {
-                    ingest: item.id,
-                    manifest: item.manifest.clone(),
-                },
-            )?;
-            a.record(
-                kind::VERIFIED,
-                &event::Verified {
-                    ingest: item.id,
-                    store_reread: item.here.len(),
-                    source_reread: item.manifest.files.len(),
-                    camera_checksums: 0,
-                    reduced_guarantee: (!item.uncached)
-                        .then(|| "adoption read-back could not bypass page cache".into()),
-                },
-            )?;
-            a.record(
-                kind::SEAL,
-                &event::Seal {
-                    ingest: item.id,
-                    dir: item.rel_dir.clone(),
-                    manifest_blake3: item.manifest_blake3,
-                    mhl_blake3: item.mhl_blake3,
-                    snapshot: None,
-                },
-            )?;
-            if !item.here.is_empty() {
+            let state = item.existing_state.as_deref();
+            if state.is_none() {
                 a.record(
-                    kind::VERIFICATION,
-                    &event::Verification {
-                        location: a.cfg.location.id.clone(),
-                        method: Method::Full,
-                        ok: item.here.clone(),
-                        failed: vec![],
-                        tool: format!("tapelib-store {} adopt-sealed", env!("CARGO_PKG_VERSION")),
-                        uncached: item.uncached,
+                    kind::DETECTED,
+                    &event::Detected {
+                        ingest: item.id,
+                        source_kind: item.source_kind,
+                        carrier: item.carrier,
+                        agent: event::AgentClock {
+                            agent: a.cfg.actor.clone(),
+                            synchronized: None,
+                            offset_ms: None,
+                        },
                     },
                 )?;
             }
-            a.finish_sealed(&item.rel_dir)?;
+            if matches!(state, None | Some("detected")) {
+                a.record(
+                    kind::SCANNED,
+                    &event::Scanned {
+                        ingest: item.id,
+                        walk,
+                        collisions: vec![],
+                    },
+                )?;
+            }
+            if matches!(state, None | Some("detected" | "scanned")) {
+                a.record(
+                    kind::STAGED,
+                    &event::Staged {
+                        ingest: item.id,
+                        manifest: item.manifest.clone(),
+                    },
+                )?;
+            }
+            if matches!(state, None | Some("detected" | "scanned" | "staged")) {
+                let reduced = if item.uncached {
+                    "adopted from sealed directory (original carrier not re-read)".to_owned()
+                } else {
+                    "adopted from sealed directory (original carrier not re-read; read-back could not bypass page cache)".to_owned()
+                };
+                a.record(
+                    kind::VERIFIED,
+                    &event::Verified {
+                        ingest: item.id,
+                        store_reread: item.here.len(),
+                        source_reread: 0,
+                        camera_checksums: 0,
+                        reduced_guarantee: Some(reduced),
+                    },
+                )?;
+            }
+            a.protect_and_journal_seal(
+                item.id,
+                &item.final_rel,
+                &item.here,
+                &item.manifest_blake3,
+                &item.mhl_blake3,
+                Method::Full,
+                format!("tapelib-store {} adopt-sealed", env!("CARGO_PKG_VERSION")),
+                item.uncached,
+                false,
+            )?;
             report.adopted.push(AdoptedIngest {
                 ingest: item.id,
-                dir: item.rel_dir,
+                dir: item.final_rel,
                 files: item.manifest.files.len(),
                 bytes: item.bytes,
                 uncached: item.uncached,
@@ -1096,6 +1268,50 @@ impl Archive {
         }
         Ok(report)
     }
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Strictly parses a `SEALED` marker file written by `seal_verified`.
+///
+/// Requires exact 3 lines:
+/// 1. `<ingest-id>` matching `expected_id`
+/// 2. `manifest blake3 <64-hex>`
+/// 3. `mhl blake3 <64-hex>`
+fn parse_sealed_marker(raw: &str, expected_id: IngestId, rel: &str) -> Result<(String, String)> {
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() != 3 {
+        return Err(Error::BadPath(format!(
+            "{rel}: malformed SEALED marker (expected 3 lines, got {})",
+            lines.len()
+        )));
+    }
+    let marker_id: IngestId = lines[0].trim().parse().map_err(|_| {
+        Error::BadPath(format!(
+            "{rel}: malformed SEALED marker ingest ID {:?}",
+            lines[0]
+        ))
+    })?;
+    if marker_id != expected_id {
+        return Err(Error::BadPath(format!(
+            "{rel}: SEALED marker ingest ID mismatch (expected {expected_id}, got {marker_id})"
+        )));
+    }
+    let manifest_b3 = lines[1]
+        .strip_prefix("manifest blake3 ")
+        .filter(|h| is_hex64(h))
+        .ok_or_else(|| {
+            Error::BadPath(format!(
+                "{rel}: malformed SEALED marker manifest digest line"
+            ))
+        })?;
+    let mhl_b3 = lines[2]
+        .strip_prefix("mhl blake3 ")
+        .filter(|h| is_hex64(h))
+        .ok_or_else(|| Error::BadPath(format!("{rel}: malformed SEALED marker mhl digest line")))?;
+    Ok((manifest_b3.to_owned(), mhl_b3.to_owned()))
 }
 
 fn make_read_only(dir: &Path) -> io::Result<()> {
