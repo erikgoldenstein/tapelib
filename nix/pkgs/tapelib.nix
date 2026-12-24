@@ -1,11 +1,15 @@
 # The tapelib programs (apps/): server, agent, verifier, worker, CLI. Tests of the custody crates
 # run with the external oracles they compare against (b3sum, ascmhl).
-{ lib, rustPlatform, pkg-config, makeWrapper, gst_all_1, b3sum, ascmhl, sqlite, minisign }:
+{ lib, stdenv, rustPlatform, pkg-config, makeWrapper, gst_all_1, b3sum, ascmhl, sqlite, minisign }:
 
 let
   fs = lib.fileset;
-  apps = [ "tapelib" "tapelib-server" "tapelib-agent" "tapelib-verifier" "tapelib-worker" "tapelib-render" ];
-  tested = [ "tapelib-core" "tapelib-journal" "tapelib-io" "tapelib-mhl" "tapelib-catalog" "tapelib-store" "tapelib-ingest" "tapelib-server" "tapelib-agent" "tapelib-source-folder" ];
+  apps =
+    [ "tapelib" "tapelib-server" "tapelib-verifier" "tapelib-worker" "tapelib-render" ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [ "tapelib-agent" ];
+  tested =
+    [ "tapelib-core" "tapelib-journal" "tapelib-io" "tapelib-mhl" "tapelib-catalog" "tapelib-store" "tapelib-ingest" "tapelib-server" "tapelib-source-folder" ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [ "tapelib-agent" ];
   present = builtins.filter (a: builtins.pathExists (../../apps + "/${a}")) apps;
   # The worker's media stack (LGPL GStreamer; gst-libav for ProRes/DNxHR, openh264 in -bad).
   gstPlugins = with gst_all_1; [ gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ];

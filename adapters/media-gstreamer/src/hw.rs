@@ -24,6 +24,8 @@ pub enum H264Backend {
     Nvenc { factory: &'static str },
     /// VA-API via `gst-plugins-bad`'s `va` plugin (`vah264lpenc` on Intel Gen12+ VDENC, or `vah264enc`).
     Va { factory: &'static str },
+    /// Apple Silicon / macOS VideoToolbox via `gst-plugins-bad`'s `applemedia` plugin (`vtenc_h264_hw` / `vtenc_h264`).
+    VideoToolbox { factory: &'static str },
     /// Portable BSD software fallback (`openh264enc`).
     OpenH264,
 }
@@ -33,7 +35,9 @@ impl H264Backend {
     #[must_use]
     pub const fn factory_name(self) -> &'static str {
         match self {
-            Self::Nvenc { factory } | Self::Va { factory } => factory,
+            Self::Nvenc { factory }
+            | Self::Va { factory }
+            | Self::VideoToolbox { factory } => factory,
             Self::OpenH264 => "openh264enc",
         }
     }
@@ -42,7 +46,7 @@ impl H264Backend {
     #[must_use]
     pub const fn raw_format(self) -> &'static str {
         match self {
-            Self::Nvenc { .. } | Self::Va { .. } => "NV12",
+            Self::Nvenc { .. } | Self::Va { .. } | Self::VideoToolbox { .. } => "NV12",
             Self::OpenH264 => "I420",
         }
     }
@@ -65,6 +69,10 @@ impl H264Backend {
                 factory: "vah264lpenc",
             } => "vaapi (vah264lpenc)",
             Self::Va { .. } => "vaapi (vah264enc)",
+            Self::VideoToolbox {
+                factory: "vtenc_h264_hw",
+            } => "videotoolbox (vtenc_h264_hw)",
+            Self::VideoToolbox { .. } => "videotoolbox (vtenc_h264)",
             Self::OpenH264 => "cpu (openh264enc)",
         }
     }
@@ -77,6 +85,7 @@ static DETECTED_H264: OnceLock<H264Backend> = OnceLock::new();
 pub enum H264DecoderBackend {
     Nvdec { factory: &'static str },
     Va { factory: &'static str },
+    VideoToolbox { factory: &'static str },
     Software { factory: &'static str },
 }
 
@@ -84,7 +93,10 @@ impl H264DecoderBackend {
     #[must_use]
     pub const fn factory_name(self) -> &'static str {
         match self {
-            Self::Nvdec { factory } | Self::Va { factory } | Self::Software { factory } => factory,
+            Self::Nvdec { factory }
+            | Self::Va { factory }
+            | Self::VideoToolbox { factory }
+            | Self::Software { factory } => factory,
         }
     }
 
@@ -104,6 +116,10 @@ impl H264DecoderBackend {
                 factory: "vah264dec",
             } => "vaapi (vah264dec)",
             Self::Va { .. } => "vaapi (vaapih264dec)",
+            Self::VideoToolbox {
+                factory: "vtdec_hw",
+            } => "videotoolbox (vtdec_hw)",
+            Self::VideoToolbox { .. } => "videotoolbox (vtdec)",
             Self::Software {
                 factory: "avdec_h264",
             } => "cpu (avdec_h264)",
@@ -155,12 +171,24 @@ pub fn probe_h264_decoder_uncached() -> H264DecoderBackend {
         }
         None
     };
+    let probe_apple_dec = || {
+        for factory in ["vtdec_hw", "vtdec"] {
+            if probe_factory(factory) {
+                return Some(H264DecoderBackend::VideoToolbox { factory });
+            }
+        }
+        None
+    };
 
     match mode.as_str() {
         "none" | "cpu" | "software" | "openh264" => probe_sw(),
         "nvenc" | "nvidia" | "cuda" => probe_nv().unwrap_or_else(probe_sw),
         "va" | "vaapi" | "igpu" | "intel" => probe_va_dec().unwrap_or_else(probe_sw),
-        _ => probe_nv().or_else(probe_va_dec).unwrap_or_else(probe_sw),
+        "vt" | "videotoolbox" | "apple" => probe_apple_dec().unwrap_or_else(probe_sw),
+        _ => probe_nv()
+            .or_else(probe_va_dec)
+            .or_else(probe_apple_dec)
+            .unwrap_or_else(probe_sw),
     }
 }
 
@@ -183,10 +211,21 @@ pub fn probe_h264_uncached() -> H264Backend {
         "none" | "cpu" | "software" | "openh264" => H264Backend::OpenH264,
         "nvenc" | "nvidia" | "cuda" => probe_nvenc().unwrap_or(H264Backend::OpenH264),
         "va" | "vaapi" | "igpu" | "intel" => probe_va().unwrap_or(H264Backend::OpenH264),
+        "vt" | "videotoolbox" | "apple" => probe_vt().unwrap_or(H264Backend::OpenH264),
         _ => probe_nvenc()
             .or_else(probe_va)
+            .or_else(probe_vt)
             .unwrap_or(H264Backend::OpenH264),
     }
+}
+
+fn probe_vt() -> Option<H264Backend> {
+    for factory in ["vtenc_h264_hw", "vtenc_h264"] {
+        if probe_factory(factory) {
+            return Some(H264Backend::VideoToolbox { factory });
+        }
+    }
+    None
 }
 
 fn probe_nvenc() -> Option<H264Backend> {
@@ -287,6 +326,23 @@ fn build_h264_element(
             }
             Ok(el)
         }
+        H264Backend::VideoToolbox { factory } => {
+            let el = gst::ElementFactory::make(factory).build()?;
+            let kbps = to_kbps(u64::from(bitrate_bps));
+            if el.find_property("bitrate").is_some() {
+                el.set_property("bitrate", kbps);
+            }
+            if el.find_property("max-keyframe-interval").is_some() {
+                el.set_property("max-keyframe-interval", i32::try_from(gop).unwrap_or(60));
+            }
+            if el.find_property("allow-frame-reordering").is_some() {
+                el.set_property("allow-frame-reordering", false);
+            }
+            if low_latency && el.find_property("realtime").is_some() {
+                el.set_property("realtime", true);
+            }
+            Ok(el)
+        }
         H264Backend::OpenH264 => {
             let threads = std::thread::available_parallelism()
                 .map_or(2, |n| u32::try_from(n.get()).unwrap_or(2).clamp(1, 4));
@@ -324,6 +380,12 @@ fn format_h264_pipeline(backend: H264Backend, bitrate_bps: u64, gop: u32) -> Str
             let kbps = to_kbps(bitrate_bps);
             format!(
                 "{factory} rate-control=cbr bitrate={kbps} key-int-max={gop} b-frames=0 target-usage=4 ! h264parse"
+            )
+        }
+        H264Backend::VideoToolbox { factory } => {
+            let kbps = to_kbps(bitrate_bps);
+            format!(
+                "{factory} bitrate={kbps} max-keyframe-interval={gop} allow-frame-reordering=false ! h264parse"
             )
         }
         H264Backend::OpenH264 => {
@@ -383,12 +445,22 @@ pub fn detect_worker_hardware() -> WorkerHardwareProfile {
 }
 
 fn read_mem_total_gib() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some((kib + (1 << 19)) >> 20);
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some((kib + (1 << 19)) >> 20);
+            }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        && out.status.success()
+        && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+    {
+        return Some((bytes + (1 << 29)) >> 30);
     }
     None
 }
@@ -419,6 +491,7 @@ fn detect_driver_label(backend: H264Backend) -> String {
                 (None, None) => "VA-API".to_owned(),
             }
         }
+        H264Backend::VideoToolbox { .. } => "Apple VideoToolbox".to_owned(),
         H264Backend::OpenH264 => "CPU Software (OpenH264)".to_owned(),
     }
 }
@@ -470,6 +543,7 @@ fn detect_gpu_model(backend: H264Backend) -> Option<String> {
             Some(other) => Some(format!("GPU ({other})")),
             None => Some("VA-API Accelerator".to_owned()),
         },
+        H264Backend::VideoToolbox { .. } => Some("Apple Media Engine (VideoToolbox)".to_owned()),
         H264Backend::OpenH264 => None,
     }
 }

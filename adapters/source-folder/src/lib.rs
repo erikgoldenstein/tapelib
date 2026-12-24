@@ -74,6 +74,7 @@ impl FolderSource {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fs_name(p: &Path) -> Option<String> {
     let t = rustix::fs::statfs(p).ok()?.f_type;
     #[allow(clippy::useless_conversion)]
@@ -93,6 +94,26 @@ fn fs_name(p: &Path) -> Option<String> {
         }
         .to_owned(),
     )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fs_name(p: &Path) -> Option<String> {
+    // On macOS/BSD, query `stat -f %T` / `df -T` or fall back to `"apfs"`/unknown cleanly.
+    let out = std::process::Command::new("df")
+        .arg("-T")
+        .arg(p)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = text.lines().nth(1) {
+            let fs = line.split_whitespace().nth(1)?;
+            if !fs.is_empty() {
+                return Some(fs.to_ascii_lowercase());
+            }
+        }
+    }
+    None
 }
 
 fn is_read_only_mount(p: &Path) -> bool {

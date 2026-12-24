@@ -77,29 +77,52 @@ pub fn probe_system_info() -> SystemInfo {
 }
 
 fn read_cpu_model() -> Option<String> {
-    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim() == "model name"
-        {
-            let m = v.trim();
-            if !m.is_empty() {
-                return Some(m.to_owned());
+    if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim() == "model name"
+            {
+                let m = v.trim();
+                if !m.is_empty() {
+                    return Some(m.to_owned());
+                }
             }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        && out.status.success()
+    {
+        let m = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !m.is_empty() {
+            return Some(m);
         }
     }
     None
 }
 
 fn read_ram_gib() -> Option<u32> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            // Round to nearest GiB.
-            let gib = (kb + 524_288) / 1_048_576;
-            return u32::try_from(gib.max(1)).ok();
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                // Round to nearest GiB.
+                let gib = (kb + 524_288) / 1_048_576;
+                return u32::try_from(gib.max(1)).ok();
+            }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        && out.status.success()
+        && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+    {
+        let gib = (bytes + (1 << 29)) >> 30;
+        return u32::try_from(gib.max(1)).ok();
     }
     None
 }

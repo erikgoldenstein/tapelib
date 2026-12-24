@@ -32,6 +32,8 @@ tapelib-media-gstreamer = { path = "../../../../adapters/media-gstreamer" }
 tapelib-organize = { path = "../../../../crates/tapelib-organize" }
 tapelib-ports = { path = "../../../../crates/tapelib-ports" }
 tapelib-source-folder = { path = "../../../../adapters/source-folder" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 tapelib-source-udisks = { path = "../../../../adapters/source-udisks" }
 
 [lints]

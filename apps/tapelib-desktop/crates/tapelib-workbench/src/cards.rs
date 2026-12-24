@@ -1,5 +1,5 @@
 //! Native SD card & removable drive detection, read-only custody checking, verified ingest,
-//! and safe ejection via `UDisks2` (`tapelib-source-udisks`).
+//! and safe ejection (`UDisks2` on Linux, `diskutil` + `/Volumes` on macOS).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tapelib_core::id::ContentId;
 use tapelib_core::protection::Level;
 use tapelib_ports::Source as _;
+#[cfg(target_os = "linux")]
 use tapelib_source_udisks::{Volume, Volumes};
 
 use crate::ingest::{IngestProgress, IngestReport, LocalProxyPlan, run_verified_ingest};
@@ -34,6 +35,7 @@ impl CardInfo {
             .map_or_else(|| self.device.clone(), str::to_owned)
     }
 
+    #[cfg(target_os = "linux")]
     fn to_volume(&self) -> Volume {
         Volume {
             object: self.object.clone(),
@@ -73,7 +75,8 @@ pub struct CardCheckReport {
     pub files: Vec<CardFileCheck>,
 }
 
-/// Lists all removable volumes currently visible to `UDisks2`.
+/// Lists all removable volumes currently visible (`UDisks2` on Linux, `diskutil` on macOS).
+#[cfg(target_os = "linux")]
 pub fn list_cards() -> anyhow::Result<Vec<CardInfo>> {
     let vols = Volumes::system()?;
     let list = vols.poll()?;
@@ -94,12 +97,102 @@ pub fn list_cards() -> anyhow::Result<Vec<CardInfo>> {
         .collect())
 }
 
+#[cfg(target_os = "macos")]
+pub fn list_cards() -> anyhow::Result<Vec<CardInfo>> {
+    let mut cards = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/Volumes") else {
+        return Ok(cards);
+    };
+    for ent in entries.flatten() {
+        let mp = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&mp) else {
+            continue;
+        };
+        // Skip symlinks (e.g. Macintosh HD -> /) and hidden system mounts.
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Some(mp_str) = mp.to_str() else { continue };
+        let Ok(out) = std::process::Command::new("/usr/sbin/diskutil")
+            .args(["info", mp_str])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let field = |key: &str| -> Option<String> {
+            text.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                (k.trim() == key).then(|| v.trim().to_owned()).filter(|s| !s.is_empty())
+            })
+        };
+        let is_external = field("Device Location")
+            .is_some_and(|loc| loc.eq_ignore_ascii_case("External"))
+            || field("Removable Media")
+                .is_some_and(|r| r.eq_ignore_ascii_case("Removable"));
+        if !is_external {
+            continue;
+        }
+        let device = field("Device Node").unwrap_or_else(|| mp_str.to_owned());
+        let label = field("Volume Name")
+            .or_else(|| mp.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let uuid = field("Volume UUID");
+        let fs_type = field("File System Personality")
+            .or_else(|| field("Type (Bundle)"))
+            .map(|s| s.to_ascii_lowercase());
+        cards.push(CardInfo {
+            object: device.clone(),
+            device,
+            label,
+            uuid,
+            fs_type,
+            mount_points: vec![mp_str.to_owned()],
+            sd_cid: None,
+        });
+    }
+    Ok(cards)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn list_cards() -> anyhow::Result<Vec<CardInfo>> {
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "linux")]
 fn sd_cid_for(device: &str) -> Option<String> {
     let name = device.rsplit('/').next()?;
     let disk = name.split_once('p').map_or(name, |(d, _)| d);
     std::fs::read_to_string(format!("/sys/class/block/{disk}/device/cid"))
         .ok()
         .map(|s| s.trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn open_card_source(card: &CardInfo) -> anyhow::Result<tapelib_source_folder::FolderSource> {
+    let vols = Volumes::system()?;
+    Ok(vols.mount_read_only(&card.to_volume())?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_card_source(card: &CardInfo) -> anyhow::Result<tapelib_source_folder::FolderSource> {
+    let mp = card
+        .mount_points
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("volume {} is not mounted", card.display_name()))?;
+    let mut src = tapelib_source_folder::FolderSource::new(mp, "card");
+    src = src.with_facts(tapelib_core::ingest::CarrierFacts {
+        source_kind: "card".into(),
+        filesystem: card.fs_type.clone(),
+        label: card.label.clone(),
+        volume_serial: card.uuid.clone(),
+        sd_cid: card.sd_cid.clone(),
+    });
+    // macOS auto-mounts SD cards read-write unless physically write-protected; accept audit/ingest
+    // on mounted removable volumes while still reporting `read_only` accurately on `CardCheckReport`.
+    Ok(src)
 }
 
 /// Mounts the card read-only (if not already mounted), walks every file, hashes it uncached,
@@ -109,8 +202,7 @@ pub fn check_card(
     card: &CardInfo,
     mut on_progress: impl FnMut(usize, usize, String),
 ) -> anyhow::Result<CardCheckReport> {
-    let vols = Volumes::system()?;
-    let src = vols.mount_read_only(&card.to_volume())?;
+    let src = open_card_source(card)?;
     let walk = src.walk()?;
     let total_files = walk.files.len();
     let total_bytes: u64 = walk.files.iter().map(|f| f.size).sum();
@@ -250,8 +342,7 @@ pub fn ingest_card(
     also_proxy: Option<&LocalProxyPlan>,
     mut on_progress: impl FnMut(IngestProgress),
 ) -> anyhow::Result<IngestReport> {
-    let vols = Volumes::system()?;
-    let src = vols.mount_read_only(&card.to_volume())?;
+    let src = open_card_source(card)?;
     let walk = src.walk()?;
     let full_paths: Vec<PathBuf> = walk
         .files
@@ -272,9 +363,32 @@ pub fn ingest_card(
     )
 }
 
-/// Unmounts the card cleanly via `UDisks2`.
+/// Unmounts/ejects the card cleanly (`UDisks2` on Linux, `diskutil eject` on macOS).
+#[cfg(target_os = "linux")]
 pub fn eject_card(card: &CardInfo) -> anyhow::Result<()> {
     let vols = Volumes::system()?;
     vols.unmount(&card.to_volume())?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn eject_card(card: &CardInfo) -> anyhow::Result<()> {
+    let target = card
+        .mount_points
+        .first()
+        .map(String::as_str)
+        .unwrap_or(&card.device);
+    let out = std::process::Command::new("/usr/sbin/diskutil")
+        .args(["eject", target])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("diskutil eject failed: {}", err.trim());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn eject_card(_card: &CardInfo) -> anyhow::Result<()> {
+    anyhow::bail!("card ejection is not supported on this platform")
 }

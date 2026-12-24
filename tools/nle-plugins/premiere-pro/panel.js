@@ -156,3 +156,36 @@ $('btn-send-project').onclick = async () => {
     log(`Render submit failed: ${e.message}`);
   }
 };
+
+// Auto-discover tapelib-bridge.json on macOS (`~/Library/Application Support/tapelib/`) or Linux (`$XDG_RUNTIME_DIR`).
+(async function autoDiscoverBridge() {
+  try {
+    const uxpFs = require('uxp').storage.localFileSystem;
+    const os = require('os');
+    const home = typeof os?.homedir === 'function' ? os.homedir() : '';
+    const candidates = [
+      ...(home ? [`${home}/Library/Application Support/tapelib/tapelib-bridge.json`] : []),
+      ...(process?.env?.XDG_RUNTIME_DIR ? [`${process.env.XDG_RUNTIME_DIR}/tapelib-bridge.json`] : [])
+    ];
+    for (const p of candidates) {
+      try {
+        const entry = await uxpFs.getEntryWithUrl(`file://${p}`);
+        const raw = await entry.read();
+        const info = JSON.parse(raw);
+        if (info.http_url && info.token) {
+          state.baseUrl = info.http_url.replace(/\/+$/, '');
+          state.token = info.token;
+          $('bridge-url').value = state.baseUrl;
+          $('bridge-token').value = state.token;
+          log(`Auto-discovered Tapelib bridge at ${state.baseUrl}`);
+          await refreshAll();
+          return;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+  } catch {
+    // Browser preview or non-UXP environment: user can enter URL & token manually.
+  }
+})();

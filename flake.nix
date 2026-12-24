@@ -7,7 +7,7 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system (import nixpkgs { inherit system; }));
     in
     {
@@ -27,7 +27,14 @@
           spec = ./crates/tapelib-testkit/cards/photo-video-recycled.toml;
         };
 
-        # Phase 0 evidence scripts (run by the user on real hardware, read-only on sources).
+        # Phase 0.11: needs a filmcraft-cli built from source (not in nixpkgs), passed by path.
+        filmcraft-roundtrip = pkgs.writeShellApplication {
+          name = "filmcraft-roundtrip";
+          runtimeInputs = with pkgs; [ jq gawk coreutils self.packages.${system}.tapelib-roundtrip ];
+          text = builtins.readFile ./nix/scripts/filmcraft-roundtrip.sh;
+        };
+      } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        # Phase 0 evidence scripts (run by the user on real Linux hardware, read-only on sources).
         image-card = pkgs.writeShellApplication {
           name = "image-card";
           runtimeInputs = with pkgs; [
@@ -44,13 +51,6 @@
           text = builtins.readFile ./nix/scripts/image-card.sh;
         };
 
-        # Phase 0.11: needs a filmcraft-cli built from source (not in nixpkgs), passed by path.
-        filmcraft-roundtrip = pkgs.writeShellApplication {
-          name = "filmcraft-roundtrip";
-          runtimeInputs = with pkgs; [ jq gawk coreutils self.packages.${system}.tapelib-roundtrip ];
-          text = builtins.readFile ./nix/scripts/filmcraft-roundtrip.sh;
-        };
-
         probe-zfs = pkgs.writeShellApplication {
           name = "probe-zfs";
           runtimeInputs = with pkgs; [ jq coreutils gawk diffutils e2fsprogs b3sum ];
@@ -59,11 +59,19 @@
       });
 
       apps = forAllSystems (system: pkgs:
-        nixpkgs.lib.genAttrs [ "image-card" "probe-zfs" "filmcraft-roundtrip" "tapelib-fixtures" "tapelib-testkit" "tapelib-matrix" "tapelib-proxybench" "tapelib-roundtrip" ] (name: {
+        nixpkgs.lib.genAttrs (
+          [ "filmcraft-roundtrip" "tapelib-fixtures" "tapelib-testkit" "tapelib-matrix" "tapelib-proxybench" "tapelib-roundtrip" ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ "image-card" "probe-zfs" ]
+        ) (name: {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
           meta.description = "tapelib Phase 0 evidence tool: ${name}";
         }) // {
+          tapelib = {
+            type = "app";
+            program = nixpkgs.lib.getExe self.packages.${system}.tapelib;
+            meta.description = "tapelib CLI, ingest, proxy, and render tool";
+          };
           tapelib-desktop = {
             type = "app";
             program = nixpkgs.lib.getExe self.packages.${system}.tapelib-desktop;
@@ -72,7 +80,9 @@
         });
 
       checks = forAllSystems (system: pkgs: {
-        inherit (self.packages.${system}) tapelib-fixtures tapelib-testkit tapelib card-images tapelib-matrix tapelib-proxybench tapelib-roundtrip image-card;
+        inherit (self.packages.${system}) tapelib-fixtures tapelib-testkit tapelib card-images tapelib-matrix tapelib-proxybench tapelib-roundtrip;
+      } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        inherit (self.packages.${system}) image-card;
         image-card-vm = import ./nix/tests/image-card.nix {
           inherit pkgs;
           imageCard = self.packages.${system}.image-card;
@@ -216,7 +226,7 @@
           ];
         in
         {
-          default = pkgs.mkShell {
+          default = pkgs.mkShell ({
             packages = with pkgs; [
               # Rust toolchain, pinned through flake.lock
               cargo
@@ -230,18 +240,18 @@
               cargo-sweep # prune stale artifacts: target/ otherwise only grows
               pkg-config
               jq
-              dbus # dbus-daemon for the desktop-notification test
               # Web UI (apps/tapelib-web) and its Playwright e2e tests
               nodejs_22
-            ] ++ gstLibs ++ oracles;
+            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.dbus ] ++ gstLibs ++ oracles;
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
             PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
-
-            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-          };
+          });
 
           desktop = let
-            guiLibs = with pkgs; [
+            isLinux = pkgs.stdenv.hostPlatform.isLinux;
+            guiLibs = pkgs.lib.optionals isLinux (with pkgs; [
               fontconfig
               freetype
               libxkbcommon
@@ -249,9 +259,8 @@
               libxcb
               libx11
               vulkan-loader
-              openssl
-            ];
-          in pkgs.mkShell {
+            ]) ++ [ pkgs.openssl ];
+          in pkgs.mkShell ({
             packages = with pkgs; [
               cargo
               rustc
@@ -261,12 +270,12 @@
               cargo-deny
               pkg-config
               jq
-              dbus
-            ] ++ gstLibs ++ guiLibs;
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
+            ] ++ pkgs.lib.optionals isLinux [ pkgs.dbus ] ++ gstLibs ++ guiLibs;
             GST_PLUGIN_SYSTEM_PATH_1_0 = pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstLibs;
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-          };
+          } // pkgs.lib.optionalAttrs isLinux {
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
+          });
         });
 
       nixosModules = {

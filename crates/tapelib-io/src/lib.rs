@@ -18,9 +18,13 @@
 //!
 //! No `unsafe`: the aligned buffer is a `bytemuck` cast, `O_DIRECT` an open flag.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
 use std::io::{self, Read};
+#[cfg(target_os = "linux")]
 use std::num::NonZeroU64;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -56,6 +60,7 @@ impl UncachedRead {
 }
 
 /// Filesystems where bypassing the page cache does not mean reading the medium.
+#[cfg(target_os = "linux")]
 fn limitation(f: &File) -> Option<&'static str> {
     const TMPFS: i64 = 0x0102_1994;
     const RAMFS: i64 = 0x8584_58f6;
@@ -76,17 +81,26 @@ fn limitation(f: &File) -> Option<&'static str> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn limitation(_f: &File) -> Option<&'static str> {
+    None
+}
+
 /// Alignment and block size for `O_DIRECT` (covers 512-byte and 4 KiB logical sectors).
+#[cfg(target_os = "linux")]
 const ALIGN: usize = 4096;
 /// Bytes per read.
 const CHUNK: usize = 1 << 20;
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C, align(4096))]
 struct Block([u8; ALIGN]);
 
+#[cfg(target_os = "linux")]
 struct AlignedBuf(Vec<Block>);
 
+#[cfg(target_os = "linux")]
 impl AlignedBuf {
     fn new(bytes: usize) -> Self {
         Self(vec![Block([0; ALIGN]); bytes.div_ceil(ALIGN)])
@@ -97,6 +111,7 @@ impl AlignedBuf {
 }
 
 /// Hashes `path` from the medium.
+#[cfg(target_os = "linux")]
 pub fn hash_uncached(path: &Path) -> io::Result<UncachedRead> {
     match OpenOptions::new()
         .read(true)
@@ -121,6 +136,34 @@ pub fn hash_uncached(path: &Path) -> io::Result<UncachedRead> {
     }
 }
 
+/// Hashes `path` on non-Linux Unix platforms (e.g. macOS): syncs clean pages and reads sequentially,
+/// honestly reporting [`Method::Evicted`] (reduced guarantee compared to Linux `O_DIRECT`).
+#[cfg(not(target_os = "linux"))]
+pub fn hash_uncached(path: &Path) -> io::Result<UncachedRead> {
+    let mut f = File::open(path)?;
+    let limitation = limitation(&f);
+    let _ = rustix::fs::fsync(&f);
+    let mut buf = vec![0u8; CHUNK];
+    let mut h = MultiHasher::new();
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(UncachedRead {
+        digests: h.finish(),
+        method: Method::Evicted,
+        limitation,
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn hash_direct(mut f: File) -> io::Result<Digests> {
     let mut buf = AlignedBuf::new(CHUNK);
     let buf = buf.bytes();
@@ -138,6 +181,7 @@ fn hash_direct(mut f: File) -> io::Result<Digests> {
 }
 
 /// Reads until `buf` is full or the file ends.
+#[cfg(target_os = "linux")]
 fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -157,6 +201,7 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
+#[cfg(target_os = "linux")]
 fn hash_evicted(path: &Path) -> io::Result<UncachedRead> {
     let mut f = File::open(path)?;
     let limitation = limitation(&f);

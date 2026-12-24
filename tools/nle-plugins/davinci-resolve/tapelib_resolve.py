@@ -71,8 +71,15 @@ class BridgeClient:
     def default_discovery_path() -> Path:
         xdg = os.environ.get("XDG_RUNTIME_DIR")
         if xdg:
-            return Path(xdg) / "tapelib-bridge.json"
-        return Path(tempfile.gettempdir()) / f"tapelib-{os.getuid()}" / "tapelib-bridge.json"
+            p = Path(xdg) / "tapelib-bridge.json"
+            if p.is_file():
+                return p
+        if sys.platform == "darwin":
+            mac_p = Path.home() / "Library" / "Application Support" / "tapelib" / "tapelib-bridge.json"
+            if mac_p.is_file():
+                return mac_p
+            return mac_p
+        return Path(xdg) / "tapelib-bridge.json" if xdg else Path(tempfile.gettempdir()) / f"tapelib-{os.getuid()}" / "tapelib-bridge.json"
 
     def request(self, method: str, path: str, payload=None):
         headers = {
