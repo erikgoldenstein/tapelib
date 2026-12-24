@@ -338,6 +338,51 @@ impl Session {
             .get(&format!("/v1/contents/{content}/similar?limit={limit}"))?)
     }
 
+    pub fn fetch_clip_chapters(&self, content: ContentId) -> Result<serde_json::Value> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/chapters"))?)
+    }
+
+    pub fn fetch_clip_markers(&self, content: ContentId) -> Result<serde_json::Value> {
+        Ok(self
+            .client
+            .get(&format!("/v1/contents/{content}/markers"))?)
+    }
+
+    pub fn create_clip_marker(
+        &self,
+        content: ContentId,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        Ok(self
+            .client
+            .post_json(&format!("/v1/contents/{content}/markers"), body)?)
+    }
+
+    pub fn search_clips_json(&self, q: &str, tag: Option<&str>) -> Result<serde_json::Value> {
+        let mut path = format!("/v1/clips/search?q={}", pct_encode(q));
+        if let Some(t) = tag
+            && !t.is_empty()
+        {
+            path.push_str("&tag=");
+            path.push_str(&pct_encode(t));
+        }
+        Ok(self.client.get(&path)?)
+    }
+
+    pub fn selects(&self) -> Result<serde_json::Value> {
+        Ok(self.client.get("/v1/selects")?)
+    }
+
+    pub fn export_select_bytes(&self, reel_id: &str, format: &str) -> Result<Vec<u8>> {
+        Ok(self.client.get_bytes(&format!(
+            "/v1/selects/{}/export?format={}",
+            pct_encode(reel_id),
+            pct_encode(format)
+        ))?)
+    }
+
     pub fn fetch_proposals(&self, content: ContentId) -> Result<Vec<Proposal>> {
         Ok(self
             .client
@@ -436,7 +481,7 @@ impl Session {
     ) -> Result<Checkout> {
         let body = serde_json::json!({
             "contents": contents,
-            "target": target.map(|t| t.slug()),
+            "target": target.map(tapelib_media_gstreamer::proxy::ProxyTarget::slug),
             "recipes": (!recipes.is_empty()).then_some(recipes),
         });
         Ok(self.client.post_json("/v1/checkout", &body)?)
@@ -793,4 +838,17 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn pct_encode(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }

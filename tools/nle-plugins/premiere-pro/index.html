@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Tapelib Bridge</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="top">
+    <strong>tapelib</strong>
+    <span id="status-pill" class="pill">Disconnected</span>
+    <button id="btn-refresh" type="button">Reconnect</button>
+  </header>
+
+  <section class="card" id="connect-box">
+    <div class="row">
+      <input id="bridge-url" type="text" placeholder="http://127.0.0.1:17443" />
+      <input id="bridge-token" type="password" placeholder="Bridge Bearer token" />
+      <button id="btn-connect" type="button" class="primary">Connect</button>
+    </div>
+    <p class="hint">Auto-reads <code>tapelib-bridge.json</code> when running alongside <code>tapelib-desktop</code>.</p>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <input id="search-input" type="search" placeholder='Search (said:"..." · visual:sunset · #project)' />
+      <button id="btn-search" type="button" class="primary">Search</button>
+    </div>
+    <ul id="search-results" class="list"></ul>
+  </section>
+
+  <section class="card">
+    <h3>Select Reels</h3>
+    <ul id="selects-list" class="list"></ul>
+  </section>
+
+  <section class="card">
+    <h3>Shoots</h3>
+    <ul id="shoots-list" class="list"></ul>
+  </section>
+
+  <section class="card">
+    <h3>Render on Tapelib</h3>
+    <p class="hint">Export active sequence (FCP7 XML / OTIO) and submit for full-resolution NAS/GPU render.</p>
+    <div class="row">
+      <input id="project-path" type="text" placeholder="/tmp/sequence.xml or .otio" />
+      <button id="btn-send-project" type="button" class="primary">Send to Render</button>
+    </div>
+  </section>
+
+  <pre id="log" class="log"></pre>
+  <script src="panel.js"></script>
+</body>
+</html>

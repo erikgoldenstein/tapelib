@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "adapters/*", "tools/*"]
-exclude = ["apps/tapelib-web", "apps/tapelib-desktop", "fuzz", "tools/tapelib-analyzer-py"]
+exclude = ["apps/tapelib-web", "apps/tapelib-desktop", "fuzz", "tools/tapelib-analyzer-py", "tools/nle-plugins"]
 
 [workspace.package]
 version = "0.0.0"

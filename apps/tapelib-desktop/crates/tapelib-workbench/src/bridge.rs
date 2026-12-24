@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -206,6 +206,13 @@ fn router(state: BridgeState) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/shoots", get(shoots))
         .route("/v1/clips", get(clips))
+        .route("/v1/search", get(search_handler))
+        .route("/v1/selects", get(selects_handler))
+        .route("/v1/selects/checkout", post(select_checkout_handler))
+        .route(
+            "/v1/contents/{cid}/markers",
+            get(get_markers_handler).post(create_marker_handler),
+        )
         .route("/v1/proxies/local", get(local_proxies))
         .route("/v1/checkout", post(checkout_handler))
         .route("/v1/proxies/generate", post(generate_proxies_handler))
@@ -483,4 +490,151 @@ async fn ingest_handler(
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
     .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(report))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SearchQ {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    tag: Option<String>,
+}
+
+async fn search_handler(
+    State(st): State<BridgeState>,
+    Query(q): Query<SearchQ>,
+) -> BridgeResult<serde_json::Value> {
+    let s = session_of(&st)?;
+    let res = tokio::task::spawn_blocking(move || s.search_clips_json(&q.q, q.tag.as_deref()))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn selects_handler(State(st): State<BridgeState>) -> BridgeResult<serde_json::Value> {
+    let s = session_of(&st)?;
+    let res = tokio::task::spawn_blocking(move || s.selects())
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectCheckoutReq {
+    reel_id: String,
+    out_dir: Option<PathBuf>,
+    format: Option<String>,
+    recipes: Option<Vec<String>>,
+}
+
+async fn select_checkout_handler(
+    State(st): State<BridgeState>,
+    Json(req): Json<SelectCheckoutReq>,
+) -> BridgeResult<serde_json::Value> {
+    let s = session_of(&st)?;
+    let out_dir = req.out_dir.unwrap_or_else(|| s.cfg.proxy_dir.clone());
+    let fmt = req.format.unwrap_or_else(|| "otio".into());
+    let recipes = req.recipes.unwrap_or_else(|| {
+        vec![
+            s.cfg.proxy_recipe.clone(),
+            "h264-gop12-half".into(),
+            "h264-gop12-quarter".into(),
+        ]
+    });
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let reels = s.selects()?;
+        let reel = reels
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(req.reel_id.as_str()))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("select reel {} not found", req.reel_id))?;
+        let mut contents = Vec::new();
+        if let Some(items) = reel.get("items").and_then(|v| v.as_array()) {
+            for it in items {
+                if let Some(cs) = it.get("content_id").and_then(|v| v.as_str())
+                    && let Ok(cid) = cs.parse::<ContentId>()
+                    && !contents.contains(&cid)
+                {
+                    contents.push(cid);
+                }
+            }
+        }
+        let target = s.cfg.proxy_target;
+        let checkout = proxy::checkout_from_server_with_target(
+            &s,
+            &contents,
+            &out_dir,
+            Some(target),
+            &recipes,
+            |_| {},
+        )?;
+        let bytes = s.export_select_bytes(&req.reel_id, &fmt)?;
+        let ext = if fmt.eq_ignore_ascii_case("fcp7") || fmt.eq_ignore_ascii_case("xml") {
+            "xml"
+        } else {
+            "otio"
+        };
+        let raw_name = reel
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("selects");
+        let safe: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        std::fs::create_dir_all(&out_dir)?;
+        let timeline_path = out_dir.join(format!("{}.{ext}", safe.trim_matches('-')));
+        std::fs::write(&timeline_path, bytes)?;
+        Ok(serde_json::json!({
+            "reel": reel,
+            "timeline_path": timeline_path,
+            "checkout": checkout,
+        }))
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+async fn get_markers_handler(
+    State(st): State<BridgeState>,
+    UrlPath(cid): UrlPath<String>,
+) -> BridgeResult<serde_json::Value> {
+    let cid: ContentId = cid
+        .parse()
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "bad content id"))?;
+    let s = session_of(&st)?;
+    let res = tokio::task::spawn_blocking(move || s.fetch_clip_markers(cid))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn create_marker_handler(
+    State(st): State<BridgeState>,
+    UrlPath(cid): UrlPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> BridgeResult<serde_json::Value> {
+    let cid: ContentId = cid
+        .parse()
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "bad content id"))?;
+    let s = session_of(&st)?;
+    let res = tokio::task::spawn_blocking(move || s.create_clip_marker(cid, &body))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
 }

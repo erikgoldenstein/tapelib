@@ -1,0 +1,38 @@
+{
+  "id": "org.tapelib.premiere.bridge",
+  "name": "Tapelib Bridge",
+  "version": "1.0.0",
+  "main": "index.html",
+  "manifestVersion": 5,
+  "host": [
+    {
+      "app": "premierepro",
+      "minVersion": "24.0.0"
+    }
+  ],
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "tapelib.panel",
+      "label": {
+        "default": "Tapelib"
+      },
+      "minimumSize": {
+        "width": 280,
+        "height": 420
+      },
+      "preferredDockedSize": {
+        "width": 340,
+        "height": 640
+      }
+    }
+  ],
+  "requiredPermissions": {
+    "localFileSystem": "fullAccess",
+    "network": {
+      "domains": [
+        "http://127.0.0.1"
+      ]
+    }
+  }
+}

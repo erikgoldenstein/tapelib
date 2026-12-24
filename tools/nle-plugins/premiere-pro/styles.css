@@ -1,0 +1,20 @@
+:root {
+  color-scheme: dark;
+  font: 12px/1.4 system-ui, -apple-system, sans-serif;
+  background: #1a1a19;
+  color: #ecebe6;
+}
+body { margin: 0; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.top { display: flex; align-items: center; gap: 8px; }
+.pill { margin-left: auto; padding: 2px 7px; border-radius: 999px; background: #2c2c28; font-size: 11px; }
+.pill.ok { background: #1e4d2b; color: #b7f5c4; }
+.card { background: #232320; border: 1px solid #353530; border-radius: 7px; padding: 8px; }
+h3 { margin: 0 0 6px; font-size: 12px; color: #a8a7a0; }
+.row { display: flex; gap: 5px; flex-wrap: wrap; }
+input { flex: 1 1 110px; padding: 4px 6px; border: 1px solid #3c3c36; border-radius: 5px; background: #141413; color: #ecebe6; }
+button { padding: 4px 8px; border: 1px solid #3c3c36; border-radius: 5px; background: #2c2c28; color: #ecebe6; cursor: pointer; }
+button.primary { background: #2f5d8a; border-color: #2f5d8a; color: #fff; font-weight: 600; }
+.list { list-style: none; padding: 0; margin: 6px 0 0; display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; }
+.list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-radius: 5px; background: #1a1a19; }
+.hint { margin: 4px 0 0; color: #9a9992; font-size: 11px; }
+.log { margin: 0; padding: 6px; border-radius: 5px; background: #121211; color: #b5d2f2; font-size: 11px; max-height: 110px; overflow-y: auto; white-space: pre-wrap; }
