@@ -187,6 +187,8 @@ pub struct Archive {
     read_only: Option<String>,
     /// Sealed ingest directories found on disk with no matching journal state (kept intact).
     pub(crate) unknown_sealed: Vec<String>,
+    /// Sealed ingests recorded in the catalog whose directory or `SEALED` marker is missing on disk.
+    pub(crate) missing_sealed: BTreeSet<IngestId>,
     /// Case-folding and Unicode normalization semantics probed on `originals/`.
     pub(crate) name_semantics: seal::NameSemantics,
     /// Journal damage observed by the latest fixity run (exposed in health & metrics).
@@ -339,6 +341,7 @@ impl Archive {
             offers: BTreeMap::new(),
             read_only,
             unknown_sealed: Vec::new(),
+            missing_sealed: BTreeSet::new(),
             name_semantics,
             journal_damage: None,
             seal_changed: 0,
@@ -361,6 +364,15 @@ impl Archive {
         Ok(a)
     }
 
+    /// Returns `Err(Error::ReadOnly)` immediately if the archive is in read-only mode.
+    /// Must be called BEFORE any filesystem mutation so read-only archives never suffer side effects.
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        if let Some(why) = &self.read_only {
+            return Err(Error::ReadOnly(why.clone()));
+        }
+        Ok(())
+    }
+
     /// Validates and applies the event in an open SQLite transaction, durably appends + fsyncs
     /// to the journal, then commits SQLite.
     ///
@@ -370,9 +382,7 @@ impl Archive {
     /// - If SQLite commit fails after journal append: the archive enters read-only mode so
     ///   replay catches up on the next open.
     fn record<P: Serialize>(&mut self, kind: &str, payload: &P) -> Result<u64> {
-        if let Some(why) = &self.read_only {
-            return Err(Error::ReadOnly(why.clone()));
-        }
+        self.ensure_writable()?;
         let now = self.clock.now();
         let actor = match &self.request_actor {
             Some(r) => format!("{} for {r}", self.cfg.actor),
@@ -482,6 +492,7 @@ impl Archive {
         agent: event::AgentClock,
         read_only: bool,
     ) -> Result<IngestId> {
+        self.ensure_writable()?;
         let id = IngestId::new(self.clock.now());
         let ing = Ingest::detect(id, carrier.clone(), read_only)?;
         self.record(
@@ -540,6 +551,7 @@ impl Archive {
         walk: WalkAccounting,
         collisions: Vec<Vec<Vec<u8>>>,
     ) -> Result<()> {
+        self.ensure_writable()?;
         if !collisions.is_empty()
             && (self.name_semantics.folds_case || self.name_semantics.normalizes_unicode)
         {
@@ -590,6 +602,11 @@ impl Archive {
         let Some(h) = self.catalog.holder(c)? else {
             return Ok(None);
         };
+        if self.missing_sealed.contains(&h.ingest)
+            || !self.originals().join(&h.dir).join("SEALED").is_file()
+        {
+            return Ok(None);
+        }
         let facts = self.catalog.facts(Some(&[c]))?;
         let here = facts
             .current_copies(c, self.clock.now())
@@ -630,6 +647,7 @@ impl Archive {
         files: Vec<Offered>,
         append: bool,
     ) -> Result<Vec<ContentId>> {
+        self.ensure_writable()?;
         if !matches!(self.open.get(&id), Some(Open::Scanned(_))) {
             return Err(Error::WrongState {
                 id,
@@ -727,6 +745,7 @@ impl Archive {
 
     /// `ingest.staged`: every readable file is either held already or complete in staging.
     pub fn staged(&mut self, id: IngestId) -> Result<Manifest> {
+        self.ensure_writable()?;
         let Some(files) = self.offers.get(&id).cloned() else {
             return Err(Error::WrongState {
                 id,
@@ -813,6 +832,7 @@ impl Archive {
     /// Prepares an ingest verification under the archive lock: checks state, persists source
     /// evidence durably, and collects the staged object paths to hash outside the lock.
     pub fn plan_verify(&mut self, id: IngestId, source: &SourceEvidence) -> Result<VerifyPlan> {
+        self.ensure_writable()?;
         let Some(Open::Staged(st)) = self.open.get(&id) else {
             return Err(Error::WrongState {
                 id,
@@ -978,8 +998,19 @@ impl Archive {
                 self.recovery_notes.push(format!("resumed {id} at staged"));
                 continue;
             }
-            // Verified: staged contents are re-read again before use (S2.3).
-            let ev: SourceEvidence = fs::read(self.ingest_state_dir(id).join("evidence.json"))
+            // Verified: staged/published contents are re-read again before use (S2.3).
+            // If a restored journal stops at `ingest.verified` without `staging/ingests/<id>/evidence.json`,
+            // AND a `SEALED` directory for this ingest already exists on disk, do NOT synthesize empty
+            // source evidence and fail the ingest terminally — leave it for `finish_interrupted_seals`
+            // so `tape adopt-sealed` can validate the sealed folder on disk and complete it.
+            let evidence_path = self.ingest_state_dir(id).join("evidence.json");
+            if !evidence_path.is_file() && self.existing_sealed_dir(id).is_some() {
+                self.recovery_notes.push(format!(
+                    "{id}: verified in journal without staging evidence, sealed directory present on disk (deferred to adoption)"
+                ));
+                continue;
+            }
+            let ev: SourceEvidence = fs::read(&evidence_path)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
@@ -1003,10 +1034,15 @@ impl Archive {
         ev: &SourceEvidence,
     ) -> Result<()> {
         // Same checks as `verify`, without journaling a second `ingest.verified`.
+        // CRITICAL: when a published or `.sealing-*` directory already exists on disk for this
+        // ingest, ALWAYS hash the actual published/sealing file paths rather than preferring
+        // `staging/objects/` — otherwise a corrupted original would be hidden by an intact staged copy.
+        let dir_exists = self.has_ingest_dir_on_disk(id);
         let mut e = Evidence {
             uncached: ev.uncached,
             ..Evidence::default()
         };
+        let mut failed_contents: BTreeSet<ContentId> = BTreeSet::new();
         for f in st
             .state()
             .manifest
@@ -1015,15 +1051,26 @@ impl Archive {
             .filter(|f| f.stored == Some(Stored::Here))
         {
             let Some(c) = f.content else { continue };
-            let p = self.object(c);
-            let p = if p.exists() {
-                p
+            let target_path = self.sealing_path(id, &f.path);
+            let p = if dir_exists || target_path.exists() {
+                target_path
             } else {
-                self.sealing_path(id, &f.path)
+                self.object(c)
             };
-            if let Ok(r) = hash_uncached(&p) {
-                e.uncached &= r.is_guaranteed();
-                e.store_reread.insert(c, r.digests.id);
+            match hash_uncached(&p) {
+                Ok(r) => {
+                    e.uncached &= r.is_guaranteed();
+                    if r.digests.id != c {
+                        failed_contents.insert(c);
+                        e.store_reread.insert(c, r.digests.id);
+                    } else if !failed_contents.contains(&c) {
+                        e.store_reread.insert(c, r.digests.id);
+                    }
+                }
+                Err(_) => {
+                    failed_contents.insert(c);
+                    e.store_reread.remove(&c);
+                }
             }
         }
         e.source_reread = ev.reread.iter().cloned().collect();
@@ -1249,6 +1296,7 @@ impl Archive {
         home_ingest: Option<IngestId>,
         level_at_home: tapelib_core::protection::Level,
     ) -> Result<()> {
+        self.ensure_writable()?;
         let row = self.catalog.ingest(id)?.ok_or(Error::UnknownIngest(id))?;
         let dir = row.dir.ok_or(Error::WrongState {
             id,
@@ -1259,33 +1307,26 @@ impl Archive {
         // Contents this ingest only refers to (held by an earlier ingest) do not hold it back:
         // the same card ingested twice is reclaimed newest first.
         let here = self.catalog.manifest(id)?;
-        let held_here = |c: &ContentId| {
-            self.catalog
-                .holder(*c)
-                .ok()
-                .flatten()
-                .is_some_and(|h| h.ingest == id)
-        };
-        let others_need = here
-            .files
-            .iter()
-            .filter_map(|f| f.content)
-            .filter(held_here)
-            .any(|c| {
-                self.catalog
-                    .occurrences_of(c)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|(i, _)| {
-                        *i != id.to_string()
-                            && self
-                                .catalog
-                                .ingest(i.parse().unwrap_or(id))
-                                .ok()
-                                .flatten()
-                                .is_some_and(|r| r.state == "sealed")
-                    })
-            });
+        let mut others_need = false;
+        for c in here.files.iter().filter_map(|f| f.content) {
+            if self.catalog.holder(c)?.is_some_and(|h| h.ingest == id) {
+                for (other_id, _) in self.catalog.occurrences_of(c)? {
+                    if other_id != id.to_string()
+                        && let Ok(oid) = other_id.parse()
+                        && self
+                            .catalog
+                            .ingest(oid)?
+                            .is_some_and(|r| r.state == "sealed")
+                    {
+                        others_need = true;
+                        break;
+                    }
+                }
+                if others_need {
+                    break;
+                }
+            }
+        }
         if others_need {
             return Err(Error::StillReferenced(id));
         }
@@ -1352,11 +1393,15 @@ impl tapelib_ports::Source for SealedIngestSource {
 }
 
 impl Archive {
-    /// Signs every hash list exported from now on (and exports + signs one now).
+    /// Signs every hash list exported from now on (and exports + signs one now if writable).
     pub fn set_signing_key(&mut self, key: PathBuf) -> Result<()> {
         sign::public_of(&key)?;
         self.signing_key = Some(key);
-        self.export_hash_list().map(|_| ())
+        if self.read_only.is_none() {
+            self.export_hash_list().map(|_| ())
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn signing_key(&self) -> Option<&Path> {
