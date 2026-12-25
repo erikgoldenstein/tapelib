@@ -162,8 +162,6 @@ pub struct FixityPlan {
     ingests: Vec<IngestCheck>,
     /// Last re-hash per content at this location.
     hashed: BTreeMap<ContentId, Timestamp>,
-    /// Historical superseded stored paths audited during `everything` runs (`tape verify --all`).
-    historical_paths: Vec<(ContentId, PathBuf)>,
     /// Journal directory and the last entry to verify the chain up to (with the seal check).
     journal: Option<(PathBuf, tapelib_journal::Checkpoint)>,
 }
@@ -188,8 +186,6 @@ pub struct FixityOutcome {
     /// Seal check: unchanged (content, holder) and changed (content, path).
     seal: Option<(Vec<(ContentId, IngestId)>, Vec<(ContentId, String)>)>,
     batches: Vec<Batch>,
-    /// Damaged historical (superseded-ingest) copies found during `everything` runs.
-    historical_failed: Vec<(ContentId, String)>,
     /// Journal chain check: the seq verified, or the damage found.
     journal: Option<std::result::Result<u64, String>>,
 }
@@ -281,7 +277,6 @@ impl FixityPlan {
             items,
             ingests,
             hashed,
-            historical_paths,
             journal,
         } = self;
         let journal = journal.map(
@@ -409,33 +404,11 @@ impl FixityPlan {
             pick.dedup_by_key(|i| i.content);
             batches.push(rehash_items(Method::Sample, "", &pick));
         }
-        let mut historical_failed = Vec::new();
-        for (c, path) in &historical_paths {
-            match hash_uncached(path) {
-                Ok(r) if r.digests.id == *c => {}
-                Ok(r) => historical_failed.push((
-                    *c,
-                    format!(
-                        "historical copy {}: hashes to {} (run `tape repair`)",
-                        path.display(),
-                        r.digests.id
-                    ),
-                )),
-                Err(e) => historical_failed.push((
-                    *c,
-                    format!(
-                        "historical copy {}: {e} (run `tape repair`)",
-                        path.display()
-                    ),
-                )),
-            }
-        }
         FixityOutcome {
             now,
             policy,
             seal,
             batches,
-            historical_failed,
             journal,
         }
     }
@@ -700,7 +673,6 @@ impl Archive {
             .map(|(c, h)| (c, h.ingest))
             .collect();
 
-        let mut active_path_set: BTreeSet<PathBuf> = BTreeSet::new();
         for (c, h) in stored_rows {
             let idx = if let Some(i) = ingest_index.get(&h.dir) {
                 *i
@@ -722,7 +694,6 @@ impl Archive {
                 .join(&h.dir)
                 .join("files")
                 .join(std::ffi::OsStr::from_bytes(&h.path));
-            active_path_set.insert(full_path.clone());
             let sp = StoredPath {
                 path: full_path,
                 rel: baseline_key(&h.path),
@@ -738,19 +709,6 @@ impl Archive {
                 .paths
                 .push(sp);
         }
-        let mut historical_paths = Vec::new();
-        if o.everything {
-            for (c, h) in self.catalog.all_sealed_stored_paths()? {
-                let full_path = self
-                    .originals()
-                    .join(&h.dir)
-                    .join("files")
-                    .join(std::ffi::OsStr::from_bytes(&h.path));
-                if !active_path_set.contains(&full_path) {
-                    historical_paths.push((c, full_path));
-                }
-            }
-        }
         let items: Vec<Item> = by_content.into_values().collect();
         Ok(FixityPlan {
             now: self.now(),
@@ -759,7 +717,6 @@ impl Archive {
             items,
             ingests,
             hashed: self.last_rehash(&self.cfg.location.id)?,
-            historical_paths,
             journal: if o.seal_check {
                 self.journal
                     .checkpoint()
@@ -870,7 +827,6 @@ impl Archive {
                 })?;
             }
         }
-        report.failed.extend(out.historical_failed);
         let hashed = self.last_rehash(&loc)?;
         report.overdue = self
             .catalog
@@ -951,6 +907,52 @@ impl Archive {
             write_durable(&dir, "hashlist.pub", public.as_bytes()).map_err(io_at(&dir))?;
         }
         Ok(dir.join("hashlist.b3"))
+    }
+
+    /// Physical audit of historical (superseded-ingest) stored occurrences across all sealed
+    /// ingests. Active holder copies are covered by [`Archive::fixity`]; this catches damage left
+    /// behind in older ingests that would otherwise cause `tape replicate` to skip them, and
+    /// directs operators to [`Archive::repair`] (which repairs both active and historical paths).
+    pub fn audit_historical_copies(&self) -> Result<Vec<(ContentId, String)>> {
+        let mut active_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for (_, h) in self.catalog.sealed_stored_paths()? {
+            active_paths.insert(
+                self.originals()
+                    .join(&h.dir)
+                    .join("files")
+                    .join(std::ffi::OsStr::from_bytes(&h.path)),
+            );
+        }
+        let mut failed = Vec::new();
+        for (c, h) in self.catalog.all_sealed_stored_paths()? {
+            let path = self
+                .originals()
+                .join(&h.dir)
+                .join("files")
+                .join(std::ffi::OsStr::from_bytes(&h.path));
+            if active_paths.contains(&path) {
+                continue;
+            }
+            match hash_uncached(&path) {
+                Ok(r) if r.digests.id == c => {}
+                Ok(r) => failed.push((
+                    c,
+                    format!(
+                        "historical copy {}: hashes to {} (run `tape repair`)",
+                        path.display(),
+                        r.digests.id
+                    ),
+                )),
+                Err(e) => failed.push((
+                    c,
+                    format!(
+                        "historical copy {}: {e} (run `tape repair`)",
+                        path.display()
+                    ),
+                )),
+            }
+        }
+        Ok(failed)
     }
 
     /// Replaces every stored sealed path of `c` (including hard-linked duplicate paths within

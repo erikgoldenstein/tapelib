@@ -2535,22 +2535,19 @@ fn round3_2c_historical_repair_and_samesize_destination_repair() {
     );
     let _s2 = ingest(&mut a, &card);
 
-    // Full verify diagnoses the damaged historical copy in ingest 1!
-    let diag = a
-        .fixity(&tapelib_store::fixity::Policy::default(), &all_opts)
-        .unwrap();
+    // Physical historical audit diagnoses the damaged historical copy in ingest 1!
+    let hist = a.audit_historical_copies().unwrap();
     assert!(
-        diag.failed
-            .iter()
+        hist.iter()
             .any(|(fc, msg)| *fc == c && msg.contains("historical copy")),
-        "verify --all must diagnose historical corruption: {:?}",
-        diag.failed
+        "audit_historical_copies must diagnose historical corruption: {hist:?}"
     );
 
     // Ordinary `repair` fixes BOTH ingest 1 (historical) and ingest 2 (current holder)!
     let good_src = card_dir.join("DCIM/100/A_00.MOV");
     a.repair(c, &good_src).unwrap();
     assert_eq!(fs::read(&orig1).unwrap(), good_bytes);
+    assert!(a.audit_historical_copies().unwrap().is_empty());
     drop(a);
 
     // Replicate now succeeds cleanly!

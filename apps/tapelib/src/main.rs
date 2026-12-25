@@ -488,15 +488,24 @@ fn run(cli: Cli) -> R {
                     everything: all,
                 },
             )?;
+            let historical = if all {
+                a.audit_historical_copies()?
+            } else {
+                Vec::new()
+            };
             print(&r);
+            for (c, msg) in &historical {
+                eprintln!("tape: {c}: {msg}");
+            }
             if let Some(why) = &r.journal_damage {
                 return Err(format!("the journal chain does not verify: {why}").into());
             }
-            if !r.failed.is_empty() {
+            if !r.failed.is_empty() || !historical.is_empty() {
                 // One content can fail several checks (seal check and re-hash).
                 let n = r
                     .failed
                     .iter()
+                    .chain(historical.iter())
                     .map(|f| f.0)
                     .collect::<std::collections::BTreeSet<_>>()
                     .len();
