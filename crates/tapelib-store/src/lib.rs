@@ -112,6 +112,15 @@ pub enum Error {
         content: ContentId,
         copy_id: Option<CopyId>,
     },
+    #[error(
+        "refusing stale verification for {location} ({content}): generation {incoming_generation} is older than recorded generation {current_generation}"
+    )]
+    StaleVerification {
+        location: String,
+        content: ContentId,
+        incoming_generation: String,
+        current_generation: String,
+    },
     #[error("another process holds the archive lock at {0}")]
     Locked(PathBuf),
     #[error("failpoint {0} triggered")]
@@ -170,6 +179,28 @@ fn save_runtime_policy(root: &Path, cfg: &Config) -> Result<()> {
     write_durable(&dir, "runtime_policy.json", &bytes).map_err(io_at(&dir))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PayloadHashCacheKey {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_s: i64,
+    mtime_ns: i64,
+    ctime_s: i64,
+    ctime_ns: i64,
+    mode: u32,
+    expected: ContentId,
+}
+
+fn payload_hash_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<PayloadHashCacheKey, bool>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PayloadHashCacheKey, bool>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn path_intact_on_disk(
     root: &Path,
     dir_baselines: &mut BTreeMap<String, Option<BTreeMap<String, fixity::Stat>>>,
@@ -178,7 +209,7 @@ fn path_intact_on_disk(
     full_path: &Path,
     expected: ContentId,
 ) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let Ok(meta) = fs::metadata(full_path) else {
         return false;
@@ -201,10 +232,44 @@ fn path_intact_on_disk(
     });
     let writable = meta.permissions().mode() & 0o222 != 0;
     // Fast path: untouched read-only file matching its seal baseline (inode, size, mtime).
-    // Suspect path: baseline changed or file became writable -> re-hash uncached on the fly so
-    // equal-size replacements can never inherit prior verification credit!
-    if baseline_ok == Some(false) || writable {
-        return hash_uncached(full_path).is_ok_and(|r| r.digests.id == expected);
+    // Suspect or unverified-baseline path: baseline missing/changed or file became writable ->
+    // verify uncached BLAKE3 (memoized by full stat+ctime+inode tuple so repeated level queries
+    // against a damaged or unbaselined large clip do not re-read hundreds of MB on every call).
+    if baseline_ok != Some(true) || writable {
+        let cache_key = PayloadHashCacheKey {
+            path: full_path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_s: meta.mtime(),
+            mtime_ns: meta.mtime_nsec(),
+            ctime_s: meta.ctime(),
+            ctime_ns: meta.ctime_nsec(),
+            mode: meta.mode(),
+            expected,
+        };
+        if let Ok(guard) = payload_hash_cache().lock()
+            && let Some(&cached) = guard.get(&cache_key)
+        {
+            return cached;
+        }
+        let ok = hash_uncached(full_path).is_ok_and(|r| r.digests.id == expected);
+        // Always cache negative (damaged) outcomes (fail-safe; repair replaces the inode).
+        // Cache positive outcomes only for read-only files whose ctime is at least 1s old so
+        // rapid same-tick in-place mutations in tests cannot hit a stale positive entry.
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let cache_positive = !writable && now_s.saturating_sub(meta.ctime()) >= 1;
+        if (!ok || cache_positive)
+            && let Ok(mut guard) = payload_hash_cache().lock()
+        {
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(cache_key, ok);
+        }
+        return ok;
     }
     true
 }
@@ -503,6 +568,18 @@ impl Archive {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::Locked(lock_path.clone()))?;
 
+        // If this root was restored from a generation-based backup (`CURRENT` exists), promote
+        // it atomically to a writable primary archive BEFORE opening the journal so `<root>/journal/`
+        // is the single authoritative writable head and later backups never read a stale `CURRENT`.
+        let mut notes = Vec::new();
+        if let Some(promoted_gen) =
+            generations::promote_replica_to_primary(&cfg.root).map_err(io_at(&cfg.root))?
+        {
+            notes.push(format!(
+                "promoted restored generation {promoted_gen} to writable primary (CURRENT retired to generations/PROMOTED_FROM)"
+            ));
+        }
+
         // One pass over the journal: verify it from the catalog's checkpoint (or from the
         // start) and catch the catalog up in the same walk. Opening thus costs what was
         // written since the last run, not the whole history; the prefix is verified on a
@@ -510,7 +587,6 @@ impl Archive {
         let jdir = Self::journal_dir(&cfg.root);
         let db = cfg.root.join("catalog/catalog.db");
         let mut catalog = Catalog::open(&db)?;
-        let mut notes = Vec::new();
         let cp = catalog.checkpoint()?;
         let (journal, rec, applied) = match open_journal(&jdir, &mut catalog, cp.as_ref()) {
             Err(Error::Journal(tapelib_journal::Error::Checkpoint(why))) => {
@@ -705,11 +781,14 @@ impl Archive {
 
     /// Records verification results (seal read-back, fixity, verifier reports).
     ///
-    /// Enforces physical copy lifecycle invariant I5:
+    /// Enforces physical copy lifecycle invariant I5 and generation ordering:
     /// - A verification naming an explicit `copy_id` that is already `Retired` is refused.
-    /// - A delayed `Method::Copy` positive report for a location whose copy of that content was
-    ///   retired (with no active re-acquired incarnation) is refused; genuine re-acquisition must
-    ///   supply fresh uncached verification (`Method::Full`, `Method::Drill`, or `Method::ReadBack`).
+    /// - A positive report without a fresh explicit `copy_id` (regardless of method, including
+    ///   `Method::Full`), or any `Method::Copy` positive report, for a location whose copy of that
+    ///   content was retired (with no active incarnation) is refused; genuine re-acquisition must
+    ///   supply a fresh explicit `copy_id` and uncached verification (`Full`/`Drill`/`ReadBack`).
+    /// - A verification naming an older replication generation than already recorded for
+    ///   `(content, location)` is refused with [`Error::StaleVerification`].
     pub fn record_verification(&mut self, v: &event::Verification) -> Result<()> {
         if v.ok.is_empty() && v.failed.is_empty() {
             return Ok(());
@@ -724,26 +803,56 @@ impl Archive {
                 copy_id: Some(cid_copy),
             });
         }
-        if v.method == event::Method::Copy && !v.ok.is_empty() {
+        let in_gen_seq = v.generation.as_deref().and_then(generations::parse_gen_seq);
+        let need_location_scan = !v.ok.is_empty() || in_gen_seq.is_some();
+        if need_location_scan {
             let rows = self.catalog.copies_at_location(&v.location)?;
             let mut active: BTreeSet<ContentId> = BTreeSet::new();
             let mut retired: BTreeMap<ContentId, CopyId> = BTreeMap::new();
+            let mut max_gen: BTreeMap<ContentId, (u64, String)> = BTreeMap::new();
             for row in rows {
+                if let Some(ref g) = row.generation
+                    && let Some(gseq) = generations::parse_gen_seq(g)
+                {
+                    let replace = max_gen
+                        .get(&row.content)
+                        .is_none_or(|(prev, _)| gseq > *prev);
+                    if replace {
+                        max_gen.insert(row.content, (gseq, g.clone()));
+                    }
+                }
                 if row.state == CopyState::Retired {
                     retired.insert(row.content, row.copy_id);
                 } else {
                     active.insert(row.content);
                 }
             }
-            for &c in &v.ok {
-                if !active.contains(&c)
-                    && let Some(&ret_id) = retired.get(&c)
-                {
-                    return Err(Error::CopyRetired {
-                        location: v.location.clone(),
-                        content: c,
-                        copy_id: Some(ret_id),
-                    });
+            if let (Some(in_seq), Some(in_gen)) = (in_gen_seq, v.generation.as_deref()) {
+                for &c in v.ok.iter().chain(v.failed.iter()) {
+                    if let Some((cur_seq, cur_gen)) = max_gen.get(&c)
+                        && in_seq < *cur_seq
+                    {
+                        return Err(Error::StaleVerification {
+                            location: v.location.clone(),
+                            content: c,
+                            incoming_generation: in_gen.to_owned(),
+                            current_generation: cur_gen.clone(),
+                        });
+                    }
+                }
+            }
+            if !v.ok.is_empty() {
+                for &c in &v.ok {
+                    if !active.contains(&c)
+                        && let Some(&ret_id) = retired.get(&c)
+                        && (v.copy_id.is_none() || v.method == event::Method::Copy)
+                    {
+                        return Err(Error::CopyRetired {
+                            location: v.location.clone(),
+                            content: c,
+                            copy_id: Some(ret_id),
+                        });
+                    }
                 }
             }
         }
@@ -1302,6 +1411,33 @@ impl Archive {
             },
         )?;
         Ok(level)
+    }
+
+    /// Explicitly records that `content`'s original bytes are permanently lost at this archive
+    /// location (`content.lost`, ADR 0017). Retires any active local copy and lets subsequent
+    /// replication generations acknowledge the loss explicitly so fresh backups of healthy footage
+    /// can proceed.
+    pub fn declare_loss(&mut self, content: ContentId, reason: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(Error::BadPath(
+                "declare-loss requires a non-empty --reason".into(),
+            ));
+        }
+        let actor = self.cfg.actor.clone();
+        let location = self.cfg.location.id.clone();
+        self.record(
+            kind::CONTENT_LOST,
+            &event::ContentLost {
+                content,
+                location,
+                reason: reason.to_owned(),
+                actor,
+            },
+        )?;
+        let _ = self.export_hash_list();
+        Ok(())
     }
 
     /// S2.3: rebuild open ingests from the catalog (a projection of the journal).

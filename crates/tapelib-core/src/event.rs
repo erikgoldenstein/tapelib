@@ -18,6 +18,8 @@ pub mod kind {
     pub const VERIFICATION: &str = "verification";
     /// Explicit retirement of one or more physical copy incarnations (reclaim, replacement, loss).
     pub const COPY_RETIRED: &str = "copy.retired";
+    /// Explicit operator declaration that a content's original bytes are permanently lost.
+    pub const CONTENT_LOST: &str = "content.lost";
     pub const CAPABILITIES: &str = "store.capabilities";
     pub const OVERRIDE: &str = "override.format";
     /// A travel-store ingest whose bytes were removed after home reached `SafeToFormat`.
@@ -56,6 +58,7 @@ pub mod kind {
         FAILED,
         VERIFICATION,
         COPY_RETIRED,
+        CONTENT_LOST,
         CAPABILITIES,
         OVERRIDE,
         RECLAIMED,
@@ -256,6 +259,18 @@ pub struct CopyRetired {
     /// Why the copies were retired (`reclaim`, `reclaim-gone`, `replaced`).
     pub reason: String,
     pub tool: String,
+}
+
+/// Explicit operator declaration that a content's original bytes are permanently lost at a
+/// location (`content.lost`, ADR 0017). Retires any active copy at that location and records the
+/// loss durably so future backup generations can proceed without silently ignoring missing bytes.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentLost {
+    pub content: ContentId,
+    pub location: String,
+    pub reason: String,
+    pub actor: String,
 }
 
 /// One batch of verification results at one location (spec §5 `Verification`, ADR 0017).

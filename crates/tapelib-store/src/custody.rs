@@ -68,9 +68,23 @@ impl ArchiveWriter {
         )?)
     }
 
-    /// Rebuilds `<root>/catalog/catalog.db` from `<root>/journal/` under exclusive ownership.
+    /// Explicitly promotes a restored generation-based replica into a writable primary archive
+    /// under exclusive archive ownership (retiring `CURRENT` to `generations/PROMOTED_FROM`).
+    pub fn promote(&self) -> Result<Option<String>> {
+        crate::generations::promote_replica_to_primary(&self.root).map_err(io_at(&self.root))
+    }
+
+    /// Rebuilds `<root>/catalog/catalog.db` from the authoritative journal (`generations/<CURRENT>/journal/`
+    /// on a generation-based replica, or `<root>/journal/` on a primary archive) under exclusive ownership.
     pub fn rebuild_catalog(&self, replace: bool) -> Result<u64> {
-        let jdir = Archive::journal_dir(&self.root);
+        let jdir = if let Some(cg) =
+            crate::generations::resolve_current(&self.root).map_err(io_at(&self.root))?
+        {
+            cg.verify_journal().map_err(io_at(&cg.dir))?;
+            cg.journal_dir()
+        } else {
+            Archive::journal_dir(&self.root)
+        };
         let cat_dir = self.root.join("catalog");
         tapelib_io::durable::create_dir_all_durable(&cat_dir).map_err(io_at(&cat_dir))?;
         let db = cat_dir.join("catalog.db");
@@ -108,15 +122,23 @@ pub struct ArchiveReader {
 
 impl ArchiveReader {
     /// Opens a read-only view of an archive using an already-resolved local location and policy.
+    ///
+    /// Performs the same structural health checks as [`Archive::open`] so offline commands
+    /// (`tape import release`, `tape whereis`) never trust a stale catalog, damaged journal,
+    /// missing sealed directory, or unknown sealed ingest on disk (I4, I10, I12).
     pub fn open(root: &Path, local_location: impl Into<String>, policy: Policy) -> Result<Self> {
         let db = root.join("catalog/catalog.db");
         let catalog = Catalog::open_read_only(&db)?;
         let mut missing_sealed = BTreeSet::new();
-        let mut read_only_reason = None;
+        let mut sealed_dirs = BTreeSet::new();
+        let mut read_only_reason: Option<String> = None;
         for row in catalog.ingests()? {
             if row.state == "sealed"
                 && let Ok(id) = row.id.parse::<IngestId>()
             {
+                if let Some(rel) = row.dir.as_deref() {
+                    sealed_dirs.insert(rel.to_owned());
+                }
                 let ok = row.dir.as_deref().is_some_and(|rel| {
                     let dir = root.join("originals").join(rel);
                     dir.is_dir() && dir.join("SEALED").is_file()
@@ -128,6 +150,75 @@ impl ArchiveReader {
                             Some(format!("missing sealed ingest directory on disk for {id}"));
                     }
                 }
+            }
+        }
+        // Verify authoritative journal integrity and exact catalog checkpoint parity.
+        if read_only_reason.is_none() {
+            let jdir_res: std::io::Result<PathBuf> = match crate::generations::resolve_current(root)
+            {
+                Ok(Some(cg)) => cg.verify_journal().map(|()| cg.journal_dir()),
+                Ok(None) => Ok(Archive::journal_dir(root)),
+                Err(e) => Err(e),
+            };
+            match jdir_res {
+                Err(e) => {
+                    read_only_reason = Some(format!("committed generation journal invalid: {e}"));
+                }
+                Ok(jdir) => match crate::generations::verify_journal_dir_strict(&jdir) {
+                    Err(e) => {
+                        read_only_reason = Some(format!("journal verification failed: {e}"));
+                    }
+                    Ok((j_entries, j_head)) => {
+                        let cat_seq = catalog.last_seq()?;
+                        let cp = catalog.checkpoint()?;
+                        let in_sync = if j_entries == 0 {
+                            cat_seq == 0
+                        } else {
+                            cat_seq == j_entries
+                                && cp
+                                    .as_ref()
+                                    .is_some_and(|c| c.seq == j_entries && c.hash == j_head)
+                        };
+                        if !in_sync {
+                            read_only_reason = Some(format!(
+                                "catalog (seq {cat_seq}) is out of sync with journal (seq {j_entries}); open the archive or run `tape rebuild-catalog --replace`"
+                            ));
+                        }
+                    }
+                },
+            }
+        }
+        // Check for unknown SEALED ingest directories on disk not recorded as sealed in the journal.
+        if read_only_reason.is_none() {
+            let mut unknown = Vec::new();
+            for group in ["ingests", "imports"] {
+                let base = root.join("originals").join(group);
+                let Ok(rd) = fs::read_dir(&base) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let dir = entry.path();
+                    if !dir.is_dir() || !dir.join("SEALED").is_file() {
+                        continue;
+                    }
+                    let Some(leaf) = dir.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if leaf.starts_with('.') {
+                        continue;
+                    }
+                    let rel = format!("{group}/{leaf}");
+                    if !sealed_dirs.contains(&rel) {
+                        unknown.push(rel);
+                    }
+                }
+            }
+            if !unknown.is_empty() {
+                unknown.sort();
+                read_only_reason = Some(format!(
+                    "unknown sealed ingest(s) on disk not in journal: {}",
+                    unknown.join(", ")
+                ));
             }
         }
         Ok(Self {

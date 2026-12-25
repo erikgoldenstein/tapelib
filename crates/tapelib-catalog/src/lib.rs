@@ -44,7 +44,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// 4: `annotation_decisions` table for durable `annotation.accepted` / `annotation.rejected` events.
 /// 5: `verification_latest.seq` orders verification updates and reclaim withdrawals by durable journal sequence.
 /// 6: `copies` lifecycle table (`CopyId`, `copy.retired`, generation binding; ADR 0017) replaces `verification_latest`.
-pub const PROJECTION: u32 = 6;
+pub const PROJECTION: u32 = 7;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -80,6 +80,13 @@ CREATE TABLE IF NOT EXISTS copies (
   authorization_id TEXT) STRICT;
 CREATE INDEX IF NOT EXISTS copies_content_loc ON copies(content, location, state);
 CREATE INDEX IF NOT EXISTS copies_loc_state ON copies(location, state);
+CREATE TABLE IF NOT EXISTS declared_losses (
+  content TEXT PRIMARY KEY,
+  location TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  at TEXT NOT NULL,
+  seq INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS capabilities (location TEXT PRIMARY KEY, body TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS overrides (seq INTEGER PRIMARY KEY, ingest TEXT NOT NULL, by TEXT NOT NULL, level TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS probes (content TEXT PRIMARY KEY, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
@@ -628,6 +635,7 @@ impl Catalog {
             ("contents", "id"),
             ("verifications", "seq, content"),
             ("copies", "copy_id"),
+            ("declared_losses", "content"),
             ("capabilities", "location"),
             ("overrides", "seq"),
             ("probes", "content"),
@@ -1263,6 +1271,23 @@ impl Catalog {
         Ok(out)
     }
 
+    /// All content IDs explicitly declared permanently lost (`content.lost`).
+    pub fn declared_losses(&self) -> Result<std::collections::BTreeSet<ContentId>> {
+        let mut st = self
+            .db
+            .prepare("SELECT content FROM declared_losses ORDER BY content")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeSet::new();
+        for row in rows {
+            let s = row?;
+            let c: ContentId = s
+                .parse()
+                .map_err(|_| Error::Invalid(format!("bad content id {s}")))?;
+            out.insert(c);
+        }
+        Ok(out)
+    }
+
     /// All copy incarnations (active and retired) for `location`.
     pub fn copies_at_location(&self, location: &str) -> Result<Vec<CopyRow>> {
         let mut st = self.db.prepare(
@@ -1487,6 +1512,13 @@ fn set_state(tx: &Transaction<'_>, id: IngestId, state: &str, at: Timestamp) -> 
     Ok(())
 }
 
+fn parse_gen_seq(id: &str) -> Option<u64> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
 fn json<T: serde::Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| Error::Invalid(e.to_string()))
 }
@@ -1624,6 +1656,22 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                 } else {
                     CopyState::Damaged.as_str()
                 };
+                if let Some(in_seq) = p.generation.as_deref().and_then(parse_gen_seq) {
+                    let mut st_gen = tx.prepare(
+                        "SELECT generation FROM copies WHERE content = ?1 AND location = ?2 AND generation IS NOT NULL",
+                    )?;
+                    let gens: Vec<String> = st_gen
+                        .query_map(params![&cid_s, &p.location], |r| r.get(0))?
+                        .collect::<std::result::Result<_, _>>()?;
+                    if gens
+                        .iter()
+                        .filter_map(|g| parse_gen_seq(g))
+                        .any(|prev| prev > in_seq)
+                    {
+                        // Stale report from an earlier generation cannot override a newer one.
+                        continue;
+                    }
+                }
                 if let Some(explicit_id) = p.copy_id {
                     let eid = explicit_id.to_string();
                     let existing: Option<(String, i64)> = tx
@@ -1711,7 +1759,9 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                                 |r| r.get::<_, i64>(0),
                             )?
                             != 0;
-                        if ok == 1 && p.method == event::Method::Copy && has_retired {
+                        if ok == 1 && has_retired {
+                            // I5: anonymous positive reports (without a fresh explicit copy_id)
+                            // can never reactivate a retired location.
                             continue;
                         }
                         let seed = format!("copy:{seq}:{}:{cid_s}", p.location);
@@ -1743,6 +1793,27 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                     Some(rc.copy_id),
                 )?;
             }
+        }
+        kind::CONTENT_LOST => {
+            let p: event::ContentLost = payload(e)?;
+            let at = ts(e.ts);
+            let seq = i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?;
+            let cid_s = p.content.to_string();
+            tx.execute(
+                "INSERT OR REPLACE INTO declared_losses(content, location, reason, actor, at, seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&cid_s, &p.location, &p.reason, &p.actor, &at, seq],
+            )?;
+            retire_active_copies(
+                tx,
+                &cid_s,
+                &p.location,
+                &at,
+                seq,
+                "declared-loss",
+                None,
+                None,
+            )?;
         }
         kind::CAPABILITIES => {
             let p: event::Capabilities = payload(e)?;

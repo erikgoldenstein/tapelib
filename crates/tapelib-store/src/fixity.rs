@@ -881,19 +881,23 @@ impl Archive {
     /// standard `b3sum -c`; paths with control/escape characters or non-UTF-8 bytes use the
     /// leading-`\` escaped format (`\\`, `\n`, `\r`, `\xHH`) decoded losslessly by `drill`.
     pub fn hash_list(&self) -> Result<String> {
+        let lost = self.catalog.declared_losses()?;
         let mut rows = self.catalog.sealed_stored_paths()?;
         if rows.is_empty() {
             rows = self.catalog.sealed_contents()?;
         }
+        rows.retain(|(c, _)| !lost.contains(c));
         Ok(format_hash_list(&rows))
     }
 
     /// Writes `fixity/hashlist.b3` (replicated with the archive; `b3sum -c` from the root).
     pub fn export_hash_list(&self) -> Result<PathBuf> {
+        let declared_lost = self.catalog.declared_losses()?;
         let mut rows = self.catalog.sealed_stored_paths()?;
         if rows.is_empty() {
             rows = self.catalog.sealed_contents()?;
         }
+        rows.retain(|(c, _)| !declared_lost.contains(c));
         let list = format_hash_list(&rows);
         let ids = format_hash_ids(&rows);
         let dir = self.fixity_dir();

@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::id::{ContentId, Digests, IngestId};
+use crate::event::RetiredCopy;
+use crate::id::{ContentId, CopyId, Digests, IngestId};
 use crate::ingest::{CarrierFacts, Manifest, Stored};
 use crate::protection::Level;
 
@@ -132,6 +133,35 @@ impl Report {
         let _ = writeln!(t, "next level:    {}", self.missing_for_next_level);
         t
     }
+}
+
+/// Request body for `POST /v1/reclaim` (typed voluntary travel-copy retirement, ADR 0017).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReclaimBody {
+    pub location: String,
+    pub contents: Vec<ContentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_id: Option<CopyId>,
+    /// `"reclaim"` (check policy first) or `"reclaim-gone"` (already deleted locally).
+    #[serde(default = "default_reclaim_reason")]
+    pub reason: String,
+    pub tool: String,
+}
+
+fn default_reclaim_reason() -> String {
+    "reclaim".into()
+}
+
+/// Response body for `POST /v1/reclaim`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReclaimResponse {
+    pub authorization_id: CopyId,
+    pub location: String,
+    pub retired: Vec<RetiredCopy>,
+    pub already_retired: bool,
+    pub remaining_level: Level,
 }
 
 /// What is missing for the next level, in words.
