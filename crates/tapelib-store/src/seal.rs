@@ -83,7 +83,7 @@ fn parse_path_json(v: &serde_json::Value) -> Result<Vec<u8>> {
     ))
 }
 
-fn parse_manifest_jsonl(id: IngestId, bytes: &[u8]) -> Result<Manifest> {
+pub(crate) fn parse_manifest_jsonl(id: IngestId, bytes: &[u8]) -> Result<Manifest> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| Error::BadPath(format!("manifest.jsonl is not UTF-8: {e}")))?;
     let mut files = Vec::new();
@@ -525,7 +525,7 @@ impl Archive {
         // The level this seal reaches, with its own read-back verifications counted.
         let here: Vec<ContentId> = first.keys().copied().collect();
         let all: Vec<ContentId> = manifest.files.iter().filter_map(|f| f.content).collect();
-        let mut facts = self.catalog.facts(Some(&all))?;
+        let mut facts = self.effective_facts(Some(&all))?;
         for c in &here {
             facts.record(&Verification {
                 location: self.cfg.location.id.clone(),
@@ -911,10 +911,10 @@ impl Archive {
         if !missing_sealed_dirs.is_empty() {
             // Do not mutate disk or run follow-ups when expected sealed originals are missing.
             self.unknown_sealed = unknown_sealed;
-            self.read_only = Some(format!(
+            self.set_read_only(Some(format!(
                 "missing sealed ingest directory(s) on disk: {}",
                 missing_sealed_dirs.join(", ")
-            ));
+            )));
             return Ok(());
         }
 
@@ -990,9 +990,9 @@ impl Archive {
         if !unknown_sealed.is_empty() {
             let joined = unknown_sealed.join(", ");
             self.unknown_sealed = unknown_sealed;
-            self.read_only = Some(format!(
+            self.set_read_only(Some(format!(
                 "unknown sealed ingest(s) on disk not in journal: {joined} (run `tape adopt-sealed` to verify and journal them)"
-            ));
+            )));
             return Ok(());
         }
         let mut exported_any_baseline = false;
@@ -1315,7 +1315,7 @@ impl Archive {
         // All candidate folders verified cleanly; clear the unknown-sealed read-only guard,
         // quarantine any redundant `.sealing-*` duplicates of validated canonical folders,
         // publish remaining `.sealing-*` dirs, enforce immutability + permissions, and journal.
-        a.read_only = None;
+        a.set_read_only(None);
         for dup in redundant_sealing_dups {
             let moved = quarantine_tree(&a.originals(), &dup).map_err(io_at(&dup))?;
             a.recovery_notes.push(format!(
@@ -1436,16 +1436,15 @@ pub(crate) struct ValidatedSealedTree {
     pub(crate) mhl_blake3: String,
 }
 
-/// Shared strict validator for an on-disk sealed ingest directory (used by interrupted-seal
-/// recovery, `adopt_sealed`, and `replicate`): validates the 3-line `SEALED` marker,
-/// `manifest.jsonl` digest, `ascmhl/` generation digest, and every `Stored::Here` file via
-/// uncached read-back.
-pub(crate) fn validate_sealed_tree(
+/// Validates `SEALED`, `manifest.jsonl`, and `ascmhl/` metadata of an on-disk sealed ingest
+/// directory without hashing payload files (used by `validate_sealed_tree` and streaming
+/// single-pass replication).
+pub(crate) fn validate_sealed_metadata(
     dir: &Path,
     id: IngestId,
     rel: &str,
     allow_empty_manifest: bool,
-) -> Result<ValidatedSealedTree> {
+) -> Result<(Manifest, String, String)> {
     let sealed_marker = fs::read_to_string(dir.join("SEALED")).map_err(io_at(dir))?;
     let (expected_manifest_b3, expected_mhl_b3) = parse_sealed_marker(&sealed_marker, id, rel)?;
 
@@ -1483,6 +1482,20 @@ pub(crate) fn validate_sealed_tree(
             "{rel}: SEALED mhl blake3 mismatch (expected {expected_mhl_b3}, got {mhl_blake3})"
         )));
     }
+    Ok((manifest, manifest_blake3, mhl_blake3))
+}
+
+/// Shared strict validator for an on-disk sealed ingest directory (used by interrupted-seal
+/// recovery and `adopt_sealed`): validates the 3-line `SEALED` marker, `manifest.jsonl` digest,
+/// `ascmhl/` generation digest, and every `Stored::Here` file via uncached read-back.
+pub(crate) fn validate_sealed_tree(
+    dir: &Path,
+    id: IngestId,
+    rel: &str,
+    allow_empty_manifest: bool,
+) -> Result<ValidatedSealedTree> {
+    let (manifest, manifest_blake3, mhl_blake3) =
+        validate_sealed_metadata(dir, id, rel, allow_empty_manifest)?;
 
     let mut here_set = BTreeSet::new();
     let mut bytes = 0u64;

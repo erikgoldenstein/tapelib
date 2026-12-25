@@ -57,6 +57,7 @@ use tapelib_ports::{Clock, Immutability};
 pub use failpoint::{ALL as FAILPOINTS, Failpoints, failpoint};
 pub use seal::{AdoptReport, AdoptedIngest, ingest_dir_name};
 pub use tapelib_core::wire::{Offered, Report, Sealed, SourceEvidence};
+pub use tapelib_journal::repair_out_of_order as repair_journal_out_of_order;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -92,6 +93,14 @@ pub enum Error {
     StillReferenced(IngestId),
     #[error("the archive is read-only: {0}")]
     ReadOnly(String),
+    #[error(
+        "refusing to reclaim {location}: {content} would drop to {level:?} (below SafeToFormat)"
+    )]
+    UnsafeReclaim {
+        location: String,
+        content: ContentId,
+        level: Level,
+    },
     #[error("another process holds the archive lock at {0}")]
     Locked(PathBuf),
     #[error("failpoint {0} triggered")]
@@ -105,6 +114,148 @@ pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
         path: path.to_owned(),
         source,
     }
+}
+
+/// Last configured runtime protection policy persisted alongside `catalog/catalog.db`
+/// so offline CLI commands (`tape whereis`, `tape import release`) evaluate the archive using
+/// the same authoritative policy and local location identity as `tapelib-server`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimePolicy {
+    pub location_id: String,
+    pub numcopies: usize,
+}
+
+impl RuntimePolicy {
+    #[must_use]
+    pub fn policy(&self) -> Policy {
+        Policy {
+            numcopies: self.numcopies,
+        }
+    }
+}
+
+/// Reads `<root>/catalog/runtime_policy.json` if present.
+pub fn load_runtime_policy(root: &Path) -> Result<Option<RuntimePolicy>> {
+    let p = root.join("catalog/runtime_policy.json");
+    match fs::read(&p) {
+        Ok(bytes) => {
+            let rp: RuntimePolicy = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::BadPath(format!("bad {}: {e}", p.display())))?;
+            Ok(Some(rp))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_at(&p)(e)),
+    }
+}
+
+fn save_runtime_policy(root: &Path, cfg: &Config) -> Result<()> {
+    let dir = root.join("catalog");
+    let rp = RuntimePolicy {
+        location_id: cfg.location.id.clone(),
+        numcopies: cfg.policy.numcopies,
+    };
+    let bytes = serde_json::to_vec_pretty(&rp)
+        .map_err(|e| Error::BadPath(format!("serialize runtime policy: {e}")))?;
+    write_durable(&dir, "runtime_policy.json", &bytes).map_err(io_at(&dir))
+}
+
+/// Checks whether EVERY active stored path of `c` in its current holder ingest exists on disk
+/// under `root/originals`, inside a `SEALED` directory, with byte size == `c.size`.
+pub fn local_payload_present(
+    catalog: &Catalog,
+    root: &Path,
+    missing_sealed: &BTreeSet<IngestId>,
+    c: ContentId,
+) -> Result<bool> {
+    let paths = catalog.stored_paths_of(c)?;
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let originals = root.join("originals");
+    let mut dir_ok: BTreeMap<&str, bool> = BTreeMap::new();
+    for h in &paths {
+        if missing_sealed.contains(&h.ingest) {
+            return Ok(false);
+        }
+        let sealed = *dir_ok
+            .entry(h.dir.as_str())
+            .or_insert_with(|| originals.join(&h.dir).join("SEALED").is_file());
+        if !sealed {
+            return Ok(false);
+        }
+        let p = originals
+            .join(&h.dir)
+            .join("files")
+            .join(std::ffi::OsStr::from_bytes(&h.path));
+        if !fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == c.size) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Reconciles catalog verification facts against actual physical availability of every stored
+/// original (including duplicate siblings, `SEALED` marker, and expected byte size) under
+/// `root/originals`. Any content missing or size-changed on disk has `local_location_id`
+/// suppressed (`ok = false`), ensuring `Archive`, `ReadPool` media routes, and offline CLI
+/// commands (`tape whereis`, `tape import release`) make identical protection decisions.
+pub fn effective_facts_for_root(
+    catalog: &Catalog,
+    root: &Path,
+    local_location_id: &str,
+    missing_sealed: &BTreeSet<IngestId>,
+    contents: Option<&[ContentId]>,
+) -> Result<tapelib_core::protection::Facts> {
+    let mut facts = catalog.facts(contents)?;
+    let suppress = |facts: &mut tapelib_core::protection::Facts, c: ContentId| {
+        facts.record(&tapelib_core::protection::Verification {
+            location: local_location_id.to_owned(),
+            content: c,
+            at: jiff::Timestamp::MAX,
+            ok: false,
+        });
+    };
+    if let Some(cs) = contents {
+        for &c in cs {
+            if !local_payload_present(catalog, root, missing_sealed, c)? {
+                suppress(&mut facts, c);
+            }
+        }
+    } else {
+        let originals = root.join("originals");
+        let mut dir_ok_cache: BTreeMap<String, bool> = BTreeMap::new();
+        let mut seen_present: BTreeMap<ContentId, bool> = BTreeMap::new();
+        for (c, h) in catalog.sealed_stored_paths()? {
+            let entry = seen_present.entry(c).or_insert(true);
+            if !*entry {
+                continue;
+            }
+            if missing_sealed.contains(&h.ingest) {
+                *entry = false;
+                continue;
+            }
+            let sealed = *dir_ok_cache
+                .entry(h.dir.clone())
+                .or_insert_with(|| originals.join(&h.dir).join("SEALED").is_file());
+            if !sealed {
+                *entry = false;
+                continue;
+            }
+            let p = originals
+                .join(&h.dir)
+                .join("files")
+                .join(std::ffi::OsStr::from_bytes(&h.path));
+            if !fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == c.size) {
+                *entry = false;
+            }
+        }
+        for (c, _) in catalog.sealed_contents()? {
+            if !seen_present.get(&c).copied().unwrap_or(false) {
+                suppress(&mut facts, c);
+            }
+        }
+    }
+    Ok(facts)
 }
 
 /// The archive's own settings.
@@ -332,6 +483,7 @@ impl Archive {
         let failpoints = Arc::new(Failpoints::default());
         let cfg_objects = cfg.root.join("staging/objects");
         let name_semantics = seal::probe_name_semantics(&cfg.root.join("originals/ingests"));
+        let shared_read_only = Arc::new(std::sync::RwLock::new(read_only.clone()));
         let mut a = Self {
             cfg,
             journal,
@@ -352,6 +504,7 @@ impl Archive {
             staging: Staging {
                 objects: cfg_objects,
                 failpoints,
+                read_only: shared_read_only,
                 locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             },
             signing_key: None,
@@ -362,7 +515,19 @@ impl Archive {
             a.declare_location()?;
             a.resume()?;
         }
+        if a.read_only.is_none() {
+            save_runtime_policy(&a.cfg.root, &a.cfg)?;
+        }
         Ok(a)
+    }
+
+    pub(crate) fn set_read_only(&mut self, reason: Option<String>) {
+        self.read_only.clone_from(&reason);
+        *self
+            .staging
+            .read_only
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reason;
     }
 
     /// Returns `Err(Error::ReadOnly)` immediately if the archive is in read-only mode.
@@ -418,14 +583,14 @@ impl Archive {
                 return Err(e.into());
             }
             Err(tapelib_catalog::ApplyWithCommitError::Persist(e)) => {
-                self.read_only = Some(format!("journal write failed: {e}"));
+                self.set_read_only(Some(format!("journal write failed: {e}")));
                 return Err(e.into());
             }
             Err(tapelib_catalog::ApplyWithCommitError::Commit { appended, source }) => {
-                self.read_only = Some(format!(
+                self.set_read_only(Some(format!(
                     "catalog commit failed after journal seq {}: {source}",
                     appended.seq
-                ));
+                )));
                 return Err(source.into());
             }
         };
@@ -607,14 +772,13 @@ impl Archive {
         Ok(())
     }
 
-    /// Whether this store has `c` sealed and currently verified here (S2.4).
+    /// Whether this store has `c` sealed, physically present (every stored path + expected size),
+    /// and currently verified here (S2.4).
     pub fn have(&self, c: ContentId) -> Result<Option<IngestId>> {
         let Some(h) = self.catalog.holder(c)? else {
             return Ok(None);
         };
-        if self.missing_sealed.contains(&h.ingest)
-            || !self.originals().join(&h.dir).join("SEALED").is_file()
-        {
+        if !local_payload_present(&self.catalog, &self.cfg.root, &self.missing_sealed, c)? {
             return Ok(None);
         }
         let facts = self.catalog.facts(Some(&[c]))?;
@@ -925,48 +1089,90 @@ impl Archive {
     }
 
     /// Protection verification facts reconciled against physical availability of local sealed
-    /// directories: any content whose local holder ingest is missing or lacks `SEALED` on disk
-    /// is suppressed for this location (`ok = false`), so `carrier_level`, `metrics`, `whereis`,
-    /// and travel reclaim never count missing local originals.
+    /// originals (including duplicate siblings, `SEALED` marker, and expected byte size).
     pub fn effective_facts(
         &self,
         contents: Option<&[ContentId]>,
     ) -> Result<tapelib_core::protection::Facts> {
-        let mut facts = self.catalog.facts(contents)?;
-        let loc_id = &self.cfg.location.id;
-        let suppress = |facts: &mut tapelib_core::protection::Facts, c: ContentId| {
-            facts.record(&tapelib_core::protection::Verification {
-                location: loc_id.clone(),
-                content: c,
-                at: jiff::Timestamp::MAX,
-                ok: false,
-            });
-        };
-        if let Some(cs) = contents {
-            for &c in cs {
-                if let Some(h) = self.catalog.holder(c)?
-                    && (self.missing_sealed.contains(&h.ingest)
-                        || !self.originals().join(&h.dir).join("SEALED").is_file())
-                {
-                    suppress(&mut facts, c);
-                }
-            }
-        } else {
-            let mut dir_ok_cache: BTreeMap<String, bool> = BTreeMap::new();
-            for (c, h) in self.catalog.sealed_contents()? {
-                let present = if self.missing_sealed.contains(&h.ingest) {
-                    false
-                } else {
-                    *dir_ok_cache
-                        .entry(h.dir.clone())
-                        .or_insert_with(|| self.originals().join(&h.dir).join("SEALED").is_file())
-                };
-                if !present {
-                    suppress(&mut facts, c);
-                }
+        effective_facts_for_root(
+            &self.catalog,
+            &self.cfg.root,
+            &self.cfg.location.id,
+            &self.missing_sealed,
+            contents,
+        )
+    }
+
+    /// Atomically checks and journals a voluntary travel-copy withdrawal under the archive lock.
+    ///
+    /// - Idempotent: if `location` has no active positive verification row for any of `contents`
+    ///   (e.g., retry after a lost reply), returns `Ok` without journaling a duplicate event.
+    /// - Safe under concurrent reclaim: verifies every content remains at `SafeToFormat` or
+    ///   better under `self.cfg.policy` when `location` is excluded; otherwise returns
+    ///   `Err(Error::UnsafeReclaim { .. })` and journals nothing.
+    pub fn reclaim_location(
+        &mut self,
+        location: &str,
+        contents: &[ContentId],
+        tool: &str,
+    ) -> Result<Level> {
+        self.ensure_writable()?;
+        if location == self.cfg.location.id {
+            return Err(Error::BadPath(format!(
+                "refusing to reclaim primary location {location}"
+            )));
+        }
+        let mut unique: Vec<ContentId> = contents.to_vec();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Level::SafeToFormat);
+        }
+        let now = self.clock.now();
+        let facts = self.effective_facts(Some(&unique))?;
+        let held_at_loc: BTreeSet<ContentId> = self
+            .catalog
+            .last_verified(location)?
+            .into_iter()
+            .filter_map(|(c, _, ok)| ok.then_some(c))
+            .collect();
+        let to_withdraw: Vec<ContentId> = unique
+            .iter()
+            .copied()
+            .filter(|c| held_at_loc.contains(c))
+            .collect();
+        let min_level = unique
+            .iter()
+            .map(|&c| facts.level_excluding(c, self.cfg.policy, now, Some(location)))
+            .min()
+            .unwrap_or(Level::SafeToFormat);
+        if to_withdraw.is_empty() {
+            return Ok(min_level);
+        }
+        for &c in &unique {
+            let level = facts.level_excluding(c, self.cfg.policy, now, Some(location));
+            if level < Level::SafeToFormat {
+                return Err(Error::UnsafeReclaim {
+                    location: location.to_owned(),
+                    content: c,
+                    level,
+                });
             }
         }
-        Ok(facts)
+        let withdraw_tool = if tool.ends_with(" reclaim") {
+            tool.to_owned()
+        } else {
+            format!("{tool} reclaim")
+        };
+        self.record_verification(&event::Verification {
+            location: location.to_owned(),
+            method: event::Method::Copy,
+            ok: vec![],
+            failed: to_withdraw,
+            tool: withdraw_tool,
+            uncached: true,
+        })?;
+        Ok(min_level)
     }
 
     /// The level a carrier's manifest has reached now.
@@ -1194,10 +1400,23 @@ impl Archive {
 pub struct Staging {
     objects: PathBuf,
     failpoints: Arc<Failpoints>,
+    read_only: Arc<std::sync::RwLock<Option<String>>>,
     locks: Arc<std::sync::Mutex<std::collections::HashMap<ContentId, Arc<std::sync::Mutex<()>>>>>,
 }
 
 impl Staging {
+    fn ensure_writable(&self) -> Result<()> {
+        if let Some(why) = self
+            .read_only
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return Err(Error::ReadOnly(why.clone()));
+        }
+        Ok(())
+    }
+
     fn object(&self, c: ContentId) -> PathBuf {
         self.objects.join(c.to_string())
     }
@@ -1228,6 +1447,7 @@ impl Staging {
     /// Takes `&self`: uploads for different `ContentId`s run concurrently while overlapping
     /// uploads for the same `ContentId` serialize cleanly.
     pub fn receive(&self, c: ContentId, offset: u64, mut body: impl Read) -> Result<u64> {
+        self.ensure_writable()?;
         let cell = {
             let mut map = self
                 .locks
@@ -1306,6 +1526,10 @@ impl Staging {
             });
         }
         self.failpoints.hit("receive.before_rename")?;
+        if let Err(e) = self.ensure_writable() {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
         fs::rename(&part, &fin).map_err(io_at(&fin))?;
         fsync_dir(&self.objects.clone()).map_err(io_at(&fin))?;
         Ok(len)

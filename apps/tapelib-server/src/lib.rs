@@ -459,6 +459,7 @@ impl From<Error> for ApiFailure {
                 }),
             ),
             Error::WrongState { .. } => api_err(StatusCode::CONFLICT, "wrong-state", e),
+            Error::UnsafeReclaim { .. } => api_err(StatusCode::CONFLICT, "unsafe-reclaim", e),
             Error::UnknownIngest(_) => api_err(StatusCode::NOT_FOUND, "not-found", e),
             Error::BadPath(_) | Error::Mismatch { .. } => {
                 api_err(StatusCode::BAD_REQUEST, "bad-request", e)
@@ -1311,7 +1312,16 @@ async fn verifications(
                 format!("unknown location {}", v.location),
             ));
         }
-        Ok(a.record_verification(&v)?)
+        // Voluntary travel-store reclaim (`... reclaim` with empty `ok`) MUST be checked and
+        // withdrawn atomically under the archive lock so two concurrent agents cannot both
+        // withdraw and drop any content below `SafeToFormat`. Genuine loss/corruption reports
+        // (and post-delete `... reclaim-gone` reconciliations) are recorded unconditionally.
+        if v.tool.ends_with(" reclaim") && v.ok.is_empty() {
+            a.reclaim_location(&v.location, &v.failed, &v.tool)?;
+            Ok(())
+        } else {
+            Ok(a.record_verification(&v)?)
+        }
     })
     .await?;
     Ok(Json(serde_json::json!({})))
@@ -1460,16 +1470,18 @@ async fn content_metadata(
     let policy = Policy {
         numcopies: st.cfg.numcopies,
     };
+    let local_location_id = st.cfg.location.id.clone();
     let analysis_mode = st.cfg.analysis.mode;
     let snap = with_reader(&st, move |cat| {
         let now = jiff::Timestamp::now();
         let org = memo.organized(cat)?;
         let clip = org.clip_of(c).cloned();
         let (shoot_id, shoot_name) = org.shoot_info_of(c);
-        let cards = memo.cards(cat, policy, now, &rt)?;
+        let cards = memo.cards(cat, &root, &local_location_id, policy, now, &rt)?;
         Ok(media::snapshot_metadata_from_catalog(
             cat,
             &root,
+            &local_location_id,
             policy,
             now,
             clip,
@@ -1993,12 +2005,14 @@ async fn analysis_scheduler(st: AppState) {
 async fn cards(State(st): State<AppState>) -> ApiResult<Vec<tapelib_organize::cards::CardSession>> {
     let rt = st.media.clone();
     let memo = st.library.clone();
+    let root = st.cfg.root.clone();
+    let local_location_id = st.cfg.location.id.clone();
     let policy = Policy {
         numcopies: st.cfg.numcopies,
     };
     with_reader(&st, move |cat| {
         let now = jiff::Timestamp::now();
-        let c = memo.cards(cat, policy, now, &rt)?;
+        let c = memo.cards(cat, &root, &local_location_id, policy, now, &rt)?;
         Ok((*c).clone())
     })
     .await
@@ -3210,6 +3224,8 @@ impl LibraryMemo {
     pub(crate) fn cards(
         &self,
         cat: &tapelib_catalog::Catalog,
+        root: &Path,
+        local_location_id: &str,
         policy: tapelib_core::protection::Policy,
         now: jiff::Timestamp,
         rt: &media::MediaRuntime,
@@ -3224,7 +3240,14 @@ impl LibraryMemo {
                 return Ok(c.clone());
             }
         }
-        let c = Arc::new(media::all_cards_from_catalog(cat, policy, now, rt)?);
+        let c = Arc::new(media::all_cards_from_catalog(
+            cat,
+            root,
+            local_location_id,
+            policy,
+            now,
+            rt,
+        )?);
         let mut g = self.cards.lock().map_err(poisoned)?;
         if g.as_ref().is_none_or(|(prev, _, _)| seq >= *prev) {
             *g = Some((seq, std::time::Instant::now(), c.clone()));

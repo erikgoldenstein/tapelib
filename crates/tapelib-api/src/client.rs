@@ -323,6 +323,24 @@ impl Client {
         Ok(())
     }
 
+    /// Requests atomic voluntary travel-copy withdrawal at home (`POST /v1/verifications` with a
+    /// `... reclaim` tool). Returns `Ok(true)` if home authorized and recorded the withdrawal
+    /// (including idempotent retries), `Ok(false)` if home refused with `409 Conflict` because
+    /// removing this copy would drop a content below `SafeToFormat`.
+    pub fn try_reclaim_verification(&self, v: &Verification) -> Result<bool> {
+        let r = self
+            .http
+            .post(self.url("/v1/verifications"))
+            .json(v)
+            .send()
+            .map_err(err)?;
+        if r.status() == StatusCode::CONFLICT {
+            return Ok(false);
+        }
+        Self::check(r)?;
+        Ok(true)
+    }
+
     /// Generic POST for admin calls.
     pub fn post_json<B: Serialize + ?Sized, T: DeserializeOwned>(
         &self,

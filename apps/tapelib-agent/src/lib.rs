@@ -531,7 +531,7 @@ impl Agent {
                         method: Method::Copy,
                         ok: vec![],
                         failed: withdraw,
-                        tool: format!("tapelib-agent {} reclaim-sync", env!("CARGO_PKG_VERSION")),
+                        tool: format!("tapelib-agent {} reclaim-gone", env!("CARGO_PKG_VERSION")),
                         uncached: true,
                     })?;
                 }
@@ -591,10 +591,11 @@ impl Agent {
                         withdraw.push(c);
                     }
                 }
-                // Withdraw at home FIRST so a crash or link drop before local deletion is
-                // strictly fail-safe (more real copies exist than home counts, never fewer).
+                // Atomically check and withdraw at home FIRST so neither a crash/link drop nor
+                // another concurrent agent reclaiming simultaneously can drop any content below
+                // `SafeToFormat`. If home refuses with 409 Conflict, keep the local copy intact.
                 if !withdraw.is_empty() {
-                    home.report_verification(&Verification {
+                    let authorized = home.try_reclaim_verification(&Verification {
                         location: t.id.clone(),
                         method: Method::Copy,
                         ok: vec![],
@@ -602,6 +603,9 @@ impl Agent {
                         tool: format!("tapelib-agent {} reclaim", env!("CARGO_PKG_VERSION")),
                         uncached: true,
                     })?;
+                    if !authorized {
+                        continue;
+                    }
                 }
                 a.reclaim(id, Some(hid), level)?;
                 map.reclaimed_acked.insert(format!("{}:{}", t.id, r.id));

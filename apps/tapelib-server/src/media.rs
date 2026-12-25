@@ -1242,9 +1242,12 @@ pub struct ContentMetadata {
     pub analysis_mode: Option<crate::config::AnalysisExecutor>,
 }
 
-/// Computes carrier protection level from a read-only `Catalog`, policy, and fresh wall clock.
+/// Computes carrier protection level from a read-only `Catalog` reconciled against actual
+/// physical availability of local sealed originals under `root/originals`.
 fn carrier_level_from_catalog(
     cat: &tapelib_catalog::Catalog,
+    root: &Path,
+    local_location_id: &str,
     policy: tapelib_core::protection::Policy,
     now: jiff::Timestamp,
     manifest: &tapelib_core::ingest::Manifest,
@@ -1256,7 +1259,13 @@ fn carrier_level_from_catalog(
     if ids.is_empty() {
         return Ok(Level::SafeToFormat);
     }
-    let facts = cat.facts(Some(&ids))?;
+    let facts = tapelib_store::effective_facts_for_root(
+        cat,
+        root,
+        local_location_id,
+        &std::collections::BTreeSet::new(),
+        Some(&ids),
+    )?;
     Ok(ids
         .iter()
         .map(|&c| facts.level(c, policy, now))
@@ -1267,6 +1276,8 @@ fn carrier_level_from_catalog(
 /// Read-only `IngestCardInput` builder operating on a `ReadPool` `Catalog` (no exclusive `Archive` lock).
 pub fn card_inputs_from_catalog(
     cat: &tapelib_catalog::Catalog,
+    root: &Path,
+    local_location_id: &str,
     policy: tapelib_core::protection::Policy,
     now: jiff::Timestamp,
     rt: &MediaRuntime,
@@ -1286,7 +1297,14 @@ pub fn card_inputs_from_catalog(
             source_kind: row.source_kind.clone(),
             ..Default::default()
         });
-        let level = Some(carrier_level_from_catalog(cat, policy, now, &manifest)?);
+        let level = Some(carrier_level_from_catalog(
+            cat,
+            root,
+            local_location_id,
+            policy,
+            now,
+            &manifest,
+        )?);
         let files = manifest
             .files
             .into_iter()
@@ -1319,7 +1337,14 @@ pub fn card_inputs_from_catalog(
 
 /// Builds `IngestCardInput` for every sealed ingest in the archive.
 pub fn card_inputs(a: &Archive, rt: &MediaRuntime) -> Result<Vec<IngestCardInput>, Error> {
-    card_inputs_from_catalog(a.catalog(), a.config().policy, a.now(), rt)
+    card_inputs_from_catalog(
+        a.catalog(),
+        &a.config().root,
+        &a.config().location.id,
+        a.config().policy,
+        a.now(),
+        rt,
+    )
 }
 
 /// Builds the hierarchical tag tree and per-content direct tag map.
@@ -1472,18 +1497,34 @@ pub fn search_clips(
 /// Computes every inferred SD card session across sealed ingests (newest first) using `ReadPool`.
 pub fn all_cards_from_catalog(
     cat: &tapelib_catalog::Catalog,
+    root: &Path,
+    local_location_id: &str,
     policy: tapelib_core::protection::Policy,
     now: jiff::Timestamp,
     rt: &MediaRuntime,
 ) -> Result<Vec<CardSession>, Error> {
-    let mut cards = infer_cards(&card_inputs_from_catalog(cat, policy, now, rt)?);
+    let mut cards = infer_cards(&card_inputs_from_catalog(
+        cat,
+        root,
+        local_location_id,
+        policy,
+        now,
+        rt,
+    )?);
     cards.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| b.id.cmp(&a.id)));
     Ok(cards)
 }
 
 /// Computes every inferred SD card session across sealed ingests (newest first).
 pub fn all_cards(a: &Archive, rt: &MediaRuntime) -> Result<Vec<CardSession>, Error> {
-    all_cards_from_catalog(a.catalog(), a.config().policy, a.now(), rt)
+    all_cards_from_catalog(
+        a.catalog(),
+        &a.config().root,
+        &a.config().location.id,
+        a.config().policy,
+        a.now(),
+        rt,
+    )
 }
 
 /// Runs live SD card and camera inference for an upload candidate.
@@ -1567,6 +1608,7 @@ pub struct CatalogMetadataSnapshot {
 pub fn snapshot_metadata_from_catalog(
     cat: &tapelib_catalog::Catalog,
     root: &Path,
+    local_location_id: &str,
     policy: tapelib_core::protection::Policy,
     now: jiff::Timestamp,
     clip: Option<Clip>,
@@ -1580,7 +1622,13 @@ pub fn snapshot_metadata_from_catalog(
     let holder_row = cat.holder(cid)?;
     let occurrences_raw = cat.occurrences_detailed(cid)?;
     let verifications_raw = cat.verifications_for(cid)?;
-    let facts = cat.facts(Some(&[cid]))?;
+    let facts = tapelib_store::effective_facts_for_root(
+        cat,
+        root,
+        local_location_id,
+        &std::collections::BTreeSet::new(),
+        Some(&[cid]),
+    )?;
     let level = facts.level(cid, policy, now);
     let current_copies: Vec<String> = facts
         .current_copies(cid, now)
