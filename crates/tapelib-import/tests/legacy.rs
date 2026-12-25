@@ -280,3 +280,56 @@ fn inventory_classify_reconcile_import() {
     .remove(0);
     assert_eq!(again.report.new_files, 0);
 }
+
+#[test]
+fn finalized_inventory_preserves_raw_paths_and_rejects_truncation() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("raw-src");
+    let state = t.path().join("state");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join(std::ffi::OsStr::from_bytes(b"clip\xfe.mov")),
+        b"aaa",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join(std::ffi::OsStr::from_bytes(b"clip\xff.mov")),
+        b"bbbbbb",
+    )
+    .unwrap();
+
+    let rules = Rules::default();
+    let records = inventory(&src, &state, &rules).unwrap();
+    assert_eq!(
+        records.len(),
+        2,
+        "distinct raw non-UTF-8 paths must not collide"
+    );
+    let items = classify(&records, &|_| false, &rules);
+    assert_eq!(items.len(), 2);
+
+    let mut cls_text = String::new();
+    for i in &items {
+        cls_text.push_str(&serde_json::to_string(i).unwrap());
+        cls_text.push('\n');
+    }
+    std::fs::write(state.join("classified.jsonl"), cls_text).unwrap();
+
+    let fin = tapelib_import::finalize_inventory(&src, &state, &records, &items).unwrap();
+    assert_eq!(fin.file_count, 2);
+    assert_eq!(fin.total_bytes, 9);
+
+    // Loading clean finalized state passes.
+    let loaded = tapelib_import::load_finalized(&state).unwrap();
+    assert_eq!(loaded, fin);
+
+    // Truncating classified.jsonl is caught by load_finalized (I4).
+    std::fs::write(state.join("classified.jsonl"), "").unwrap();
+    assert!(tapelib_import::load_finalized(&state).is_err());
+
+    // Tampering with finalized.json digest is caught by verify_integrity (I4).
+    let mut bad = fin;
+    bad.entries.pop();
+    assert!(bad.verify_integrity().is_err());
+}

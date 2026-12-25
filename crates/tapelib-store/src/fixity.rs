@@ -88,14 +88,14 @@ pub struct RunReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Stat {
-    size: u64,
-    mtime: i64,
-    mtime_ns: i64,
-    ino: u64,
+pub(crate) struct Stat {
+    pub(crate) size: u64,
+    pub(crate) mtime: i64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) ino: u64,
 }
 
-fn stat(p: &Path) -> std::io::Result<Stat> {
+pub(crate) fn stat(p: &Path) -> std::io::Result<Stat> {
     let m = fs::symlink_metadata(p)?;
     Ok(Stat {
         size: m.len(),
@@ -108,7 +108,7 @@ fn stat(p: &Path) -> std::io::Result<Stat> {
 /// Lossless JSON map key for an arbitrary relative Unix path inside `files/`.
 /// Valid UTF-8 paths keep their exact string key (compatible with existing baselines); non-UTF-8
 /// byte sequences use a collision-free `\0hex:<hex>` prefix (NUL bytes cannot appear in Unix paths).
-fn baseline_key(raw: &[u8]) -> String {
+pub(crate) fn baseline_key(raw: &[u8]) -> String {
     match std::str::from_utf8(raw) {
         Ok(s) if !s.starts_with("\0hex:") => s.to_owned(),
         _ => {
@@ -549,6 +549,8 @@ impl Archive {
                 failed: failed.iter().map(|f| f.0).collect(),
                 tool: format!("tapelib-store {} recovery", env!("CARGO_PKG_VERSION")),
                 uncached,
+                copy_id: None,
+                generation: None,
             })?;
         }
         if good {
@@ -824,6 +826,8 @@ impl Archive {
                     failed: failed.iter().map(|f| f.0).collect(),
                     tool: format!("{tool}{}", b.tool_suffix),
                     uncached: b.uncached,
+                    copy_id: None,
+                    generation: None,
                 })?;
             }
         }
@@ -1058,6 +1062,8 @@ impl Archive {
             failed: if ok { vec![] } else { vec![c] },
             tool: format!("tapelib-store {} repair", env!("CARGO_PKG_VERSION")),
             uncached,
+            copy_id: None,
+            generation: None,
         })?;
         if ok {
             // Surgically update ONLY the verified repaired path(s) in each ingest's stat

@@ -15,10 +15,12 @@
 //! the compiler, and rebuilt from the journal on open (S2.3).
 
 pub mod analysis;
+pub mod custody;
 pub mod derived;
 pub mod drill;
 mod failpoint;
 pub mod fixity;
+pub mod generations;
 pub mod library;
 pub mod luts;
 pub mod metrics;
@@ -42,8 +44,8 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tapelib_catalog::Catalog;
-use tapelib_core::event::{self, kind};
-use tapelib_core::id::{ContentId, IngestId};
+use tapelib_core::event::{self, CopyState, kind};
+use tapelib_core::id::{ContentId, CopyId, IngestId};
 use tapelib_core::ingest::{
     self as core_ingest, CarrierFacts, Evidence, Ingest, Manifest, ManifestFile, Stored,
     WalkAccounting,
@@ -100,6 +102,15 @@ pub enum Error {
         location: String,
         content: ContentId,
         level: Level,
+    },
+    #[error(
+        "refusing verification for retired physical copy at {location} ({content}{}): re-acquire with a fresh copy ID and uncached verification",
+        copy_id.map_or_else(String::new, |id| format!(", copy {id}"))
+    )]
+    CopyRetired {
+        location: String,
+        content: ContentId,
+        copy_id: Option<CopyId>,
     },
     #[error("another process holds the archive lock at {0}")]
     Locked(PathBuf),
@@ -159,8 +170,48 @@ fn save_runtime_policy(root: &Path, cfg: &Config) -> Result<()> {
     write_durable(&dir, "runtime_policy.json", &bytes).map_err(io_at(&dir))
 }
 
+fn path_intact_on_disk(
+    root: &Path,
+    dir_baselines: &mut BTreeMap<String, Option<BTreeMap<String, fixity::Stat>>>,
+    dir: &str,
+    raw_path: &[u8],
+    full_path: &Path,
+    expected: ContentId,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = fs::metadata(full_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected.size {
+        return false;
+    }
+    let baseline = dir_baselines.entry(dir.to_owned()).or_insert_with(|| {
+        let bp = root
+            .join("fixity/baseline")
+            .join(format!("{}.json", dir.replace('/', "_")));
+        fs::read(&bp)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    });
+    let key = fixity::baseline_key(raw_path);
+    let baseline_ok = baseline.as_ref().map(|b| {
+        b.get(&key)
+            .is_some_and(|exp| fixity::stat(full_path).ok().as_ref() == Some(exp))
+    });
+    let writable = meta.permissions().mode() & 0o222 != 0;
+    // Fast path: untouched read-only file matching its seal baseline (inode, size, mtime).
+    // Suspect path: baseline changed or file became writable -> re-hash uncached on the fly so
+    // equal-size replacements can never inherit prior verification credit!
+    if baseline_ok == Some(false) || writable {
+        return hash_uncached(full_path).is_ok_and(|r| r.digests.id == expected);
+    }
+    true
+}
+
 /// Checks whether EVERY active stored path of `c` in its current holder ingest exists on disk
-/// under `root/originals`, inside a `SEALED` directory, with byte size == `c.size`.
+/// under `root/originals`, inside a `SEALED` directory, with byte size == `c.size` (re-hashing
+/// any file whose stat drifted from its seal baseline or became writable).
 pub fn local_payload_present(
     catalog: &Catalog,
     root: &Path,
@@ -173,6 +224,8 @@ pub fn local_payload_present(
     }
     let originals = root.join("originals");
     let mut dir_ok: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut dir_baselines: BTreeMap<String, Option<BTreeMap<String, fixity::Stat>>> =
+        BTreeMap::new();
     for h in &paths {
         if missing_sealed.contains(&h.ingest) {
             return Ok(false);
@@ -187,7 +240,7 @@ pub fn local_payload_present(
             .join(&h.dir)
             .join("files")
             .join(std::ffi::OsStr::from_bytes(&h.path));
-        if !fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == c.size) {
+        if !path_intact_on_disk(root, &mut dir_baselines, &h.dir, &h.path, &p, c) {
             return Ok(false);
         }
     }
@@ -195,10 +248,10 @@ pub fn local_payload_present(
 }
 
 /// Reconciles catalog verification facts against actual physical availability of every stored
-/// original (including duplicate siblings, `SEALED` marker, and expected byte size) under
-/// `root/originals`. Any content missing or size-changed on disk has `local_location_id`
-/// suppressed (`ok = false`), ensuring `Archive`, `ReadPool` media routes, and offline CLI
-/// commands (`tape whereis`, `tape import release`) make identical protection decisions.
+/// original (including duplicate siblings, `SEALED` marker, expected byte size, and baseline
+/// stat verification with on-the-fly re-hash for modified/writable files) under `root/originals`.
+/// Any content missing or damaged on disk has `local_location_id` suppressed (`ok = false`),
+/// ensuring `Archive`, `ReadPool` media routes, and offline CLI commands make identical decisions.
 pub fn effective_facts_for_root(
     catalog: &Catalog,
     root: &Path,
@@ -224,6 +277,8 @@ pub fn effective_facts_for_root(
     } else {
         let originals = root.join("originals");
         let mut dir_ok_cache: BTreeMap<String, bool> = BTreeMap::new();
+        let mut dir_baselines: BTreeMap<String, Option<BTreeMap<String, fixity::Stat>>> =
+            BTreeMap::new();
         let mut seen_present: BTreeMap<ContentId, bool> = BTreeMap::new();
         for (c, h) in catalog.sealed_stored_paths()? {
             let entry = seen_present.entry(c).or_insert(true);
@@ -245,7 +300,7 @@ pub fn effective_facts_for_root(
                 .join(&h.dir)
                 .join("files")
                 .join(std::ffi::OsStr::from_bytes(&h.path));
-            if !fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == c.size) {
+            if !path_intact_on_disk(root, &mut dir_baselines, &h.dir, &h.path, &p, c) {
                 *entry = false;
             }
         }
@@ -256,6 +311,13 @@ pub fn effective_facts_for_root(
         }
     }
     Ok(facts)
+}
+
+/// Acquires the exclusive archive writer lock at `<root>/lock` before running out-of-order
+/// journal repair so repair can NEVER execute concurrently with a live `tapelib-server` or CLI
+/// writer (delegates to [`custody::ArchiveWriter::repair_journal`]).
+pub fn repair_archive_journal(root: &Path) -> Result<u64> {
+    custody::ArchiveWriter::acquire(root)?.repair_journal()
 }
 
 /// The archive's own settings.
@@ -642,9 +704,48 @@ impl Archive {
     }
 
     /// Records verification results (seal read-back, fixity, verifier reports).
+    ///
+    /// Enforces physical copy lifecycle invariant I5:
+    /// - A verification naming an explicit `copy_id` that is already `Retired` is refused.
+    /// - A delayed `Method::Copy` positive report for a location whose copy of that content was
+    ///   retired (with no active re-acquired incarnation) is refused; genuine re-acquisition must
+    ///   supply fresh uncached verification (`Method::Full`, `Method::Drill`, or `Method::ReadBack`).
     pub fn record_verification(&mut self, v: &event::Verification) -> Result<()> {
         if v.ok.is_empty() && v.failed.is_empty() {
             return Ok(());
+        }
+        if let Some(cid_copy) = v.copy_id
+            && let Some(row) = self.catalog.copy_by_id(cid_copy)?
+            && row.state == CopyState::Retired
+        {
+            return Err(Error::CopyRetired {
+                location: v.location.clone(),
+                content: row.content,
+                copy_id: Some(cid_copy),
+            });
+        }
+        if v.method == event::Method::Copy && !v.ok.is_empty() {
+            let rows = self.catalog.copies_at_location(&v.location)?;
+            let mut active: BTreeSet<ContentId> = BTreeSet::new();
+            let mut retired: BTreeMap<ContentId, CopyId> = BTreeMap::new();
+            for row in rows {
+                if row.state == CopyState::Retired {
+                    retired.insert(row.content, row.copy_id);
+                } else {
+                    active.insert(row.content);
+                }
+            }
+            for &c in &v.ok {
+                if !active.contains(&c)
+                    && let Some(&ret_id) = retired.get(&c)
+                {
+                    return Err(Error::CopyRetired {
+                        location: v.location.clone(),
+                        content: c,
+                        copy_id: Some(ret_id),
+                    });
+                }
+            }
         }
         self.record(kind::VERIFICATION, v)?;
         Ok(())
@@ -1103,76 +1204,39 @@ impl Archive {
         )
     }
 
-    /// Atomically checks and journals a voluntary travel-copy withdrawal under the archive lock.
-    ///
-    /// - Idempotent: if `location` has no active positive verification row for any of `contents`
-    ///   (e.g., retry after a lost reply), returns `Ok` without journaling a duplicate event.
-    /// - Safe under concurrent reclaim: verifies every content remains at `SafeToFormat` or
-    ///   better under `self.cfg.policy` when `location` is excluded; otherwise returns
-    ///   `Err(Error::UnsafeReclaim { .. })` and journals nothing.
+    /// Authoritative custody evaluator view over this live archive (ADR 0017).
+    #[must_use]
+    pub fn custody(&self) -> custody::CustodyView<'_> {
+        custody::CustodyView {
+            catalog: &self.catalog,
+            root: &self.cfg.root,
+            local_location: &self.cfg.location.id,
+            policy: self.cfg.policy,
+            missing_sealed: &self.missing_sealed,
+            read_only_reason: self.read_only.as_deref(),
+            now: self.clock.now(),
+        }
+    }
+
+    /// Atomically authorizes and journals voluntary retirement of travel copies under the archive
+    /// lock via [`custody::authorize_reclaim`] (I5, I6, I7).
     pub fn reclaim_location(
         &mut self,
         location: &str,
         contents: &[ContentId],
         tool: &str,
     ) -> Result<Level> {
-        self.ensure_writable()?;
-        if location == self.cfg.location.id {
-            return Err(Error::BadPath(format!(
-                "refusing to reclaim primary location {location}"
-            )));
-        }
-        let mut unique: Vec<ContentId> = contents.to_vec();
-        unique.sort();
-        unique.dedup();
-        if unique.is_empty() {
-            return Ok(Level::SafeToFormat);
-        }
-        let now = self.clock.now();
-        let facts = self.effective_facts(Some(&unique))?;
-        let held_at_loc: BTreeSet<ContentId> = self
-            .catalog
-            .last_verified(location)?
-            .into_iter()
-            .filter_map(|(c, _, ok)| ok.then_some(c))
-            .collect();
-        let to_withdraw: Vec<ContentId> = unique
-            .iter()
-            .copied()
-            .filter(|c| held_at_loc.contains(c))
-            .collect();
-        let min_level = unique
-            .iter()
-            .map(|&c| facts.level_excluding(c, self.cfg.policy, now, Some(location)))
-            .min()
-            .unwrap_or(Level::SafeToFormat);
-        if to_withdraw.is_empty() {
-            return Ok(min_level);
-        }
-        for &c in &unique {
-            let level = facts.level_excluding(c, self.cfg.policy, now, Some(location));
-            if level < Level::SafeToFormat {
-                return Err(Error::UnsafeReclaim {
-                    location: location.to_owned(),
-                    content: c,
-                    level,
-                });
-            }
-        }
-        let withdraw_tool = if tool.ends_with(" reclaim") {
-            tool.to_owned()
-        } else {
-            format!("{tool} reclaim")
-        };
-        self.record_verification(&event::Verification {
-            location: location.to_owned(),
-            method: event::Method::Copy,
-            ok: vec![],
-            failed: to_withdraw,
-            tool: withdraw_tool,
-            uncached: true,
-        })?;
-        Ok(min_level)
+        let decision = custody::authorize_reclaim(
+            self,
+            custody::ReclaimRequest {
+                location: location.to_owned(),
+                contents: contents.to_vec(),
+                authorization_id: None,
+                reason: "reclaim".into(),
+                tool: tool.to_owned(),
+            },
+        )?;
+        Ok(decision.remaining_level)
     }
 
     /// The level a carrier's manifest has reached now.

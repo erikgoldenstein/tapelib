@@ -584,16 +584,22 @@ fn move_torn_tail(dir: &Path, path: &Path, offset: u64, seq: u64) -> Result<Path
 /// from an older build after a backward wall-clock step across a restart).
 ///
 /// Safety guarantees:
+/// - **Skips healthy histories**: if `replay(dir, ..)` already succeeds cleanly, returns `Ok(0)`
+///   immediately without touching a single file.
 /// - Reads and parses EVERY entry across all `YYYY/*.jsonl` files in `dir`, sorts by `seq`, and
 ///   verifies the COMPLETE cryptographic hash chain (`seq == 1..=N`, exact `prev` hashes, no
 ///   gaps, no duplicates, no corrupt lines). If ANY integrity check fails, refuses without
 ///   modifying a single file on disk.
-/// - Moves original journal files into `<dir>/repaired-backup-<pid>/` (never deletes them) and
-///   rewrites the exact original line bytes into monotonic `YYYY/YYYY-MM-DD.jsonl` files, then
-///   re-verifies the repaired journal with [`replay`].
+/// - Stages and replay-verifies the ENTIRE replacement in `.repair-stage-<pid>-<ns>/` BEFORE
+///   switching live files, moves originals into a unique `repaired-backup-<pid>-<ns>/` folder,
+///   and rolls back from backup if switching fails.
 pub fn repair_out_of_order(dir: &Path) -> Result<u64> {
     let list = files(dir)?;
     if list.is_empty() {
+        return Ok(0);
+    }
+    // Never touch an already-healthy monotonic journal!
+    if replay(dir, |_| Ok(())).is_ok() {
         return Ok(0);
     }
     let mut entries: Vec<(u64, Timestamp, String, Vec<u8>, PathBuf, usize)> = Vec::new();
@@ -656,20 +662,17 @@ pub fn repair_out_of_order(dir: &Path) -> Result<u64> {
         buf.push(b'\n');
     }
 
-    // Back up original files before replacing them.
-    let backup = dir.join(format!("repaired-backup-{}", std::process::id()));
-    for path in &list {
-        let r = rel(dir, path);
-        let dst = backup.join(&r);
-        if let Some(p) = dst.parent() {
-            fs::create_dir_all(p).map_err(io_at(p))?;
-        }
-        fs::rename(path, &dst).map_err(io_at(&dst))?;
-    }
-
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let stage = dir.join(format!(".repair-stage-{unique}"));
     for (r, buf) in &by_file {
-        let dst = dir.join(r);
-        let parent = dst.parent().unwrap_or(dir);
+        let dst = stage.join(r);
+        let parent = dst.parent().unwrap_or(&stage);
         fs::create_dir_all(parent).map_err(io_at(parent))?;
         let mut f = File::create(&dst).map_err(io_at(&dst))?;
         f.write_all(buf)
@@ -677,6 +680,56 @@ pub fn repair_out_of_order(dir: &Path) -> Result<u64> {
             .map_err(io_at(&dst))?;
         fsync_dir(parent)?;
     }
+    // Verify the complete staged replacement BEFORE touching live files!
+    let staged_n = replay(&stage, |_| Ok(()))?;
+    if staged_n != entries.len() as u64 {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(damaged(
+            &stage,
+            0,
+            staged_n,
+            "staged journal verification count mismatch",
+        ));
+    }
+
+    // Back up original files under a unique directory before switching in the verified stage.
+    let backup = dir.join(format!("repaired-backup-{unique}"));
+    let mut moved_originals: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for path in &list {
+        let r = rel(dir, path);
+        let dst = backup.join(&r);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p).map_err(io_at(p))?;
+        }
+        if let Err(e) = fs::rename(path, &dst) {
+            for (orig, bak) in moved_originals.iter().rev() {
+                let _ = fs::rename(bak, orig);
+            }
+            let _ = fs::remove_dir_all(&stage);
+            return Err(io_at(&dst)(e));
+        }
+        moved_originals.push((path.clone(), dst));
+    }
+
+    let mut installed: Vec<PathBuf> = Vec::new();
+    for r in by_file.keys() {
+        let src = stage.join(r);
+        let dst = dir.join(r);
+        let parent = dst.parent().unwrap_or(dir);
+        if let Err(e) = fs::create_dir_all(parent).and_then(|()| fs::rename(&src, &dst)) {
+            for p in installed.iter().rev() {
+                let _ = fs::remove_file(p);
+            }
+            for (orig, bak) in moved_originals.iter().rev() {
+                let _ = fs::rename(bak, orig);
+            }
+            let _ = fs::remove_dir_all(&stage);
+            return Err(io_at(&dst)(e));
+        }
+        fsync_dir(parent)?;
+        installed.push(dst);
+    }
+    let _ = fs::remove_dir_all(&stage);
     fsync_dir(dir)?;
 
     let verified = replay(dir, |_| Ok(()))?;

@@ -95,6 +95,9 @@ impl Rules {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub path: String,
+    /// Hex-encoded raw Unix path bytes when `path` is not valid UTF-8 (lossless identity key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
     pub size: u64,
     pub mtime_ns: i128,
     pub content: Option<ContentId>,
@@ -102,6 +105,17 @@ pub struct Record {
     pub excluded: Option<String>,
     pub symlink: bool,
     pub probe: Option<tapelib_media::Probe>,
+}
+
+impl Record {
+    /// Lossless raw path bytes (falls back to `path.as_bytes()` for valid UTF-8).
+    #[must_use]
+    pub fn raw_path(&self) -> Vec<u8> {
+        self.path_hex
+            .as_deref()
+            .and_then(decode_hex)
+            .unwrap_or_else(|| self.path.as_bytes().to_vec())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -132,6 +146,9 @@ impl Class {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Classified {
     pub path: String,
+    /// Hex-encoded raw Unix path bytes when `path` is not valid UTF-8 (lossless identity key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_hex: Option<String>,
     pub size: u64,
     pub content: Option<ContentId>,
     #[serde(flatten)]
@@ -142,36 +159,410 @@ pub struct Classified {
     pub mtime_rewritten: bool,
 }
 
-pub const RECORDS: &str = "inventory.jsonl";
+impl Classified {
+    /// Lossless raw path bytes (falls back to `path.as_bytes()` for valid UTF-8).
+    #[must_use]
+    pub fn raw_path(&self) -> Vec<u8> {
+        self.path_hex
+            .as_deref()
+            .and_then(decode_hex)
+            .unwrap_or_else(|| self.path.as_bytes().to_vec())
+    }
+}
 
-fn rel_of(root: &Path, p: &Path) -> String {
-    String::from_utf8_lossy(p.strip_prefix(root).unwrap_or(p).as_os_str().as_bytes()).into_owned()
+pub const RECORDS: &str = "inventory.jsonl";
+pub const FINALIZED: &str = "finalized.json";
+
+/// Lifecycle status of an import inventory (ADR 0017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InventoryStatus {
+    Scanning,
+    Reconciled,
+    Finalized,
+}
+
+/// One lossless entry inside a [`FinalizedInventory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizedEntry {
+    pub path: String,
+    pub path_hex: String,
+    pub size: u64,
+    pub content: Option<ContentId>,
+    pub class: Class,
+}
+
+impl FinalizedEntry {
+    #[must_use]
+    pub fn raw_path(&self) -> Vec<u8> {
+        decode_hex(&self.path_hex).unwrap_or_else(|| self.path.as_bytes().to_vec())
+    }
+}
+
+/// Immutable, digest-verified import inventory bound to release authorization (ADR 0017, I4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizedInventory {
+    pub schema: u32,
+    pub inventory_id: String,
+    pub status: InventoryStatus,
+    pub source_root: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub unreadable_count: usize,
+    pub excluded_count: usize,
+    /// Canonical BLAKE3 hex over sorted `(path_hex, size, content, class)` entries.
+    pub digest: String,
+    pub entries: Vec<FinalizedEntry>,
+}
+
+impl FinalizedInventory {
+    /// Recomputes the canonical BLAKE3 digest of this inventory's entries and header counts.
+    #[must_use]
+    pub fn compute_digest(&self) -> String {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"tapelib-finalized-inventory-v1\n");
+        buf.extend_from_slice(self.source_root.as_bytes());
+        buf.push(b'\n');
+        let mut sorted = self.entries.clone();
+        sorted.sort_by(|a, b| a.path_hex.cmp(&b.path_hex));
+        for e in &sorted {
+            buf.extend_from_slice(e.path_hex.as_bytes());
+            buf.push(b'\t');
+            buf.extend_from_slice(e.size.to_string().as_bytes());
+            buf.push(b'\t');
+            if let Some(c) = e.content {
+                buf.extend_from_slice(c.to_string().as_bytes());
+            } else {
+                buf.extend_from_slice(b"none");
+            }
+            buf.push(b'\t');
+            buf.extend_from_slice(e.class.name().as_bytes());
+            buf.push(b'\n');
+        }
+        ContentId::of(&buf).to_string()
+    }
+
+    /// Validates internal structural integrity and digest consistency.
+    pub fn verify_integrity(&self) -> io::Result<()> {
+        if self.schema != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported finalized inventory schema {}", self.schema),
+            ));
+        }
+        if self.status != InventoryStatus::Finalized {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "inventory {} is not finalized ({:?})",
+                    self.inventory_id, self.status
+                ),
+            ));
+        }
+        if self.entries.len() != self.file_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "inventory {} file_count mismatch: header says {}, found {}",
+                    self.inventory_id,
+                    self.file_count,
+                    self.entries.len()
+                ),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut bytes = 0u64;
+        let mut unreadable = 0usize;
+        let mut excluded = 0usize;
+        for e in &self.entries {
+            if !seen.insert(e.path_hex.as_str()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "inventory {} contains duplicate raw path {}",
+                        self.inventory_id, e.path
+                    ),
+                ));
+            }
+            bytes = bytes.saturating_add(e.size);
+            match e.class {
+                Class::Unreadable { .. } => unreadable += 1,
+                Class::Excluded { .. } => excluded += 1,
+                _ => {}
+            }
+        }
+        if bytes != self.total_bytes
+            || unreadable != self.unreadable_count
+            || excluded != self.excluded_count
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "inventory {} summary counts disagree with entries",
+                    self.inventory_id
+                ),
+            ));
+        }
+        let expected = self.compute_digest();
+        if self.digest != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "inventory {} digest mismatch (expected {expected}, got {})",
+                    self.inventory_id, self.digest
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates complete 1-to-1 coverage between `records` and `classified`, builds an immutable
+/// [`FinalizedInventory`], and writes `state/finalized.json` atomically.
+pub fn finalize_inventory(
+    source_root: &Path,
+    state: &Path,
+    records: &[Record],
+    classified: &[Classified],
+) -> io::Result<FinalizedInventory> {
+    let rec_by_raw: HashMap<Vec<u8>, &Record> = records.iter().map(|r| (r.raw_path(), r)).collect();
+    let cls_by_raw: HashMap<Vec<u8>, &Classified> =
+        classified.iter().map(|c| (c.raw_path(), c)).collect();
+    if rec_by_raw.len() != cls_by_raw.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cannot finalize inventory: {} raw inventoried path(s) vs {} classified path(s)",
+                rec_by_raw.len(),
+                cls_by_raw.len()
+            ),
+        ));
+    }
+    let mut entries = Vec::with_capacity(cls_by_raw.len());
+    let mut total_bytes = 0u64;
+    let mut unreadable_count = 0usize;
+    let mut excluded_count = 0usize;
+    for (raw, rec) in &rec_by_raw {
+        let Some(cls) = cls_by_raw.get(raw) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot finalize inventory: raw path {:?} missing from classification",
+                    String::from_utf8_lossy(raw)
+                ),
+            ));
+        };
+        if cls.size != rec.size || cls.content != rec.content {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot finalize inventory: classification disagrees with inventory for {}",
+                    rec.path
+                ),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(cls.size);
+        match cls.class {
+            Class::Unreadable { .. } => unreadable_count += 1,
+            Class::Excluded { .. } => excluded_count += 1,
+            _ => {}
+        }
+        entries.push(FinalizedEntry {
+            path: cls.path.clone(),
+            path_hex: encode_hex(raw),
+            size: cls.size,
+            content: cls.content,
+            class: cls.class.clone(),
+        });
+    }
+    entries.sort_by(|a, b| a.path_hex.cmp(&b.path_hex));
+    let source_canonical = fs::canonicalize(source_root)
+        .unwrap_or_else(|_| source_root.to_path_buf())
+        .display()
+        .to_string();
+    let mut fin = FinalizedInventory {
+        schema: 1,
+        inventory_id: tapelib_core::id::IngestId::new(jiff::Timestamp::now()).to_string(),
+        status: InventoryStatus::Finalized,
+        source_root: source_canonical,
+        file_count: entries.len(),
+        total_bytes,
+        unreadable_count,
+        excluded_count,
+        digest: String::new(),
+        entries,
+    };
+    fin.digest = fin.compute_digest();
+    let bytes = serde_json::to_vec_pretty(&fin).map_err(io::Error::other)?;
+    tapelib_io::durable::write_durable(state, FINALIZED, &bytes)?;
+    Ok(fin)
+}
+
+/// Loads `state/finalized.json` and cross-checks its digest, completeness, and agreement with
+/// `state/inventory.jsonl` and `state/classified.jsonl` so truncated or tampered state can never
+/// authorize deletion (I4).
+pub fn load_finalized(state: &Path) -> io::Result<FinalizedInventory> {
+    let raw = fs::read(state.join(FINALIZED))?;
+    let fin: FinalizedInventory = serde_json::from_slice(&raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid finalized.json: {e}"),
+        )
+    })?;
+    fin.verify_integrity()?;
+
+    // Cross-check against `inventory.jsonl` if present.
+    let inv_path = state.join(RECORDS);
+    if inv_path.is_file() {
+        let inv = load(state)?;
+        if inv.len() != fin.entries.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "finalized inventory has {} entries, but inventory.jsonl has {}",
+                    fin.entries.len(),
+                    inv.len()
+                ),
+            ));
+        }
+        for e in &fin.entries {
+            let Some(rec) = inv.get(&e.raw_path()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("finalized entry {} absent from inventory.jsonl", e.path),
+                ));
+            };
+            if rec.content != e.content || rec.size != e.size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("finalized entry {} disagrees with inventory.jsonl", e.path),
+                ));
+            }
+        }
+    }
+
+    // Cross-check against `classified.jsonl` if present (catches empty/truncated classified files).
+    let cls_path = state.join("classified.jsonl");
+    if cls_path.is_file() {
+        let text = fs::read_to_string(&cls_path)?;
+        let mut cls_map: HashMap<Vec<u8>, Classified> = HashMap::new();
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let c: Classified = serde_json::from_str(line).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("classified.jsonl line {}: {e}", idx + 1),
+                )
+            })?;
+            cls_map.insert(c.raw_path(), c);
+        }
+        if cls_map.len() != fin.entries.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "classified.jsonl has {} entries, expected {} from finalized inventory",
+                    cls_map.len(),
+                    fin.entries.len()
+                ),
+            ));
+        }
+        for e in &fin.entries {
+            let Some(c) = cls_map.get(&e.raw_path()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("classified.jsonl missing finalized path {}", e.path),
+                ));
+            };
+            if c.content != e.content || c.size != e.size || c.class != e.class {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "classified.jsonl disagrees with finalized inventory for {}",
+                        e.path
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(fin)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(u8::try_from((hi << 4) | lo).ok()?);
+    }
+    Some(out)
+}
+
+fn raw_rel_of(root: &Path, p: &Path) -> Vec<u8> {
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .as_os_str()
+        .as_bytes()
+        .to_vec()
+}
+
+fn display_and_hex(raw: &[u8]) -> (String, Option<String>) {
+    match std::str::from_utf8(raw) {
+        Ok(s) => (s.to_owned(), None),
+        Err(_) => (
+            String::from_utf8_lossy(raw).into_owned(),
+            Some(encode_hex(raw)),
+        ),
+    }
+}
+
+/// Loads `state/inventory.jsonl` keyed by lossless raw path bytes (last record per raw path wins).
+pub fn load_inventory(state: &Path) -> io::Result<HashMap<Vec<u8>, Record>> {
+    load(state)
 }
 
 /// Walks and hashes `root` (never writing under it), appending records to `state/inventory.jsonl`
 /// (fsynced per record). A file already recorded with the same size and mtime is not hashed
-/// again, so an interrupted inventory resumes. Returns the records, last one per path.
+/// again, so an interrupted inventory resumes. Returns the records, last one per raw path.
 pub fn inventory(root: &Path, state: &Path, rules: &Rules) -> io::Result<Vec<Record>> {
     fs::create_dir_all(state)?;
+    // Starting a new scan invalidates any previously finalized snapshot until re-classified.
+    let _ = fs::remove_file(state.join(FINALIZED));
     if state.starts_with(root) {
         return Err(io::Error::other(
             "the inventory state must live outside the source",
         ));
     }
-    let mut known: HashMap<String, Record> = load(state)?;
+    let mut known: HashMap<Vec<u8>, Record> = load(state)?;
     let mut out = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(state.join(RECORDS))?;
     let mut stack = vec![root.to_path_buf()];
-    let mut seen = Vec::new();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
     while let Some(dir) = stack.pop() {
         let mut entries: Vec<_> = match fs::read_dir(&dir) {
             Ok(rd) => rd.flatten().collect(),
             Err(e) => {
-                let rel = rel_of(root, &dir);
+                let mut raw = raw_rel_of(root, &dir);
+                raw.push(b'/');
+                let (path, path_hex) = display_and_hex(&raw);
                 let r = Record {
-                    path: format!("{rel}/"),
+                    path,
+                    path_hex,
                     size: 0,
                     mtime_ns: 0,
                     content: None,
@@ -181,15 +572,16 @@ pub fn inventory(root: &Path, state: &Path, rules: &Rules) -> io::Result<Vec<Rec
                     probe: None,
                 };
                 append(&mut out, &r)?;
-                seen.push(r.path.clone());
-                known.insert(r.path.clone(), r);
+                seen.push(raw.clone());
+                known.insert(raw, r);
                 continue;
             }
         };
         entries.sort_by_key(fs::DirEntry::file_name);
         for e in entries {
             let p = e.path();
-            let rel = rel_of(root, &p);
+            let raw = raw_rel_of(root, &p);
+            let (rel, path_hex) = display_and_hex(&raw);
             let Ok(md) = fs::symlink_metadata(&p) else {
                 continue;
             };
@@ -197,20 +589,23 @@ pub fn inventory(root: &Path, state: &Path, rules: &Rules) -> io::Result<Vec<Rec
                 if rules.excludes(&format!("{rel}/x")).is_some() {
                     // Count every file under an excluded directory, without reading it.
                     for f in walk_all(&p) {
+                        let f_raw = raw_rel_of(root, &f);
+                        let (f_rel, f_hex) = display_and_hex(&f_raw);
                         let r = Record {
-                            path: rel_of(root, &f),
+                            path: f_rel.clone(),
+                            path_hex: f_hex,
                             size: fs::symlink_metadata(&f).map_or(0, |m| m.len()),
                             mtime_ns: 0,
                             content: None,
                             error: None,
-                            excluded: rules.excludes(&rel_of(root, &f)),
+                            excluded: rules.excludes(&f_rel),
                             symlink: false,
                             probe: None,
                         };
-                        seen.push(r.path.clone());
-                        if known.get(&r.path) != Some(&r) {
+                        seen.push(f_raw.clone());
+                        if known.get(&f_raw) != Some(&r) {
                             append(&mut out, &r)?;
-                            known.insert(r.path.clone(), r);
+                            known.insert(f_raw, r);
                         }
                     }
                 } else {
@@ -219,8 +614,8 @@ pub fn inventory(root: &Path, state: &Path, rules: &Rules) -> io::Result<Vec<Rec
                 continue;
             }
             let mtime_ns = i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec());
-            seen.push(rel.clone());
-            if let Some(k) = known.get(&rel)
+            seen.push(raw.clone());
+            if let Some(k) = known.get(&raw)
                 && k.size == md.len()
                 && k.mtime_ns == mtime_ns
                 && k.error.is_none()
@@ -229,6 +624,7 @@ pub fn inventory(root: &Path, state: &Path, rules: &Rules) -> io::Result<Vec<Rec
             }
             let mut r = Record {
                 path: rel.clone(),
+                path_hex,
                 size: md.len(),
                 mtime_ns,
                 content: None,
@@ -247,12 +643,12 @@ pub fn inventory(root: &Path, state: &Path, rules: &Rules) -> io::Result<Vec<Rec
                 }
             }
             append(&mut out, &r)?;
-            known.insert(rel, r);
+            known.insert(raw, r);
         }
     }
     // Files that disappeared since an earlier run are not part of this inventory.
     let mut v: Vec<Record> = seen.into_iter().filter_map(|p| known.remove(&p)).collect();
-    v.sort_by(|a, b| a.path.cmp(&b.path));
+    v.sort_by_key(Record::raw_path);
     Ok(v)
 }
 
@@ -278,7 +674,7 @@ fn append(out: &mut fs::File, r: &Record) -> io::Result<()> {
     out.sync_data()
 }
 
-fn load(state: &Path) -> io::Result<HashMap<String, Record>> {
+fn load(state: &Path) -> io::Result<HashMap<Vec<u8>, Record>> {
     let mut m = HashMap::new();
     let Ok(f) = fs::File::open(state.join(RECORDS)) else {
         return Ok(m);
@@ -286,7 +682,7 @@ fn load(state: &Path) -> io::Result<HashMap<String, Record>> {
     for line in io::BufReader::new(f).lines() {
         // A torn last line (crash mid-write) is ignored: that file is hashed again.
         if let Ok(r) = serde_json::from_str::<Record>(&line?) {
-            m.insert(r.path.clone(), r);
+            m.insert(r.raw_path(), r);
         }
     }
     Ok(m)
@@ -332,11 +728,13 @@ pub fn classify(
     in_archive: &dyn Fn(ContentId) -> bool,
     rules: &Rules,
 ) -> Vec<Classified> {
-    let mut first_of: BTreeMap<ContentId, &str> = BTreeMap::new();
+    let mut first_of: BTreeMap<ContentId, (Vec<u8>, &str)> = BTreeMap::new();
     let mut by_second: HashMap<i128, usize> = HashMap::new();
     for r in records {
         if let Some(c) = r.content {
-            first_of.entry(c).or_insert(&r.path);
+            first_of
+                .entry(c)
+                .or_insert_with(|| (r.raw_path(), r.path.as_str()));
         }
         if r.content.is_some() {
             *by_second
@@ -344,11 +742,13 @@ pub fn classify(
                 .or_default() += 1;
         }
     }
-    // Stem → (path, content, duration) of the largest file with that stem (the likely original).
-    let mut by_stem: HashMap<String, Vec<(&str, ContentId, Option<f64>, u64)>> = HashMap::new();
+    // Stem → (raw_path, display_path, content, duration, size) of the largest file with that stem.
+    let mut by_stem: HashMap<String, Vec<(Vec<u8>, &str, ContentId, Option<f64>, u64)>> =
+        HashMap::new();
     for r in records {
         if let Some(c) = r.content {
             by_stem.entry(stem(&r.path)).or_default().push((
+                r.raw_path(),
                 &r.path,
                 c,
                 r.probe.as_ref().and_then(|p| p.num("duration_s")),
@@ -359,6 +759,7 @@ pub fn classify(
     records
         .iter()
         .map(|r| {
+            let r_raw = r.raw_path();
             let class = if let Some(rule) = &r.excluded {
                 Class::Excluded { rule: rule.clone() }
             } else if r.symlink {
@@ -368,28 +769,32 @@ pub fn classify(
             } else if let Some(e) = &r.error {
                 Class::Unreadable { error: e.clone() }
             } else if let Some(c) = r.content {
-                let first = first_of.get(&c).copied().unwrap_or(&r.path);
+                let (first_raw, first_disp) = first_of
+                    .get(&c)
+                    .map_or((r_raw.as_slice(), r.path.as_str()), |(b, s)| {
+                        (b.as_slice(), *s)
+                    });
                 let dur = r.probe.as_ref().and_then(|p| p.num("duration_s"));
                 let original = by_stem.get(&stem(&r.path)).and_then(|v| {
                     v.iter()
-                        .filter(|(p, oc, d, sz)| {
-                            *p != r.path
+                        .filter(|(p_raw, _, oc, d, sz)| {
+                            *p_raw != r_raw
                                 && *oc != c
                                 && *sz > r.size
                                 && d.zip(dur).is_some_and(|(a, b)| (a - b).abs() < 0.5)
                         })
-                        .max_by_key(|x| x.3)
+                        .max_by_key(|x| x.4)
                 });
-                if first != r.path {
+                if first_raw != r_raw.as_slice() {
                     Class::DuplicateInSource {
-                        of: first.to_owned(),
+                        of: first_disp.to_owned(),
                     }
                 } else if in_archive(c) {
                     Class::DuplicateOfArchive
-                } else if let Some((p, oc, ..)) = original {
+                } else if let Some((_, p, oc, ..)) = original {
                     // The first occurrence of the original's bytes names it (copies tie).
                     Class::ProbableDerivative {
-                        of: first_of.get(oc).copied().unwrap_or(p).to_owned(),
+                        of: first_of.get(oc).map_or(*p, |(_, s)| *s).to_owned(),
                     }
                 } else {
                     Class::New
@@ -405,6 +810,7 @@ pub fn classify(
             let (time, source, conf) = time_of(r, rewritten);
             Classified {
                 path: r.path.clone(),
+                path_hex: r.path_hex.clone(),
                 size: r.size,
                 content: r.content,
                 class,
