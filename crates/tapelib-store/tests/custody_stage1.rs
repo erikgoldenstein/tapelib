@@ -5,12 +5,15 @@
     clippy::assert_is_empty
 )]
 
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use tapelib_core::event::AgentClock;
-use tapelib_core::protection::{FailureDomain, Location, Policy};
+use tapelib_core::event::{AgentClock, Method, Verification};
+use tapelib_core::id::ContentId;
+use tapelib_core::protection::{FailureDomain, Level, Location, Policy};
 use tapelib_ports::{NoImmutability, SystemClock};
 use tapelib_source_folder::FolderSource;
 use tapelib_store::{Archive, Config, replicate::replicate};
@@ -2146,4 +2149,424 @@ fn review1_defect4_repeated_or_out_of_order_calls_never_drop_ingest() {
     )
     .unwrap();
     assert_eq!(a.seal(id).unwrap().ingest, id);
+}
+
+/// Round 3 (1A): removing a single stored payload file (while leaving `SEALED` intact) must
+/// suppress home credit in `effective_facts`, `effective_facts_for_root`, and `have()`, AND
+/// re-offering the intact card must re-copy the missing bytes cleanly rather than skipping them.
+#[test]
+fn round3_1a_missing_payload_drops_level_and_have_list_and_reimport_recovers() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let card_dir = t.path().join("card");
+    let card = make_card(&card_dir, "A", 1);
+
+    let mut a = open(&root);
+    let s = ingest(&mut a, &card);
+    let (c, h) = a.catalog().sealed_contents().unwrap().remove(0);
+    a.declare(
+        Location {
+            id: "offsite".into(),
+            device: "offsite-1".into(),
+            domain: FailureDomain::Offsite,
+            max_age: SignedDuration::from_hours(48),
+        },
+        "replica",
+    )
+    .unwrap();
+    a.record_verification(&Verification {
+        location: "offsite".into(),
+        method: Method::Full,
+        ok: vec![c],
+        failed: vec![],
+        tool: "test".into(),
+        uncached: true,
+    })
+    .unwrap();
+    let m = a.catalog().manifest(s.ingest).unwrap();
+    assert_eq!(a.carrier_level(&m).unwrap(), Level::Archived);
+    assert!(a.have(c).unwrap().is_some());
+    drop(a);
+
+    // Delete ONLY the payload file, leaving `SEALED` intact!
+    let dir = root.join("originals").join(&s.dir);
+    fs::remove_file(dir.join("files").join(std::ffi::OsStr::from_bytes(&h.path))).unwrap();
+    assert!(dir.join("SEALED").is_file());
+
+    let mut a = open(&root);
+    assert_eq!(
+        a.have(c).unwrap(),
+        None,
+        "have() must return None when payload file is missing"
+    );
+    assert_eq!(
+        a.carrier_level(&m).unwrap(),
+        Level::Ingested,
+        "missing payload must downgrade Archived -> Ingested"
+    );
+    // Offline helper (`effective_facts_for_root`) and persisted `runtime_policy.json` must agree.
+    let rp = tapelib_store::load_runtime_policy(&root).unwrap().unwrap();
+    assert_eq!((rp.location_id.as_str(), rp.numcopies), ("nas", 2));
+    let offline = tapelib_store::effective_facts_for_root(
+        a.catalog(),
+        &root,
+        &rp.location_id,
+        &std::collections::BTreeSet::new(),
+        Some(&[c]),
+    )
+    .unwrap();
+    assert_eq!(offline.level(c, rp.policy(), a.now()), Level::Ingested);
+
+    // Re-importing the intact card must freshly copy the missing bytes (not deduplicate to 0!).
+    let s2 = ingest(&mut a, &card);
+    assert_eq!(s2.report.new_files, 1);
+    assert_eq!(s2.report.already_archived_files, 0);
+    assert!(a.have(c).unwrap().is_some());
+    assert_eq!(
+        a.carrier_level(&a.catalog().manifest(s2.ingest).unwrap())
+            .unwrap(),
+        Level::Archived
+    );
+}
+
+/// Round 3 (1B): voluntary travel-copy withdrawal (`reclaim_location`) is serialized and atomic:
+/// the first retiring location succeeds, a second concurrent location that would drop a content
+/// below `SafeToFormat` is refused with `UnsafeReclaim`, and retrying the first is idempotent.
+#[test]
+fn round3_1b_atomic_reclaim_refuses_second_concurrent_agent_and_is_idempotent() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let _s = ingest(&mut a, &make_card(&t.path().join("card"), "A", 1));
+    let c = a.catalog().sealed_contents().unwrap()[0].0;
+
+    for loc in ["left", "right"] {
+        a.declare(
+            Location {
+                id: loc.into(),
+                device: loc.into(),
+                domain: FailureDomain::Travel,
+                max_age: SignedDuration::from_hours(48),
+            },
+            "travel",
+        )
+        .unwrap();
+        a.record_verification(&Verification {
+            location: loc.into(),
+            method: Method::Copy,
+            ok: vec![c],
+            failed: vec![],
+            tool: "test".into(),
+            uncached: true,
+        })
+        .unwrap();
+    }
+
+    // First travel agent retires cleanly (nas + right remain = SafeToFormat).
+    let lvl = a
+        .reclaim_location("left", &[c], "tapelib-agent 0.0.0 reclaim")
+        .unwrap();
+    assert_eq!(lvl, Level::SafeToFormat);
+
+    // Retrying `left` (e.g. lost HTTP reply) is idempotent.
+    let retry = a
+        .reclaim_location("left", &[c], "tapelib-agent 0.0.0 reclaim")
+        .unwrap();
+    assert_eq!(retry, Level::SafeToFormat);
+
+    // Second concurrent travel agent (`right`) MUST be refused so nas is never left alone.
+    let err = a
+        .reclaim_location("right", &[c], "tapelib-agent 0.0.0 reclaim")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            tapelib_store::Error::UnsafeReclaim {
+                level: Level::Ingested,
+                ..
+            }
+        ),
+        "expected UnsafeReclaim, got {err:?}"
+    );
+    let facts = a.effective_facts(Some(&[c])).unwrap();
+    let copies: Vec<_> = facts
+        .current_copies(c, a.now())
+        .into_iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    assert_eq!(copies, vec!["nas", "right"]);
+    assert_eq!(
+        facts.level(c, Policy::default(), a.now()),
+        Level::SafeToFormat
+    );
+}
+
+/// Round 3 (1C): a backward wall-clock step before recording a verification failure or reclaim
+/// withdrawal must NEVER allow the older positive verification to resurrect once the clock catches
+/// up, both live and after a full catalog rebuild from the journal.
+#[test]
+fn round3_1c_clock_rollback_never_resurrects_failed_or_withdrawn_copies() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let now = jiff::Timestamp::now();
+    let clock = Arc::new(tapelib_ports::FakeClock::new(now));
+    let open_clk = || Archive::open(cfg(&root), Box::new(NoImmutability), clock.clone()).unwrap();
+
+    let mut a = open_clk();
+    let _s = ingest(&mut a, &make_card(&t.path().join("card"), "A", 1));
+    let c = a.catalog().sealed_contents().unwrap()[0].0;
+    for id in ["failed", "withdrawn"] {
+        a.declare(
+            Location {
+                id: id.to_owned(),
+                device: id.to_owned(),
+                domain: FailureDomain::Travel,
+                max_age: SignedDuration::from_hours(48),
+            },
+            "travel",
+        )
+        .unwrap();
+        a.record_verification(&Verification {
+            location: id.into(),
+            method: Method::Copy,
+            ok: vec![c],
+            failed: vec![],
+            tool: "review".into(),
+            uncached: true,
+        })
+        .unwrap();
+    }
+    drop(a);
+
+    // Step clock backwards by 1 hour and record a genuine failure and a reclaim withdrawal.
+    clock.set(now - SignedDuration::from_hours(1));
+    let mut a = open_clk();
+    for (id, tool) in [
+        ("failed", "review"),
+        ("withdrawn", "tapelib-agent 0.0.0 reclaim"),
+    ] {
+        a.record_verification(&Verification {
+            location: id.into(),
+            method: Method::Copy,
+            ok: vec![],
+            failed: vec![c],
+            tool: tool.into(),
+            uncached: true,
+        })
+        .unwrap();
+    }
+    drop(a);
+
+    // Advance clock 1 hour beyond original time and verify live + rebuilt catalog both show ONLY `nas`.
+    let later = now + SignedDuration::from_hours(1);
+    clock.set(later);
+    let a = open_clk();
+    let live_dump = a.catalog().dump().unwrap();
+    let facts = a.effective_facts(Some(&[c])).unwrap();
+    let copies: Vec<_> = facts
+        .current_copies(c, later)
+        .into_iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    assert_eq!(copies, vec!["nas"]);
+    drop(a);
+
+    for f in ["catalog.db", "catalog.db-wal", "catalog.db-shm"] {
+        let _ = fs::remove_file(root.join("catalog").join(f));
+    }
+    let a2 = open_clk();
+    assert_eq!(a2.catalog().dump().unwrap(), live_dump);
+    let facts2 = a2.effective_facts(Some(&[c])).unwrap();
+    let copies2: Vec<_> = facts2
+        .current_copies(c, later)
+        .into_iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    assert_eq!(copies2, vec!["nas"]);
+}
+
+/// Round 3 (Medium): a detached `Staging` handle obtained from a read-only archive (or held
+/// across a transition into read-only mode) must refuse writes cleanly.
+#[test]
+fn round3_detached_staging_refuses_write_on_read_only_archive() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let s = ingest(&mut a, &make_card(&t.path().join("card"), "A", 1));
+    drop(a);
+
+    fs::remove_dir_all(root.join("originals").join(&s.dir)).unwrap();
+    let a = open(&root);
+    assert!(a.read_only().is_some());
+    let c = ContentId::of(b"detached-new");
+    let err = a.staging().receive(c, 0, &b"detached-new"[..]).unwrap_err();
+    assert!(matches!(err, tapelib_store::Error::ReadOnly(_)), "{err:?}");
+    assert_eq!(a.staged_len(c), 0);
+}
+
+/// Round 3 (2A): duplicate paths in `hashlist.b3` and empty inventory pairs on a populated
+/// archive must both be rejected by `validate_inventory_for_tree` and `check_b3_covers_tree`.
+#[test]
+fn round3_2a_duplicate_b3_rows_and_empty_pair_on_populated_tree_rejected() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let card_dir = t.path().join("card");
+    fs::create_dir_all(&card_dir).unwrap();
+    fs::write(card_dir.join("a.mov"), b"identical").unwrap();
+    fs::write(card_dir.join("b.mov"), b"identical").unwrap();
+    let card = FolderSource::new(&card_dir, "dup").assume_read_only();
+
+    let mut a = open(&root);
+    let _s = ingest(&mut a, &card);
+    drop(a);
+
+    let b3 = fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+    let ids = fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
+    assert_eq!(
+        tapelib_store::drill::validate_inventory_for_tree(&root, &b3, &ids).unwrap(),
+        2
+    );
+
+    // Replace second row of `hashlist.b3` with a duplicate of the first row -> MUST FAIL!
+    let first_line = b3.lines().next().unwrap();
+    let dup_b3 = format!("{first_line}\n{first_line}\n");
+    let err = tapelib_store::drill::validate_inventory_for_tree(&root, &dup_b3, &ids).unwrap_err();
+    assert!(err.to_string().contains("duplicate path"), "{err}");
+
+    // Empty pair on a populated archive -> MUST FAIL in both verifier and standalone drill!
+    let err_empty = tapelib_store::drill::validate_inventory_for_tree(&root, "", "").unwrap_err();
+    assert!(err_empty.to_string().contains("incomplete"), "{err_empty}");
+    let err_b3 = tapelib_store::drill::check_b3_covers_tree(&root, "").unwrap_err();
+    assert!(err_b3.to_string().contains("incomplete"), "{err_b3}");
+}
+
+/// Round 3 (Review 1 #1 + 2B): one damaged historical ingest must NOT block replication of
+/// healthy new ingests (or disaster recovery of healthy ingests from an offline disk); the
+/// damaged ingest is skipped and named, healthy ingests are copied & salvageable via `adopt_sealed`.
+#[test]
+fn round3_2b_replicate_skips_damaged_ingest_and_copies_healthy_ones() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let s1 = ingest(&mut a, &make_card(&t.path().join("card1"), "A", 1));
+    let s2 = ingest(&mut a, &make_card(&t.path().join("card2"), "B", 1));
+    drop(a);
+
+    // Corrupt card 1's original on `root`, leaving card 2 intact.
+    let bad_path = root
+        .join("originals")
+        .join(&s1.dir)
+        .join("files/DCIM/100/A_00.MOV");
+    let mut perms = fs::metadata(&bad_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&bad_path, perms).unwrap();
+    fs::write(&bad_path, b"corrupted").unwrap();
+
+    // Replicate to a fresh target: MUST copy healthy card 2, skip damaged card 1 (naming it),
+    // and NOT publish `SEALED` for damaged card 1.
+    let dst = t.path().join("backup");
+    let err = replicate(&root, &dst).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&s1.dir),
+        "error should name damaged ingest: {msg}"
+    );
+    assert!(
+        msg.contains("A_00.MOV"),
+        "error should name damaged file path: {msg}"
+    );
+    assert!(
+        !dst.join("originals").join(&s1.dir).join("SEALED").exists(),
+        "damaged ingest must NOT be published as SEALED"
+    );
+    assert!(
+        dst.join("originals").join(&s2.dir).join("SEALED").is_file(),
+        "healthy ingest MUST still be copied and sealed on backup"
+    );
+
+    // Salvaging `dst` via `adopt_sealed` recovers healthy card 2 cleanly!
+    let adopted =
+        Archive::adopt_sealed(cfg(&dst), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap();
+    assert_eq!(adopted.adopted.len(), 1);
+    assert_eq!(adopted.adopted[0].ingest, s2.ingest);
+}
+
+/// Round 3 (2C + Medium): `verify --all` diagnoses historical superseded-ingest corruption,
+/// `repair` fixes BOTH current and historical stored copies so replication succeeds, and an
+/// equal-size modified/writable destination file is repaired on the next `replicate`.
+#[test]
+fn round3_2c_historical_repair_and_samesize_destination_repair() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let card_dir = t.path().join("card");
+    let card = make_card(&card_dir, "A", 1);
+
+    let mut a = open(&root);
+    let s1 = ingest(&mut a, &card);
+    let (c, h1) = a.catalog().sealed_contents().unwrap().remove(0);
+    let orig1 = root
+        .join("originals")
+        .join(&s1.dir)
+        .join("files")
+        .join(std::ffi::OsStr::from_bytes(&h1.path));
+
+    // Corrupt ingest 1's file, run fixity, then re-ingest intact card into ingest 2.
+    let good_bytes = fs::read(&orig1).unwrap();
+    let mut bad_bytes = good_bytes.clone();
+    bad_bytes[0] ^= 0xFF;
+    let mut perms = fs::metadata(&orig1).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&orig1, perms).unwrap();
+    fs::write(&orig1, &bad_bytes).unwrap();
+
+    let all_opts = tapelib_store::fixity::RunOptions {
+        seal_check: true,
+        full: true,
+        sample: false,
+        everything: true,
+    };
+    assert!(
+        !a.fixity(&tapelib_store::fixity::Policy::default(), &all_opts)
+            .unwrap()
+            .failed
+            .is_empty()
+    );
+    let _s2 = ingest(&mut a, &card);
+
+    // Full verify diagnoses the damaged historical copy in ingest 1!
+    let diag = a
+        .fixity(&tapelib_store::fixity::Policy::default(), &all_opts)
+        .unwrap();
+    assert!(
+        diag.failed
+            .iter()
+            .any(|(fc, msg)| *fc == c && msg.contains("historical copy")),
+        "verify --all must diagnose historical corruption: {:?}",
+        diag.failed
+    );
+
+    // Ordinary `repair` fixes BOTH ingest 1 (historical) and ingest 2 (current holder)!
+    let good_src = card_dir.join("DCIM/100/A_00.MOV");
+    a.repair(c, &good_src).unwrap();
+    assert_eq!(fs::read(&orig1).unwrap(), good_bytes);
+    drop(a);
+
+    // Replicate now succeeds cleanly!
+    let dst = t.path().join("replica");
+    let r1 = replicate(&root, &dst).unwrap();
+    assert_eq!(r1.ingests, 2);
+
+    // Overwrite destination file with equal-length bad bytes -> next `replicate` repairs it!
+    let dst_file = dst
+        .join("originals")
+        .join(&s1.dir)
+        .join("files")
+        .join(std::ffi::OsStr::from_bytes(&h1.path));
+    fs::remove_file(&dst_file).unwrap();
+    fs::write(&dst_file, &bad_bytes).unwrap();
+    let r2 = replicate(&root, &dst).unwrap();
+    assert_eq!(r2.repaired_files, 1);
+    assert_eq!(fs::read(&dst_file).unwrap(), good_bytes);
 }
