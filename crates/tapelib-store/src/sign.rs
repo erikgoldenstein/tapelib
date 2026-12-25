@@ -81,16 +81,21 @@ pub fn sign_file(sk_path: &Path, file: &Path, comment: &str) -> Result<PathBuf> 
     Ok(dir.join(format!("{name}.minisig")))
 }
 
-/// Checks `<file>.minisig` against a public key (minisign `.pub` contents).
-pub fn verify_file(public: &str, file: &Path) -> Result<String> {
+/// Checks `<sig_path>` against exact in-memory `data` bytes and a public key (minisign `.pub`).
+pub fn verify_bytes(public: &str, data: &[u8], sig_path: &Path) -> Result<String> {
     let pk = PublicKeyBox::from_string(public)
         .and_then(PublicKeyBox::into_public_key)
         .map_err(e)?;
-    let sig_path = PathBuf::from(format!("{}.minisig", file.display()));
-    let sig = SignatureBox::from_string(&fs::read_to_string(&sig_path).map_err(io_at(&sig_path))?)
+    let sig = SignatureBox::from_string(&fs::read_to_string(sig_path).map_err(io_at(sig_path))?)
         .map_err(e)?;
     let comment = sig.trusted_comment().map_err(e)?;
-    let data = fs::read(file).map_err(io_at(file))?;
     minisign::verify(&pk, &sig, Cursor::new(data), true, false, false).map_err(e)?;
     Ok(comment)
+}
+
+/// Checks `<file>.minisig` against a public key (minisign `.pub` contents).
+pub fn verify_file(public: &str, file: &Path) -> Result<String> {
+    let sig_path = PathBuf::from(format!("{}.minisig", file.display()));
+    let data = fs::read(file).map_err(io_at(file))?;
+    verify_bytes(public, &data, &sig_path)
 }

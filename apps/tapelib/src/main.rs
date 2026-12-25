@@ -44,6 +44,11 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Repair a journal whose entries span out-of-order date files (verifying the full chain first).
+    RepairJournal {
+        #[arg(long)]
+        root: PathBuf,
+    },
     /// Verify and adopt unknown SEALED ingest directories on disk into the journal (server stopped).
     AdoptSealed {
         #[arg(long)]
@@ -53,6 +58,8 @@ enum Cmd {
     Whereis {
         #[arg(long)]
         root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
         content: String,
     },
     /// Print the `b3sum -c` list of every sealed original (read-only).
@@ -455,6 +462,14 @@ fn run(cli: Cli) -> R {
             tapelib_api::pki::issue(&dir, role, &name, &host, &out)?;
         }
         Cmd::RebuildCatalog { root, replace } => rebuild(&root, replace)?,
+        Cmd::RepairJournal { root } => {
+            let jdir = tapelib_store::Archive::journal_dir(&root);
+            let n = tapelib_store::repair_journal_out_of_order(&jdir)?;
+            println!(
+                "repair-journal: verified and reordered {n} entries in {} (backups saved under repaired-backup-*)",
+                jdir.display()
+            );
+        }
         Cmd::AdoptSealed { config } => {
             let cfg = server_cfg(&config)?;
             let r = tapelib_server::adopt_sealed_archive(&cfg)?;
@@ -488,16 +503,38 @@ fn run(cli: Cli) -> R {
                 return Err(format!("{n} contents failed verification").into());
             }
         }
-        Cmd::Whereis { root, content } => {
+        Cmd::Whereis {
+            root,
+            config,
+            content,
+        } => {
             let c = Catalog::open(&root.join("catalog/catalog.db"))?;
             let id = content.parse()?;
-            let facts = c.facts(Some(&[id]))?;
+            let (local_id, policy) = match resolve_offline_policy(&root, config.as_deref())? {
+                Some(pair) => pair,
+                None => {
+                    let inferred = c
+                        .locations()?
+                        .into_iter()
+                        .next()
+                        .map(|l| l.id)
+                        .unwrap_or_default();
+                    (inferred, tapelib_core::protection::Policy::default())
+                }
+            };
+            let facts = tapelib_store::effective_facts_for_root(
+                &c,
+                &root,
+                &local_id,
+                &std::collections::BTreeSet::new(),
+                Some(&[id]),
+            )?;
             let now = jiff::Timestamp::now();
             print(&serde_json::json!({
                 "occurrences": c.occurrences_of(id)?.into_iter().map(|(i, p)| format!("{i}: {}", String::from_utf8_lossy(&p))).collect::<Vec<_>>(),
                 "bytes_at": c.holder(id)?.map(|h| format!("originals/{}/files/{}", h.dir, String::from_utf8_lossy(&h.path))),
                 "current_copies": facts.current_copies(id, now).into_iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
-                "level": facts.level(id, tapelib_core::protection::Policy::default(), now),
+                "level": facts.level(id, policy, now),
             }));
         }
         Cmd::Hashlist { root } => {
@@ -521,9 +558,10 @@ fn run(cli: Cli) -> R {
             let ids_path = from.join("fixity/hashlist.ids");
             let ids = if ids_path.exists() || server.is_some() {
                 let ids = std::fs::read_to_string(&ids_path)?;
-                tapelib_store::drill::validate_inventory(&list, &ids)?;
+                tapelib_store::drill::validate_inventory_for_tree(&from, &list, &ids)?;
                 ids
             } else {
+                tapelib_store::drill::check_b3_covers_tree(&from, &list)?;
                 String::new()
             };
             let tmp;
@@ -932,6 +970,8 @@ enum ImportCmd {
         state: PathBuf,
         #[arg(long)]
         root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -1021,10 +1061,26 @@ fn import(cmd: ImportCmd) -> R {
             let _ = a.probe_new();
             print(&s.report);
         }
-        ImportCmd::Release { state, root } => {
+        ImportCmd::Release {
+            state,
+            root,
+            config,
+        } => {
+            let Some((local_id, policy)) = resolve_offline_policy(&root, config.as_deref())? else {
+                return Err(
+                    "Keep the source: authoritative protection policy is unavailable for this root (pass --config <server.toml>)"
+                        .into(),
+                );
+            };
             let c = Catalog::open(&root.join("catalog/catalog.db"))?;
             let now = jiff::Timestamp::now();
-            let facts = c.facts(None)?;
+            let facts = tapelib_store::effective_facts_for_root(
+                &c,
+                &root,
+                &local_id,
+                &std::collections::BTreeSet::new(),
+                None,
+            )?;
             let mut held = Vec::new();
             for line in std::fs::read_to_string(state.join("classified.jsonl"))?.lines() {
                 let i: tapelib_import::Classified = serde_json::from_str(line)?;
@@ -1035,8 +1091,7 @@ fn import(cmd: ImportCmd) -> R {
                         i.path
                     )),
                     (_, Some(id)) => {
-                        let level =
-                            facts.level(id, tapelib_core::protection::Policy::default(), now);
+                        let level = facts.level(id, policy, now);
                         if level < tapelib_core::protection::Level::SafeToFormat {
                             held.push(format!("{}: {level:?}", i.path));
                         }
@@ -1058,6 +1113,25 @@ fn import(cmd: ImportCmd) -> R {
         }
     }
     Ok(())
+}
+
+fn resolve_offline_policy(
+    root: &Path,
+    config: Option<&Path>,
+) -> Result<Option<(String, tapelib_core::protection::Policy)>, Box<dyn std::error::Error>> {
+    if let Some(cfg_path) = config {
+        let cfg = server_cfg(cfg_path)?;
+        return Ok(Some((
+            cfg.location.id,
+            tapelib_core::protection::Policy {
+                numcopies: cfg.numcopies,
+            },
+        )));
+    }
+    Ok(tapelib_store::load_runtime_policy(root)?.map(|rp| {
+        let policy = rp.policy();
+        (rp.location_id, policy)
+    }))
 }
 
 /// The server and this client's identity (`<tls-dir>/<identity>.pem|.key`, `ca.pem`).

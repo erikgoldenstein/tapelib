@@ -86,6 +86,7 @@ pub fn parse_ids_strict(ids: &str) -> std::io::Result<Vec<(ContentId, Vec<u8>)>>
 
 /// Validates that `hashlist.b3` and `hashlist.ids` are both well-formed and have an exact
 /// 1-to-1 path and digest correspondence before any verification or reporting begins.
+/// Every path MUST appear at most once in each list and be consumed exactly once.
 pub fn validate_inventory(list: &str, ids: &str) -> std::io::Result<usize> {
     let b3 = parse_b3sum_strict(list)?;
     let id_rows = parse_ids_strict(ids)?;
@@ -108,8 +109,18 @@ pub fn validate_inventory(list: &str, ids: &str) -> std::io::Result<usize> {
             ));
         }
     }
+    let mut seen_b3: BTreeSet<Vec<u8>> = BTreeSet::new();
     for (hex, path) in &b3 {
-        let Some(cid) = id_map.get(path) else {
+        if !seen_b3.insert(path.clone()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "inconsistent verification inventory: duplicate path {} in hashlist.b3",
+                    String::from_utf8_lossy(path)
+                ),
+            ));
+        }
+        let Some(cid) = id_map.remove(path) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -124,6 +135,117 @@ pub fn validate_inventory(list: &str, ids: &str) -> std::io::Result<usize> {
                 format!(
                     "inconsistent verification inventory: digest mismatch for {}",
                     String::from_utf8_lossy(path)
+                ),
+            ));
+        }
+    }
+    if !id_map.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "inconsistent verification inventory: {} unmatched path(s) remain in hashlist.ids",
+                id_map.len()
+            ),
+        ));
+    }
+    Ok(b3.len())
+}
+
+/// Discovers every `ContentId` stored locally (`stored == Here`) in any `SEALED` ingest
+/// directory under `tree/originals/{ingests,imports}`.
+fn sealed_tree_contents(tree: &Path) -> std::io::Result<BTreeSet<ContentId>> {
+    let mut out = BTreeSet::new();
+    for group in ["ingests", "imports"] {
+        let base = tree.join("originals").join(group);
+        let Ok(rd) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() || !dir.join("SEALED").is_file() {
+                continue;
+            }
+            let Some(id) = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.split_once('_'))
+                .and_then(|(_, i)| i.parse::<tapelib_core::id::IngestId>().ok())
+            else {
+                continue;
+            };
+            let manifest_path = dir.join("manifest.jsonl");
+            let raw = fs::read(&manifest_path)?;
+            let manifest = crate::seal::parse_manifest_jsonl(id, &raw).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("malformed {}: {e}", manifest_path.display()),
+                )
+            })?;
+            for mf in manifest.files {
+                if mf.stored == Some(tapelib_core::ingest::Stored::Here)
+                    && let Some(cid) = mf.content
+                {
+                    out.insert(cid);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validates `hashlist.b3` and `hashlist.ids` 1-to-1 AND verifies that the inventory covers
+/// every content held in `SEALED` ingests on `tree` (preventing an empty or truncated pair
+/// from reporting zero failures on a populated archive).
+pub fn validate_inventory_for_tree(tree: &Path, list: &str, ids: &str) -> std::io::Result<usize> {
+    let count = validate_inventory(list, ids)?;
+    let expected = sealed_tree_contents(tree)?;
+    if expected.is_empty() {
+        return Ok(count);
+    }
+    let listed: BTreeSet<ContentId> = parse_ids_strict(ids)?
+        .into_iter()
+        .map(|(cid, _)| cid)
+        .collect();
+    let missing: Vec<ContentId> = expected.difference(&listed).copied().collect();
+    if !missing.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "incomplete verification inventory: {} sealed content(s) on disk are absent from hashlist.ids (e.g. {})",
+                missing.len(),
+                missing[0]
+            ),
+        ));
+    }
+    Ok(count)
+}
+
+/// Validates a standalone `hashlist.b3` (no duplicates, valid lines) and checks that it covers
+/// every digest stored in `SEALED` ingests under `tree/originals`.
+pub fn check_b3_covers_tree(tree: &Path, list: &str) -> std::io::Result<usize> {
+    let b3 = parse_b3sum_strict(list)?;
+    let mut seen_paths = BTreeSet::new();
+    let mut listed_hexes = BTreeSet::new();
+    for (hex, path) in &b3 {
+        if !seen_paths.insert(path.clone()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "inconsistent hashlist.b3: duplicate path {}",
+                    String::from_utf8_lossy(path)
+                ),
+            ));
+        }
+        listed_hexes.insert(hex.clone());
+    }
+    let expected = sealed_tree_contents(tree)?;
+    for cid in &expected {
+        let hex = blake3::Hash::from_bytes(cid.blake3).to_hex().to_string();
+        if !listed_hexes.contains(&hex) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "incomplete hashlist.b3: sealed content {cid} on disk is absent from hashlist.b3"
                 ),
             ));
         }

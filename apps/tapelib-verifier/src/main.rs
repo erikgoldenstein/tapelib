@@ -14,7 +14,7 @@ use clap::Parser;
 use tapelib_api::Client;
 use tapelib_core::event::{Method, Verification};
 use tapelib_store::drill::{
-    failed_ids, restore_drill_offset, validate_inventory, verify_tree_batched,
+    failed_ids, restore_drill_offset, validate_inventory_for_tree, verify_tree_batched,
 };
 
 #[derive(Parser)]
@@ -64,16 +64,36 @@ fn default_sample_offset(sample: usize) -> usize {
 }
 
 fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
-    let list = std::fs::read_to_string(cli.tree.join("fixity/hashlist.b3"))?;
-    let ids = std::fs::read_to_string(cli.tree.join("fixity/hashlist.ids"))?;
+    let b3_path = cli.tree.join("fixity/hashlist.b3");
+    let ids_path = cli.tree.join("fixity/hashlist.ids");
+    let b3_bytes = std::fs::read(&b3_path)?;
+    let ids_bytes = std::fs::read(&ids_path)?;
     if let Some(p) = &cli.public {
         let public = std::fs::read_to_string(p)?;
-        for f in ["hashlist.b3", "hashlist.ids"] {
-            tapelib_store::sign::verify_file(&public, &cli.tree.join("fixity").join(f))
-                .map_err(|e| format!("{f}: signature check failed: {e}"))?;
+        let c_b3 = tapelib_store::sign::verify_bytes(
+            &public,
+            &b3_bytes,
+            &cli.tree.join("fixity/hashlist.b3.minisig"),
+        )
+        .map_err(|e| format!("hashlist.b3: signature check failed: {e}"))?;
+        let c_ids = tapelib_store::sign::verify_bytes(
+            &public,
+            &ids_bytes,
+            &cli.tree.join("fixity/hashlist.ids.minisig"),
+        )
+        .map_err(|e| format!("hashlist.ids: signature check failed: {e}"))?;
+        let gen_b3 = c_b3.strip_prefix("hashlist.b3 ").unwrap_or(&c_b3);
+        let gen_ids = c_ids.strip_prefix("hashlist.ids ").unwrap_or(&c_ids);
+        if gen_b3 != gen_ids {
+            return Err(format!(
+                "hashlist.b3 and hashlist.ids signatures belong to different generations ({gen_b3:?} vs {gen_ids:?})"
+            )
+            .into());
         }
     }
-    validate_inventory(&list, &ids)?;
+    let list = String::from_utf8(b3_bytes)?;
+    let ids = String::from_utf8(ids_bytes)?;
+    validate_inventory_for_tree(&cli.tree, &list, &ids)?;
     let c = Client::new(&cli.server, &cli.ca, &cli.cert, &cli.key)?;
     let tool = format!("tapelib-verifier {}", env!("CARGO_PKG_VERSION"));
     let sample = cli.sample.max(1);
