@@ -42,7 +42,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// 2: the latest sealed holder of a content wins (a re-ingest replaces a copy that failed).
 /// 3: `asset_tags` table for hierarchical project tags.
 /// 4: `annotation_decisions` table for durable `annotation.accepted` / `annotation.rejected` events.
-pub const PROJECTION: u32 = 4;
+/// 5: `verification_latest.seq` orders verification updates and reclaim withdrawals by durable journal sequence.
+pub const PROJECTION: u32 = 5;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS verifications (
   ok INTEGER NOT NULL, method TEXT NOT NULL, uncached INTEGER NOT NULL, PRIMARY KEY (seq, content)) STRICT;
 CREATE TABLE IF NOT EXISTS verification_latest (
   content TEXT NOT NULL, location TEXT NOT NULL, at TEXT NOT NULL, ok INTEGER NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (content, location)) STRICT;
 CREATE TABLE IF NOT EXISTS capabilities (location TEXT PRIMARY KEY, body TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS overrides (seq INTEGER PRIMARY KEY, ingest TEXT NOT NULL, by TEXT NOT NULL, level TEXT NOT NULL, at TEXT NOT NULL) STRICT;
@@ -224,6 +226,16 @@ impl Catalog {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch(SCHEMA)?;
+        let c = Self { db };
+        c.check_projection()?;
+        Ok(c)
+    }
+
+    /// Opens an ephemeral in-memory catalog (used to project a pinned journal generation without
+    /// touching disk).
+    pub fn open_in_memory() -> Result<Self> {
+        let db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
         let c = Self { db };
         c.check_projection()?;
@@ -986,6 +998,77 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Every sealed stored path for `c` across ALL sealed ingests (including historical superseded
+    /// ingests that still physically hold a stored copy on disk).
+    pub fn all_sealed_stored_paths_of(&self, c: ContentId) -> Result<Vec<Holder>> {
+        let mut st = self.db.prepare(
+            "SELECT o.ingest, i.dir, o.path, o.xxh64 \
+             FROM occurrences o \
+             JOIN ingests i ON i.id = o.ingest \
+             WHERE i.state = 'sealed' AND o.content = ?1 AND o.stored_in = o.ingest \
+             ORDER BY o.ingest, o.path",
+        )?;
+        let rows = st.query_map([c.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (i, dir, path, x) = row?;
+            out.push(Holder {
+                ingest: i
+                    .parse()
+                    .map_err(|_| Error::Invalid(format!("bad ingest id {i}")))?,
+                dir,
+                path,
+                xxh64: x.and_then(|x| u64::from_str_radix(&x, 16).ok()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every sealed stored path across ALL sealed ingests (including historical superseded
+    /// ingests), ordered by `(content, ingest, path)`.
+    pub fn all_sealed_stored_paths(&self) -> Result<Vec<(ContentId, Holder)>> {
+        let mut st = self.db.prepare(
+            "SELECT o.content, o.ingest, i.dir, o.path, o.xxh64 \
+             FROM occurrences o \
+             JOIN ingests i ON i.id = o.ingest \
+             WHERE i.state = 'sealed' AND o.stored_in = o.ingest AND o.content IS NOT NULL \
+             ORDER BY o.content, o.ingest, o.path",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (c, i, dir, path, x) = row?;
+            out.push((
+                c.parse()
+                    .map_err(|_| Error::Invalid(format!("bad content id {c}")))?,
+                Holder {
+                    ingest: i
+                        .parse()
+                        .map_err(|_| Error::Invalid(format!("bad ingest id {i}")))?,
+                    dir,
+                    path,
+                    xxh64: x.and_then(|x| u64::from_str_radix(&x, 16).ok()),
+                },
+            ));
+        }
+        Ok(out)
+    }
+
     /// Latest verification time per content at a location (fixity scheduling).
     pub fn last_verified(&self, location: &str) -> Result<Vec<(ContentId, Timestamp, bool)>> {
         let mut st = self.db.prepare("SELECT content, at, ok FROM verification_latest WHERE location = ?1 ORDER BY at, content")?;
@@ -1317,16 +1400,20 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                 "INSERT OR REPLACE INTO verifications(seq, location, content, at, ok, method, uncached) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             // Reclaim events report that a travel copy was intentionally removed after home
-            // confirmed SafeToFormat without it: remove that location's verification entry so
-            // it stops counting toward protection levels WITHOUT polluting failed-fixity alarms!
-            let is_reclaim = p.tool.ends_with(" reclaim") && p.ok.is_empty();
+            // confirmed SafeToFormat without it (or reconciled after an interrupted local
+            // reclaim): remove that location's verification entry by journal sequence so it
+            // stops counting toward protection levels WITHOUT polluting failed-fixity alarms,
+            // even across backward wall-clock adjustments!
+            let is_reclaim = (p.tool.ends_with(" reclaim") || p.tool.ends_with(" reclaim-gone"))
+                && p.ok.is_empty();
             let mut latest = tx.prepare_cached(
-                "INSERT INTO verification_latest(content, location, at, ok) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, ok = excluded.ok
-                 WHERE excluded.at > verification_latest.at OR (excluded.at = verification_latest.at AND excluded.ok = 0)",
+                "INSERT INTO verification_latest(content, location, at, ok, seq) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, ok = excluded.ok, seq = excluded.seq
+                 WHERE excluded.seq > verification_latest.seq
+                    OR (excluded.seq = verification_latest.seq AND excluded.ok = 0)",
             )?;
             let mut del_reclaimed = tx.prepare_cached(
-                "DELETE FROM verification_latest WHERE content = ?1 AND location = ?2 AND at <= ?3",
+                "DELETE FROM verification_latest WHERE content = ?1 AND location = ?2 AND seq <= ?3",
             )?;
             let seq = i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?;
             for (c, ok) in
@@ -1344,9 +1431,9 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                     i64::from(p.uncached)
                 ])?;
                 if is_reclaim && ok == 0 {
-                    del_reclaimed.execute(params![c.to_string(), p.location, at])?;
+                    del_reclaimed.execute(params![c.to_string(), p.location, seq])?;
                 } else {
-                    latest.execute(params![c.to_string(), p.location, at, ok])?;
+                    latest.execute(params![c.to_string(), p.location, at, ok, seq])?;
                 }
             }
         }
@@ -1500,13 +1587,14 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             )?;
             // Never let a stat-only sweep clear an existing fixity failure (`ok = 0`): only a
             // real cryptographic re-hash (`kind::VERIFIED`) may clear a failed verification!
+            let sweep_seq = i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?;
             let mut latest = tx.prepare_cached(
-                "INSERT INTO verification_latest(content, location, at, ok) VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at
-                 WHERE excluded.at > verification_latest.at AND verification_latest.ok = 1",
+                "INSERT INTO verification_latest(content, location, at, ok, seq) VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, seq = excluded.seq
+                 WHERE excluded.seq > verification_latest.seq AND verification_latest.ok = 1",
             )?;
             for c in &covered {
-                latest.execute(params![c.to_string(), p.location, at])?;
+                latest.execute(params![c.to_string(), p.location, at, sweep_seq])?;
             }
         }
         kind::ANNOTATION_ACCEPTED => {
