@@ -405,3 +405,42 @@ fn verify_upto_stops_before_a_line_being_written() {
         .unwrap();
     assert_eq!(tapelib_journal::verify_upto(d.path(), 3).unwrap(), h);
 }
+
+/// Review 1 #2 repair path: if an older build wrote an entry into an earlier-dated file after a
+/// backward clock step across a restart, `repair_out_of_order` verifies the full cryptographic
+/// chain, backs up the original files, and rewrites them into monotonic date-ordered files.
+#[test]
+fn repair_out_of_order_recovers_legacy_clock_rollback_journal() {
+    let d = tempfile::tempdir().unwrap();
+    {
+        let (mut j, _) = Journal::open(d.path()).unwrap();
+        j.append_at(ts("2027-01-02T12:00:00Z"), "t", "k", &json!({"n": 1}))
+            .unwrap();
+        j.append_at(ts("2027-01-01T12:00:00Z"), "t", "k", &json!({"n": 2}))
+            .unwrap();
+        j.append_at(ts("2027-01-01T12:05:00Z"), "t", "k", &json!({"n": 3}))
+            .unwrap();
+    }
+    // Simulate the pre-53c23cc broken layout: move seq 3's line into earlier `2027-01-01.jsonl`.
+    let jan2 = d.path().join("2027/2027-01-02.jsonl");
+    let jan1 = d.path().join("2027/2027-01-01.jsonl");
+    let lines: Vec<String> = fs::read_to_string(&jan2)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 3);
+    fs::write(&jan2, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+    fs::write(&jan1, format!("{}\n", lines[2])).unwrap();
+
+    // Confirm broken layout fails to open with out-of-order seq error.
+    let err = Journal::open(d.path()).unwrap_err();
+    assert!(err.to_string().contains("out of order"), "{err}");
+
+    // Repair succeeds, backs up originals, and re-opens cleanly with all 3 entries intact.
+    let repaired = tapelib_journal::repair_out_of_order(d.path()).unwrap();
+    assert_eq!(repaired, 3);
+    let (j, rec) = Journal::open(d.path()).unwrap();
+    assert_eq!((rec.entries, j.last_seq()), (3, 3));
+    assert_eq!(kinds(d.path()), vec![1, 2, 3]);
+}

@@ -579,3 +579,106 @@ fn move_torn_tail(dir: &Path, path: &Path, offset: u64, seq: u64) -> Result<Path
         .map_err(io_at(path))?;
     Ok(dest)
 }
+
+/// Repairs a journal whose entries were written across out-of-order date files (for example,
+/// from an older build after a backward wall-clock step across a restart).
+///
+/// Safety guarantees:
+/// - Reads and parses EVERY entry across all `YYYY/*.jsonl` files in `dir`, sorts by `seq`, and
+///   verifies the COMPLETE cryptographic hash chain (`seq == 1..=N`, exact `prev` hashes, no
+///   gaps, no duplicates, no corrupt lines). If ANY integrity check fails, refuses without
+///   modifying a single file on disk.
+/// - Moves original journal files into `<dir>/repaired-backup-<pid>/` (never deletes them) and
+///   rewrites the exact original line bytes into monotonic `YYYY/YYYY-MM-DD.jsonl` files, then
+///   re-verifies the repaired journal with [`replay`].
+pub fn repair_out_of_order(dir: &Path) -> Result<u64> {
+    let list = files(dir)?;
+    if list.is_empty() {
+        return Ok(0);
+    }
+    let mut entries: Vec<(u64, Timestamp, String, Vec<u8>, PathBuf, usize)> = Vec::new();
+    for path in &list {
+        let bytes = fs::read(path).map_err(io_at(path))?;
+        for (idx, chunk) in bytes.split(|&b| b == b'\n').enumerate() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let l: Line = serde_json::from_slice(chunk).map_err(|e| {
+                damaged(
+                    path,
+                    idx + 1,
+                    0,
+                    &format!("unparsable line during repair: {e}"),
+                )
+            })?;
+            entries.push((l.seq, l.ts, l.prev, chunk.to_vec(), path.clone(), idx + 1));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    entries.sort_by_key(|e| e.0);
+    let mut expected_prev = GENESIS.to_owned();
+    for (expected_seq, (seq, _ts, prev, raw, path, lineno)) in (1u64..).zip(entries.iter()) {
+        if *seq != expected_seq {
+            return Err(damaged(
+                path,
+                *lineno,
+                expected_seq,
+                &format!("cannot repair journal: expected seq {expected_seq}, found {seq}"),
+            ));
+        }
+        if prev != &expected_prev {
+            return Err(damaged(
+                path,
+                *lineno,
+                expected_seq,
+                "cannot repair journal: hash chain mismatch",
+            ));
+        }
+        expected_prev = blake3::hash(raw).to_hex().to_string();
+    }
+
+    // Group the verified raw bytes into monotonic `YYYY/YYYY-MM-DD.jsonl` files.
+    let mut by_file: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut max_rel = String::new();
+    for (_seq, ts, _prev, raw, _path, _lineno) in &entries {
+        let cand = rel(dir, &file_for(dir, *ts));
+        let chosen = if cand < max_rel {
+            max_rel.clone()
+        } else {
+            max_rel.clone_from(&cand);
+            cand
+        };
+        let buf = by_file.entry(chosen).or_default();
+        buf.extend_from_slice(raw);
+        buf.push(b'\n');
+    }
+
+    // Back up original files before replacing them.
+    let backup = dir.join(format!("repaired-backup-{}", std::process::id()));
+    for path in &list {
+        let r = rel(dir, path);
+        let dst = backup.join(&r);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p).map_err(io_at(p))?;
+        }
+        fs::rename(path, &dst).map_err(io_at(&dst))?;
+    }
+
+    for (r, buf) in &by_file {
+        let dst = dir.join(r);
+        let parent = dst.parent().unwrap_or(dir);
+        fs::create_dir_all(parent).map_err(io_at(parent))?;
+        let mut f = File::create(&dst).map_err(io_at(&dst))?;
+        f.write_all(buf)
+            .and_then(|()| f.sync_all())
+            .map_err(io_at(&dst))?;
+        fsync_dir(parent)?;
+    }
+    fsync_dir(dir)?;
+
+    let verified = replay(dir, |_| Ok(()))?;
+    Ok(verified)
+}
