@@ -1515,6 +1515,49 @@ pub fn all_cards_from_catalog(
     Ok(cards)
 }
 
+/// Refreshes live protection levels on cached `CardSession` entries from current physical
+/// filesystem availability so `GET /v1/cards` never serves stale `Archived` levels after
+/// on-disk loss that did not advance the journal sequence.
+pub fn refresh_card_levels(
+    cat: &tapelib_catalog::Catalog,
+    root: &Path,
+    local_location_id: &str,
+    policy: tapelib_core::protection::Policy,
+    now: jiff::Timestamp,
+    cards: &mut [CardSession],
+) -> Result<(), Error> {
+    let facts = tapelib_store::effective_facts_for_root(
+        cat,
+        root,
+        local_location_id,
+        &std::collections::BTreeSet::new(),
+        None,
+    )?;
+    for card in cards {
+        let mut latest_level: Option<Level> = None;
+        for step in &mut card.ingests {
+            let manifest = cat.manifest(step.ingest_id)?;
+            let lvl = if manifest.files.iter().any(|f| f.content.is_none()) {
+                Level::None
+            } else {
+                let ids: Vec<ContentId> = manifest.files.iter().filter_map(|f| f.content).collect();
+                if ids.is_empty() {
+                    Level::SafeToFormat
+                } else {
+                    ids.iter()
+                        .map(|&c| facts.level(c, policy, now))
+                        .min()
+                        .unwrap_or(Level::None)
+                }
+            };
+            step.level = Some(lvl);
+            latest_level = Some(lvl);
+        }
+        card.latest_level = latest_level;
+    }
+    Ok(())
+}
+
 /// Computes every inferred SD card session across sealed ingests (newest first).
 pub fn all_cards(a: &Archive, rt: &MediaRuntime) -> Result<Vec<CardSession>, Error> {
     all_cards_from_catalog(

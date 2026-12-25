@@ -460,6 +460,7 @@ impl From<Error> for ApiFailure {
             ),
             Error::WrongState { .. } => api_err(StatusCode::CONFLICT, "wrong-state", e),
             Error::UnsafeReclaim { .. } => api_err(StatusCode::CONFLICT, "unsafe-reclaim", e),
+            Error::CopyRetired { .. } => api_err(StatusCode::CONFLICT, "copy-retired", e),
             Error::UnknownIngest(_) => api_err(StatusCode::NOT_FOUND, "not-found", e),
             Error::BadPath(_) | Error::Mismatch { .. } => {
                 api_err(StatusCode::BAD_REQUEST, "bad-request", e)
@@ -1251,14 +1252,13 @@ async fn whereis(
             .into_iter()
             .map(|(i, p)| serde_json::json!({"ingest": i, "path": String::from_utf8_lossy(&p)}))
             .collect();
-        let facts = a.effective_facts(Some(&[c]))?;
-        let copies: Vec<_> = facts
-            .current_copies(c, a.now())
-            .into_iter()
-            .map(|l| l.id.clone())
-            .collect();
-        let level = facts.level(c, a.config().policy, a.now());
-        Ok(serde_json::json!({ "occurrences": occ, "current_copies": copies, "level": level }))
+        let assessed = a.custody().assess_content(c)?;
+        Ok(serde_json::json!({
+            "occurrences": occ,
+            "current_copies": assessed.current_copies,
+            "active_copies": assessed.active_copies,
+            "level": assessed.level,
+        }))
     })
     .await
     .map(Json)
@@ -1312,12 +1312,24 @@ async fn verifications(
                 format!("unknown location {}", v.location),
             ));
         }
-        // Voluntary travel-store reclaim (`... reclaim` with empty `ok`) MUST be checked and
-        // withdrawn atomically under the archive lock so two concurrent agents cannot both
-        // withdraw and drop any content below `SafeToFormat`. Genuine loss/corruption reports
-        // (and post-delete `... reclaim-gone` reconciliations) are recorded unconditionally.
+        // Voluntary travel-store reclaim (`... reclaim` with empty `ok`) MUST be authorized
+        // atomically under the archive lock via `custody::authorize_reclaim` (emitting a typed
+        // `copy.retired` event). Post-delete `... reclaim-gone` reconciliations emit `copy.retired`
+        // unconditionally via `custody::reconcile_gone`.
         if v.tool.ends_with(" reclaim") && v.ok.is_empty() {
-            a.reclaim_location(&v.location, &v.failed, &v.tool)?;
+            tapelib_store::custody::authorize_reclaim(
+                a,
+                tapelib_store::custody::ReclaimRequest {
+                    location: v.location,
+                    contents: v.failed,
+                    authorization_id: v.copy_id,
+                    reason: "reclaim".into(),
+                    tool: v.tool,
+                },
+            )?;
+            Ok(())
+        } else if v.tool.ends_with(" reclaim-gone") && v.ok.is_empty() {
+            tapelib_store::custody::reconcile_gone(a, &v.location, &v.failed, &v.tool)?;
             Ok(())
         } else {
             Ok(a.record_verification(&v)?)
@@ -3027,6 +3039,8 @@ mod sse_tests {
             failed: vec![bad],
             tool: "t".into(),
             uncached: true,
+            copy_id: None,
+            generation: None,
         };
         let s = sse_record(&entry(
             tapelib_core::event::kind::VERIFICATION,
@@ -3237,7 +3251,10 @@ impl LibraryMemo {
                 && *s == seq
                 && at.elapsed() < CARDS_TTL
             {
-                return Ok(c.clone());
+                let mut fresh = (**c).clone();
+                drop(g);
+                media::refresh_card_levels(cat, root, local_location_id, policy, now, &mut fresh)?;
+                return Ok(Arc::new(fresh));
             }
         }
         let c = Arc::new(media::all_cards_from_catalog(

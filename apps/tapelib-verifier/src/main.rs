@@ -64,24 +64,13 @@ fn default_sample_offset(sample: usize) -> usize {
 }
 
 fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
-    let b3_path = cli.tree.join("fixity/hashlist.b3");
-    let ids_path = cli.tree.join("fixity/hashlist.ids");
-    let b3_bytes = std::fs::read(&b3_path)?;
-    let ids_bytes = std::fs::read(&ids_path)?;
+    let inv = tapelib_store::drill::resolve_inventory(&cli.tree)?;
     if let Some(p) = &cli.public {
         let public = std::fs::read_to_string(p)?;
-        let c_b3 = tapelib_store::sign::verify_bytes(
-            &public,
-            &b3_bytes,
-            &cli.tree.join("fixity/hashlist.b3.minisig"),
-        )
-        .map_err(|e| format!("hashlist.b3: signature check failed: {e}"))?;
-        let c_ids = tapelib_store::sign::verify_bytes(
-            &public,
-            &ids_bytes,
-            &cli.tree.join("fixity/hashlist.ids.minisig"),
-        )
-        .map_err(|e| format!("hashlist.ids: signature check failed: {e}"))?;
+        let c_b3 = tapelib_store::sign::verify_bytes(&public, &inv.b3_bytes, &inv.b3_sig_path)
+            .map_err(|e| format!("hashlist.b3: signature check failed: {e}"))?;
+        let c_ids = tapelib_store::sign::verify_bytes(&public, &inv.ids_bytes, &inv.ids_sig_path)
+            .map_err(|e| format!("hashlist.ids: signature check failed: {e}"))?;
         let gen_b3 = c_b3.strip_prefix("hashlist.b3 ").unwrap_or(&c_b3);
         let gen_ids = c_ids.strip_prefix("hashlist.ids ").unwrap_or(&c_ids);
         if gen_b3 != gen_ids {
@@ -91,8 +80,8 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             .into());
         }
     }
-    let list = String::from_utf8(b3_bytes)?;
-    let ids = String::from_utf8(ids_bytes)?;
+    let list = String::from_utf8(inv.b3_bytes)?;
+    let ids = String::from_utf8(inv.ids_bytes)?;
     validate_inventory_for_tree(&cli.tree, &list, &ids)?;
     let c = Client::new(&cli.server, &cli.ca, &cli.cert, &cli.key)?;
     let tool = format!("tapelib-verifier {}", env!("CARGO_PKG_VERSION"));
@@ -100,6 +89,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let offset = cli
         .sample_offset
         .unwrap_or_else(|| default_sample_offset(sample));
+    let generation = inv.generation;
     let r = match &cli.drill {
         Some(scratch) => {
             let r = restore_drill_offset(&cli.tree, &list, scratch, sample, offset)?;
@@ -117,6 +107,8 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 failed,
                 tool,
                 uncached: r.uncached,
+                copy_id: None,
+                generation: generation.clone(),
             })?;
             r
         }
@@ -141,6 +133,8 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                         failed: failed.to_vec(),
                         tool: tool.clone(),
                         uncached,
+                        copy_id: None,
+                        generation: generation.clone(),
                     })?;
                     Ok(())
                 },
@@ -149,7 +143,13 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     };
     println!(
         "{}",
-        serde_json::json!({ "location": cli.location, "verified": r.restored, "bytes": r.bytes, "failed": r.failed })
+        serde_json::json!({
+            "location": cli.location,
+            "generation": generation,
+            "verified": r.restored,
+            "bytes": r.bytes,
+            "failed": r.failed,
+        })
     );
     Ok(r.failed.is_empty())
 }

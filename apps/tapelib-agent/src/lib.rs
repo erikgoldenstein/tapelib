@@ -468,6 +468,8 @@ impl Agent {
                         failed,
                         tool: format!("tapelib-agent {}", env!("CARGO_PKG_VERSION")),
                         uncached,
+                        copy_id: None,
+                        generation: None,
                     };
                     let _ = a.record_verification(&v);
                     let _ = home.report_verification(&v);
@@ -533,6 +535,8 @@ impl Agent {
                         failed: withdraw,
                         tool: format!("tapelib-agent {} reclaim-gone", env!("CARGO_PKG_VERSION")),
                         uncached: true,
+                        copy_id: None,
+                        generation: None,
                     })?;
                 }
                 map.reclaimed_acked.insert(ack_key);
@@ -602,6 +606,8 @@ impl Agent {
                         failed: withdraw,
                         tool: format!("tapelib-agent {} reclaim", env!("CARGO_PKG_VERSION")),
                         uncached: true,
+                        copy_id: None,
+                        generation: None,
                     })?;
                     if !authorized {
                         continue;
