@@ -1,14 +1,22 @@
-//! File-copy replication to targets without ZFS (USB/offline disks, SMB shares): sealed
-//! ingests are copied whole (files, MHL, manifest, `SEALED`), each file through a `.part` and
-//! a rename, streaming-verified against its manifest BLAKE3 digest while copying, followed by
-//! a verified hash-chained prefix of `journal/` and matching hash lists generated from that
-//! exact pinned generation.
+//! Transactional file-copy replication with immutable generations and separate salvage
+//! (ADR 0017, invariants I1, I2, I3, I7, I9, I11).
 //!
-//! A target never counts because of the copy: the verifier re-hashes it against the hash list
-//! and only its report adds the location (Inv. 3, J6).
+//! - **Normal replication ([`DestinationWriter::replicate_from`], [`replicate`]):**
+//!   Holds an exclusive non-blocking `flock` on `<dst>/.tapelib-replicate.lock`, stages new or
+//!   unsealed ingests privately under `<dst>/staging/gen-<id>/`, verifies every manifest payload
+//!   streaming in one pass, builds an immutable `<dst>/generations/<seq>/` containing
+//!   `generation.json`, the pinned `journal/` prefix, `hashlist.b3`, `hashlist.ids`, and matching
+//!   signatures, and atomically flips `<dst>/CURRENT` only once every file is durable. On ANY
+//!   failure, `<dst>/CURRENT`, `<dst>/generations/`, and `<dst>/originals/` remain untouched at
+//!   the previous committed generation.
+//! - **Partial recovery ([`salvage`]):**
+//!   Explicit operator-directed rescue of healthy `SEALED` ingests from a damaged archive into
+//!   `<target>/salvage/originals/` for `tape adopt-sealed`, never modifying any committed
+//!   generation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -21,6 +29,10 @@ use tapelib_core::ingest::Stored;
 use tapelib_io::durable::{create_dir_all_durable, fsync_dir};
 use tapelib_io::hash_uncached;
 
+use crate::generations::{
+    CURRENT_FILE, CommittedGeneration, GENERATIONS_DIR, GenerationManifest, MANIFEST_FILE,
+    format_gen_id, resolve_current,
+};
 use crate::{Error, Result, io_at};
 
 const JOURNAL_GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -31,26 +43,112 @@ pub struct Report {
     pub copied_files: usize,
     pub copied_bytes: u64,
     pub present: usize,
+    /// Files skipped on the metadata-only fast path (matching size, mtime, and read-only mode)
+    /// without re-hashing; independent verification is still required before trusting the copy.
+    pub metadata_skipped: usize,
     pub repaired_files: usize,
     pub ingests: usize,
     pub journal_files: usize,
     pub journal_entries: u64,
+    /// Committed immutable generation ID published to `<dst>/CURRENT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
-fn run_tmp_dir(dst_root: &Path) -> PathBuf {
-    dst_root
-        .join(".tapelib-replicate-tmp")
-        .join(format!("pid-{}", std::process::id()))
+/// Output of explicit operator-directed partial salvage ([`salvage`]).
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct SalvageReport {
+    pub salvaged: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+    pub copied_files: usize,
+    pub copied_bytes: u64,
 }
 
-fn temp_staging_path(dst_root: &Path, dir: &Path) -> PathBuf {
-    let tmp_dir = run_tmp_dir(dst_root);
+/// Exclusive writer handle for a replication or salvage destination (I7).
+///
+/// Acquiring a [`DestinationWriter`] holds a non-blocking exclusive `flock` on
+/// `<dst>/.tapelib-replicate.lock` for the lifetime of the handle so overlapping writers cannot
+/// race or roll back a newer generation.
+#[derive(Debug)]
+pub struct DestinationWriter {
+    dst: PathBuf,
+    _lock: File,
+}
+
+impl DestinationWriter {
+    /// Acquires exclusive writer ownership of `dst`.
+    pub fn acquire(dst: &Path) -> Result<Self> {
+        create_dir_all_durable(dst).map_err(io_at(dst))?;
+        let lock_path = dst.join(".tapelib-replicate.lock");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(io_at(&lock_path))?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| Error::Locked(lock_path))?;
+        Ok(Self {
+            dst: dst.to_owned(),
+            _lock: lock,
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.dst
+    }
+
+    /// Resolves the currently committed generation on this destination, if any.
+    pub fn current(&self) -> Result<Option<CommittedGeneration>> {
+        resolve_current(&self.dst).map_err(io_at(&self.dst))
+    }
+
+    /// Transactionally replicates `src` into a new immutable generation on `self.dst`.
+    ///
+    /// Preserves the previous committed generation on any error (I1, I2, I3).
+    pub fn replicate_from(&self, src: &Path) -> Result<Report> {
+        replicate_locked(src, &self.dst)
+    }
+
+    /// Explicitly rescues every intact `SEALED` ingest from a damaged `src` into
+    /// `<dst>/salvage/originals/`, never touching `<dst>/CURRENT`, `<dst>/generations/`, or
+    /// `<dst>/originals/` (I11).
+    pub fn salvage_from(&self, src: &Path) -> Result<SalvageReport> {
+        salvage_locked(src, &self.dst)
+    }
+}
+
+/// Transactionally replicates `src` into a new immutable generation on `dst`.
+pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
+    DestinationWriter::acquire(dst)?.replicate_from(src)
+}
+
+/// Explicitly salvages healthy `SEALED` ingests from a damaged `src` into `dst/salvage/originals/`
+/// without modifying any committed backup generation on `dst`.
+pub fn salvage(src: &Path, dst: &Path) -> Result<SalvageReport> {
+    DestinationWriter::acquire(dst)?.salvage_from(src)
+}
+
+fn new_staging_root(dst: &Path, prefix: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dst.join("staging")
+        .join(format!("{prefix}-{}-{seq}", std::process::id()))
+}
+
+fn temp_part_path(stage_root: &Path, dir: &Path) -> PathBuf {
+    let tmp_dir = stage_root.join("parts");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = format!(".{}-{seq}.part", std::process::id());
     if create_dir_all_durable(&tmp_dir).is_ok() {
         return tmp_dir.join(name);
     }
     dir.join(format!(".tapelib-tmp-{name}"))
+}
+
+fn cleanup_staging(dst: &Path, stage_root: &Path) {
+    let _ = crate::seal::remove_tree(stage_root);
+    let _ = fs::remove_dir(dst.join("staging"));
 }
 
 fn restore_ro_mode(from_meta: &fs::Metadata, to: &Path) {
@@ -76,17 +174,8 @@ fn cleanup_legacy_part(from: &Path, to: &Path, dir: &Path) {
 }
 
 /// Copies a single file into `to` atomically via `.part` + fsync + rename.
-///
-/// When `expected_cid` is `Some(cid)`:
-/// - Fast-skips only if `to` already exists, is read-only (`0o444`), has matching byte length
-///   and mtime with a read-only `from`.
-/// - If `to` exists otherwise (e.g. equal-size modified/writable destination file, or source
-///   became writable), hashes `to` uncached first: if `to` already matches `cid`, preserves it
-///   (restoring `0o444`) so a damaged source can never overwrite an intact backup copy.
-/// - Otherwise streams `from` into `.part` while hashing BLAKE3 on the fly in one pass and
-///   refuses to publish `to` unless the exact written bytes match `cid`.
 fn copy_file_checked(
-    dst_root: &Path,
+    stage_root: &Path,
     from: &Path,
     to: &Path,
     expected_cid: Option<ContentId>,
@@ -110,10 +199,9 @@ fn copy_file_checked(
                 && dst_mtime == src_mtime
             {
                 r.present += 1;
+                r.metadata_skipped += 1;
                 return Ok(());
             }
-            // Destination exists with changed stat or permissions (or source became writable):
-            // verify destination bytes first so we keep an intact copy or repair a damaged one.
             if dst_meta.is_file() && hash_uncached(to).is_ok_and(|h| h.digests.id == cid) {
                 restore_ro_mode(&from_meta, to);
                 r.present += 1;
@@ -127,17 +215,18 @@ fn copy_file_checked(
         {
             restore_ro_mode(&from_meta, to);
             r.present += 1;
+            r.metadata_skipped += 1;
             return Ok(());
         }
     }
 
     let dir = to.parent().unwrap_or(to);
     create_dir_all_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let part = temp_staging_path(dst_root, dir);
+    let part = temp_part_path(stage_root, dir);
     let _ = fs::remove_file(&part);
 
-    let mut src = fs::File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    let mut f = fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    let mut src = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut f = File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     let mut hasher = blake3::Hasher::new();
     let mut written = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
@@ -176,16 +265,15 @@ fn copy_file_checked(
     drop(f);
 
     if fs::rename(&part, to).is_err() {
-        // Fallback when `.tapelib-replicate-tmp` is on a different mount than `to` (EXDEV).
         let local_part = dir.join(format!(
             ".tapelib-part-{}-{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_file(&local_part);
-        let mut s2 = fs::File::open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        let mut s2 = File::open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         let mut f2 =
-            fs::File::create(&local_part).map_err(|e| format!("{}: {e}", local_part.display()))?;
+            File::create(&local_part).map_err(|e| format!("{}: {e}", local_part.display()))?;
         std::io::copy(&mut s2, &mut f2).map_err(|e| format!("{}: {e}", local_part.display()))?;
         if let Some(m) = src_mtime {
             let _ = f2.set_modified(m);
@@ -211,12 +299,13 @@ fn write_atomic_bytes(to: &Path, bytes: &[u8]) -> Result<()> {
     let dir = to.parent().unwrap_or(to);
     create_dir_all_durable(dir).map_err(io_at(dir))?;
     let part = dir.join(format!(
-        ".{}.{}.part",
+        ".{}.{}-{}.part",
         to.file_name().and_then(|n| n.to_str()).unwrap_or("x"),
-        std::process::id()
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_file(&part);
-    let mut f = fs::File::create(&part).map_err(io_at(&part))?;
+    let mut f = File::create(&part).map_err(io_at(&part))?;
     f.write_all(bytes).map_err(io_at(&part))?;
     f.sync_all().map_err(io_at(&part))?;
     drop(f);
@@ -239,21 +328,28 @@ fn walk_tree(dir: &Path, dirs_out: &mut Vec<PathBuf>, files_out: &mut Vec<PathBu
     Ok(())
 }
 
-/// Validates and copies one sealed ingest directory with single-pass streaming BLAKE3 checks
-/// against its `manifest.jsonl`. Never publishes `SEALED` unless every expected `Stored::Here`
-/// payload file is present and verified.
-fn copy_and_verify_ingest(
+struct StagedIngest {
+    work_dir: PathBuf,
+    final_dir: PathBuf,
+}
+
+/// Validates and copies/stages one sealed ingest directory with single-pass streaming BLAKE3
+/// checks against every `Stored::Here` entry in `manifest.jsonl`.
+///
+/// New or unsealed ingests are staged privately inside `stage_root/originals/<rel>` (never
+/// visible under `dst/originals/` until the entire generation commits). If `src` is missing a
+/// payload while an existing unsealed `dst/originals/<rel>` holds intact bytes, those bytes are
+/// streaming-verified into the candidate so good backup data is never lost (I1).
+fn stage_or_verify_ingest(
+    stage_root: &Path,
     dst: &Path,
     src_dir: &Path,
     rel: &str,
     r: &mut Report,
-) -> std::result::Result<(), String> {
-    if !src_dir.join("SEALED").is_file() {
-        return Err(format!(
-            "{rel}: missing SEALED marker at {}",
-            src_dir.display()
-        ));
-    }
+) -> std::result::Result<Option<StagedIngest>, String> {
+    let dst_final_dir = dst.join("originals").join(rel);
+    let already_sealed = dst_final_dir.join("SEALED").is_file();
+
     let leaf = src_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -263,9 +359,18 @@ fn copy_and_verify_ingest(
         .and_then(|(_, i)| i.parse().ok())
         .ok_or_else(|| format!("{rel}: cannot parse ingest ID from {leaf}"))?;
 
-    // Validate `SEALED`, `manifest.jsonl`, and `ascmhl/` metadata cheaply (no payload double-read).
-    let (manifest, _, _) = crate::seal::validate_sealed_metadata(src_dir, id, rel, true)
-        .map_err(|e| format!("{rel}: {e}"))?;
+    let manifest = match crate::seal::validate_sealed_metadata(src_dir, id, rel, true) {
+        Ok((m, _, _)) => m,
+        Err(src_err) => {
+            if already_sealed
+                && crate::seal::validate_sealed_tree(&dst_final_dir, id, rel, true).is_ok()
+            {
+                r.ingests += 1;
+                return Ok(None);
+            }
+            return Err(format!("{rel}: {src_err}"));
+        }
+    };
 
     let mut expected_payloads: BTreeMap<Vec<u8>, ContentId> = BTreeMap::new();
     for mf in &manifest.files {
@@ -280,42 +385,64 @@ fn copy_and_verify_ingest(
     let mut files = Vec::new();
     walk_tree(src_dir, &mut dirs, &mut files).map_err(|e| format!("{rel}: {e}"))?;
 
-    // Verify every expected `Stored::Here` file exists on `src` (or is already intact on `dst`)
-    // before touching any directories on `dst`.
     let files_root = src_dir.join("files");
-    for (raw_rel, expected_cid) in &expected_payloads {
-        let src_file = files_root.join(std::ffi::OsStr::from_bytes(raw_rel));
-        if !src_file.is_file() {
-            let dst_file = dst
-                .join("originals")
-                .join(rel)
-                .join("files")
-                .join(std::ffi::OsStr::from_bytes(raw_rel));
-            let dst_ok = dst_file.is_file()
-                && hash_uncached(&dst_file).is_ok_and(|h| h.digests.id == *expected_cid);
-            if !dst_ok {
+    let dst_files_root = dst_final_dir.join("files");
+
+    if already_sealed {
+        for d in &dirs {
+            let sub = d.strip_prefix(src_dir).unwrap_or(d);
+            let target = if sub.as_os_str().is_empty() {
+                dst_final_dir.clone()
+            } else {
+                dst_final_dir.join(sub)
+            };
+            create_dir_all_durable(&target)
+                .map_err(|e| format!("{rel}: {}: {e}", target.display()))?;
+        }
+        for (raw_rel, &expected_cid) in &expected_payloads {
+            let src_file = files_root.join(OsStr::from_bytes(raw_rel));
+            let dst_file = dst_files_root.join(OsStr::from_bytes(raw_rel));
+            if src_file.is_file() {
+                copy_file_checked(stage_root, &src_file, &dst_file, Some(expected_cid), r)
+                    .map_err(|e| {
+                        format!("{rel}/files/{}: {e}", String::from_utf8_lossy(raw_rel))
+                    })?;
+            } else if dst_file.is_file()
+                && hash_uncached(&dst_file).is_ok_and(|h| h.digests.id == expected_cid)
+            {
+                if let Ok(m) = fs::metadata(&dst_file) {
+                    let mut p = m.permissions();
+                    p.set_mode(0o444);
+                    let _ = fs::set_permissions(&dst_file, p);
+                }
+                r.present += 1;
+            } else {
                 return Err(format!(
                     "{rel}/files/{}: missing expected payload file",
                     String::from_utf8_lossy(raw_rel)
                 ));
             }
         }
+        let root_marker = src_dir.join("SEALED");
+        files.sort_by_key(|f| *f == root_marker);
+        for f in files {
+            if f.strip_prefix(&files_root).is_ok() {
+                continue;
+            }
+            let sub = f.strip_prefix(src_dir).unwrap_or(&f);
+            let target = dst_final_dir.join(sub);
+            copy_file_checked(stage_root, &f, &target, None, r)
+                .map_err(|e| format!("{rel}/{}: {e}", sub.display()))?;
+        }
+        r.ingests += 1;
+        return Ok(None);
     }
 
-    let dst_final_dir = dst.join("originals").join(rel);
-    let already_sealed = dst_final_dir.join("SEALED").is_file();
-    let dst_work_dir = if already_sealed {
-        dst_final_dir.clone()
-    } else {
-        let parent = dst_final_dir.parent().unwrap_or(dst);
-        parent.join(format!(".replicating-{}-{leaf}", std::process::id()))
-    };
-    if !already_sealed {
-        let _ = crate::seal::remove_tree(&dst_work_dir);
-    }
+    // Stage privately inside `stage_root/originals/<rel>` (never touching `dst/originals/<rel>`).
+    let dst_work_dir = stage_root.join("originals").join(rel);
+    let _ = crate::seal::remove_tree(&dst_work_dir);
 
-    let copy_res: std::result::Result<(), String> = (|| {
-        // Preserve empty directories (e.g. `files/` on 100%-deduplicated imports).
+    let stage_res: std::result::Result<(), String> = (|| {
         for d in &dirs {
             let sub = d.strip_prefix(src_dir).unwrap_or(d);
             let target = if sub.as_os_str().is_empty() {
@@ -326,45 +453,136 @@ fn copy_and_verify_ingest(
             create_dir_all_durable(&target)
                 .map_err(|e| format!("{rel}: {}: {e}", target.display()))?;
         }
+        create_dir_all_durable(&dst_work_dir.join("files"))
+            .map_err(|e| format!("{rel}: {}: {e}", dst_work_dir.join("files").display()))?;
 
-        // Copy every non-`SEALED` file first, streaming-verifying all `files/` payloads against
-        // `expected_payloads`; copy root `SEALED` marker LAST.
         let root_marker = src_dir.join("SEALED");
-        files.sort_by_key(|f| *f == root_marker);
-        for f in files {
-            let expected_cid = f
-                .strip_prefix(&files_root)
-                .ok()
-                .and_then(|p| expected_payloads.get(p.as_os_str().as_bytes()).copied());
-            let sub = f.strip_prefix(src_dir).unwrap_or(&f);
+        for f in &files {
+            if *f == root_marker || f.strip_prefix(&files_root).is_ok() {
+                continue;
+            }
+            let sub = f.strip_prefix(src_dir).unwrap_or(f);
             let target = dst_work_dir.join(sub);
-            copy_file_checked(dst, &f, &target, expected_cid, r)
+            copy_file_checked(stage_root, f, &target, None, r)
                 .map_err(|e| format!("{rel}/{}: {e}", sub.display()))?;
         }
+
+        for (raw_rel, &expected_cid) in &expected_payloads {
+            let rel_os = OsStr::from_bytes(raw_rel);
+            let src_file = files_root.join(rel_os);
+            let existing_dst_file = dst_files_root.join(rel_os);
+            let staged_file = dst_work_dir.join("files").join(rel_os);
+
+            let src_res = if src_file.is_file() {
+                copy_file_checked(stage_root, &src_file, &staged_file, Some(expected_cid), r)
+            } else {
+                Err("missing expected payload file".to_owned())
+            };
+            if let Err(src_why) = src_res {
+                if existing_dst_file.is_file() {
+                    copy_file_checked(
+                        stage_root,
+                        &existing_dst_file,
+                        &staged_file,
+                        Some(expected_cid),
+                        r,
+                    )
+                    .map_err(|dst_why| {
+                        format!(
+                            "{rel}/files/{}: source {src_why}; existing destination {dst_why}",
+                            String::from_utf8_lossy(raw_rel)
+                        )
+                    })?;
+                } else {
+                    return Err(format!(
+                        "{rel}/files/{}: {src_why}",
+                        String::from_utf8_lossy(raw_rel)
+                    ));
+                }
+            }
+        }
+
+        for raw_rel in expected_payloads.keys() {
+            let staged_file = dst_work_dir.join("files").join(OsStr::from_bytes(raw_rel));
+            if !staged_file.is_file() {
+                return Err(format!(
+                    "{rel}/files/{}: missing from staged candidate",
+                    String::from_utf8_lossy(raw_rel)
+                ));
+            }
+        }
+
+        copy_file_checked(
+            stage_root,
+            &root_marker,
+            &dst_work_dir.join("SEALED"),
+            None,
+            r,
+        )
+        .map_err(|e| format!("{rel}/SEALED: {e}"))?;
         Ok(())
     })();
 
-    if let Err(why) = copy_res {
-        if !already_sealed {
-            let _ = crate::seal::remove_tree(&dst_work_dir);
-        }
+    if let Err(why) = stage_res {
+        let _ = crate::seal::remove_tree(&dst_work_dir);
         return Err(why);
     }
 
-    if !already_sealed {
-        if dst_final_dir.exists() {
-            let _ = crate::seal::remove_tree(&dst_final_dir);
+    r.ingests += 1;
+    Ok(Some(StagedIngest {
+        work_dir: dst_work_dir,
+        final_dir: dst_final_dir,
+    }))
+}
+
+fn publish_staged_ingest(s: &StagedIngest) -> Result<()> {
+    let parent = s.final_dir.parent().unwrap_or(&s.final_dir);
+    create_dir_all_durable(parent).map_err(io_at(parent))?;
+    let leaf = s
+        .final_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ingest");
+    if s.final_dir.exists() {
+        let replaced = parent.join(format!(
+            ".replaced-{}-{}-{leaf}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = crate::seal::remove_tree(&replaced);
+        fs::rename(&s.final_dir, &replaced).map_err(io_at(&s.final_dir))?;
+        if let Err(e) = fs::rename(&s.work_dir, &s.final_dir) {
+            let _ = fs::rename(&replaced, &s.final_dir);
+            return Err(io_at(&s.final_dir)(e));
         }
-        fs::rename(&dst_work_dir, &dst_final_dir)
-            .map_err(|e| format!("{rel}: publish {}: {e}", dst_final_dir.display()))?;
-        if let Some(parent) = dst_final_dir.parent() {
-            fsync_dir(parent).map_err(|e| format!("{rel}: fsync {}: {e}", parent.display()))?;
+        fsync_dir(parent).map_err(io_at(parent))?;
+        let _ = crate::seal::remove_tree(&replaced);
+    } else {
+        fs::rename(&s.work_dir, &s.final_dir).map_err(io_at(&s.final_dir))?;
+        fsync_dir(parent).map_err(io_at(parent))?;
+    }
+    Ok(())
+}
+
+fn list_sealed_dirs(root: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for group in ["ingests", "imports"] {
+        let g = root.join("originals").join(group);
+        let Ok(rd) = fs::read_dir(&g) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() && path.join("SEALED").is_file() {
+                out.insert(format!("{group}/{name}"));
+            }
         }
     }
-
-    // Ensure `dst` has `SEALED` only after every expected payload passed.
-    r.ingests += 1;
-    Ok(())
+    out
 }
 
 #[derive(Deserialize)]
@@ -402,23 +620,22 @@ fn list_journal_files(journal_dir: &Path, has_sealed_ingests: bool) -> Result<Ve
 }
 
 struct VerifiedJournal {
-    /// `(relative path from archive root, verified line bytes)` in chronological order.
+    /// `(relative path below journal/, verified line bytes)` in chronological order, e.g. `2026/2026-12-25.jsonl`.
     files: Vec<(PathBuf, Vec<u8>)>,
     entries: u64,
-    /// Sealed ingest directories (`ingests/<name>` or `imports/<name>`) active in this prefix
-    /// (excluding travel ingests subsequently marked `ingest.reclaimed`).
+    head_hash: String,
     active_sealed_dirs: BTreeSet<String>,
+    all_journaled_sealed_dirs: BTreeSet<String>,
+    open_ingests: BTreeSet<String>,
 }
 
-/// Reads and verifies a consistent hash-chained prefix of `src/journal/` in memory without
-/// writing to `dst` yet, so callers can ensure every sealed original referenced by the prefix
-/// is durably copied to `dst` BEFORE publishing `dst/journal/`.
-fn read_verified_journal(src: &Path, has_sealed_ingests: bool) -> Result<VerifiedJournal> {
-    let src_jdir = src.join("journal");
-    let files = list_journal_files(&src_jdir, has_sealed_ingests)?;
+fn read_verified_journal_dir(jdir: &Path, has_sealed_ingests: bool) -> Result<VerifiedJournal> {
+    let files = list_journal_files(jdir, has_sealed_ingests)?;
     let mut expected_seq = 1u64;
     let mut expected_prev = JOURNAL_GENESIS.to_owned();
     let mut sealed_by_ingest: BTreeMap<String, String> = BTreeMap::new();
+    let mut all_journaled_sealed_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut open_ingests: BTreeSet<String> = BTreeSet::new();
     let mut verified_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut entries = 0u64;
 
@@ -432,7 +649,6 @@ fn read_verified_journal(src: &Path, has_sealed_ingests: bool) -> Result<Verifie
             line_no += 1;
             let nl = raw[cursor..].iter().position(|&b| b == b'\n');
             let Some(rel_end) = nl else {
-                // Incomplete trailing line (live writer mid-append): stop cleanly at last complete entry.
                 if is_last_file {
                     break;
                 }
@@ -470,26 +686,43 @@ fn read_verified_journal(src: &Path, has_sealed_ingests: bool) -> Result<Verifie
                 }
                 .into());
             }
-            if parsed.kind == tapelib_core::event::kind::SEAL
-                && let Some(dir) = parsed
-                    .payload
-                    .get("dir")
-                    .and_then(serde_json::Value::as_str)
-            {
-                let key = parsed
-                    .payload
-                    .get("ingest")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(dir)
-                    .to_owned();
-                sealed_by_ingest.insert(key, dir.to_owned());
-            } else if parsed.kind == tapelib_core::event::kind::RECLAIMED
-                && let Some(ingest) = parsed
-                    .payload
-                    .get("ingest")
-                    .and_then(serde_json::Value::as_str)
-            {
-                sealed_by_ingest.remove(ingest);
+            let ingest_key = parsed
+                .payload
+                .get("ingest")
+                .and_then(serde_json::Value::as_str);
+            match parsed.kind.as_str() {
+                tapelib_core::event::kind::DETECTED
+                | tapelib_core::event::kind::SCANNED
+                | tapelib_core::event::kind::STAGED
+                | tapelib_core::event::kind::VERIFIED => {
+                    if let Some(id) = ingest_key {
+                        open_ingests.insert(id.to_owned());
+                    }
+                }
+                tapelib_core::event::kind::SEAL => {
+                    if let Some(dir) = parsed
+                        .payload
+                        .get("dir")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        let key = ingest_key.unwrap_or(dir).to_owned();
+                        sealed_by_ingest.insert(key.clone(), dir.to_owned());
+                        all_journaled_sealed_dirs.insert(dir.to_owned());
+                        open_ingests.remove(&key);
+                    }
+                }
+                tapelib_core::event::kind::RECLAIMED => {
+                    if let Some(id) = ingest_key {
+                        sealed_by_ingest.remove(id);
+                        open_ingests.remove(id);
+                    }
+                }
+                tapelib_core::event::kind::FAILED => {
+                    if let Some(id) = ingest_key {
+                        open_ingests.remove(id);
+                    }
+                }
+                _ => {}
             }
             expected_prev = blake3::hash(line_bytes).to_hex().to_string();
             expected_seq += 1;
@@ -498,32 +731,36 @@ fn read_verified_journal(src: &Path, has_sealed_ingests: bool) -> Result<Verifie
             entries += 1;
         }
         if !verified_buf.is_empty() {
-            let rel = path.strip_prefix(src).unwrap_or(path).to_path_buf();
+            let rel = path.strip_prefix(jdir).unwrap_or(path).to_path_buf();
             verified_files.push((rel, verified_buf));
         }
     }
     if has_sealed_ingests && entries == 0 {
         return Err(Error::BadPath(format!(
             "source journal at {} is missing or empty while sealed ingests exist",
-            src_jdir.display()
+            jdir.display()
         )));
     }
     Ok(VerifiedJournal {
         files: verified_files,
         entries,
+        head_hash: expected_prev,
         active_sealed_dirs: sealed_by_ingest.into_values().collect(),
+        all_journaled_sealed_dirs,
+        open_ingests,
     })
 }
 
-/// Ensures that if `dst/journal/` already exists, it is an exact byte-for-byte prefix of
-/// `src_journal`. Refuses older or divergent source journals so replication can never roll back
-/// or destroy backup history.
-fn verify_dst_journal_is_prefix(dst: &Path, src_journal: &VerifiedJournal) -> Result<()> {
-    let dst_jdir = dst.join("journal");
+fn verify_dst_journal_is_prefix(
+    dst: &Path,
+    prev_gen: Option<&CommittedGeneration>,
+    src_journal: &VerifiedJournal,
+) -> Result<()> {
+    let dst_jdir = prev_gen.map_or_else(|| dst.join("journal"), CommittedGeneration::journal_dir);
     if !dst_jdir.exists() {
         return Ok(());
     }
-    let dst_journal = read_verified_journal(dst, false)?;
+    let dst_journal = read_verified_journal_dir(&dst_jdir, false)?;
     if dst_journal.entries == 0 && dst_journal.files.is_empty() {
         return Ok(());
     }
@@ -561,116 +798,281 @@ fn verify_dst_journal_is_prefix(dst: &Path, src_journal: &VerifiedJournal) -> Re
     Ok(())
 }
 
-/// Replays `dst/journal/` into an ephemeral in-memory catalog to generate the exact `hashlist.b3`
-/// and `hashlist.ids` matching the pinned generation just published to `dst`, immune to any
-/// concurrent imports that happened on `src` while copying.
-fn publish_generation_hash_lists(src: &Path, dst: &Path, r: &mut Report) -> Result<()> {
+#[derive(Default)]
+struct FixitySnapshot {
+    b3: Option<Vec<u8>>,
+    ids: Option<Vec<u8>>,
+    b3_sig: Option<Vec<u8>>,
+    ids_sig: Option<Vec<u8>>,
+    pub_key: Option<Vec<u8>>,
+}
+
+impl FixitySnapshot {
+    fn capture_dir(dir: &Path) -> Self {
+        Self {
+            b3: fs::read(dir.join("hashlist.b3")).ok(),
+            ids: fs::read(dir.join("hashlist.ids")).ok(),
+            b3_sig: fs::read(dir.join("hashlist.b3.minisig")).ok(),
+            ids_sig: fs::read(dir.join("hashlist.ids.minisig")).ok(),
+            pub_key: fs::read(dir.join("hashlist.pub")).ok(),
+        }
+    }
+
+    fn is_signed(&self, fallback_dir: &Path) -> bool {
+        self.pub_key.is_some()
+            || self.b3_sig.is_some()
+            || self.ids_sig.is_some()
+            || fallback_dir.join("hashlist.pub").is_file()
+            || fallback_dir.join("hashlist.b3.minisig").is_file()
+            || fallback_dir.join("hashlist.ids.minisig").is_file()
+    }
+
+    fn matching_signatures(
+        &self,
+        fallback_dir: &Path,
+        list: &[u8],
+        ids: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
+        if self.b3.as_deref() == Some(list)
+            && self.ids.as_deref() == Some(ids)
+            && let (Some(bs), Some(is)) = (&self.b3_sig, &self.ids_sig)
+        {
+            return Some((bs.clone(), is.clone(), self.pub_key.clone()));
+        }
+        if fs::read(fallback_dir.join("hashlist.b3")).is_ok_and(|b| b == list)
+            && fs::read(fallback_dir.join("hashlist.ids")).is_ok_and(|b| b == ids)
+            && let (Ok(bs), Ok(is)) = (
+                fs::read(fallback_dir.join("hashlist.b3.minisig")),
+                fs::read(fallback_dir.join("hashlist.ids.minisig")),
+            )
+        {
+            let pk = fs::read(fallback_dir.join("hashlist.pub"))
+                .ok()
+                .or_else(|| self.pub_key.clone());
+            return Some((bs, is, pk));
+        }
+        None
+    }
+}
+
+fn generate_pinned_hash_lists(
+    stage_root: &Path,
+    journal: &VerifiedJournal,
+) -> Result<(String, String)> {
     let mut cat = tapelib_catalog::Catalog::open_in_memory()?;
-    let jdir = dst.join("journal");
-    if jdir.is_dir() {
-        cat.catch_up(&jdir)?;
+    if !journal.files.is_empty() {
+        let scratch = stage_root.join("journal-eval");
+        let _ = fs::remove_dir_all(&scratch);
+        for (rel, bytes) in &journal.files {
+            let p = scratch.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).map_err(io_at(parent))?;
+            }
+            fs::write(&p, bytes).map_err(io_at(&p))?;
+        }
+        let res = cat.catch_up(&scratch).map_err(Error::from);
+        let _ = fs::remove_dir_all(&scratch);
+        res?;
     }
     let mut rows = cat.sealed_stored_paths()?;
     if rows.is_empty() {
         rows = cat.sealed_contents()?;
     }
-    let list = crate::fixity::format_hash_list(&rows);
-    let ids = crate::fixity::format_hash_ids(&rows);
-
-    let dst_fixity = dst.join("fixity");
-    create_dir_all_durable(&dst_fixity).map_err(io_at(&dst_fixity))?;
-    write_atomic_bytes(&dst_fixity.join("hashlist.b3"), list.as_bytes())?;
-    write_atomic_bytes(&dst_fixity.join("hashlist.ids"), ids.as_bytes())?;
-    r.copied_files += 2;
-    r.copied_bytes += (list.len() + ids.len()) as u64;
-
-    // Copy signatures ONLY if `src/fixity/hashlist.{b3,ids}` still match the exact generation we
-    // generated (otherwise a concurrent import already advanced `src`, and copying `src`'s newer
-    // `.minisig` would mismatch our pinned lists).
-    let src_fixity = src.join("fixity");
-    let sigs_match = fs::read(src_fixity.join("hashlist.b3")).is_ok_and(|b| b == list.as_bytes())
-        && fs::read(src_fixity.join("hashlist.ids")).is_ok_and(|b| b == ids.as_bytes());
-    for sig_file in [
-        "hashlist.b3.minisig",
-        "hashlist.ids.minisig",
-        "hashlist.pub",
-    ] {
-        let from = src_fixity.join(sig_file);
-        let to = dst_fixity.join(sig_file);
-        if sigs_match && from.is_file() {
-            let bytes = fs::read(&from).map_err(io_at(&from))?;
-            write_atomic_bytes(&to, &bytes)?;
-            r.copied_files += 1;
-            r.copied_bytes += bytes.len() as u64;
-        } else if !sigs_match && sig_file.ends_with(".minisig") && to.exists() {
-            let _ = fs::remove_file(&to);
-        }
-    }
-    Ok(())
+    Ok((
+        crate::fixity::format_hash_list(&rows),
+        crate::fixity::format_hash_ids(&rows),
+    ))
 }
 
-/// Copies sealed ingests of `src` (an archive root) to `dst`, pinning a verified journal prefix
-/// first and streaming-verifying every copied payload file against its manifest BLAKE3 digest.
-///
-/// Safety guarantees:
-/// 1. Validates `src/journal/` AND verifies that an existing `dst/journal/` is an exact prefix
-///    of `src/journal/` **before** modifying a single byte on `dst`.
-/// 2. Pins the exact set of active sealed ingests from that journal prefix so concurrent imports
-///    on `src` never produce mismatched originals vs hash lists.
-/// 3. Streams each payload file in a single pass while verifying its BLAKE3 digest against
-///    `manifest.jsonl`. Damaged or mid-copy-mutated ingests are skipped (never publishing
-///    `SEALED` and never overwriting an intact destination copy) while all healthy ingests still
-///    copy cleanly, and replication exits with an error naming every damaged ingest and path.
-/// 4. Generates `dst/fixity/hashlist.{b3,ids}` directly from the pinned `dst/journal/` so every
-///    successful replication publishes a self-consistent, drill-ready generation.
-pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
+fn find_unjournaled_orphans(
+    pre_sealed: &BTreeSet<String>,
+    journal: &VerifiedJournal,
+) -> (Vec<String>, bool) {
+    let mut orphans = Vec::new();
+    let mut all_in_flight = true;
+    for rel in pre_sealed {
+        if journal.all_journaled_sealed_dirs.contains(rel) {
+            continue;
+        }
+        let id_str = rel
+            .rsplit('/')
+            .next()
+            .and_then(|leaf| leaf.split_once('_'))
+            .map(|(_, i)| i);
+        if !id_str.is_some_and(|i| journal.open_ingests.contains(i)) {
+            all_in_flight = false;
+        }
+        orphans.push(rel.clone());
+    }
+    (orphans, all_in_flight)
+}
+
+fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
     let mut r = Report::default();
 
-    // 1. Cheap check for any SEALED dirs on `src` (no hashing yet).
-    let mut has_any_sealed = false;
-    for group in ["ingests", "imports"] {
-        let g = src.join("originals").join(group);
-        let Ok(rd) = fs::read_dir(&g) else { continue };
-        if rd
-            .flatten()
-            .any(|e| e.path().is_dir() && e.path().join("SEALED").is_file())
-        {
-            has_any_sealed = true;
-            break;
-        }
+    // 1. Resolve source generation (if replicating from a generation-based disk) or primary tree.
+    let src_gen = resolve_current(src).map_err(io_at(src))?;
+    let src_jdir = src_gen
+        .as_ref()
+        .map_or_else(|| src.join("journal"), CommittedGeneration::journal_dir);
+    let src_fixity_dir = src_gen
+        .as_ref()
+        .map_or_else(|| src.join("fixity"), |g| g.dir.clone());
+
+    let pre_sealed = if let Some(g) = &src_gen {
+        g.ingest_set()
+    } else {
+        list_sealed_dirs(src)
+    };
+    let has_any_sealed = !pre_sealed.is_empty();
+
+    // 2. Pin & verify `src` journal and capture its matching `fixity` signatures immediately.
+    let mut journal = read_verified_journal_dir(&src_jdir, has_any_sealed)?;
+    let mut fixity_snap = FixitySnapshot::capture_dir(&src_fixity_dir);
+
+    // 3. Verify `dst` continuity BEFORE anything else so a rollback attempt is always refused
+    //    with a clear rollback error (I3).
+    let prev_gen = resolve_current(dst).map_err(io_at(dst))?;
+    verify_dst_journal_is_prefix(dst, prev_gen.as_ref(), &journal)?;
+
+    // 4. Reconcile pre-existing `SEALED` dirs on `src` against the pinned journal prefix.
+    let (mut orphans, all_in_flight) = find_unjournaled_orphans(&pre_sealed, &journal);
+    if !orphans.is_empty() && all_in_flight {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        journal = read_verified_journal_dir(&src_jdir, has_any_sealed)?;
+        fixity_snap = FixitySnapshot::capture_dir(&src_fixity_dir);
+        (orphans, _) = find_unjournaled_orphans(&pre_sealed, &journal);
+    }
+    if !orphans.is_empty() {
+        return Err(Error::BadPath(format!(
+            "source has {} unjournaled SEALED ingest(s) ({}); run `tape adopt-sealed` on source before replicating",
+            orphans.len(),
+            orphans.join(", ")
+        )));
     }
 
-    // 2. Pin & verify `src/journal/` and check `dst/journal/` prefix compatibility BEFORE touching `dst`.
-    let journal = read_verified_journal(src, has_any_sealed)?;
-    verify_dst_journal_is_prefix(dst, &journal)?;
+    // 5. Create private staging root and pre-evaluate pinned hash lists + signature availability.
+    let stage_root = new_staging_root(dst, "gen");
+    create_dir_all_durable(&stage_root).map_err(io_at(&stage_root))?;
 
-    // 3. Copy every active sealed ingest belonging to this pinned generation.
-    //    Healthy ingests always copy cleanly; damaged ingests are skipped and named.
+    let (list, ids) = match generate_pinned_hash_lists(&stage_root, &journal) {
+        Ok(pair) => pair,
+        Err(e) => {
+            cleanup_staging(dst, &stage_root);
+            return Err(e);
+        }
+    };
+    let sigs = fixity_snap.matching_signatures(&src_fixity_dir, list.as_bytes(), ids.as_bytes());
+    if sigs.is_none() && fixity_snap.is_signed(&src_fixity_dir) {
+        cleanup_staging(dst, &stage_root);
+        return Err(Error::BadPath(
+            "signed source archive advanced concurrently; matching hashlist signatures are unavailable for this pinned generation — retry replication".into(),
+        ));
+    }
+
+    // Ensure `dst/originals` exists before payload staging begins.
+    if !journal.active_sealed_dirs.is_empty() {
+        create_dir_all_durable(&dst.join("originals")).map_err(io_at(&dst.join("originals")))?;
+    }
+
+    // 6. Stage/verify every pinned ingest privately inside `stage_root`.
+    let mut staged: Vec<StagedIngest> = Vec::new();
     let mut damaged: Vec<String> = Vec::new();
     for rel in &journal.active_sealed_dirs {
-        let src_dir = src.join("originals").join(rel);
-        if let Err(why) = copy_and_verify_ingest(dst, &src_dir, rel, &mut r) {
-            damaged.push(why);
+        let orig_dir = src.join("originals").join(rel);
+        match stage_or_verify_ingest(&stage_root, dst, &orig_dir, rel, &mut r) {
+            Ok(Some(s)) => staged.push(s),
+            Ok(None) => {}
+            Err(why) => damaged.push(why),
         }
     }
 
-    // Clean up only this process's temp dir (and parent `.tapelib-replicate-tmp` if empty).
-    let _ = fs::remove_dir_all(run_tmp_dir(dst));
-    let _ = fs::remove_dir(dst.join(".tapelib-replicate-tmp"));
-
     if !damaged.is_empty() {
+        // Strict transactional rollback (I1, I2, I3): discard candidate staging and leave
+        // `dst/CURRENT`, `dst/generations/`, and `dst/originals/` completely untouched.
+        cleanup_staging(dst, &stage_root);
         return Err(Error::BadPath(format!(
-            "replication copied {} healthy ingest(s) but skipped {} damaged ingest(s) (run `tape adopt-sealed` to salvage healthy copies on a fresh restore): {}",
-            r.ingests,
+            "replication aborted without modifying destination ({} damaged ingest(s); run `tape salvage` for partial recovery): {}",
             damaged.len(),
             damaged.join("; ")
         )));
     }
 
-    // 4. Publish the pinned journal prefix only now that EVERY active ingest in this generation
-    //    is durably verified on `dst`.
+    // 7. Re-verify `dst/CURRENT` and continuity right before publication.
+    let current_check = resolve_current(dst).map_err(io_at(dst))?;
+    if current_check.as_ref().map(|g| &g.manifest.id) != prev_gen.as_ref().map(|g| &g.manifest.id) {
+        cleanup_staging(dst, &stage_root);
+        return Err(Error::BadPath(
+            "destination CURRENT generation changed concurrently during replication".into(),
+        ));
+    }
+    verify_dst_journal_is_prefix(dst, prev_gen.as_ref(), &journal)?;
+
+    // 8. Build the complete immutable candidate generation directory inside `stage_root/generation`.
+    let next_seq = prev_gen.as_ref().map_or(1, |g| g.manifest.seq + 1);
+    let gen_id = format_gen_id(next_seq);
+    let cand_gen_dir = stage_root.join("generation");
+    let cand_jdir = cand_gen_dir.join("journal");
+    create_dir_all_durable(&cand_jdir).map_err(io_at(&cand_jdir))?;
+
     for (rel, verified_buf) in &journal.files {
-        let target = dst.join(rel);
+        let target = cand_jdir.join(rel);
+        write_atomic_bytes(&target, verified_buf)?;
+        r.journal_files += 1;
+    }
+    r.journal_entries = journal.entries;
+
+    write_atomic_bytes(&cand_gen_dir.join("hashlist.b3"), list.as_bytes())?;
+    write_atomic_bytes(&cand_gen_dir.join("hashlist.ids"), ids.as_bytes())?;
+    let signed = sigs.is_some();
+    if let Some((ref b3_sig, ref ids_sig, ref pub_key)) = sigs {
+        write_atomic_bytes(&cand_gen_dir.join("hashlist.b3.minisig"), b3_sig)?;
+        write_atomic_bytes(&cand_gen_dir.join("hashlist.ids.minisig"), ids_sig)?;
+        if let Some(pk) = pub_key {
+            write_atomic_bytes(&cand_gen_dir.join("hashlist.pub"), pk)?;
+        }
+    }
+
+    let manifest = GenerationManifest {
+        schema: 1,
+        id: gen_id.clone(),
+        seq: next_seq,
+        prev: prev_gen.as_ref().map(|g| g.manifest.id.clone()),
+        created_at: jiff::Timestamp::now().to_string(),
+        journal_entries: journal.entries,
+        journal_head_hash: journal.head_hash.clone(),
+        ingests: journal.active_sealed_dirs.iter().cloned().collect(),
+        signed,
+        hashlist_b3_blake3: blake3::hash(list.as_bytes()).to_hex().to_string(),
+        hashlist_ids_blake3: blake3::hash(ids.as_bytes()).to_hex().to_string(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| Error::BadPath(format!("serialize generation.json: {e}")))?;
+    write_atomic_bytes(&cand_gen_dir.join(MANIFEST_FILE), &manifest_bytes)?;
+
+    // 9. Publish staged ingests into `dst/originals/` (rollback-safe replacement for unsealed dirs).
+    for s in &staged {
+        publish_staged_ingest(s)?;
+    }
+
+    // 10. Publish immutable generation directory `dst/generations/<gen_id>` and atomically flip
+    //     `dst/CURRENT` — the single commit point for the entire generation!
+    let gens_dir = dst.join(GENERATIONS_DIR);
+    create_dir_all_durable(&gens_dir).map_err(io_at(&gens_dir))?;
+    let final_gen_dir = gens_dir.join(&gen_id);
+    if final_gen_dir.exists() {
+        let _ = crate::seal::remove_tree(&final_gen_dir);
+    }
+    fs::rename(&cand_gen_dir, &final_gen_dir).map_err(io_at(&final_gen_dir))?;
+    fsync_dir(&gens_dir).map_err(io_at(&gens_dir))?;
+
+    write_atomic_bytes(&dst.join(CURRENT_FILE), format!("{gen_id}\n").as_bytes())?;
+
+    // 11. Refresh convenience mirrors (`dst/journal/` and `dst/fixity/`) from the just-committed
+    //     generation so standard CLI/external tools (`b3sum -c fixity/hashlist.b3`, `Archive::open`)
+    //     work directly alongside `CURRENT`.
+    for (rel, verified_buf) in &journal.files {
+        let target = dst.join("journal").join(rel);
         let already_same = fs::read(&target).is_ok_and(|existing| existing == *verified_buf);
         if already_same {
             r.present += 1;
@@ -679,11 +1081,148 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
             r.copied_bytes += verified_buf.len() as u64;
             r.copied_files += 1;
         }
-        r.journal_files += 1;
     }
-    r.journal_entries = journal.entries;
 
-    // 5. Generate and publish matching hash lists from the exact pinned `dst/journal/`.
-    publish_generation_hash_lists(src, dst, &mut r)?;
+    let dst_fixity = dst.join("fixity");
+    create_dir_all_durable(&dst_fixity).map_err(io_at(&dst_fixity))?;
+    write_atomic_bytes(&dst_fixity.join("hashlist.b3"), list.as_bytes())?;
+    write_atomic_bytes(&dst_fixity.join("hashlist.ids"), ids.as_bytes())?;
+    r.copied_files += 2;
+    r.copied_bytes += (list.len() + ids.len()) as u64;
+
+    if let Some((b3_sig, ids_sig, pub_key)) = sigs {
+        write_atomic_bytes(&dst_fixity.join("hashlist.b3.minisig"), &b3_sig)?;
+        write_atomic_bytes(&dst_fixity.join("hashlist.ids.minisig"), &ids_sig)?;
+        r.copied_files += 2;
+        r.copied_bytes += (b3_sig.len() + ids_sig.len()) as u64;
+        if let Some(pk) = pub_key {
+            write_atomic_bytes(&dst_fixity.join("hashlist.pub"), &pk)?;
+            r.copied_files += 1;
+            r.copied_bytes += pk.len() as u64;
+        }
+    } else {
+        for sig in ["hashlist.b3.minisig", "hashlist.ids.minisig"] {
+            let p = dst_fixity.join(sig);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    cleanup_staging(dst, &stage_root);
+    r.generation = Some(gen_id);
     Ok(r)
+}
+
+fn salvage_locked(src: &Path, dst: &Path) -> Result<SalvageReport> {
+    let mut out = SalvageReport::default();
+    let stage_root = new_staging_root(dst, "salvage");
+    create_dir_all_durable(&stage_root).map_err(io_at(&stage_root))?;
+
+    let mut copy_r = Report::default();
+    let sealed = list_sealed_dirs(src);
+    for rel in sealed {
+        let src_dir = src.join("originals").join(&rel);
+        let work_dir = stage_root.join("originals").join(&rel);
+        let leaf = src_dir.file_name().and_then(|n| n.to_str()).unwrap_or(&rel);
+        let Some(id) = leaf
+            .split_once('_')
+            .and_then(|(_, i)| i.parse::<IngestId>().ok())
+        else {
+            out.skipped
+                .push((rel, "cannot parse ingest ID from directory name".into()));
+            continue;
+        };
+        let manifest = match crate::seal::validate_sealed_metadata(&src_dir, id, &rel, true) {
+            Ok((m, _, _)) => m,
+            Err(e) => {
+                out.skipped.push((rel, e.to_string()));
+                continue;
+            }
+        };
+        let mut expected_payloads: BTreeMap<Vec<u8>, ContentId> = BTreeMap::new();
+        for mf in &manifest.files {
+            if mf.stored == Some(Stored::Here)
+                && let Some(cid) = mf.content
+            {
+                expected_payloads.insert(mf.path.clone(), cid);
+            }
+        }
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        if let Err(e) = walk_tree(&src_dir, &mut dirs, &mut files) {
+            out.skipped.push((rel, e.to_string()));
+            continue;
+        }
+        let files_root = src_dir.join("files");
+        let root_marker = src_dir.join("SEALED");
+        let res: std::result::Result<(), String> = (|| {
+            for d in &dirs {
+                let sub = d.strip_prefix(&src_dir).unwrap_or(d);
+                let target = if sub.as_os_str().is_empty() {
+                    work_dir.clone()
+                } else {
+                    work_dir.join(sub)
+                };
+                create_dir_all_durable(&target)
+                    .map_err(|e| format!("{}: {e}", target.display()))?;
+            }
+            create_dir_all_durable(&work_dir.join("files"))
+                .map_err(|e| format!("{}: {e}", work_dir.join("files").display()))?;
+            for f in &files {
+                if *f == root_marker || f.strip_prefix(&files_root).is_ok() {
+                    continue;
+                }
+                let sub = f.strip_prefix(&src_dir).unwrap_or(f);
+                copy_file_checked(&stage_root, f, &work_dir.join(sub), None, &mut copy_r)?;
+            }
+            for (raw_rel, &expected_cid) in &expected_payloads {
+                let rel_os = OsStr::from_bytes(raw_rel);
+                let src_file = files_root.join(rel_os);
+                if !src_file.is_file() {
+                    return Err(format!(
+                        "missing payload files/{}",
+                        String::from_utf8_lossy(raw_rel)
+                    ));
+                }
+                copy_file_checked(
+                    &stage_root,
+                    &src_file,
+                    &work_dir.join("files").join(rel_os),
+                    Some(expected_cid),
+                    &mut copy_r,
+                )?;
+            }
+            copy_file_checked(
+                &stage_root,
+                &root_marker,
+                &work_dir.join("SEALED"),
+                None,
+                &mut copy_r,
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                let target = dst.join("salvage").join("originals").join(&rel);
+                let parent = target.parent().unwrap_or(dst);
+                create_dir_all_durable(parent).map_err(io_at(parent))?;
+                if target.exists() {
+                    let _ = crate::seal::remove_tree(&target);
+                }
+                fs::rename(&work_dir, &target).map_err(io_at(&target))?;
+                fsync_dir(parent).map_err(io_at(parent))?;
+                out.salvaged.push(rel);
+            }
+            Err(why) => {
+                let _ = crate::seal::remove_tree(&work_dir);
+                out.skipped.push((rel, why));
+            }
+        }
+    }
+
+    cleanup_staging(dst, &stage_root);
+    out.copied_files = copy_r.copied_files;
+    out.copied_bytes = copy_r.copied_bytes;
+    Ok(out)
 }

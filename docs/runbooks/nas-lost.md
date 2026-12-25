@@ -11,24 +11,30 @@ until this runbook is done.
 3. Restore the archive tree from the replica: `zfs send` the latest replicated snapshot of
    every dataset back (pull it from the replica host), or copy the offline disk with
    `tape replicate --root <offline-disk> --to <new root>` if the replica is gone too.
-   (`tape replicate` copies sealed `originals/`, a consistent verified prefix of `journal/`,
-   and matching `fixity/` hash lists. If the offline disk has a damaged ingest, `tape replicate`
-   skips and names it while still copying every healthy ingest; salvage the healthy restored
-   ingests in step 6 with `tape adopt-sealed`.)
-4. Authenticate the restored hash lists with your separately retained public key before trusting them, then run a restore drill before reconnecting agents:
+   (`tape replicate` publishes a complete immutable generation under `<new root>/generations/`
+   with `CURRENT`, `originals/`, `journal/`, and matching `fixity/` hash lists. If the offline
+   disk has a damaged ingest, `tape replicate` aborts without modifying `<new root>`; run
+   `tape salvage --root <offline-disk> --to <new root>` instead to copy every intact `SEALED`
+   ingest into `<new root>/salvage/originals/`, then jump straight to step 6.)
+4. **Complete restore path** (skipped on a partial salvage until after step 6): authenticate the
+   restored hash lists with your separately retained public key before trusting them, then run a
+   restore drill before reconnecting agents:
    `minisign -V -p /path/to/saved/hashlist.pub -m <new root>/fixity/hashlist.b3`
    `minisign -V -p /path/to/saved/hashlist.pub -m <new root>/fixity/hashlist.ids`
    `tape restore-drill --from <new root> --sample 1`
-5. Rebuild the catalog from the restored journal *(server stopped)*:
+5. **Complete restore path:** rebuild the catalog from the restored journal *(server stopped)*:
    `tape rebuild-catalog --root <new root> --replace`.
    Note: until Stage 1.5 journals selects, markers, and LUTs, restore any human-authored
    `derived/workbench/` and `derived/luts/` files from your secondary backup as well.
-6. If the restored `originals/` contains sealed ingests that are newer than the restored
-   `journal/` (for example, `syncoid` snapshotted `originals` slightly after `journal`, an
-   older backup predated journal replication, or a partial salvage skipped a damaged ingest),
-   `tapelib-server` will leave those folders untouched and open **read-only**. Verify every
-   file against its `manifest.jsonl` and adopt those ingests into the journal *(server stopped)*:
+6. **Partial salvage or older-journal path:** if the restored `originals/` contains sealed
+   ingests that are newer than the restored `journal/` (for example, `syncoid` snapshotted
+   `originals` slightly after `journal` or an older backup predated journal replication), OR
+   `tape salvage` saved healthy ingests under `<new root>/salvage/originals/`,
+   `tapelib-server` will leave unknown folders untouched and open **read-only**. Verify every
+   file uncached against its `manifest.jsonl` and adopt those ingests into `originals/` and the
+   journal *(server stopped)*:
    `tape adopt-sealed --config /etc/tapelib/server.toml`.
+   Then run `tape restore-drill --from <new root> --sample 1` against the newly generated lists.
 7. Run a full offline fixity pass *(server still stopped, before reconnecting agents)*:
    `tape verify --config /etc/tapelib/server.toml --all`.
 8. Start `tapelib-server`. Agents sync their travel stores home; re-ingest every card still at

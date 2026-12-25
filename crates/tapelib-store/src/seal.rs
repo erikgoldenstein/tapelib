@@ -677,6 +677,8 @@ impl Archive {
                 failed: vec![],
                 tool: verification_tool,
                 uncached: verification_uncached,
+                copy_id: None,
+                generation: None,
             })?;
         }
         self.open.remove(&id);
@@ -1036,7 +1038,8 @@ impl Archive {
         struct VerifiedAdoption {
             id: IngestId,
             clean_leaf: String,
-            source_rel: String,
+            source_dir: PathBuf,
+            source_label: String,
             final_rel: String,
             existing_state: Option<String>,
             manifest: Manifest,
@@ -1050,7 +1053,31 @@ impl Archive {
         }
 
         let mut a = Self::open(cfg, immutability, clock)?;
-        if a.unknown_sealed.is_empty() {
+
+        // Also discover any healthy sealed ingests staged under `salvage/originals/{ingests,imports}`
+        // by a partial `tape replicate` run.
+        let mut salvaged: Vec<(String, PathBuf)> = Vec::new();
+        for group in ["ingests", "imports"] {
+            let base = a.cfg.root.join("salvage/originals").join(group);
+            let Ok(rd) = fs::read_dir(&base) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let path = e.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if path.is_dir() && path.join("SEALED").is_file() {
+                    salvaged.push((format!("{group}/{name}"), path));
+                }
+            }
+        }
+        salvaged.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if a.unknown_sealed.is_empty() && salvaged.is_empty() {
             if let Some(why) = &a.read_only {
                 return Err(Error::ReadOnly(why.clone()));
             }
@@ -1067,11 +1094,21 @@ impl Archive {
         // If both `group/<name>` and `group/.sealing-<name>` exist with `SEALED` for the same
         // ingest (e.g. an archive created before snapshot-retry handling), prefer the canonical
         // `group/<name>` first and quarantine any redundant validated `.sealing-<name>` duplicate.
-        let mut candidates = std::mem::take(&mut a.unknown_sealed);
-        candidates.sort_by_key(|rel| {
-            rel.rsplit('/')
-                .next()
-                .is_some_and(|n| n.starts_with(".sealing-"))
+        let mut candidates: Vec<(String, PathBuf, bool)> = std::mem::take(&mut a.unknown_sealed)
+            .into_iter()
+            .map(|rel| {
+                let p = a.originals().join(&rel);
+                (rel, p, false)
+            })
+            .chain(salvaged.into_iter().map(|(rel, p)| (rel, p, true)))
+            .collect();
+        candidates.sort_by_key(|(rel, _, is_salvage)| {
+            (
+                *is_salvage,
+                rel.rsplit('/')
+                    .next()
+                    .is_some_and(|n| n.starts_with(".sealing-")),
+            )
         });
         let mut report = AdoptReport::default();
 
@@ -1082,17 +1119,26 @@ impl Archive {
         let mut redundant_sealing_dups: Vec<PathBuf> = Vec::new();
         let mut batch_holders: BTreeSet<(ContentId, IngestId)> = BTreeSet::new();
 
-        for rel in &candidates {
-            let dir = a.originals().join(rel);
+        for (rel, dir, is_salvage) in &candidates {
+            let rel = rel.as_str();
+            let dir = dir.clone();
+            let is_salvage = *is_salvage;
+            let source_label = if is_salvage {
+                format!("salvage/originals/{rel}")
+            } else {
+                rel.to_owned()
+            };
             let leaf = dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| Error::BadPath(format!("bad sealed dir name: {rel}")))?;
+                .ok_or_else(|| Error::BadPath(format!("bad sealed dir name: {source_label}")))?;
             let clean_leaf = leaf.strip_prefix(".sealing-").unwrap_or(leaf);
             let id: IngestId = clean_leaf
                 .split_once('_')
                 .and_then(|(_, i)| i.parse().ok())
-                .ok_or_else(|| Error::BadPath(format!("cannot parse ingest ID from {rel}")))?;
+                .ok_or_else(|| {
+                    Error::BadPath(format!("cannot parse ingest ID from {source_label}"))
+                })?;
 
             let existing_state = a.catalog.ingest(id)?.map(|r| r.state);
             match existing_state.as_deref() {
@@ -1114,28 +1160,28 @@ impl Archive {
                             }
                         }
                         return Err(Error::BadPath(format!(
-                            "{rel}: unexpected sealed staging folder for already-sealed ingest {id}"
+                            "{source_label}: unexpected sealed staging folder for already-sealed ingest {id}"
                         )));
                     }
                     continue;
                 }
                 Some("failed" | "reclaimed") => {
                     return Err(Error::BadPath(format!(
-                        "{rel}: cannot adopt ingest {id} already in terminal state {}",
+                        "{source_label}: cannot adopt ingest {id} already in terminal state {}",
                         existing_state.as_deref().unwrap_or("?")
                     )));
                 }
                 _ => {}
             }
 
-            let val = validate_sealed_tree(&dir, id, rel, false)?;
+            let val = validate_sealed_tree(&dir, id, &source_label, false)?;
 
             // Bind any pre-existing staged/verified manifest in the journal to the validated disk manifest.
             if matches!(existing_state.as_deref(), Some("staged" | "verified")) {
                 let journal_manifest = a.catalog.manifest(id)?;
                 if !manifests_match(&val.manifest, &journal_manifest) {
                     return Err(Error::BadPath(format!(
-                        "{rel}: disk manifest.jsonl disagrees with journaled staged manifest for {id}"
+                        "{source_label}: disk manifest.jsonl disagrees with journaled staged manifest for {id}"
                     )));
                 }
             }
@@ -1152,30 +1198,30 @@ impl Archive {
                     |r| (r.source_kind, r.carrier),
                 );
 
-            let final_rel = if leaf.starts_with(".sealing-") {
+            let final_rel = if leaf.starts_with(".sealing-") || is_salvage {
                 let group = rel.split_once('/').map_or("ingests", |(g, _)| g);
                 let target = a.originals().join(group).join(clean_leaf);
                 if target.exists() {
                     return Err(Error::BadPath(format!(
-                        "{rel}: cannot publish staging folder, target {} already exists",
+                        "{source_label}: cannot publish folder, target {} already exists",
                         target.display()
                     )));
                 }
                 format!("{group}/{clean_leaf}")
             } else {
-                rel.clone()
+                rel.to_owned()
             };
 
             if let Some(existing) = by_id.get(&id) {
-                if leaf.starts_with(".sealing-")
+                if (leaf.starts_with(".sealing-") || is_salvage)
                     && manifests_match(&val.manifest, &existing.manifest)
                 {
-                    // Redundant `.sealing-<name>` duplicate of an already-validated canonical folder.
+                    // Redundant `.sealing-<name>` or salvage duplicate of an already-validated canonical folder.
                     redundant_sealing_dups.push(dir);
                     continue;
                 }
                 return Err(Error::BadPath(format!(
-                    "{rel}: duplicate unknown sealed candidate for ingest {id}"
+                    "{source_label}: duplicate unknown sealed candidate for ingest {id}"
                 )));
             }
             by_id.insert(
@@ -1183,7 +1229,8 @@ impl Archive {
                 VerifiedAdoption {
                     id,
                     clean_leaf: clean_leaf.to_owned(),
-                    source_rel: rel.clone(),
+                    source_dir: dir,
+                    source_label,
                     final_rel,
                     existing_state,
                     manifest: val.manifest,
@@ -1219,14 +1266,14 @@ impl Archive {
                         let expected = f.content.ok_or_else(|| {
                             Error::BadPath(format!(
                                 "{}: Stored::In({other_id}) entry missing content ID: {}",
-                                item.source_rel,
+                                item.source_label,
                                 String::from_utf8_lossy(&f.path)
                             ))
                         })?;
                         refs.push((expected, other_id));
                     }
                 }
-                (item.source_rel.clone(), refs)
+                (item.source_label.clone(), refs)
             };
 
             let mut ref_uncached = true;
@@ -1328,10 +1375,12 @@ impl Archive {
             let Some(item) = by_id.remove(&id) else {
                 continue;
             };
-            if item.source_rel != item.final_rel {
-                let src_dir = a.originals().join(&item.source_rel);
-                let dst_dir = a.originals().join(&item.final_rel);
-                fs::rename(&src_dir, &dst_dir).map_err(io_at(&dst_dir))?;
+            let dst_dir = a.originals().join(&item.final_rel);
+            if item.source_dir != dst_dir {
+                if let Some(parent) = dst_dir.parent() {
+                    create_dir_all_durable(parent).map_err(io_at(parent))?;
+                }
+                fs::rename(&item.source_dir, &dst_dir).map_err(io_at(&dst_dir))?;
                 if let Some(parent) = dst_dir.parent() {
                     let _ = fsync_dir(parent);
                 }
@@ -1422,6 +1471,15 @@ impl Archive {
                 bytes: item.bytes,
                 uncached: item.uncached,
             });
+        }
+        // Prune empty `salvage/` directories left after promoting salvaged ingests.
+        let salvage = a.cfg.root.join("salvage");
+        if salvage.is_dir() {
+            for group in ["ingests", "imports"] {
+                let _ = fs::remove_dir(salvage.join("originals").join(group));
+            }
+            let _ = fs::remove_dir(salvage.join("originals"));
+            let _ = fs::remove_dir(&salvage);
         }
         Ok(report)
     }
