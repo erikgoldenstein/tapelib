@@ -36,6 +36,7 @@ mod seal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -544,7 +545,8 @@ impl Archive {
         }
     }
 
-    /// `ingest.scanned`.
+    /// `ingest.scanned`. Idempotent if the ingest is already in `Scanned` with matching walk
+    /// accounting; out-of-order calls return `WrongState` without dropping the ingest from memory.
     pub fn scanned(
         &mut self,
         id: IngestId,
@@ -552,6 +554,18 @@ impl Archive {
         collisions: Vec<Vec<Vec<u8>>>,
     ) -> Result<()> {
         self.ensure_writable()?;
+        match self.open.get(&id) {
+            Some(Open::Scanned(existing)) if existing.state().walk == walk => return Ok(()),
+            Some(Open::Detected(_)) => {}
+            Some(other) => {
+                return Err(Error::WrongState {
+                    id,
+                    state: other.name(),
+                    expected: "detected",
+                });
+            }
+            None => return Err(Error::UnknownIngest(id)),
+        }
         if !collisions.is_empty()
             && (self.name_semantics.folds_case || self.name_semantics.normalizes_unicode)
         {
@@ -577,11 +591,7 @@ impl Archive {
             return Err(Error::Failed(failure));
         }
         let Open::Detected(d) = self.take(id)? else {
-            return Err(Error::WrongState {
-                id,
-                state: "other",
-                expected: "detected",
-            });
+            unreachable!("checked above");
         };
         let s = d.scanned(walk);
         let s = self.failing(id, s)?;
@@ -624,8 +634,9 @@ impl Archive {
         self.staging.staged_len(c)
     }
 
-    /// See [`Staging::receive`].
+    /// See [`Staging::receive`]. Refuses writes when the archive is read-only.
     pub fn receive(&self, c: ContentId, offset: u64, body: impl Read) -> Result<u64> {
+        self.ensure_writable()?;
         self.staging.receive(c, offset, body)
     }
 
@@ -744,8 +755,21 @@ impl Archive {
     }
 
     /// `ingest.staged`: every readable file is either held already or complete in staging.
+    /// Idempotent if already `Staged`; out-of-order calls never drop the ingest from memory.
     pub fn staged(&mut self, id: IngestId) -> Result<Manifest> {
         self.ensure_writable()?;
+        match self.open.get(&id) {
+            Some(Open::Staged(existing)) => return Ok(existing.state().manifest.clone()),
+            Some(Open::Scanned(_)) => {}
+            Some(other) => {
+                return Err(Error::WrongState {
+                    id,
+                    state: other.name(),
+                    expected: "scanned",
+                });
+            }
+            None => return Err(Error::UnknownIngest(id)),
+        }
         let Some(files) = self.offers.get(&id).cloned() else {
             return Err(Error::WrongState {
                 id,
@@ -786,11 +810,7 @@ impl Archive {
             }));
         }
         let Open::Scanned(s) = self.take(id)? else {
-            return Err(Error::WrongState {
-                id,
-                state: "other",
-                expected: "scanned",
-            });
+            unreachable!("checked above");
         };
         let carrier_backup = s.carrier.clone();
         let walk_backup = s.state().walk;
@@ -868,13 +888,21 @@ impl Archive {
     /// Completes a verification executed by [`VerifyPlan::execute`], checking evidence and
     /// journaling `ingest.verified` under the archive lock.
     pub fn finish_verify(&mut self, outcome: VerifyOutcome) -> Result<Option<String>> {
+        self.ensure_writable()?;
         let id = outcome.id;
+        match self.open.get(&id) {
+            Some(Open::Staged(_)) => {}
+            Some(other) => {
+                return Err(Error::WrongState {
+                    id,
+                    state: other.name(),
+                    expected: "staged",
+                });
+            }
+            None => return Err(Error::UnknownIngest(id)),
+        }
         let Open::Staged(st) = self.take(id)? else {
-            return Err(Error::WrongState {
-                id,
-                state: "other",
-                expected: "staged",
-            });
+            unreachable!("checked above");
         };
         let store_reread = outcome.evidence.store_reread.len();
         let source_reread = outcome.evidence.source_reread.len();
@@ -896,6 +924,51 @@ impl Archive {
         Ok(reduced)
     }
 
+    /// Protection verification facts reconciled against physical availability of local sealed
+    /// directories: any content whose local holder ingest is missing or lacks `SEALED` on disk
+    /// is suppressed for this location (`ok = false`), so `carrier_level`, `metrics`, `whereis`,
+    /// and travel reclaim never count missing local originals.
+    pub fn effective_facts(
+        &self,
+        contents: Option<&[ContentId]>,
+    ) -> Result<tapelib_core::protection::Facts> {
+        let mut facts = self.catalog.facts(contents)?;
+        let loc_id = &self.cfg.location.id;
+        let suppress = |facts: &mut tapelib_core::protection::Facts, c: ContentId| {
+            facts.record(&tapelib_core::protection::Verification {
+                location: loc_id.clone(),
+                content: c,
+                at: jiff::Timestamp::MAX,
+                ok: false,
+            });
+        };
+        if let Some(cs) = contents {
+            for &c in cs {
+                if let Some(h) = self.catalog.holder(c)?
+                    && (self.missing_sealed.contains(&h.ingest)
+                        || !self.originals().join(&h.dir).join("SEALED").is_file())
+                {
+                    suppress(&mut facts, c);
+                }
+            }
+        } else {
+            let mut dir_ok_cache: BTreeMap<String, bool> = BTreeMap::new();
+            for (c, h) in self.catalog.sealed_contents()? {
+                let present = if self.missing_sealed.contains(&h.ingest) {
+                    false
+                } else {
+                    *dir_ok_cache
+                        .entry(h.dir.clone())
+                        .or_insert_with(|| self.originals().join(&h.dir).join("SEALED").is_file())
+                };
+                if !present {
+                    suppress(&mut facts, c);
+                }
+            }
+        }
+        Ok(facts)
+    }
+
     /// The level a carrier's manifest has reached now.
     pub fn carrier_level(&self, manifest: &Manifest) -> Result<Level> {
         self.carrier_level_excluding(manifest, None)
@@ -909,7 +982,7 @@ impl Archive {
         exclude_location: Option<&str>,
     ) -> Result<Level> {
         let contents: Vec<ContentId> = manifest.files.iter().filter_map(|f| f.content).collect();
-        let facts = self.catalog.facts(Some(&contents))?;
+        let facts = self.effective_facts(Some(&contents))?;
         Ok(tapelib_core::protection::carrier_level_excluding(
             &facts,
             &manifest.protection_entries(),
@@ -1034,10 +1107,15 @@ impl Archive {
         ev: &SourceEvidence,
     ) -> Result<()> {
         // Same checks as `verify`, without journaling a second `ingest.verified`.
-        // CRITICAL: when a published or `.sealing-*` directory already exists on disk for this
-        // ingest, ALWAYS hash the actual published/sealing file paths rather than preferring
-        // `staging/objects/` — otherwise a corrupted original would be hidden by an intact staged copy.
-        let dir_exists = self.has_ingest_dir_on_disk(id);
+        // CRITICAL: separate marked vs unmarked directories!
+        // - If a `SEALED` directory already exists on disk, hash the actual published/sealing
+        //   files inside that `SEALED` directory (never hiding a corrupted original behind an
+        //   intact `staging/objects/` copy).
+        // - If NO `SEALED` marker exists yet, any unmarked `.sealing-*` directory will be
+        //   quarantined and rebuilt from `staging/objects/`, so we MUST hash `staging/objects/`
+        //   (the exact bytes that `seal()` is about to place) rather than an incomplete or
+        //   divergent unmarked `.sealing-*` tree!
+        let sealed_dir = self.existing_sealed_dir(id);
         let mut e = Evidence {
             uncached: ev.uncached,
             ..Evidence::default()
@@ -1051,9 +1129,8 @@ impl Archive {
             .filter(|f| f.stored == Some(Stored::Here))
         {
             let Some(c) = f.content else { continue };
-            let target_path = self.sealing_path(id, &f.path);
-            let p = if dir_exists || target_path.exists() {
-                target_path
+            let p = if let Some(dir) = &sealed_dir {
+                dir.join("files").join(std::ffi::OsStr::from_bytes(&f.path))
             } else {
                 self.object(c)
             };
@@ -1288,6 +1365,34 @@ impl Archive {
         })
     }
 
+    /// Returns whether `id` is sealed here and has no other sealed ingest in this store still
+    /// referencing its held contents (used by `tapelib-agent` before withdrawing at home).
+    pub fn can_reclaim(&self, id: IngestId) -> Result<bool> {
+        let Some(row) = self.catalog.ingest(id)? else {
+            return Ok(false);
+        };
+        if row.state != "sealed" || row.dir.is_none() {
+            return Ok(false);
+        }
+        let here = self.catalog.manifest(id)?;
+        for c in here.files.iter().filter_map(|f| f.content) {
+            if self.catalog.holder(c)?.is_some_and(|h| h.ingest == id) {
+                for (other_id, _) in self.catalog.occurrences_of(c)? {
+                    if other_id != id.to_string()
+                        && let Ok(oid) = other_id.parse()
+                        && self
+                            .catalog
+                            .ingest(oid)?
+                            .is_some_and(|r| r.state == "sealed")
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Removes a sealed ingest's bytes from this store (travel stores only: the caller checked
     /// that home holds every content at `SafeToFormat` or better). Journaled.
     pub fn reclaim(
@@ -1306,28 +1411,7 @@ impl Archive {
         // Copies held here that other sealed ingests of this store still point to must stay.
         // Contents this ingest only refers to (held by an earlier ingest) do not hold it back:
         // the same card ingested twice is reclaimed newest first.
-        let here = self.catalog.manifest(id)?;
-        let mut others_need = false;
-        for c in here.files.iter().filter_map(|f| f.content) {
-            if self.catalog.holder(c)?.is_some_and(|h| h.ingest == id) {
-                for (other_id, _) in self.catalog.occurrences_of(c)? {
-                    if other_id != id.to_string()
-                        && let Ok(oid) = other_id.parse()
-                        && self
-                            .catalog
-                            .ingest(oid)?
-                            .is_some_and(|r| r.state == "sealed")
-                    {
-                        others_need = true;
-                        break;
-                    }
-                }
-                if others_need {
-                    break;
-                }
-            }
-        }
-        if others_need {
+        if !self.can_reclaim(id)? {
             return Err(Error::StillReferenced(id));
         }
         self.record(

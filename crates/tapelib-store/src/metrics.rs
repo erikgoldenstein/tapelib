@@ -21,7 +21,7 @@ impl Archive {
         let now = self.now();
         let cat = self.catalog();
         let sealed = cat.sealed_contents()?;
-        let facts = cat.facts(None)?;
+        let facts = self.effective_facts(None)?;
         let mut out = String::new();
         let mut g = |name: &str, help: &str, rows: &[(String, f64)]| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");

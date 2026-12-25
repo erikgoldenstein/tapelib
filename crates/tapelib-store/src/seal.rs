@@ -324,33 +324,24 @@ impl Archive {
             .find(|candidate| candidate.join("SEALED").is_file())
     }
 
-    pub(crate) fn has_ingest_dir_on_disk(&self, id: IngestId) -> bool {
-        let name = ingest_dir_name(id);
-        let base = self.originals().join(self.group_of(id));
-        base.join(&name).is_dir() || base.join(format!(".sealing-{name}")).is_dir()
-    }
-
-    pub(crate) fn sealing_path(&self, id: IngestId, rel: &[u8]) -> PathBuf {
-        let name = ingest_dir_name(id);
-        let base = self.originals().join(self.group_of(id));
-        let rel_os = std::ffi::OsStr::from_bytes(rel);
-        let staging_root = base.join(format!(".sealing-{name}"));
-        if staging_root.is_dir() {
-            return staging_root.join("files").join(rel_os);
-        }
-        base.join(name).join("files").join(rel_os)
-    }
-
-    /// Runs the seal protocol for a verified ingest.
+    /// Runs the seal protocol for a verified ingest. Out-of-order calls return `WrongState`
+    /// without dropping the ingest from memory.
     #[allow(clippy::too_many_lines)]
     pub fn seal(&mut self, id: IngestId) -> Result<Sealed> {
         self.ensure_writable()?;
+        match self.open.get(&id) {
+            Some(Open::Verified(_)) => {}
+            Some(other) => {
+                return Err(Error::WrongState {
+                    id,
+                    state: other.name(),
+                    expected: "verified",
+                });
+            }
+            None => return Err(Error::UnknownIngest(id)),
+        }
         let Open::Verified(v) = self.take(id)? else {
-            return Err(Error::WrongState {
-                id,
-                state: "other",
-                expected: "verified",
-            });
+            unreachable!("checked above");
         };
         let r = self.seal_verified(id, &v);
         // Interrupted (not failed): keep it open; the next call or the next start finishes it.
@@ -377,6 +368,28 @@ impl Archive {
         let group_dir = self.originals().join(self.group_of(id));
         let rel_dir = format!("{}/{name}", self.group_of(id));
         let final_dir = group_dir.join(&name);
+        // Retry path (e.g. a previous ZFS snapshot/hold failed after `.sealing-<name>` was already
+        // atomically renamed to `<name>`): validate the published `SEALED` directory and resume
+        // directly from `complete_seal()` instead of building a duplicate `.sealing-<name>`.
+        if final_dir.join("SEALED").is_file() {
+            let val = validate_sealed_tree(&final_dir, id, &rel_dir, manifest.files.is_empty())?;
+            if !manifests_match(&val.manifest, &manifest) {
+                return Err(Error::BadPath(format!(
+                    "{rel_dir}: pre-existing SEALED directory does not match verified manifest"
+                )));
+            }
+            let effective_uncached = val.uncached && reduced.is_none();
+            return self.complete_seal(
+                id,
+                &rel_dir,
+                &manifest,
+                &val.here,
+                None,
+                &val.manifest_blake3,
+                &val.mhl_blake3,
+                effective_uncached,
+            );
+        }
         // Build the sealed directory under a hidden `.sealing-<name>` sibling first, then
         // atomically rename into `originals/<group>/<name>` once `SEALED` is durable so a crash
         // midway never exposes a partial folder inside `originals/`.
@@ -1051,13 +1064,22 @@ impl Archive {
             return Err(Error::ReadOnly(why.clone()));
         }
 
-        let candidates = std::mem::take(&mut a.unknown_sealed);
+        // If both `group/<name>` and `group/.sealing-<name>` exist with `SEALED` for the same
+        // ingest (e.g. an archive created before snapshot-retry handling), prefer the canonical
+        // `group/<name>` first and quarantine any redundant validated `.sealing-<name>` duplicate.
+        let mut candidates = std::mem::take(&mut a.unknown_sealed);
+        candidates.sort_by_key(|rel| {
+            rel.rsplit('/')
+                .next()
+                .is_some_and(|n| n.starts_with(".sealing-"))
+        });
         let mut report = AdoptReport::default();
 
         // Phase 1: Validate every candidate's SEALED marker, manifest, MHL, and Stored::Here files
         // independently of directory group (`ingests/` vs `imports/`), indexing all `(ContentId, IngestId)`
         // holder pairs so cross-group and multi-holder references resolve accurately.
         let mut by_id: BTreeMap<IngestId, VerifiedAdoption> = BTreeMap::new();
+        let mut redundant_sealing_dups: Vec<PathBuf> = Vec::new();
         let mut batch_holders: BTreeSet<(ContentId, IngestId)> = BTreeSet::new();
 
         for rel in &candidates {
@@ -1074,7 +1096,29 @@ impl Archive {
 
             let existing_state = a.catalog.ingest(id)?.map(|r| r.state);
             match existing_state.as_deref() {
-                Some("sealed") => continue,
+                Some("sealed") => {
+                    // If a redundant `.sealing-<name>` duplicate exists alongside an already-sealed
+                    // canonical ingest (e.g. from an earlier failed snapshot retry), verify both
+                    // and quarantine the redundant `.sealing-*` directory so read-only clears.
+                    if leaf.starts_with(".sealing-") {
+                        let group = rel.split_once('/').map_or("ingests", |(g, _)| g);
+                        let canonical_rel = format!("{group}/{clean_leaf}");
+                        let canonical_dir = a.originals().join(&canonical_rel);
+                        if canonical_dir.join("SEALED").is_file() {
+                            let canonical_val =
+                                validate_sealed_tree(&canonical_dir, id, &canonical_rel, false)?;
+                            let dup_val = validate_sealed_tree(&dir, id, rel, false)?;
+                            if manifests_match(&canonical_val.manifest, &dup_val.manifest) {
+                                redundant_sealing_dups.push(dir);
+                                continue;
+                            }
+                        }
+                        return Err(Error::BadPath(format!(
+                            "{rel}: unexpected sealed staging folder for already-sealed ingest {id}"
+                        )));
+                    }
+                    continue;
+                }
                 Some("failed" | "reclaimed") => {
                     return Err(Error::BadPath(format!(
                         "{rel}: cannot adopt ingest {id} already in terminal state {}",
@@ -1122,7 +1166,14 @@ impl Archive {
                 rel.clone()
             };
 
-            if by_id.contains_key(&id) {
+            if let Some(existing) = by_id.get(&id) {
+                if leaf.starts_with(".sealing-")
+                    && manifests_match(&val.manifest, &existing.manifest)
+                {
+                    // Redundant `.sealing-<name>` duplicate of an already-validated canonical folder.
+                    redundant_sealing_dups.push(dir);
+                    continue;
+                }
                 return Err(Error::BadPath(format!(
                     "{rel}: duplicate unknown sealed candidate for ingest {id}"
                 )));
@@ -1262,8 +1313,16 @@ impl Archive {
         }
 
         // All candidate folders verified cleanly; clear the unknown-sealed read-only guard,
-        // publish any `.sealing-*` dirs, enforce immutability + permissions, and journal each one.
+        // quarantine any redundant `.sealing-*` duplicates of validated canonical folders,
+        // publish remaining `.sealing-*` dirs, enforce immutability + permissions, and journal.
         a.read_only = None;
+        for dup in redundant_sealing_dups {
+            let moved = quarantine_tree(&a.originals(), &dup).map_err(io_at(&dup))?;
+            a.recovery_notes.push(format!(
+                "quarantined redundant sealed staging duplicate to {}",
+                moved.display()
+            ));
+        }
         a.declare_location()?;
         for id in ready_order {
             let Some(item) = by_id.remove(&id) else {
@@ -1368,19 +1427,20 @@ impl Archive {
     }
 }
 
-struct ValidatedSealedTree {
-    manifest: Manifest,
-    here: Vec<ContentId>,
-    bytes: u64,
-    uncached: bool,
-    manifest_blake3: String,
-    mhl_blake3: String,
+pub(crate) struct ValidatedSealedTree {
+    pub(crate) manifest: Manifest,
+    pub(crate) here: Vec<ContentId>,
+    pub(crate) bytes: u64,
+    pub(crate) uncached: bool,
+    pub(crate) manifest_blake3: String,
+    pub(crate) mhl_blake3: String,
 }
 
-/// Shared strict validator for an on-disk sealed ingest directory (used by both interrupted-seal
-/// recovery and `adopt_sealed`): validates the 3-line `SEALED` marker, `manifest.jsonl` digest,
-/// `ascmhl/` generation digest, and every `Stored::Here` file via uncached read-back.
-fn validate_sealed_tree(
+/// Shared strict validator for an on-disk sealed ingest directory (used by interrupted-seal
+/// recovery, `adopt_sealed`, and `replicate`): validates the 3-line `SEALED` marker,
+/// `manifest.jsonl` digest, `ascmhl/` generation digest, and every `Stored::Here` file via
+/// uncached read-back.
+pub(crate) fn validate_sealed_tree(
     dir: &Path,
     id: IngestId,
     rel: &str,

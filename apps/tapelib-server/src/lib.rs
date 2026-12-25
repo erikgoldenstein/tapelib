@@ -1039,6 +1039,13 @@ async fn upload(
     body: Body,
 ) -> ApiResult<serde_json::Value> {
     let c = content_id(&cid)?;
+    with_archive(&st, |a| {
+        if let Some(why) = a.read_only() {
+            return Err(ApiFailure::from(Error::ReadOnly(why.to_owned())));
+        }
+        Ok(())
+    })
+    .await?;
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = SyncIoBridge::new(StreamReader::new(stream));
     let staging = st.staging.clone();
@@ -1243,7 +1250,7 @@ async fn whereis(
             .into_iter()
             .map(|(i, p)| serde_json::json!({"ingest": i, "path": String::from_utf8_lossy(&p)}))
             .collect();
-        let facts = a.catalog().facts(Some(&[c])).map_err(Error::from)?;
+        let facts = a.effective_facts(Some(&[c]))?;
         let copies: Vec<_> = facts
             .current_copies(c, a.now())
             .into_iter()
