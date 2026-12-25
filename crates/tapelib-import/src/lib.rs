@@ -27,7 +27,7 @@ pub mod filtered;
 pub use filtered::Filtered;
 
 /// Explicit exclusion rules (user preferences with safe defaults; every exclusion is counted).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rules {
     /// File names left out (case-insensitive).
@@ -210,6 +210,9 @@ pub struct FinalizedInventory {
     pub total_bytes: u64,
     pub unreadable_count: usize,
     pub excluded_count: usize,
+    /// Exclusion rules that were active when this inventory was finalized (reused at release time).
+    #[serde(default)]
+    pub rules: Rules,
     /// Canonical BLAKE3 hex over sorted `(path_hex, size, content, class)` entries.
     pub digest: String,
     pub entries: Vec<FinalizedEntry>,
@@ -318,12 +321,25 @@ impl FinalizedInventory {
 }
 
 /// Validates complete 1-to-1 coverage between `records` and `classified`, builds an immutable
-/// [`FinalizedInventory`], and writes `state/finalized.json` atomically.
+/// [`FinalizedInventory`] using default exclusion rules, and writes `state/finalized.json` atomically.
 pub fn finalize_inventory(
     source_root: &Path,
     state: &Path,
     records: &[Record],
     classified: &[Classified],
+) -> io::Result<FinalizedInventory> {
+    finalize_inventory_with_rules(source_root, state, records, classified, &Rules::default())
+}
+
+/// Validates complete 1-to-1 coverage between `records` and `classified`, builds an immutable
+/// [`FinalizedInventory`] capturing the active exclusion `rules`, and writes `state/finalized.json`
+/// atomically.
+pub fn finalize_inventory_with_rules(
+    source_root: &Path,
+    state: &Path,
+    records: &[Record],
+    classified: &[Classified],
+    rules: &Rules,
 ) -> io::Result<FinalizedInventory> {
     let rec_by_raw: HashMap<Vec<u8>, &Record> = records.iter().map(|r| (r.raw_path(), r)).collect();
     let cls_by_raw: HashMap<Vec<u8>, &Classified> =
@@ -389,6 +405,7 @@ pub fn finalize_inventory(
         total_bytes,
         unreadable_count,
         excluded_count,
+        rules: rules.clone(),
         digest: String::new(),
         entries,
     };
@@ -396,6 +413,113 @@ pub fn finalize_inventory(
     let bytes = serde_json::to_vec_pretty(&fin).map_err(io::Error::other)?;
     tapelib_io::durable::write_durable(state, FINALIZED, &bytes)?;
     Ok(fin)
+}
+
+/// Rescans `fin.source_root` live at release time (I4) to confirm the source has not gained new
+/// unarchived files, had inventoried files modified, or developed unreadable entries since the
+/// finalized inventory was recorded. Returns blocking reasons (empty means source matches).
+pub fn verify_source_matches_finalized(fin: &FinalizedInventory) -> io::Result<Vec<String>> {
+    let root = Path::new(&fin.source_root);
+    let mut reasons = Vec::new();
+    match fs::metadata(root) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            reasons.push(format!(
+                "source root {} is no longer a directory",
+                fin.source_root
+            ));
+            return Ok(reasons);
+        }
+        Err(e) => {
+            reasons.push(format!(
+                "source root {} is missing or unreadable: {e}",
+                fin.source_root
+            ));
+            return Ok(reasons);
+        }
+    }
+    let inv_by_raw: HashMap<Vec<u8>, &FinalizedEntry> =
+        fin.entries.iter().map(|e| (e.raw_path(), e)).collect();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = match fs::read_dir(&dir) {
+            Ok(rd) => rd.flatten().collect(),
+            Err(e) => {
+                let raw = raw_rel_of(root, &dir);
+                let (rel, _) = display_and_hex(&raw);
+                reasons.push(format!(
+                    "source directory unreadable during release check ({rel}): {e}"
+                ));
+                continue;
+            }
+        };
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for e in entries {
+            let p = e.path();
+            let raw = raw_rel_of(root, &p);
+            let (rel, _) = display_and_hex(&raw);
+            let md = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(err) => {
+                    reasons.push(format!(
+                        "source entry unreadable during release check ({rel}): {err}"
+                    ));
+                    continue;
+                }
+            };
+            if md.is_dir() {
+                if fin.rules.excludes(&format!("{rel}/x")).is_none() {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if fin.rules.excludes(&rel).is_some() {
+                continue;
+            }
+            let Some(entry) = inv_by_raw.get(&raw) else {
+                reasons.push(format!(
+                    "source gained uninventoried file since inventory: {rel} (re-run `tape import inventory`)"
+                ));
+                continue;
+            };
+            if md.file_type().is_symlink() {
+                if entry.content.is_some() {
+                    reasons.push(format!(
+                        "source file was replaced by a symlink since inventory: {rel}"
+                    ));
+                }
+                continue;
+            }
+            let Some(expected_cid) = entry.content else {
+                reasons.push(format!(
+                    "source entry changed since inventory: {rel} (re-run `tape import inventory`)"
+                ));
+                continue;
+            };
+            if md.len() != entry.size {
+                reasons.push(format!(
+                    "source file size changed since inventory: {rel} (was {} bytes, now {} bytes)",
+                    entry.size,
+                    md.len()
+                ));
+                continue;
+            }
+            match tapelib_io::hash_uncached(&p) {
+                Ok(u) if u.digests.id == expected_cid => {}
+                Ok(_) => {
+                    reasons.push(format!(
+                        "source file content changed since inventory: {rel} (re-run `tape import inventory`)"
+                    ));
+                }
+                Err(err) => {
+                    reasons.push(format!(
+                        "source file became unreadable during release check ({rel}): {err}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(reasons)
 }
 
 /// Loads `state/finalized.json` and cross-checks its digest, completeness, and agreement with
@@ -582,8 +706,25 @@ pub fn inventory(root: &Path, state: &Path, rules: &Rules) -> io::Result<Vec<Rec
             let p = e.path();
             let raw = raw_rel_of(root, &p);
             let (rel, path_hex) = display_and_hex(&raw);
-            let Ok(md) = fs::symlink_metadata(&p) else {
-                continue;
+            let md = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) => {
+                    let r = Record {
+                        path: rel,
+                        path_hex,
+                        size: 0,
+                        mtime_ns: 0,
+                        content: None,
+                        error: Some(e.to_string()),
+                        excluded: None,
+                        symlink: false,
+                        probe: None,
+                    };
+                    append(&mut out, &r)?;
+                    seen.push(raw.clone());
+                    known.insert(raw, r);
+                    continue;
+                }
             };
             if md.is_dir() {
                 if rules.excludes(&format!("{rel}/x")).is_some() {

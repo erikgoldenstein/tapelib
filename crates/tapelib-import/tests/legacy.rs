@@ -333,3 +333,44 @@ fn finalized_inventory_preserves_raw_paths_and_rejects_truncation() {
     bad.entries.pop();
     assert!(bad.verify_integrity().is_err());
 }
+
+/// Review 2 (`stale.sh`) & Review 1 Critical #2:
+/// Live source rescan at release time detects files added after inventory, files overwritten
+/// in place, and newly unreadable files.
+#[test]
+fn verify_source_matches_finalized_catches_added_and_modified_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("clip.mov"), b"original-media").unwrap();
+
+    let rules = Rules::default();
+    let records = inventory(&src, &state, &rules).unwrap();
+    let items = classify(&records, &|_| false, &rules);
+    let fin = tapelib_import::finalize_inventory_with_rules(&src, &state, &records, &items, &rules)
+        .unwrap();
+
+    // Unchanged source matches cleanly.
+    assert_eq!(
+        tapelib_import::verify_source_matches_finalized(&fin).unwrap(),
+        Vec::<String>::new()
+    );
+
+    // Adding a new file after inventory MUST block release!
+    std::fs::write(src.join("new.mov"), b"brand-new-clip").unwrap();
+    let drift_add = tapelib_import::verify_source_matches_finalized(&fin).unwrap();
+    assert!(
+        drift_add.iter().any(|r| r.contains("new.mov")),
+        "added file must block release: {drift_add:?}"
+    );
+    std::fs::remove_file(src.join("new.mov")).unwrap();
+
+    // Overwriting an existing file with equal-length bytes MUST block release!
+    std::fs::write(src.join("clip.mov"), b"MODIFIED-MEDIA").unwrap();
+    let drift_mod = tapelib_import::verify_source_matches_finalized(&fin).unwrap();
+    assert!(
+        drift_mod.iter().any(|r| r.contains("clip.mov")),
+        "modified file must block release: {drift_mod:?}"
+    );
+}
