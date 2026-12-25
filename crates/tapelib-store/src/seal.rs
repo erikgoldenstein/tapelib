@@ -178,6 +178,9 @@ pub struct AdoptedIngest {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct AdoptReport {
     pub adopted: Vec<AdoptedIngest>,
+    /// Salvaged candidates skipped because their deduplicated holder was lost or unresolvable.
+    #[serde(default)]
+    pub skipped: Vec<(String, String)>,
 }
 
 fn manifest_jsonl(id: IngestId, m: &Manifest) -> Vec<u8> {
@@ -1050,28 +1053,39 @@ impl Archive {
             mhl_blake3: String,
             source_kind: String,
             carrier: CarrierFacts,
+            is_salvage: bool,
+            partial_lost_files: usize,
         }
 
         let mut a = Self::open(cfg, immutability, clock)?;
 
         // Also discover any healthy sealed ingests staged under `salvage/originals/{ingests,imports}`
-        // by a partial `tape replicate` run.
-        let mut salvaged: Vec<(String, PathBuf)> = Vec::new();
-        for group in ["ingests", "imports"] {
-            let base = a.cfg.root.join("salvage/originals").join(group);
-            let Ok(rd) = fs::read_dir(&base) else {
-                continue;
-            };
-            for e in rd.flatten() {
-                let path = e.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        // AND per-file partial salvages staged under `salvage/partial/{ingests,imports}` by `tape salvage`.
+        let mut salvaged: Vec<(String, PathBuf, bool)> = Vec::new();
+        for (sub_root, is_partial) in [("salvage/originals", false), ("salvage/partial", true)] {
+            for group in ["ingests", "imports"] {
+                let base = a.cfg.root.join(sub_root).join(group);
+                let Ok(rd) = fs::read_dir(&base) else {
                     continue;
                 };
-                if name.starts_with('.') {
-                    continue;
-                }
-                if path.is_dir() && path.join("SEALED").is_file() {
-                    salvaged.push((format!("{group}/{name}"), path));
+                for e in rd.flatten() {
+                    let path = e.path();
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let ok = if is_partial {
+                        path.is_dir()
+                            && path.join("manifest.jsonl").is_file()
+                            && path.join("loss.json").is_file()
+                    } else {
+                        path.is_dir() && path.join("SEALED").is_file()
+                    };
+                    if ok {
+                        salvaged.push((format!("{group}/{name}"), path, is_partial));
+                    }
                 }
             }
         }
@@ -1094,17 +1108,24 @@ impl Archive {
         // If both `group/<name>` and `group/.sealing-<name>` exist with `SEALED` for the same
         // ingest (e.g. an archive created before snapshot-retry handling), prefer the canonical
         // `group/<name>` first and quarantine any redundant validated `.sealing-<name>` duplicate.
-        let mut candidates: Vec<(String, PathBuf, bool)> = std::mem::take(&mut a.unknown_sealed)
-            .into_iter()
-            .map(|rel| {
-                let p = a.originals().join(&rel);
-                (rel, p, false)
-            })
-            .chain(salvaged.into_iter().map(|(rel, p)| (rel, p, true)))
-            .collect();
-        candidates.sort_by_key(|(rel, _, is_salvage)| {
+        // Tuple: `(rel, dir, is_salvage, is_partial_salvage)`.
+        let mut candidates: Vec<(String, PathBuf, bool, bool)> =
+            std::mem::take(&mut a.unknown_sealed)
+                .into_iter()
+                .map(|rel| {
+                    let p = a.originals().join(&rel);
+                    (rel, p, false, false)
+                })
+                .chain(
+                    salvaged
+                        .into_iter()
+                        .map(|(rel, p, is_partial)| (rel, p, true, is_partial)),
+                )
+                .collect();
+        candidates.sort_by_key(|(rel, _, is_salvage, is_partial)| {
             (
                 *is_salvage,
+                *is_partial,
                 rel.rsplit('/')
                     .next()
                     .is_some_and(|n| n.starts_with(".sealing-")),
@@ -1119,11 +1140,14 @@ impl Archive {
         let mut redundant_sealing_dups: Vec<PathBuf> = Vec::new();
         let mut batch_holders: BTreeSet<(ContentId, IngestId)> = BTreeSet::new();
 
-        for (rel, dir, is_salvage) in &candidates {
+        for (rel, dir, is_salvage, is_partial) in &candidates {
             let rel = rel.as_str();
             let dir = dir.clone();
             let is_salvage = *is_salvage;
-            let source_label = if is_salvage {
+            let is_partial = *is_partial;
+            let source_label = if is_partial {
+                format!("salvage/partial/{rel}")
+            } else if is_salvage {
                 format!("salvage/originals/{rel}")
             } else {
                 rel.to_owned()
@@ -1174,10 +1198,66 @@ impl Archive {
                 _ => {}
             }
 
-            let val = validate_sealed_tree(&dir, id, &source_label, false)?;
+            let (val, partial_lost_files) = if is_partial {
+                let raw_mj = fs::read(dir.join("manifest.jsonl")).map_err(io_at(&dir))?;
+                let mut manifest = parse_manifest_jsonl(id, &raw_mj)?;
+                let mut here = Vec::new();
+                let mut seen_here = BTreeSet::new();
+                let mut bytes = 0u64;
+                let mut uncached = true;
+                let mut lost = 0usize;
+                let files_dir = dir.join("files");
+                for f in &mut manifest.files {
+                    if f.stored == Some(Stored::Here)
+                        && let Some(expected) = f.content
+                    {
+                        let p = files_dir.join(std::ffi::OsStr::from_bytes(&f.path));
+                        if p.is_file() {
+                            let hashed = hash_uncached(&p).map_err(io_at(&p))?;
+                            if hashed.digests.id != expected {
+                                return Err(Error::Mismatch {
+                                    expected,
+                                    got: hashed.digests.id,
+                                });
+                            }
+                            uncached &= hashed.is_guaranteed();
+                            bytes += f.size;
+                            if seen_here.insert(expected) {
+                                here.push(expected);
+                            }
+                        } else {
+                            f.stored = None;
+                            f.content = None;
+                            f.xxh64 = None;
+                            f.error = Some("lost during salvage".into());
+                            lost += 1;
+                        }
+                    }
+                }
+                if here.is_empty() {
+                    report.skipped.push((
+                        source_label,
+                        "partial salvage contains zero intact files".into(),
+                    ));
+                    continue;
+                }
+                (
+                    ValidatedSealedTree {
+                        manifest,
+                        here,
+                        bytes,
+                        uncached,
+                        manifest_blake3: String::new(),
+                        mhl_blake3: String::new(),
+                    },
+                    lost.max(1),
+                )
+            } else {
+                (validate_sealed_tree(&dir, id, &source_label, false)?, 0)
+            };
 
             // Bind any pre-existing staged/verified manifest in the journal to the validated disk manifest.
-            if matches!(existing_state.as_deref(), Some("staged" | "verified")) {
+            if !is_partial && matches!(existing_state.as_deref(), Some("staged" | "verified")) {
                 let journal_manifest = a.catalog.manifest(id)?;
                 if !manifests_match(&val.manifest, &journal_manifest) {
                     return Err(Error::BadPath(format!(
@@ -1241,6 +1321,8 @@ impl Archive {
                     mhl_blake3: val.mhl_blake3,
                     source_kind,
                     carrier,
+                    is_salvage,
+                    partial_lost_files,
                 },
             );
         }
@@ -1248,90 +1330,117 @@ impl Archive {
         // Phase 2: Resolve every `Stored::In(other_id)` reference against either the batch's
         // validated holders or an existing sealed ingest in the catalog (verified uncached on disk),
         // and build the dependency graph so holders are always adopted before dependents.
+        // For salvaged candidates whose deduplicated holder was lost, skip and report them rather
+        // than blocking unrelated healthy salvaged cards.
         let mut verified_catalog_holders: BTreeSet<(ContentId, IngestId)> = BTreeSet::new();
-        let mut deps: BTreeMap<IngestId, BTreeSet<IngestId>> = BTreeMap::new();
-        let mut rdeps: BTreeMap<IngestId, Vec<IngestId>> = BTreeMap::new();
-        for &id in by_id.keys() {
-            deps.insert(id, BTreeSet::new());
-            rdeps.insert(id, Vec::new());
-        }
+        let (mut deps, rdeps): (
+            BTreeMap<IngestId, BTreeSet<IngestId>>,
+            BTreeMap<IngestId, Vec<IngestId>>,
+        ) = loop {
+            let mut deps: BTreeMap<IngestId, BTreeSet<IngestId>> = BTreeMap::new();
+            let mut rdeps: BTreeMap<IngestId, Vec<IngestId>> = BTreeMap::new();
+            for &id in by_id.keys() {
+                deps.insert(id, BTreeSet::new());
+                rdeps.insert(id, Vec::new());
+            }
 
-        let ids_snapshot: Vec<IngestId> = by_id.keys().copied().collect();
-        for id in ids_snapshot {
-            let (rel, refs): (String, Vec<(ContentId, IngestId)>) = {
-                let item = &by_id[&id];
-                let mut refs = Vec::new();
-                for f in &item.manifest.files {
-                    if let Some(Stored::In(other_id)) = f.stored {
-                        let expected = f.content.ok_or_else(|| {
-                            Error::BadPath(format!(
-                                "{}: Stored::In({other_id}) entry missing content ID: {}",
-                                item.source_label,
-                                String::from_utf8_lossy(&f.path)
-                            ))
-                        })?;
-                        refs.push((expected, other_id));
+            let mut dropped_any = false;
+            let ids_snapshot: Vec<IngestId> = by_id.keys().copied().collect();
+            for id in ids_snapshot {
+                let (rel, is_salvage, refs): (String, bool, Vec<(ContentId, IngestId)>) = {
+                    let item = &by_id[&id];
+                    let mut refs = Vec::new();
+                    for f in &item.manifest.files {
+                        if let Some(Stored::In(other_id)) = f.stored {
+                            let expected = f.content.ok_or_else(|| {
+                                Error::BadPath(format!(
+                                    "{}: Stored::In({other_id}) entry missing content ID: {}",
+                                    item.source_label,
+                                    String::from_utf8_lossy(&f.path)
+                                ))
+                            })?;
+                            refs.push((expected, other_id));
+                        }
                     }
-                }
-                (item.source_label.clone(), refs)
-            };
-
-            let mut ref_uncached = true;
-            for (expected, other_id) in refs {
-                if other_id == id {
-                    return Err(Error::BadPath(format!(
-                        "{rel}: manifest entry references its own ingest {id} via Stored::In"
-                    )));
-                }
-                if batch_holders.contains(&(expected, other_id)) {
-                    if deps.get_mut(&id).is_some_and(|d| d.insert(other_id))
-                        && let Some(rd) = rdeps.get_mut(&other_id)
-                    {
-                        rd.push(id);
-                    }
-                    continue;
-                }
-                if verified_catalog_holders.contains(&(expected, other_id)) {
-                    continue;
-                }
-                // Look up the exact sealed ingest `other_id` holding `expected` (supporting
-                // historical holders even if a later re-ingest superseded `contents.ingest`).
-                let holder_row: Option<(String, Vec<u8>)> = a
-                    .catalog
-                    .connection()
-                    .query_row(
-                        "SELECT i.dir, o.path FROM occurrences o
-                         JOIN ingests i ON i.id = o.ingest
-                         WHERE o.ingest = ?1 AND o.stored_in = ?1 AND o.content = ?2 AND i.state = 'sealed'
-                         LIMIT 1",
-                        rusqlite::params![other_id.to_string(), expected.to_string()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .ok();
-                let Some((holder_dir, holder_rel_path)) = holder_row else {
-                    return Err(Error::BadPath(format!(
-                        "{rel}: deduplicated content {expected} references missing holder ingest {other_id}"
-                    )));
+                    (item.source_label.clone(), item.is_salvage, refs)
                 };
-                let holder_path = a
-                    .originals()
-                    .join(&holder_dir)
-                    .join("files")
-                    .join(std::ffi::OsStr::from_bytes(&holder_rel_path));
-                let hashed = hash_uncached(&holder_path).map_err(io_at(&holder_path))?;
-                if hashed.digests.id != expected {
-                    return Err(Error::Mismatch {
-                        expected,
-                        got: hashed.digests.id,
-                    });
+
+                let mut ref_uncached = true;
+                let mut missing_reason: Option<String> = None;
+                for (expected, other_id) in refs {
+                    if other_id == id {
+                        return Err(Error::BadPath(format!(
+                            "{rel}: manifest entry references its own ingest {id} via Stored::In"
+                        )));
+                    }
+                    if by_id.contains_key(&other_id)
+                        && batch_holders.contains(&(expected, other_id))
+                    {
+                        if deps.get_mut(&id).is_some_and(|d| d.insert(other_id))
+                            && let Some(rd) = rdeps.get_mut(&other_id)
+                        {
+                            rd.push(id);
+                        }
+                        continue;
+                    }
+                    if verified_catalog_holders.contains(&(expected, other_id)) {
+                        continue;
+                    }
+                    let holder_row: Option<(String, Vec<u8>)> = a
+                        .catalog
+                        .connection()
+                        .query_row(
+                            "SELECT i.dir, o.path FROM occurrences o
+                             JOIN ingests i ON i.id = o.ingest
+                             WHERE o.ingest = ?1 AND o.stored_in = ?1 AND o.content = ?2 AND i.state = 'sealed'
+                             LIMIT 1",
+                            rusqlite::params![other_id.to_string(), expected.to_string()],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok();
+                    let Some((holder_dir, holder_rel_path)) = holder_row else {
+                        let why = format!(
+                            "{rel}: deduplicated content {expected} references missing holder ingest {other_id}"
+                        );
+                        if is_salvage {
+                            missing_reason = Some(why);
+                            break;
+                        }
+                        return Err(Error::BadPath(why));
+                    };
+                    let holder_path = a
+                        .originals()
+                        .join(&holder_dir)
+                        .join("files")
+                        .join(std::ffi::OsStr::from_bytes(&holder_rel_path));
+                    let hashed = hash_uncached(&holder_path).map_err(io_at(&holder_path))?;
+                    if hashed.digests.id != expected {
+                        return Err(Error::Mismatch {
+                            expected,
+                            got: hashed.digests.id,
+                        });
+                    }
+                    ref_uncached &= hashed.is_guaranteed();
+                    verified_catalog_holders.insert((expected, other_id));
                 }
-                ref_uncached &= hashed.is_guaranteed();
-                verified_catalog_holders.insert((expected, other_id));
+                if let Some(why) = missing_reason {
+                    if let Some(removed) = by_id.remove(&id) {
+                        for c in removed.here {
+                            batch_holders.remove(&(c, id));
+                        }
+                        report.skipped.push((removed.source_label, why));
+                    }
+                    dropped_any = true;
+                    break;
+                }
+                if let Some(item) = by_id.get_mut(&id) {
+                    item.uncached &= ref_uncached;
+                }
             }
-            if let Some(item) = by_id.get_mut(&id) {
-                item.uncached &= ref_uncached;
+            if !dropped_any {
+                break (deps, rdeps);
             }
-        }
+        };
 
         // Topological sort (Kahn's algorithm) with chronological `clean_leaf` tie-breaker.
         let mut ready_order: Vec<IngestId> = Vec::with_capacity(by_id.len());
@@ -1372,7 +1481,7 @@ impl Archive {
         }
         a.declare_location()?;
         for id in ready_order {
-            let Some(item) = by_id.remove(&id) else {
+            let Some(mut item) = by_id.remove(&id) else {
                 continue;
             };
             let dst_dir = a.originals().join(&item.final_rel);
@@ -1384,6 +1493,60 @@ impl Archive {
                 if let Some(parent) = dst_dir.parent() {
                     let _ = fsync_dir(parent);
                 }
+            }
+
+            if item.partial_lost_files > 0 {
+                let _ = fs::remove_file(dst_dir.join("loss.json"));
+                let mj = manifest_jsonl(item.id, &item.manifest);
+                write_durable(&dst_dir, "manifest.jsonl", &mj).map_err(io_at(&dst_dir))?;
+                item.manifest_blake3 = blake3::hash(&mj).to_hex().to_string();
+                let now = a.clock.now();
+                let mut entries = Vec::new();
+                for f in item
+                    .manifest
+                    .files
+                    .iter()
+                    .filter(|f| f.stored == Some(Stored::Here))
+                {
+                    let (Some(_), Some(x)) = (f.content, f.xxh64) else {
+                        continue;
+                    };
+                    let Ok(p) = std::str::from_utf8(&f.path) else {
+                        continue;
+                    };
+                    entries.push(Entry {
+                        path: format!("files/{p}"),
+                        size: f.size,
+                        mtime: mtime_of(f.mtime_ns),
+                        xxh64: x,
+                        action: Action::Original,
+                        hashdate: now,
+                    });
+                }
+                entries.push(Entry {
+                    path: "manifest.jsonl".into(),
+                    size: mj.len() as u64,
+                    mtime: fs::metadata(dst_dir.join("manifest.jsonl"))
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| Timestamp::try_from(t).ok()),
+                    xxh64: tapelib_io::digests_of(&mj).xxh64,
+                    action: Action::Original,
+                    hashdate: now,
+                });
+                let generation = tapelib_mhl::write_generation(
+                    &dst_dir,
+                    &entries,
+                    &["SEALED", "report.json", "report.txt"],
+                    &Creator::default(),
+                    now,
+                )?;
+                item.mhl_blake3 = generation.blake3;
+                let marker = format!(
+                    "{}\nmanifest blake3 {}\nmhl blake3 {}\n",
+                    item.id, item.manifest_blake3, item.mhl_blake3
+                );
+                write_durable(&dst_dir, "SEALED", marker.as_bytes()).map_err(io_at(&dst_dir))?;
             }
 
             let file_count = item.manifest.files.len() as u64;
@@ -1437,7 +1600,12 @@ impl Archive {
                 )?;
             }
             if matches!(state, None | Some("detected" | "scanned" | "staged")) {
-                let reduced = if item.uncached {
+                let reduced = if item.partial_lost_files > 0 {
+                    format!(
+                        "adopted from partial salvage ({} file(s) lost; original carrier not re-read)",
+                        item.partial_lost_files
+                    )
+                } else if item.uncached {
                     "adopted from sealed directory (original carrier not re-read)".to_owned()
                 } else {
                     "adopted from sealed directory (original carrier not re-read; read-back could not bypass page cache)".to_owned()
@@ -1475,10 +1643,12 @@ impl Archive {
         // Prune empty `salvage/` directories left after promoting salvaged ingests.
         let salvage = a.cfg.root.join("salvage");
         if salvage.is_dir() {
-            for group in ["ingests", "imports"] {
-                let _ = fs::remove_dir(salvage.join("originals").join(group));
+            for sub in ["originals", "partial"] {
+                for group in ["ingests", "imports"] {
+                    let _ = fs::remove_dir(salvage.join(sub).join(group));
+                }
+                let _ = fs::remove_dir(salvage.join(sub));
             }
-            let _ = fs::remove_dir(salvage.join("originals"));
             let _ = fs::remove_dir(&salvage);
         }
         Ok(report)

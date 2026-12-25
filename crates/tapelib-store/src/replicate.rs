@@ -36,6 +36,7 @@ use crate::generations::{
 use crate::{Error, Result, io_at};
 
 const JOURNAL_GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const MAX_RETAINED_GENERATIONS: usize = 3;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -59,9 +60,28 @@ pub struct Report {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct SalvageReport {
     pub salvaged: Vec<String>,
+    /// Partially salvaged ingests whose intact files were rescued into `salvage/partial/<rel>/`
+    /// alongside a `loss.json` listing the damaged or missing paths.
+    #[serde(default)]
+    pub partial_ingests: Vec<String>,
+    #[serde(default)]
+    pub salvaged_partial_files: usize,
+    #[serde(default)]
+    pub lost_files: Vec<(String, String)>,
+    /// Verified journal prefix entries salvaged into `salvage/journal/`.
+    #[serde(default)]
+    pub journal_entries: u64,
     pub skipped: Vec<(String, String)>,
     pub copied_files: usize,
     pub copied_bytes: u64,
+}
+
+/// Metadata written alongside rescued intact files in `salvage/partial/<group>/<leaf>/loss.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartialSalvageLoss {
+    pub ingest: String,
+    pub lost_files: Vec<(String, String)>,
+    pub intact_files: usize,
 }
 
 /// Exclusive writer handle for a replication or salvage destination (I7).
@@ -107,14 +127,14 @@ impl DestinationWriter {
     /// Transactionally replicates `src` into a new immutable generation on `self.dst`.
     ///
     /// Preserves the previous committed generation on any error (I1, I2, I3).
-    pub fn replicate_from(&self, src: &Path) -> Result<Report> {
+    pub fn replicate_from(&mut self, src: &Path) -> Result<Report> {
         replicate_locked(src, &self.dst)
     }
 
     /// Explicitly rescues every intact `SEALED` ingest from a damaged `src` into
     /// `<dst>/salvage/originals/`, never touching `<dst>/CURRENT`, `<dst>/generations/`, or
     /// `<dst>/originals/` (I11).
-    pub fn salvage_from(&self, src: &Path) -> Result<SalvageReport> {
+    pub fn salvage_from(&mut self, src: &Path) -> Result<SalvageReport> {
         salvage_locked(src, &self.dst)
     }
 }
@@ -345,6 +365,7 @@ fn stage_or_verify_ingest(
     dst: &Path,
     src_dir: &Path,
     rel: &str,
+    declared_lost: &BTreeSet<ContentId>,
     r: &mut Report,
 ) -> std::result::Result<Option<StagedIngest>, String> {
     let dst_final_dir = dst.join("originals").join(rel);
@@ -403,10 +424,16 @@ fn stage_or_verify_ingest(
             let src_file = files_root.join(OsStr::from_bytes(raw_rel));
             let dst_file = dst_files_root.join(OsStr::from_bytes(raw_rel));
             if src_file.is_file() {
-                copy_file_checked(stage_root, &src_file, &dst_file, Some(expected_cid), r)
-                    .map_err(|e| {
-                        format!("{rel}/files/{}: {e}", String::from_utf8_lossy(raw_rel))
-                    })?;
+                match copy_file_checked(stage_root, &src_file, &dst_file, Some(expected_cid), r) {
+                    Ok(()) => {}
+                    Err(_) if declared_lost.contains(&expected_cid) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "{rel}/files/{}: {e}",
+                            String::from_utf8_lossy(raw_rel)
+                        ));
+                    }
+                }
             } else if dst_file.is_file()
                 && hash_uncached(&dst_file).is_ok_and(|h| h.digests.id == expected_cid)
             {
@@ -416,6 +443,8 @@ fn stage_or_verify_ingest(
                     let _ = fs::set_permissions(&dst_file, p);
                 }
                 r.present += 1;
+            } else if declared_lost.contains(&expected_cid) {
+                // Explicitly declared permanently lost via `content.lost`: skip copying.
             } else {
                 return Err(format!(
                     "{rel}/files/{}: missing expected payload file",
@@ -479,30 +508,34 @@ fn stage_or_verify_ingest(
                 Err("missing expected payload file".to_owned())
             };
             if let Err(src_why) = src_res {
-                if existing_dst_file.is_file() {
-                    copy_file_checked(
+                if existing_dst_file.is_file()
+                    && copy_file_checked(
                         stage_root,
                         &existing_dst_file,
                         &staged_file,
                         Some(expected_cid),
                         r,
                     )
-                    .map_err(|dst_why| {
-                        format!(
-                            "{rel}/files/{}: source {src_why}; existing destination {dst_why}",
-                            String::from_utf8_lossy(raw_rel)
-                        )
-                    })?;
-                } else {
-                    return Err(format!(
-                        "{rel}/files/{}: {src_why}",
-                        String::from_utf8_lossy(raw_rel)
-                    ));
+                    .is_ok()
+                {
+                    continue;
                 }
+                if declared_lost.contains(&expected_cid) {
+                    // Explicitly declared permanently lost via `content.lost`: omit from staged
+                    // payloads and record in `generation.json.declared_lost`.
+                    continue;
+                }
+                return Err(format!(
+                    "{rel}/files/{}: {src_why}",
+                    String::from_utf8_lossy(raw_rel)
+                ));
             }
         }
 
-        for raw_rel in expected_payloads.keys() {
+        for (raw_rel, &expected_cid) in &expected_payloads {
+            if declared_lost.contains(&expected_cid) {
+                continue;
+            }
             let staged_file = dst_work_dir.join("files").join(OsStr::from_bytes(raw_rel));
             if !staged_file.is_file() {
                 return Err(format!(
@@ -858,7 +891,7 @@ impl FixitySnapshot {
 fn generate_pinned_hash_lists(
     stage_root: &Path,
     journal: &VerifiedJournal,
-) -> Result<(String, String)> {
+) -> Result<(String, String, BTreeSet<ContentId>)> {
     let mut cat = tapelib_catalog::Catalog::open_in_memory()?;
     if !journal.files.is_empty() {
         let scratch = stage_root.join("journal-eval");
@@ -874,13 +907,16 @@ fn generate_pinned_hash_lists(
         let _ = fs::remove_dir_all(&scratch);
         res?;
     }
+    let declared_lost = cat.declared_losses()?;
     let mut rows = cat.sealed_stored_paths()?;
     if rows.is_empty() {
         rows = cat.sealed_contents()?;
     }
+    rows.retain(|(c, _)| !declared_lost.contains(c));
     Ok((
         crate::fixity::format_hash_list(&rows),
         crate::fixity::format_hash_ids(&rows),
+        declared_lost,
     ))
 }
 
@@ -907,11 +943,150 @@ fn find_unjournaled_orphans(
     (orphans, all_in_flight)
 }
 
+fn ensure_dir_following_symlink(dir: &Path) -> Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    create_dir_all_durable(dir).map_err(io_at(dir))
+}
+
+fn new_payload_staging_root(dst: &Path) -> Result<PathBuf> {
+    let orig = dst.join("originals");
+    ensure_dir_following_symlink(&orig)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = orig.join(format!(".staging-gen-{}-{seq}", std::process::id()));
+    create_dir_all_durable(&root).map_err(io_at(&root))?;
+    Ok(root)
+}
+
+fn new_meta_staging_root(dst: &Path) -> Result<PathBuf> {
+    let gens = dst.join(GENERATIONS_DIR);
+    ensure_dir_following_symlink(&gens)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = gens.join(format!(".staging-gen-{}-{seq}", std::process::id()));
+    create_dir_all_durable(&root).map_err(io_at(&root))?;
+    Ok(root)
+}
+
+fn prune_old_generations(dst: &Path, keep_a: &str, keep_b: Option<&str>) {
+    let gens_dir = dst.join(GENERATIONS_DIR);
+    let Ok(rd) = fs::read_dir(&gens_dir) else {
+        return;
+    };
+    let mut seqs: Vec<(u64, String, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let path = e.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir()
+            && let Some(seq) = crate::generations::parse_gen_seq(name)
+        {
+            seqs.push((seq, name.to_owned(), path));
+        }
+    }
+    seqs.sort_by_key(|(s, _, _)| *s);
+    if seqs.len() <= MAX_RETAINED_GENERATIONS {
+        return;
+    }
+    let remove_count = seqs.len() - MAX_RETAINED_GENERATIONS;
+    for (_, name, path) in seqs.into_iter().take(remove_count) {
+        if name == keep_a || keep_b == Some(name.as_str()) {
+            continue;
+        }
+        let _ = crate::seal::remove_tree(&path);
+    }
+}
+
+fn update_convenience_mirrors(
+    dst: &Path,
+    journal: &VerifiedJournal,
+    list: &str,
+    ids: &str,
+    sigs: Option<&(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>,
+    r: &mut Report,
+) -> Result<()> {
+    for (rel, verified_buf) in &journal.files {
+        let target = dst.join("journal").join(rel);
+        let already_same = fs::read(&target).is_ok_and(|existing| existing == *verified_buf);
+        if already_same {
+            r.present += 1;
+        } else {
+            write_atomic_bytes(&target, verified_buf)?;
+            r.copied_bytes += verified_buf.len() as u64;
+            r.copied_files += 1;
+        }
+    }
+
+    let dst_fixity = dst.join("fixity");
+    ensure_dir_following_symlink(&dst_fixity)?;
+    let b3_target = dst_fixity.join("hashlist.b3");
+    if fs::read(&b3_target).ok().as_deref() != Some(list.as_bytes()) {
+        write_atomic_bytes(&b3_target, list.as_bytes())?;
+        r.copied_files += 1;
+        r.copied_bytes += list.len() as u64;
+    }
+    let ids_target = dst_fixity.join("hashlist.ids");
+    if fs::read(&ids_target).ok().as_deref() != Some(ids.as_bytes()) {
+        write_atomic_bytes(&ids_target, ids.as_bytes())?;
+        r.copied_files += 1;
+        r.copied_bytes += ids.len() as u64;
+    }
+
+    if let Some((b3_sig, ids_sig, pub_key)) = sigs {
+        write_atomic_bytes(&dst_fixity.join("hashlist.b3.minisig"), b3_sig)?;
+        write_atomic_bytes(&dst_fixity.join("hashlist.ids.minisig"), ids_sig)?;
+        r.copied_files += 2;
+        r.copied_bytes += (b3_sig.len() + ids_sig.len()) as u64;
+        if let Some(pk) = pub_key {
+            write_atomic_bytes(&dst_fixity.join("hashlist.pub"), pk)?;
+            r.copied_files += 1;
+            r.copied_bytes += pk.len() as u64;
+        }
+    } else {
+        for sig in ["hashlist.b3.minisig", "hashlist.ids.minisig"] {
+            let p = dst_fixity.join(sig);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
     let mut r = Report::default();
 
     // 1. Resolve source generation (if replicating from a generation-based disk) or primary tree.
     let src_gen = resolve_current(src).map_err(io_at(src))?;
+    if let Some(cg) = &src_gen {
+        // Strictly validate committed generation's journal count + head hash before reading.
+        cg.verify_journal().map_err(io_at(&cg.dir))?;
+        // Divergence guard: refuse if `src` has BOTH `CURRENT` AND extra sealed ingests or a
+        // longer live root journal (an unpromoted restored archive).
+        let declared = cg.ingest_set();
+        let live_sealed = list_sealed_dirs(src);
+        let extra: Vec<String> = live_sealed.difference(&declared).cloned().collect();
+        if !extra.is_empty() {
+            return Err(Error::BadPath(format!(
+                "source has {} SEALED ingest(s) outside CURRENT generation {} ({}); open or promote the archive before replicating",
+                extra.len(),
+                cg.manifest.id,
+                extra.join(", ")
+            )));
+        }
+        let root_jdir = src.join("journal");
+        if root_jdir.is_dir()
+            && let Ok((live_n, _)) = crate::generations::verify_journal_dir_strict(&root_jdir)
+            && live_n > cg.manifest.journal_entries
+        {
+            return Err(Error::BadPath(format!(
+                "source root journal ({live_n} entries) is ahead of CURRENT generation {} ({} entries); promote the restored archive before replicating",
+                cg.manifest.id, cg.manifest.journal_entries
+            )));
+        }
+    }
+
     let src_jdir = src_gen
         .as_ref()
         .map_or_else(|| src.join("journal"), CommittedGeneration::journal_dir);
@@ -928,6 +1103,19 @@ fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
 
     // 2. Pin & verify `src` journal and capture its matching `fixity` signatures immediately.
     let mut journal = read_verified_journal_dir(&src_jdir, has_any_sealed)?;
+    if let Some(cg) = &src_gen
+        && (journal.entries != cg.manifest.journal_entries
+            || journal.head_hash != cg.manifest.journal_head_hash)
+    {
+        return Err(Error::BadPath(format!(
+            "committed generation {} journal mismatch (expected {} entries / {}, got {} / {})",
+            cg.manifest.id,
+            cg.manifest.journal_entries,
+            cg.manifest.journal_head_hash,
+            journal.entries,
+            journal.head_hash
+        )));
+    }
     let mut fixity_snap = FixitySnapshot::capture_dir(&src_fixity_dir);
 
     // 3. Verify `dst` continuity BEFORE anything else so a rollback attempt is always refused
@@ -951,36 +1139,38 @@ fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
         )));
     }
 
-    // 5. Create private staging root and pre-evaluate pinned hash lists + signature availability.
-    let stage_root = new_staging_root(dst, "gen");
-    create_dir_all_durable(&stage_root).map_err(io_at(&stage_root))?;
-
-    let (list, ids) = match generate_pinned_hash_lists(&stage_root, &journal) {
-        Ok(pair) => pair,
+    // 5. Create private staging roots on their OWN target filesystems so every directory rename
+    //    is strictly same-filesystem (EXDEV-free across separate datasets/mounts!).
+    let meta_stage = new_meta_staging_root(dst)?;
+    let (list, ids, declared_lost) = match generate_pinned_hash_lists(&meta_stage, &journal) {
+        Ok(triple) => triple,
         Err(e) => {
-            cleanup_staging(dst, &stage_root);
+            let _ = crate::seal::remove_tree(&meta_stage);
             return Err(e);
         }
     };
     let sigs = fixity_snap.matching_signatures(&src_fixity_dir, list.as_bytes(), ids.as_bytes());
     if sigs.is_none() && fixity_snap.is_signed(&src_fixity_dir) {
-        cleanup_staging(dst, &stage_root);
+        let _ = crate::seal::remove_tree(&meta_stage);
         return Err(Error::BadPath(
             "signed source archive advanced concurrently; matching hashlist signatures are unavailable for this pinned generation — retry replication".into(),
         ));
     }
 
-    // Ensure `dst/originals` exists before payload staging begins.
-    if !journal.active_sealed_dirs.is_empty() {
-        create_dir_all_durable(&dst.join("originals")).map_err(io_at(&dst.join("originals")))?;
-    }
+    let payload_stage = match new_payload_staging_root(dst) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = crate::seal::remove_tree(&meta_stage);
+            return Err(e);
+        }
+    };
 
-    // 6. Stage/verify every pinned ingest privately inside `stage_root`.
+    // 6. Stage/verify every pinned ingest privately inside `payload_stage` (on the originals FS).
     let mut staged: Vec<StagedIngest> = Vec::new();
     let mut damaged: Vec<String> = Vec::new();
     for rel in &journal.active_sealed_dirs {
         let orig_dir = src.join("originals").join(rel);
-        match stage_or_verify_ingest(&stage_root, dst, &orig_dir, rel, &mut r) {
+        match stage_or_verify_ingest(&payload_stage, dst, &orig_dir, rel, &declared_lost, &mut r) {
             Ok(Some(s)) => staged.push(s),
             Ok(None) => {}
             Err(why) => damaged.push(why),
@@ -990,7 +1180,8 @@ fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
     if !damaged.is_empty() {
         // Strict transactional rollback (I1, I2, I3): discard candidate staging and leave
         // `dst/CURRENT`, `dst/generations/`, and `dst/originals/` completely untouched.
-        cleanup_staging(dst, &stage_root);
+        let _ = crate::seal::remove_tree(&payload_stage);
+        let _ = crate::seal::remove_tree(&meta_stage);
         return Err(Error::BadPath(format!(
             "replication aborted without modifying destination ({} damaged ingest(s); run `tape salvage` for partial recovery): {}",
             damaged.len(),
@@ -1001,17 +1192,46 @@ fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
     // 7. Re-verify `dst/CURRENT` and continuity right before publication.
     let current_check = resolve_current(dst).map_err(io_at(dst))?;
     if current_check.as_ref().map(|g| &g.manifest.id) != prev_gen.as_ref().map(|g| &g.manifest.id) {
-        cleanup_staging(dst, &stage_root);
+        let _ = crate::seal::remove_tree(&payload_stage);
+        let _ = crate::seal::remove_tree(&meta_stage);
         return Err(Error::BadPath(
             "destination CURRENT generation changed concurrently during replication".into(),
         ));
     }
     verify_dst_journal_is_prefix(dst, prev_gen.as_ref(), &journal)?;
 
-    // 8. Build the complete immutable candidate generation directory inside `stage_root/generation`.
+    // Idempotent no-op check: if `prev_gen` already represents this exact journal head, ingest
+    // set, and signing state with zero newly staged or repaired files, avoid minting redundant
+    // duplicate generations; just ensure convenience mirrors are healthy.
+    let signed = sigs.is_some();
+    let active_vec: Vec<String> = journal.active_sealed_dirs.iter().cloned().collect();
+    let declared_lost_vec: Vec<ContentId> = declared_lost.iter().copied().collect();
+    if let Some(prev) = &prev_gen
+        && staged.is_empty()
+        && r.copied_files == 0
+        && r.repaired_files == 0
+        && prev.manifest.journal_entries == journal.entries
+        && prev.manifest.journal_head_hash == journal.head_hash
+        && prev.manifest.ingests == active_vec
+        && prev.manifest.signed == signed
+        && prev.manifest.declared_lost == declared_lost_vec
+    {
+        r.journal_files = journal.files.len();
+        r.journal_entries = journal.entries;
+        r.generation = Some(prev.manifest.id.clone());
+        let mirror_res =
+            update_convenience_mirrors(dst, &journal, &list, &ids, sigs.as_ref(), &mut r);
+        let _ = crate::seal::remove_tree(&payload_stage);
+        let _ = crate::seal::remove_tree(&meta_stage);
+        mirror_res?;
+        return Ok(r);
+    }
+
+    // 8. Build the complete immutable candidate generation directory inside `meta_stage/generation`
+    //    (on the generations FS).
     let next_seq = prev_gen.as_ref().map_or(1, |g| g.manifest.seq + 1);
     let gen_id = format_gen_id(next_seq);
-    let cand_gen_dir = stage_root.join("generation");
+    let cand_gen_dir = meta_stage.join("generation");
     let cand_jdir = cand_gen_dir.join("journal");
     create_dir_all_durable(&cand_jdir).map_err(io_at(&cand_jdir))?;
 
@@ -1024,7 +1244,6 @@ fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
 
     write_atomic_bytes(&cand_gen_dir.join("hashlist.b3"), list.as_bytes())?;
     write_atomic_bytes(&cand_gen_dir.join("hashlist.ids"), ids.as_bytes())?;
-    let signed = sigs.is_some();
     if let Some((ref b3_sig, ref ids_sig, ref pub_key)) = sigs {
         write_atomic_bytes(&cand_gen_dir.join("hashlist.b3.minisig"), b3_sig)?;
         write_atomic_bytes(&cand_gen_dir.join("hashlist.ids.minisig"), ids_sig)?;
@@ -1041,24 +1260,24 @@ fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
         created_at: jiff::Timestamp::now().to_string(),
         journal_entries: journal.entries,
         journal_head_hash: journal.head_hash.clone(),
-        ingests: journal.active_sealed_dirs.iter().cloned().collect(),
+        ingests: active_vec,
         signed,
         hashlist_b3_blake3: blake3::hash(list.as_bytes()).to_hex().to_string(),
         hashlist_ids_blake3: blake3::hash(ids.as_bytes()).to_hex().to_string(),
+        declared_lost: declared_lost_vec,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| Error::BadPath(format!("serialize generation.json: {e}")))?;
     write_atomic_bytes(&cand_gen_dir.join(MANIFEST_FILE), &manifest_bytes)?;
 
-    // 9. Publish staged ingests into `dst/originals/` (rollback-safe replacement for unsealed dirs).
+    // 9. Publish staged ingests into `dst/originals/` (same-FS rollback-safe rename).
     for s in &staged {
         publish_staged_ingest(s)?;
     }
 
-    // 10. Publish immutable generation directory `dst/generations/<gen_id>` and atomically flip
-    //     `dst/CURRENT` — the single commit point for the entire generation!
+    // 10. Publish immutable generation directory `dst/generations/<gen_id>` (same-FS rename) and
+    //     atomically flip `dst/CURRENT` — the single commit point for the entire generation!
     let gens_dir = dst.join(GENERATIONS_DIR);
-    create_dir_all_durable(&gens_dir).map_err(io_at(&gens_dir))?;
     let final_gen_dir = gens_dir.join(&gen_id);
     if final_gen_dir.exists() {
         let _ = crate::seal::remove_tree(&final_gen_dir);
@@ -1067,57 +1286,119 @@ fn replicate_locked(src: &Path, dst: &Path) -> Result<Report> {
     fsync_dir(&gens_dir).map_err(io_at(&gens_dir))?;
 
     write_atomic_bytes(&dst.join(CURRENT_FILE), format!("{gen_id}\n").as_bytes())?;
+    prune_old_generations(
+        dst,
+        &gen_id,
+        prev_gen.as_ref().map(|g| g.manifest.id.as_str()),
+    );
+
+    let _ = crate::seal::remove_tree(&payload_stage);
+    let _ = crate::seal::remove_tree(&meta_stage);
 
     // 11. Refresh convenience mirrors (`dst/journal/` and `dst/fixity/`) from the just-committed
-    //     generation so standard CLI/external tools (`b3sum -c fixity/hashlist.b3`, `Archive::open`)
-    //     work directly alongside `CURRENT`.
-    for (rel, verified_buf) in &journal.files {
-        let target = dst.join("journal").join(rel);
-        let already_same = fs::read(&target).is_ok_and(|existing| existing == *verified_buf);
-        if already_same {
-            r.present += 1;
-        } else {
-            write_atomic_bytes(&target, verified_buf)?;
-            r.copied_bytes += verified_buf.len() as u64;
-            r.copied_files += 1;
-        }
+    //     generation. Authoritative readers (`verifier`, `restore-drill`, `rebuild-catalog`,
+    //     `replicate`) read directly from `CURRENT -> generations/<gen_id>/`.
+    if let Err(e) = update_convenience_mirrors(dst, &journal, &list, &ids, sigs.as_ref(), &mut r) {
+        return Err(Error::BadPath(format!(
+            "generation {gen_id} committed to CURRENT, but convenience mirror update failed ({e}); authoritative generation {gen_id} is intact"
+        )));
     }
 
-    let dst_fixity = dst.join("fixity");
-    create_dir_all_durable(&dst_fixity).map_err(io_at(&dst_fixity))?;
-    write_atomic_bytes(&dst_fixity.join("hashlist.b3"), list.as_bytes())?;
-    write_atomic_bytes(&dst_fixity.join("hashlist.ids"), ids.as_bytes())?;
-    r.copied_files += 2;
-    r.copied_bytes += (list.len() + ids.len()) as u64;
+    r.generation = Some(gen_id);
+    Ok(r)
+}
 
-    if let Some((b3_sig, ids_sig, pub_key)) = sigs {
-        write_atomic_bytes(&dst_fixity.join("hashlist.b3.minisig"), &b3_sig)?;
-        write_atomic_bytes(&dst_fixity.join("hashlist.ids.minisig"), &ids_sig)?;
-        r.copied_files += 2;
-        r.copied_bytes += (b3_sig.len() + ids_sig.len()) as u64;
-        if let Some(pk) = pub_key {
-            write_atomic_bytes(&dst_fixity.join("hashlist.pub"), &pk)?;
-            r.copied_files += 1;
-            r.copied_bytes += pk.len() as u64;
-        }
-    } else {
-        for sig in ["hashlist.b3.minisig", "hashlist.ids.minisig"] {
-            let p = dst_fixity.join(sig);
-            if p.exists() {
-                let _ = fs::remove_file(&p);
+#[derive(Deserialize)]
+struct SalvageJournalLine {
+    seq: u64,
+    prev: String,
+}
+
+fn salvage_journal_prefix(src: &Path, dst: &Path) -> Result<u64> {
+    let src_jdir = resolve_current(src)
+        .ok()
+        .flatten()
+        .map_or_else(|| src.join("journal"), |cg| cg.journal_dir());
+    let mut files = Vec::new();
+    if let Ok(rd) = fs::read_dir(&src_jdir) {
+        for y in rd.flatten() {
+            let yp = y.path();
+            let name = yp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(yp.is_dir() && name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            if let Ok(fdir) = fs::read_dir(&yp) {
+                for f in fdir.flatten() {
+                    let fp = f.path();
+                    if fp.extension().is_some_and(|e| e == "jsonl") {
+                        files.push(fp);
+                    }
+                }
             }
         }
     }
+    files.sort();
 
-    cleanup_staging(dst, &stage_root);
-    r.generation = Some(gen_id);
-    Ok(r)
+    let mut expected_seq = 1u64;
+    let mut prev_hash = JOURNAL_GENESIS.to_owned();
+    let mut salvaged_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut stopped = false;
+
+    for f in files {
+        if stopped {
+            break;
+        }
+        let Ok(raw) = fs::read(&f) else {
+            break;
+        };
+        let mut valid_buf = Vec::new();
+        for chunk in raw.split_inclusive(|&b| b == b'\n') {
+            let trimmed = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !chunk.ends_with(b"\n") {
+                stopped = true;
+                break;
+            }
+            let Ok(hdr) = serde_json::from_slice::<SalvageJournalLine>(trimmed) else {
+                stopped = true;
+                break;
+            };
+            if hdr.seq != expected_seq || hdr.prev != prev_hash {
+                stopped = true;
+                break;
+            }
+            prev_hash = blake3::hash(trimmed).to_hex().to_string();
+            expected_seq += 1;
+            valid_buf.extend_from_slice(chunk);
+        }
+        if !valid_buf.is_empty()
+            && let Ok(rel) = f.strip_prefix(&src_jdir)
+        {
+            salvaged_files.push((rel.to_owned(), valid_buf));
+        }
+    }
+
+    let entries = expected_seq - 1;
+    if entries > 0 {
+        let dst_jdir = dst.join("salvage/journal");
+        create_dir_all_durable(&dst_jdir).map_err(io_at(&dst_jdir))?;
+        for (rel, bytes) in salvaged_files {
+            write_atomic_bytes(&dst_jdir.join(rel), &bytes)?;
+        }
+    }
+    Ok(entries)
 }
 
 fn salvage_locked(src: &Path, dst: &Path) -> Result<SalvageReport> {
     let mut out = SalvageReport::default();
     let stage_root = new_staging_root(dst, "salvage");
     create_dir_all_durable(&stage_root).map_err(io_at(&stage_root))?;
+
+    // Preserve the longest verified hash-chained prefix of the source journal so history is not
+    // lost when salvaging from a damaged archive.
+    out.journal_entries = salvage_journal_prefix(src, dst)?;
 
     let mut copy_r = Report::default();
     let sealed = list_sealed_dirs(src);
@@ -1133,13 +1414,20 @@ fn salvage_locked(src: &Path, dst: &Path) -> Result<SalvageReport> {
                 .push((rel, "cannot parse ingest ID from directory name".into()));
             continue;
         };
-        let manifest = match crate::seal::validate_sealed_metadata(&src_dir, id, &rel, true) {
-            Ok((m, _, _)) => m,
-            Err(e) => {
-                out.skipped.push((rel, e.to_string()));
-                continue;
-            }
-        };
+        let (manifest, meta_ok, meta_err) =
+            match crate::seal::validate_sealed_metadata(&src_dir, id, &rel, true) {
+                Ok((m, _, _)) => (m, true, None),
+                Err(e) => match fs::read(src_dir.join("manifest.jsonl"))
+                    .ok()
+                    .and_then(|raw| crate::seal::parse_manifest_jsonl(id, &raw).ok())
+                {
+                    Some(m) => (m, false, Some(e.to_string())),
+                    None => {
+                        out.skipped.push((rel, e.to_string()));
+                        continue;
+                    }
+                },
+            };
         let mut expected_payloads: BTreeMap<Vec<u8>, ContentId> = BTreeMap::new();
         for mf in &manifest.files {
             if mf.stored == Some(Stored::Here)
@@ -1156,68 +1444,145 @@ fn salvage_locked(src: &Path, dst: &Path) -> Result<SalvageReport> {
         }
         let files_root = src_dir.join("files");
         let root_marker = src_dir.join("SEALED");
-        let res: std::result::Result<(), String> = (|| {
-            for d in &dirs {
-                let sub = d.strip_prefix(&src_dir).unwrap_or(d);
-                let target = if sub.as_os_str().is_empty() {
-                    work_dir.clone()
-                } else {
-                    work_dir.join(sub)
-                };
-                create_dir_all_durable(&target)
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
+        let _ = crate::seal::remove_tree(&work_dir);
+        if let Err(e) = create_dir_all_durable(&work_dir.join("files")) {
+            out.skipped.push((rel, e.to_string()));
+            continue;
+        }
+
+        // Copy every intact `Stored::Here` file individually (verified by uncached BLAKE3),
+        // tracking any damaged or missing files instead of discarding healthy siblings.
+        let mut intact_files = 0usize;
+        let mut ingest_losses: Vec<(String, String)> = Vec::new();
+        for (raw_rel, &expected_cid) in &expected_payloads {
+            let rel_os = OsStr::from_bytes(raw_rel);
+            let src_file = files_root.join(rel_os);
+            let dst_file = work_dir.join("files").join(rel_os);
+            let display = String::from_utf8_lossy(raw_rel).into_owned();
+            if !src_file.is_file() {
+                ingest_losses.push((display, "missing payload file".into()));
+                continue;
             }
-            create_dir_all_durable(&work_dir.join("files"))
-                .map_err(|e| format!("{}: {e}", work_dir.join("files").display()))?;
-            for f in &files {
-                if *f == root_marker || f.strip_prefix(&files_root).is_ok() {
-                    continue;
+            if let Some(parent) = dst_file.parent()
+                && let Err(e) = create_dir_all_durable(parent)
+            {
+                ingest_losses.push((display, e.to_string()));
+                continue;
+            }
+            match copy_file_checked(
+                &stage_root,
+                &src_file,
+                &dst_file,
+                Some(expected_cid),
+                &mut copy_r,
+            ) {
+                Ok(()) => intact_files += 1,
+                Err(why) => {
+                    let _ = fs::remove_file(&dst_file);
+                    ingest_losses.push((display, why));
                 }
-                let sub = f.strip_prefix(&src_dir).unwrap_or(f);
-                copy_file_checked(&stage_root, f, &work_dir.join(sub), None, &mut copy_r)?;
             }
-            for (raw_rel, &expected_cid) in &expected_payloads {
-                let rel_os = OsStr::from_bytes(raw_rel);
-                let src_file = files_root.join(rel_os);
-                if !src_file.is_file() {
-                    return Err(format!(
-                        "missing payload files/{}",
-                        String::from_utf8_lossy(raw_rel)
-                    ));
+        }
+
+        if ingest_losses.is_empty() && meta_ok {
+            let full_meta: std::result::Result<(), String> = (|| {
+                for d in &dirs {
+                    let sub = d.strip_prefix(&src_dir).unwrap_or(d);
+                    let target = if sub.as_os_str().is_empty() {
+                        work_dir.clone()
+                    } else {
+                        work_dir.join(sub)
+                    };
+                    create_dir_all_durable(&target)
+                        .map_err(|e| format!("{}: {e}", target.display()))?;
+                }
+                for f in &files {
+                    if *f == root_marker || f.strip_prefix(&files_root).is_ok() {
+                        continue;
+                    }
+                    let sub = f.strip_prefix(&src_dir).unwrap_or(f);
+                    copy_file_checked(&stage_root, f, &work_dir.join(sub), None, &mut copy_r)?;
                 }
                 copy_file_checked(
                     &stage_root,
-                    &src_file,
-                    &work_dir.join("files").join(rel_os),
-                    Some(expected_cid),
+                    &root_marker,
+                    &work_dir.join("SEALED"),
+                    None,
                     &mut copy_r,
                 )?;
-            }
-            copy_file_checked(
-                &stage_root,
-                &root_marker,
-                &work_dir.join("SEALED"),
-                None,
-                &mut copy_r,
-            )?;
-            Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                let target = dst.join("salvage").join("originals").join(&rel);
-                let parent = target.parent().unwrap_or(dst);
-                create_dir_all_durable(parent).map_err(io_at(parent))?;
-                if target.exists() {
-                    let _ = crate::seal::remove_tree(&target);
+                Ok(())
+            })();
+            match full_meta {
+                Ok(()) => {
+                    let target = dst.join("salvage").join("originals").join(&rel);
+                    let parent = target.parent().unwrap_or(dst);
+                    create_dir_all_durable(parent).map_err(io_at(parent))?;
+                    if target.exists() {
+                        let _ = crate::seal::remove_tree(&target);
+                    }
+                    fs::rename(&work_dir, &target).map_err(io_at(&target))?;
+                    fsync_dir(parent).map_err(io_at(parent))?;
+                    out.salvaged.push(rel);
+                    continue;
                 }
-                fs::rename(&work_dir, &target).map_err(io_at(&target))?;
-                fsync_dir(parent).map_err(io_at(parent))?;
-                out.salvaged.push(rel);
+                Err(why) => {
+                    ingest_losses.push(("<metadata>".into(), why));
+                }
             }
-            Err(why) => {
-                let _ = crate::seal::remove_tree(&work_dir);
-                out.skipped.push((rel, why));
+        }
+
+        if intact_files > 0 {
+            if let Some(merr) = meta_err {
+                ingest_losses.push(("<metadata>".into(), merr));
             }
+            for meta_name in ["manifest.jsonl", "report.json"] {
+                let sf = src_dir.join(meta_name);
+                if sf.is_file() {
+                    let _ = copy_file_checked(
+                        &stage_root,
+                        &sf,
+                        &work_dir.join(meta_name),
+                        None,
+                        &mut copy_r,
+                    );
+                }
+            }
+            let loss_doc = PartialSalvageLoss {
+                ingest: id.to_string(),
+                lost_files: ingest_losses.clone(),
+                intact_files,
+            };
+            let loss_bytes = serde_json::to_vec_pretty(&loss_doc)
+                .map_err(|e| Error::BadPath(format!("serialize loss.json: {e}")))?;
+            write_atomic_bytes(&work_dir.join("loss.json"), &loss_bytes)?;
+            let target = dst.join("salvage").join("partial").join(&rel);
+            let parent = target.parent().unwrap_or(dst);
+            create_dir_all_durable(parent).map_err(io_at(parent))?;
+            if target.exists() {
+                let _ = crate::seal::remove_tree(&target);
+            }
+            fs::rename(&work_dir, &target).map_err(io_at(&target))?;
+            fsync_dir(parent).map_err(io_at(parent))?;
+            for (path, why) in ingest_losses {
+                out.lost_files.push((format!("{rel}/files/{path}"), why));
+            }
+            out.salvaged_partial_files += intact_files;
+            out.partial_ingests.push(rel);
+        } else {
+            let _ = crate::seal::remove_tree(&work_dir);
+            let why = ingest_losses
+                .into_iter()
+                .map(|(p, w)| format!("{p}: {w}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            out.skipped.push((
+                rel,
+                if why.is_empty() {
+                    meta_err.unwrap_or_else(|| "no intact payloads found".into())
+                } else {
+                    why
+                },
+            ));
         }
     }
 

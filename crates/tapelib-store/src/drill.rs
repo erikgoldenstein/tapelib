@@ -153,11 +153,13 @@ pub fn validate_inventory(list: &str, ids: &str) -> std::io::Result<usize> {
 
 /// Resolved authoritative verification inventory for an archive tree (ADR 0017, I2, I9).
 ///
-/// When `<tree>/CURRENT` exists, resolves directly to `<tree>/generations/<id>/` and verifies
-/// `generation.json` digests before returning. Otherwise falls back to `<tree>/fixity/`.
+/// When `<tree>/CURRENT` exists, resolves directly to `<tree>/generations/<id>/`, validates the
+/// committed journal and `generation.json` digests once, and carries the pinned handle through
+/// inventory validation. Otherwise falls back to `<tree>/fixity/`.
 #[derive(Debug, Clone)]
 pub struct ResolvedInventory {
     pub generation: Option<String>,
+    pub committed: Option<crate::generations::CommittedGeneration>,
     pub b3_path: PathBuf,
     pub ids_path: PathBuf,
     pub b3_sig_path: PathBuf,
@@ -173,6 +175,7 @@ pub struct ResolvedInventory {
 pub fn resolve_inventory(tree: &Path) -> std::io::Result<ResolvedInventory> {
     if let Some(cg) = crate::generations::resolve_current(tree)? {
         let (b3_bytes, ids_bytes) = cg.load_and_verify_lists()?;
+        let expected = cg.ingest_set();
         return Ok(ResolvedInventory {
             generation: Some(cg.manifest.id.clone()),
             b3_path: cg.b3_path(),
@@ -181,7 +184,8 @@ pub fn resolve_inventory(tree: &Path) -> std::io::Result<ResolvedInventory> {
             ids_sig_path: cg.ids_sig_path(),
             b3_bytes,
             ids_bytes,
-            expected_ingests: Some(cg.ingest_set()),
+            expected_ingests: Some(expected),
+            committed: Some(cg),
         });
     }
     let fixity = tree.join("fixity");
@@ -191,6 +195,7 @@ pub fn resolve_inventory(tree: &Path) -> std::io::Result<ResolvedInventory> {
     let ids_bytes = fs::read(&ids_path)?;
     Ok(ResolvedInventory {
         generation: None,
+        committed: None,
         b3_path,
         ids_path,
         b3_sig_path: fixity.join("hashlist.b3.minisig"),
@@ -218,52 +223,74 @@ pub fn resolve_b3_list(tree: &Path) -> std::io::Result<(Option<String>, String)>
     Ok((None, list))
 }
 
-/// Discovers every `ContentId` stored locally (`stored == Here`) in `SEALED` ingest directories
-/// under `tree/originals/{ingests,imports}` (or strictly the ingests declared in `CURRENT`'s
-/// `generation.json` when `<tree>/CURRENT` exists), grouped per sealed ingest as the exact
-/// list of archive-relative raw paths (`originals/<group>/<dir>/files/<path>`).
-fn sealed_tree_holders(tree: &Path) -> std::io::Result<BTreeMap<ContentId, Vec<Vec<Vec<u8>>>>> {
-    let mut out: BTreeMap<ContentId, Vec<Vec<Vec<u8>>>> = BTreeMap::new();
-    let dirs_to_check: Vec<(String, PathBuf)> =
-        if let Some(cg) = crate::generations::resolve_current(tree)? {
-            let mut v = Vec::with_capacity(cg.manifest.ingests.len());
-            for rel in &cg.manifest.ingests {
-                let dir = tree.join("originals").join(rel);
-                if !dir.is_dir() || !dir.join("SEALED").is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!(
-                            "committed generation {} references missing sealed ingest {rel}",
-                            cg.manifest.id
-                        ),
-                    ));
-                }
-                v.push((rel.clone(), dir));
-            }
-            v
-        } else {
-            let mut v = Vec::new();
-            for group in ["ingests", "imports"] {
-                let base = tree.join("originals").join(group);
-                let Ok(rd) = fs::read_dir(&base) else {
-                    continue;
-                };
-                for entry in rd.flatten() {
-                    let dir = entry.path();
-                    if !dir.is_dir() || !dir.join("SEALED").is_file() {
-                        continue;
-                    }
-                    let Some(leaf) = dir.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if leaf.starts_with('.') {
-                        continue;
-                    }
-                    v.push((format!("{group}/{leaf}"), dir));
-                }
-            }
-            v
+fn scan_sealed_dirs(tree: &Path) -> Vec<(String, PathBuf)> {
+    let mut v = Vec::new();
+    for group in ["ingests", "imports"] {
+        let base = tree.join("originals").join(group);
+        let Ok(rd) = fs::read_dir(&base) else {
+            continue;
         };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() || !dir.join("SEALED").is_file() {
+                continue;
+            }
+            let Some(leaf) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if leaf.starts_with('.') {
+                continue;
+            }
+            v.push((format!("{group}/{leaf}"), dir));
+        }
+    }
+    v
+}
+
+/// Discovers every `ContentId` stored locally (`stored == Here`) in `SEALED` ingest directories
+/// under `tree/originals/{ingests,imports}` (or strictly the ingests declared in `committed` when
+/// resolved from `CURRENT`, refusing if unpromoted extra `SEALED` ingests exist on disk).
+fn sealed_tree_holders_with(
+    tree: &Path,
+    committed: Option<&crate::generations::CommittedGeneration>,
+) -> std::io::Result<BTreeMap<ContentId, Vec<Vec<Vec<u8>>>>> {
+    let mut out: BTreeMap<ContentId, Vec<Vec<Vec<u8>>>> = BTreeMap::new();
+    let dirs_to_check: Vec<(String, PathBuf)> = if let Some(cg) = committed {
+        let declared = cg.ingest_set();
+        let mut v = Vec::with_capacity(cg.manifest.ingests.len());
+        for rel in &cg.manifest.ingests {
+            let dir = tree.join("originals").join(rel);
+            if !dir.is_dir() || !dir.join("SEALED").is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "committed generation {} references missing sealed ingest {rel}",
+                        cg.manifest.id
+                    ),
+                ));
+            }
+            v.push((rel.clone(), dir));
+        }
+        let extra: Vec<String> = scan_sealed_dirs(tree)
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .filter(|rel| !declared.contains(rel))
+            .collect();
+        if !extra.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "archive has {} SEALED ingest(s) outside CURRENT generation {} ({}); promote or reconcile first",
+                    extra.len(),
+                    cg.manifest.id,
+                    extra.join(", ")
+                ),
+            ));
+        }
+        v
+    } else {
+        scan_sealed_dirs(tree)
+    };
 
     for (rel_dir, dir) in dirs_to_check {
         let Some((group, leaf_str)) = rel_dir.split_once('/') else {
@@ -283,10 +310,14 @@ fn sealed_tree_holders(tree: &Path) -> std::io::Result<BTreeMap<ContentId, Vec<V
                 format!("malformed {}: {e}", manifest_path.display()),
             )
         })?;
+        let lost_set: BTreeSet<ContentId> = committed
+            .map(|cg| cg.manifest.declared_lost.iter().copied().collect())
+            .unwrap_or_default();
         let mut per_ingest: BTreeMap<ContentId, Vec<Vec<u8>>> = BTreeMap::new();
         for mf in manifest.files {
             if mf.stored == Some(tapelib_core::ingest::Stored::Here)
                 && let Some(cid) = mf.content
+                && !lost_set.contains(&cid)
             {
                 let mut rel =
                     Vec::with_capacity(10 + group.len() + 1 + leaf_str.len() + 7 + mf.path.len());
@@ -304,6 +335,56 @@ fn sealed_tree_holders(tree: &Path) -> std::io::Result<BTreeMap<ContentId, Vec<V
         }
     }
     Ok(out)
+}
+
+fn sealed_tree_holders(tree: &Path) -> std::io::Result<BTreeMap<ContentId, Vec<Vec<Vec<u8>>>>> {
+    let committed = crate::generations::resolve_current(tree)?;
+    sealed_tree_holders_with(tree, committed.as_ref())
+}
+
+/// Validates an already-resolved [`ResolvedInventory`] against `tree` without resolving
+/// `<tree>/CURRENT` a second time.
+pub fn validate_resolved_inventory(
+    tree: &Path,
+    inv: &ResolvedInventory,
+    list: &str,
+    ids: &str,
+) -> std::io::Result<usize> {
+    let count = validate_inventory(list, ids)?;
+    let holders = sealed_tree_holders_with(tree, inv.committed.as_ref())?;
+    if holders.is_empty() {
+        return Ok(count);
+    }
+    let mut listed_by_cid: BTreeMap<ContentId, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    for (cid, path) in parse_ids_strict(ids)? {
+        listed_by_cid.entry(cid).or_default().insert(path);
+    }
+    for (cid, ingest_groups) in &holders {
+        let covered = listed_by_cid.get(cid).is_some_and(|listed_paths| {
+            ingest_groups
+                .iter()
+                .any(|paths| paths.iter().all(|p| listed_paths.contains(p)))
+        });
+        if !covered {
+            let missing_hint = listed_by_cid
+                .get(cid)
+                .and_then(|listed_paths| {
+                    ingest_groups
+                        .iter()
+                        .flat_map(|paths| paths.iter())
+                        .find(|p| !listed_paths.contains(*p))
+                        .map(|p| format!(" (missing sibling {})", String::from_utf8_lossy(p)))
+                })
+                .unwrap_or_default();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "incomplete verification inventory: sealed content {cid} on disk is not fully covered in hashlist.ids{missing_hint}"
+                ),
+            ));
+        }
+    }
+    Ok(count)
 }
 
 /// Validates `hashlist.b3` and `hashlist.ids` 1-to-1 AND verifies that the inventory covers
