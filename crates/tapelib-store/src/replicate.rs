@@ -1,19 +1,25 @@
 //! File-copy replication to targets without ZFS (USB/offline disks, SMB shares): sealed
 //! ingests are copied whole (files, MHL, manifest, `SEALED`), each file through a `.part` and
-//! a rename, followed by a verified hash-chained prefix of `journal/` covering every copied
-//! ingest, and the hash lists. A target never counts because of the copy: the verifier
-//! re-hashes it against the hash list and only its report adds the location (Inv. 3, J6).
-//! Files already present with the same size are left alone; the verify pass judges them.
+//! a rename, streaming-verified against its manifest BLAKE3 digest while copying, followed by
+//! a verified hash-chained prefix of `journal/` and matching hash lists generated from that
+//! exact pinned generation.
+//!
+//! A target never counts because of the copy: the verifier re-hashes it against the hash list
+//! and only its report adds the location (Inv. 3, J6).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+use tapelib_core::id::{ContentId, IngestId};
+use tapelib_core::ingest::Stored;
 use tapelib_io::durable::{create_dir_all_durable, fsync_dir};
+use tapelib_io::hash_uncached;
 
 use crate::{Error, Result, io_at};
 
@@ -25,13 +31,20 @@ pub struct Report {
     pub copied_files: usize,
     pub copied_bytes: u64,
     pub present: usize,
+    pub repaired_files: usize,
     pub ingests: usize,
     pub journal_files: usize,
     pub journal_entries: u64,
 }
 
+fn run_tmp_dir(dst_root: &Path) -> PathBuf {
+    dst_root
+        .join(".tapelib-replicate-tmp")
+        .join(format!("pid-{}", std::process::id()))
+}
+
 fn temp_staging_path(dst_root: &Path, dir: &Path) -> PathBuf {
-    let tmp_dir = dst_root.join(".tapelib-replicate-tmp");
+    let tmp_dir = run_tmp_dir(dst_root);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = format!(".{}-{seq}.part", std::process::id());
     if create_dir_all_durable(&tmp_dir).is_ok() {
@@ -48,52 +61,7 @@ fn restore_ro_mode(from_meta: &fs::Metadata, to: &Path) {
     }
 }
 
-fn copy_file(dst_root: &Path, from: &Path, to: &Path, r: &mut Report) -> Result<()> {
-    let from_meta = fs::metadata(from).map_err(io_at(from))?;
-    let len = from_meta.len();
-    if fs::metadata(to).is_ok_and(|m| m.len() == len) {
-        restore_ro_mode(&from_meta, to);
-        r.present += 1;
-        return Ok(());
-    }
-    let dir = to.parent().unwrap_or(to);
-    create_dir_all_durable(dir).map_err(io_at(dir))?;
-    let part = temp_staging_path(dst_root, dir);
-    // Not `fs::copy`: it gives the temp file the original's read-only mode, and an interrupted
-    // copy then leaves a read-only temp file the next run cannot overwrite (a Samba share enforces
-    // that even for root). Our own handle stays writable, sets mtime, renames into place, and then
-    // restores read-only mode on the final destination.
-    let _ = fs::remove_file(&part);
-    let mut src = fs::File::open(from).map_err(io_at(from))?;
-    let mut f = fs::File::create(&part).map_err(io_at(&part))?;
-    std::io::copy(&mut src, &mut f).map_err(io_at(&part))?;
-    if let Ok(m) = from_meta.modified() {
-        let _ = f.set_modified(m);
-    }
-    f.sync_all().map_err(io_at(&part))?;
-    drop(f);
-    if fs::rename(&part, to).is_err() {
-        // Fallback when `.tapelib-replicate-tmp` is on a different mount than `to` (EXDEV).
-        let local_part = dir.join(format!(
-            ".tapelib-part-{}-{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_file(&local_part);
-        let mut s2 = fs::File::open(&part).map_err(io_at(&part))?;
-        let mut f2 = fs::File::create(&local_part).map_err(io_at(&local_part))?;
-        std::io::copy(&mut s2, &mut f2).map_err(io_at(&local_part))?;
-        if let Ok(m) = from_meta.modified() {
-            let _ = f2.set_modified(m);
-        }
-        f2.sync_all().map_err(io_at(&local_part))?;
-        drop(f2);
-        let _ = fs::remove_file(&part);
-        fs::rename(&local_part, to).map_err(io_at(to))?;
-    }
-    restore_ro_mode(&from_meta, to);
-    // Clean up any legacy orphaned `.<name>.part` left by an older interrupted copier (only if
-    // the source tree does not legitimately contain a carrier file of that exact name).
+fn cleanup_legacy_part(from: &Path, to: &Path, dir: &Path) {
     if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
         let legacy_name = format!(".{name}.part");
         let legacy_part = dir.join(&legacy_name);
@@ -105,9 +73,137 @@ fn copy_file(dst_root: &Path, from: &Path, to: &Path, r: &mut Report) -> Result<
             let _ = fs::remove_file(&legacy_part);
         }
     }
-    fsync_dir(dir).map_err(io_at(dir))?;
+}
+
+/// Copies a single file into `to` atomically via `.part` + fsync + rename.
+///
+/// When `expected_cid` is `Some(cid)`:
+/// - Fast-skips only if `to` already exists, is read-only (`0o444`), has matching byte length
+///   and mtime with a read-only `from`.
+/// - If `to` exists otherwise (e.g. equal-size modified/writable destination file, or source
+///   became writable), hashes `to` uncached first: if `to` already matches `cid`, preserves it
+///   (restoring `0o444`) so a damaged source can never overwrite an intact backup copy.
+/// - Otherwise streams `from` into `.part` while hashing BLAKE3 on the fly in one pass and
+///   refuses to publish `to` unless the exact written bytes match `cid`.
+fn copy_file_checked(
+    dst_root: &Path,
+    from: &Path,
+    to: &Path,
+    expected_cid: Option<ContentId>,
+    r: &mut Report,
+) -> std::result::Result<(), String> {
+    let from_meta = fs::metadata(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let src_len = from_meta.len();
+    let src_ro = from_meta.permissions().mode() & 0o222 == 0;
+    let src_mtime = from_meta.modified().ok();
+    let mut replacing_bad_dst = false;
+
+    if let Ok(dst_meta) = fs::metadata(to) {
+        let dst_ro = dst_meta.permissions().mode() & 0o222 == 0;
+        let dst_mtime = dst_meta.modified().ok();
+        if let Some(cid) = expected_cid {
+            if dst_meta.is_file()
+                && dst_meta.len() == cid.size
+                && dst_ro
+                && src_ro
+                && dst_mtime.is_some()
+                && dst_mtime == src_mtime
+            {
+                r.present += 1;
+                return Ok(());
+            }
+            // Destination exists with changed stat or permissions (or source became writable):
+            // verify destination bytes first so we keep an intact copy or repair a damaged one.
+            if dst_meta.is_file() && hash_uncached(to).is_ok_and(|h| h.digests.id == cid) {
+                restore_ro_mode(&from_meta, to);
+                r.present += 1;
+                return Ok(());
+            }
+            replacing_bad_dst = true;
+        } else if dst_meta.is_file()
+            && dst_meta.len() == src_len
+            && (!src_ro || dst_ro)
+            && dst_mtime == src_mtime
+        {
+            restore_ro_mode(&from_meta, to);
+            r.present += 1;
+            return Ok(());
+        }
+    }
+
+    let dir = to.parent().unwrap_or(to);
+    create_dir_all_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let part = temp_staging_path(dst_root, dir);
+    let _ = fs::remove_file(&part);
+
+    let mut src = fs::File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut f = fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut written = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", from.display()))?;
+        if n == 0 {
+            break;
+        }
+        f.write_all(&buf[..n])
+            .map_err(|e| format!("{}: {e}", part.display()))?;
+        if expected_cid.is_some() {
+            hasher.update(&buf[..n]);
+        }
+        written += n as u64;
+    }
+
+    if let Some(cid) = expected_cid {
+        let got = ContentId {
+            size: written,
+            blake3: *hasher.finalize().as_bytes(),
+        };
+        if got != cid {
+            drop(f);
+            let _ = fs::remove_file(&part);
+            return Err(format!("digest mismatch (expected {cid}, got {got})"));
+        }
+    }
+
+    if let Some(m) = src_mtime {
+        let _ = f.set_modified(m);
+    }
+    f.sync_all()
+        .map_err(|e| format!("{}: {e}", part.display()))?;
+    drop(f);
+
+    if fs::rename(&part, to).is_err() {
+        // Fallback when `.tapelib-replicate-tmp` is on a different mount than `to` (EXDEV).
+        let local_part = dir.join(format!(
+            ".tapelib-part-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&local_part);
+        let mut s2 = fs::File::open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        let mut f2 =
+            fs::File::create(&local_part).map_err(|e| format!("{}: {e}", local_part.display()))?;
+        std::io::copy(&mut s2, &mut f2).map_err(|e| format!("{}: {e}", local_part.display()))?;
+        if let Some(m) = src_mtime {
+            let _ = f2.set_modified(m);
+        }
+        f2.sync_all()
+            .map_err(|e| format!("{}: {e}", local_part.display()))?;
+        drop(f2);
+        let _ = fs::remove_file(&part);
+        fs::rename(&local_part, to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    restore_ro_mode(&from_meta, to);
+    cleanup_legacy_part(from, to, dir);
+    fsync_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     r.copied_files += 1;
-    r.copied_bytes += len;
+    r.copied_bytes += written;
+    if replacing_bad_dst {
+        r.repaired_files += 1;
+    }
     Ok(())
 }
 
@@ -115,8 +211,9 @@ fn write_atomic_bytes(to: &Path, bytes: &[u8]) -> Result<()> {
     let dir = to.parent().unwrap_or(to);
     create_dir_all_durable(dir).map_err(io_at(dir))?;
     let part = dir.join(format!(
-        ".{}.part",
-        to.file_name().and_then(|n| n.to_str()).unwrap_or("x")
+        ".{}.{}.part",
+        to.file_name().and_then(|n| n.to_str()).unwrap_or("x"),
+        std::process::id()
     ));
     let _ = fs::remove_file(&part);
     let mut f = fs::File::create(&part).map_err(io_at(&part))?;
@@ -142,24 +239,130 @@ fn walk_tree(dir: &Path, dirs_out: &mut Vec<PathBuf>, files_out: &mut Vec<PathBu
     Ok(())
 }
 
-fn copy_sealed_ingest_dir(src: &Path, dst: &Path, dir: &Path, r: &mut Report) -> Result<()> {
+/// Validates and copies one sealed ingest directory with single-pass streaming BLAKE3 checks
+/// against its `manifest.jsonl`. Never publishes `SEALED` unless every expected `Stored::Here`
+/// payload file is present and verified.
+fn copy_and_verify_ingest(
+    dst: &Path,
+    src_dir: &Path,
+    rel: &str,
+    r: &mut Report,
+) -> std::result::Result<(), String> {
+    if !src_dir.join("SEALED").is_file() {
+        return Err(format!(
+            "{rel}: missing SEALED marker at {}",
+            src_dir.display()
+        ));
+    }
+    let leaf = src_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{rel}: invalid directory name"))?;
+    let id: IngestId = leaf
+        .split_once('_')
+        .and_then(|(_, i)| i.parse().ok())
+        .ok_or_else(|| format!("{rel}: cannot parse ingest ID from {leaf}"))?;
+
+    // Validate `SEALED`, `manifest.jsonl`, and `ascmhl/` metadata cheaply (no payload double-read).
+    let (manifest, _, _) = crate::seal::validate_sealed_metadata(src_dir, id, rel, true)
+        .map_err(|e| format!("{rel}: {e}"))?;
+
+    let mut expected_payloads: BTreeMap<Vec<u8>, ContentId> = BTreeMap::new();
+    for mf in &manifest.files {
+        if mf.stored == Some(Stored::Here)
+            && let Some(cid) = mf.content
+        {
+            expected_payloads.insert(mf.path.clone(), cid);
+        }
+    }
+
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    walk_tree(dir, &mut dirs, &mut files)?;
-    // Preserve empty directories (e.g. `files/` on a 100%-deduplicated second import) durably
-    // before writing the root `SEALED` marker.
-    for d in dirs {
-        let rel = d.strip_prefix(src).unwrap_or(&d);
-        let target = dst.join(rel);
-        create_dir_all_durable(&target).map_err(io_at(&target))?;
+    walk_tree(src_dir, &mut dirs, &mut files).map_err(|e| format!("{rel}: {e}"))?;
+
+    // Verify every expected `Stored::Here` file exists on `src` (or is already intact on `dst`)
+    // before touching any directories on `dst`.
+    let files_root = src_dir.join("files");
+    for (raw_rel, expected_cid) in &expected_payloads {
+        let src_file = files_root.join(std::ffi::OsStr::from_bytes(raw_rel));
+        if !src_file.is_file() {
+            let dst_file = dst
+                .join("originals")
+                .join(rel)
+                .join("files")
+                .join(std::ffi::OsStr::from_bytes(raw_rel));
+            let dst_ok = dst_file.is_file()
+                && hash_uncached(&dst_file).is_ok_and(|h| h.digests.id == *expected_cid);
+            if !dst_ok {
+                return Err(format!(
+                    "{rel}/files/{}: missing expected payload file",
+                    String::from_utf8_lossy(raw_rel)
+                ));
+            }
+        }
     }
-    // Exact root `SEALED` marker last (never confuse a legitimate carrier file `files/SEALED`!).
-    let root_marker = dir.join("SEALED");
-    files.sort_by_key(|f| *f == root_marker);
-    for f in files {
-        let rel = f.strip_prefix(src).unwrap_or(&f);
-        copy_file(dst, &f, &dst.join(rel), r)?;
+
+    let dst_final_dir = dst.join("originals").join(rel);
+    let already_sealed = dst_final_dir.join("SEALED").is_file();
+    let dst_work_dir = if already_sealed {
+        dst_final_dir.clone()
+    } else {
+        let parent = dst_final_dir.parent().unwrap_or(dst);
+        parent.join(format!(".replicating-{}-{leaf}", std::process::id()))
+    };
+    if !already_sealed {
+        let _ = crate::seal::remove_tree(&dst_work_dir);
     }
+
+    let copy_res: std::result::Result<(), String> = (|| {
+        // Preserve empty directories (e.g. `files/` on 100%-deduplicated imports).
+        for d in &dirs {
+            let sub = d.strip_prefix(src_dir).unwrap_or(d);
+            let target = if sub.as_os_str().is_empty() {
+                dst_work_dir.clone()
+            } else {
+                dst_work_dir.join(sub)
+            };
+            create_dir_all_durable(&target)
+                .map_err(|e| format!("{rel}: {}: {e}", target.display()))?;
+        }
+
+        // Copy every non-`SEALED` file first, streaming-verifying all `files/` payloads against
+        // `expected_payloads`; copy root `SEALED` marker LAST.
+        let root_marker = src_dir.join("SEALED");
+        files.sort_by_key(|f| *f == root_marker);
+        for f in files {
+            let expected_cid = f
+                .strip_prefix(&files_root)
+                .ok()
+                .and_then(|p| expected_payloads.get(p.as_os_str().as_bytes()).copied());
+            let sub = f.strip_prefix(src_dir).unwrap_or(&f);
+            let target = dst_work_dir.join(sub);
+            copy_file_checked(dst, &f, &target, expected_cid, r)
+                .map_err(|e| format!("{rel}/{}: {e}", sub.display()))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(why) = copy_res {
+        if !already_sealed {
+            let _ = crate::seal::remove_tree(&dst_work_dir);
+        }
+        return Err(why);
+    }
+
+    if !already_sealed {
+        if dst_final_dir.exists() {
+            let _ = crate::seal::remove_tree(&dst_final_dir);
+        }
+        fs::rename(&dst_work_dir, &dst_final_dir)
+            .map_err(|e| format!("{rel}: publish {}: {e}", dst_final_dir.display()))?;
+        if let Some(parent) = dst_final_dir.parent() {
+            fsync_dir(parent).map_err(|e| format!("{rel}: fsync {}: {e}", parent.display()))?;
+        }
+    }
+
+    // Ensure `dst` has `SEALED` only after every expected payload passed.
     r.ingests += 1;
     Ok(())
 }
@@ -245,7 +448,6 @@ fn read_verified_journal(src: &Path, has_sealed_ingests: bool) -> Result<Verifie
             let parsed: JournalLineHeader = match serde_json::from_slice(line_bytes) {
                 Ok(p) => p,
                 Err(e) if is_last_file && cursor + rel_end + 1 == raw.len() => {
-                    // Torn last line at the very end of the journal: skip it cleanly.
                     let _ = e;
                     break;
                 }
@@ -359,92 +561,114 @@ fn verify_dst_journal_is_prefix(dst: &Path, src_journal: &VerifiedJournal) -> Re
     Ok(())
 }
 
-/// Validates a source sealed ingest directory against its `SEALED` marker, `manifest.jsonl`,
-/// `ascmhl/` chain, and every `Stored::Here` payload file before copying any bytes to `dst`.
-fn validate_source_ingest(dir: &Path, rel: &str) -> Result<()> {
-    let leaf = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| Error::BadPath(format!("bad sealed dir name: {rel}")))?;
-    let id: tapelib_core::id::IngestId = leaf
-        .split_once('_')
-        .and_then(|(_, i)| i.parse().ok())
-        .ok_or_else(|| Error::BadPath(format!("cannot parse ingest ID from {rel}")))?;
-    let _ = crate::seal::validate_sealed_tree(dir, id, rel, true)?;
+/// Replays `dst/journal/` into an ephemeral in-memory catalog to generate the exact `hashlist.b3`
+/// and `hashlist.ids` matching the pinned generation just published to `dst`, immune to any
+/// concurrent imports that happened on `src` while copying.
+fn publish_generation_hash_lists(src: &Path, dst: &Path, r: &mut Report) -> Result<()> {
+    let mut cat = tapelib_catalog::Catalog::open_in_memory()?;
+    let jdir = dst.join("journal");
+    if jdir.is_dir() {
+        cat.catch_up(&jdir)?;
+    }
+    let mut rows = cat.sealed_stored_paths()?;
+    if rows.is_empty() {
+        rows = cat.sealed_contents()?;
+    }
+    let list = crate::fixity::format_hash_list(&rows);
+    let ids = crate::fixity::format_hash_ids(&rows);
+
+    let dst_fixity = dst.join("fixity");
+    create_dir_all_durable(&dst_fixity).map_err(io_at(&dst_fixity))?;
+    write_atomic_bytes(&dst_fixity.join("hashlist.b3"), list.as_bytes())?;
+    write_atomic_bytes(&dst_fixity.join("hashlist.ids"), ids.as_bytes())?;
+    r.copied_files += 2;
+    r.copied_bytes += (list.len() + ids.len()) as u64;
+
+    // Copy signatures ONLY if `src/fixity/hashlist.{b3,ids}` still match the exact generation we
+    // generated (otherwise a concurrent import already advanced `src`, and copying `src`'s newer
+    // `.minisig` would mismatch our pinned lists).
+    let src_fixity = src.join("fixity");
+    let sigs_match = fs::read(src_fixity.join("hashlist.b3")).is_ok_and(|b| b == list.as_bytes())
+        && fs::read(src_fixity.join("hashlist.ids")).is_ok_and(|b| b == ids.as_bytes());
+    for sig_file in [
+        "hashlist.b3.minisig",
+        "hashlist.ids.minisig",
+        "hashlist.pub",
+    ] {
+        let from = src_fixity.join(sig_file);
+        let to = dst_fixity.join(sig_file);
+        if sigs_match && from.is_file() {
+            let bytes = fs::read(&from).map_err(io_at(&from))?;
+            write_atomic_bytes(&to, &bytes)?;
+            r.copied_files += 1;
+            r.copied_bytes += bytes.len() as u64;
+        } else if !sigs_match && sig_file.ends_with(".minisig") && to.exists() {
+            let _ = fs::remove_file(&to);
+        }
+    }
     Ok(())
 }
 
-/// Copies every sealed ingest of `src` (an archive root) to `dst`, a consistent verified prefix
-/// of `journal/` covering every copied ingest, and the hash lists. Ingests without `SEALED`
-/// (in progress, interrupted) are skipped.
+/// Copies sealed ingests of `src` (an archive root) to `dst`, pinning a verified journal prefix
+/// first and streaming-verifying every copied payload file against its manifest BLAKE3 digest.
 ///
 /// Safety guarantees:
 /// 1. Validates `src/journal/` AND verifies that an existing `dst/journal/` is an exact prefix
-///    of `src/journal/` **before** modifying a single byte on `dst` (preventing rollback and
-///    preserving existing backups on any rejected replication).
-/// 2. Validates every source sealed ingest directory (`SEALED`, `manifest.jsonl`, `ascmhl/`, and
-///    all `Stored::Here` payload bytes) before copying so a damaged or incomplete source never
-///    publishes a `SEALED` marker or corrupts an existing copy on `dst`.
-/// 3. Publishes `dst/journal/` only after every non-reclaimed sealed original referenced by the
-///    journal prefix is durably present on `dst`.
+///    of `src/journal/` **before** modifying a single byte on `dst`.
+/// 2. Pins the exact set of active sealed ingests from that journal prefix so concurrent imports
+///    on `src` never produce mismatched originals vs hash lists.
+/// 3. Streams each payload file in a single pass while verifying its BLAKE3 digest against
+///    `manifest.jsonl`. Damaged or mid-copy-mutated ingests are skipped (never publishing
+///    `SEALED` and never overwriting an intact destination copy) while all healthy ingests still
+///    copy cleanly, and replication exits with an error naming every damaged ingest and path.
+/// 4. Generates `dst/fixity/hashlist.{b3,ids}` directly from the pinned `dst/journal/` so every
+///    successful replication publishes a self-consistent, drill-ready generation.
 pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
     let mut r = Report::default();
 
-    // 1. Discover sealed ingest directories on `src` (read-only).
-    let mut pass1_dirs: Vec<(String, PathBuf)> = Vec::new();
-    let mut planned_rels: BTreeSet<String> = BTreeSet::new();
+    // 1. Cheap check for any SEALED dirs on `src` (no hashing yet).
+    let mut has_any_sealed = false;
     for group in ["ingests", "imports"] {
         let g = src.join("originals").join(group);
-        let rd = match fs::read_dir(&g) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_at(&g)(e)),
-        };
-        let mut dirs: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.join("SEALED").is_file())
-            .collect();
-        dirs.sort();
-        for d in dirs {
-            if let Some(name) = d.file_name().and_then(|n| n.to_str()) {
-                let rel = format!("{group}/{name}");
-                planned_rels.insert(rel.clone());
-                pass1_dirs.push((rel, d));
-            }
+        let Ok(rd) = fs::read_dir(&g) else { continue };
+        if rd
+            .flatten()
+            .any(|e| e.path().is_dir() && e.path().join("SEALED").is_file())
+        {
+            has_any_sealed = true;
+            break;
         }
     }
 
-    // 2. Verify `src/journal/` and check `dst/journal/` prefix compatibility BEFORE touching `dst`.
-    let journal = read_verified_journal(src, !pass1_dirs.is_empty())?;
+    // 2. Pin & verify `src/journal/` and check `dst/journal/` prefix compatibility BEFORE touching `dst`.
+    let journal = read_verified_journal(src, has_any_sealed)?;
     verify_dst_journal_is_prefix(dst, &journal)?;
 
-    // 3. Include any non-reclaimed ingest referenced by `journal` (e.g. sealed concurrently) and
-    //    verify every planned source ingest is complete and intact BEFORE modifying `dst`.
+    // 3. Copy every active sealed ingest belonging to this pinned generation.
+    //    Healthy ingests always copy cleanly; damaged ingests are skipped and named.
+    let mut damaged: Vec<String> = Vec::new();
     for rel in &journal.active_sealed_dirs {
-        if planned_rels.contains(rel) {
-            continue;
+        let src_dir = src.join("originals").join(rel);
+        if let Err(why) = copy_and_verify_ingest(dst, &src_dir, rel, &mut r) {
+            damaged.push(why);
         }
-        let d = src.join("originals").join(rel);
-        if !d.join("SEALED").is_file() {
-            return Err(Error::BadPath(format!(
-                "source journal references sealed ingest {rel} whose SEALED directory is missing at {}",
-                d.display()
-            )));
-        }
-        planned_rels.insert(rel.clone());
-        pass1_dirs.push((rel.clone(), d));
-    }
-    for (rel, d) in &pass1_dirs {
-        validate_source_ingest(d, rel)?;
     }
 
-    // 4. All source payloads and journal continuity validated: copy sealed ingests to `dst`.
-    for (_, d) in &pass1_dirs {
-        copy_sealed_ingest_dir(src, dst, d, &mut r)?;
+    // Clean up only this process's temp dir (and parent `.tapelib-replicate-tmp` if empty).
+    let _ = fs::remove_dir_all(run_tmp_dir(dst));
+    let _ = fs::remove_dir(dst.join(".tapelib-replicate-tmp"));
+
+    if !damaged.is_empty() {
+        return Err(Error::BadPath(format!(
+            "replication copied {} healthy ingest(s) but skipped {} damaged ingest(s) (run `tape adopt-sealed` to salvage healthy copies on a fresh restore): {}",
+            r.ingests,
+            damaged.len(),
+            damaged.join("; ")
+        )));
     }
 
-    // 5. Publish the verified journal prefix only now that all referenced originals exist
-    //    durably on `dst`.
+    // 4. Publish the pinned journal prefix only now that EVERY active ingest in this generation
+    //    is durably verified on `dst`.
     for (rel, verified_buf) in &journal.files {
         let target = dst.join(rel);
         let already_same = fs::read(&target).is_ok_and(|existing| existing == *verified_buf);
@@ -459,28 +683,7 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
     }
     r.journal_entries = journal.entries;
 
-    let _ = fs::remove_dir_all(dst.join(".tapelib-replicate-tmp"));
-
-    for f in [
-        "hashlist.b3",
-        "hashlist.ids",
-        "hashlist.b3.minisig",
-        "hashlist.ids.minisig",
-        "hashlist.pub",
-    ] {
-        let from = src.join("fixity").join(f);
-        if from.is_file() {
-            // Lists change after every seal: copy to a temp file and atomically rename so a
-            // failure or crash midway never leaves the target without a hash list.
-            let to = dst.join("fixity").join(f);
-            let tmp = dst.join("fixity").join(format!(".{f}.tmp"));
-            let _ = fs::remove_file(&tmp);
-            copy_file(dst, &from, &tmp, &mut r)?;
-            fs::rename(&tmp, &to).map_err(io_at(&to))?;
-            if let Some(parent) = to.parent() {
-                fsync_dir(parent).map_err(io_at(parent))?;
-            }
-        }
-    }
+    // 5. Generate and publish matching hash lists from the exact pinned `dst/journal/`.
+    publish_generation_hash_lists(src, dst, &mut r)?;
     Ok(r)
 }

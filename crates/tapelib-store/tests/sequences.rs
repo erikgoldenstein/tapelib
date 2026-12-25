@@ -205,7 +205,7 @@ impl World {
     /// What the archive reports, through the same path the API and metrics use.
     fn claimed(&mut self) -> BTreeMap<ContentId, Level> {
         let now = self.now();
-        let facts = self.a().catalog().facts(None).unwrap();
+        let facts = self.a().effective_facts(None).unwrap();
         every_content()
             .into_iter()
             .map(|c| (c, facts.level(c, Policy::default(), now)))
@@ -232,10 +232,11 @@ impl World {
     }
 
     /// Whether every path tracked for `c` in the disk's own `fixity/hashlist.ids` is intact
-    /// (falling back to `self.disk_path(c)` if no hash list exists on disk yet).
+    /// (false when no hash list has been published on disk yet, since `verify_disk()` verifies
+    /// nothing without a hash list).
     fn disk_tracked_intact(&mut self, c: ContentId) -> bool {
         let Ok(ids) = std::fs::read_to_string(self.disk.join("fixity/hashlist.ids")) else {
-            return Self::intact(&self.disk_path(c), c);
+            return false;
         };
         let paths: Vec<_> = tapelib_store::drill::parse_ids(&ids)
             .into_iter()
@@ -308,12 +309,16 @@ impl World {
     }
 
     fn replicate(&mut self) {
-        let home_healthy = self.home_damaged.iter().all(|(p, c)| Self::intact(p, *c));
+        let every_needed_ok = self.home_damaged.iter().all(|(p, c)| {
+            Self::intact(p, *c)
+                || p.strip_prefix(&self.root)
+                    .is_ok_and(|rel| Self::intact(&self.disk.join(rel), *c))
+        });
         let res = tapelib_store::replicate::replicate(&self.root, &self.disk);
         assert_eq!(
             res.is_ok(),
-            home_healthy,
-            "replicate must succeed iff every home original is intact: {res:?}"
+            every_needed_ok,
+            "replicate must succeed iff every needed ingest is intact on home or already intact on disk: {res:?}"
         );
         // If replication ran, ensure no damaged copy is ever left unchecked on disk.
         for c in self.sealed() {
