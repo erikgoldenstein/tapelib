@@ -31,34 +31,46 @@ the custody and publication boundary around five structural mechanisms:
    refresh) is separated from destructive `ReleaseDecision` and `ReclaimDecision` (never cached;
    rejects uncertain, read-only, unreadable, or stat-diverged evidence).
 2. **Immutable finalized inventories (`FinalizedInventory`):** `tapelib-import` preserves raw
-   byte paths losslessly (`path_hex`), validates complete coverage between inventory and
-   classification, and writes a digest-verified `finalized.json`. `tape import release`
-   authorizes deletion strictly against a verified `FinalizedInventory` through `CustodyEngine`.
-3. **Explicit physical copy lifecycles (`CopyId` + `copy.retired`):** every physical copy
-   incarnation carries a durable `CopyId` (`present`, `verified`, `damaged`, `retired`).
-   Voluntary reclaim journals a typed `copy.retired` event carrying an `authorization_id` and
-   the retired `(content, copy_id)` pairs. A retired `CopyId` is terminal and cannot be
-   reactivated by delayed verification reports; genuine re-acquisition mints a new `CopyId` and
-   requires fresh uncached verification (`Full`, `Drill`, or `ReadBack`). Verification reports
-   also record the `generation` they examined.
-4. **Transactional immutable replication generations and separate `tape salvage`:**
-   - Normal `tape replicate` acquires an exclusive `DestinationWriter` lock on
-     `<dst>/.tapelib-replicate.lock`, stages all new/replacement payloads and metadata privately
-     under `<dst>/staging/gen-<id>/`, verifies every expected manifest payload (preserving
-     intact destination bytes if a source file is absent during an unsealed-dir replacement),
-     publishes an immutable `<dst>/generations/<seq>/` directory containing `generation.json`,
-     the pinned `journal/` prefix, `hashlist.b3`, `hashlist.ids`, and matching signatures (never
-     publishing an unsigned generation for a signed source), and atomically flips `<dst>/CURRENT`
-     only after every referenced file is durable. Convenience mirrors in `<dst>/journal/` and
-     `<dst>/fixity/` are updated from the committed generation.
+   byte paths losslessly (`path_hex`), records unstatable entries as unreadable, validates
+   complete coverage and external reconciliation before finalizing, and writes a digest-verified
+   `finalized.json` capturing active exclusion rules. `tape import release` rescans the live
+   source against `finalized.json` and authorizes deletion strictly through `CustodyEngine`.
+3. **Explicit physical copy lifecycles (`CopyId`, `copy.retired`, `POST /v1/reclaim`):** every
+   physical copy incarnation carries a durable `CopyId` (`present`, `verified`, `damaged`,
+   `retired`). Travel agents persist per-content `CopyId`s and call typed `POST /v1/reclaim`
+   (which journals `copy.retired` carrying an `authorization_id` and the retired
+   `(content, copy_id)` pairs). A retired `CopyId` is terminal, and anonymous (`copy_id: None`)
+   positive reports cannot reactivate a retired location regardless of verification method;
+   genuine re-acquisition requires a fresh explicit `CopyId` and uncached verification (`Full`,
+   `Drill`, or `ReadBack`). Verification reports also enforce generation monotonicity: a report
+   naming an older generation than already recorded for `(content, location)` is refused.
+4. **Transactional immutable replication generations, primary promotion, and separate `tape salvage`:**
+   - Normal `tape replicate` acquires an exclusive `DestinationWriter` (`&mut self`) lock on
+     `<dst>/.tapelib-replicate.lock`, stages new payloads under `<dst>/originals/.staging-gen-*`
+     and metadata under `<dst>/generations/.staging-gen-*` (so every directory rename stays
+     same-filesystem across mount/dataset boundaries), verifies new/modified/writable payloads
+     (counting unchanged read-only destination files in `metadata_skipped`; independent
+     `tapelib-verifier` still re-hashes uncached), publishes an immutable `<dst>/generations/<seq>/`
+     directory containing `generation.json`, the verified `journal/` prefix, `hashlist.b3`,
+     `hashlist.ids`, and matching signatures (never publishing an unsigned generation for a signed
+     source), and atomically flips `<dst>/CURRENT` only after every referenced file is durable.
+     Zero-change re-runs are idempotent and old generations are pruned (`MAX_RETAINED_GENERATIONS = 3`).
+   - Opening a restored backup target as a writable primary (`Archive::open` / `ArchiveWriter::promote`)
+     verifies `CURRENT`'s journal, syncs it into `<root>/journal/` and `<root>/fixity/`, and
+     atomically retires `CURRENT` to `<root>/generations/PROMOTED_FROM`, leaving one authoritative
+     writable journal head.
    - Any failure leaves `<dst>/CURRENT` and the previous committed generation untouched and
-     fully restorable.
-   - Partial recovery from a damaged archive is separated into `tape salvage`, which writes
-     healthy sealed ingests to `<target>/salvage/originals/` for explicit `tape adopt-sealed`
-     adoption without ever modifying a committed generation.
-   - `tapelib-verifier` and `tape restore-drill` resolve `<tree>/CURRENT -> generations/<id>/`
-     authoritatively when present (falling back to `fixity/` on primary/ZFS trees without
-     `CURRENT`), validating `generation.json` and exact sibling path coverage.
+     fully restorable. If an original is permanently unrecoverable, an operator may explicitly
+     record `tape declare-loss` (`content.lost`), allowing future generations to acknowledge the
+     loss explicitly so backups of healthy footage can proceed.
+   - Partial recovery from a damaged archive is separated into `tape salvage`, which preserves
+     the longest verified journal prefix under `salvage/journal/`, copies intact full ingests to
+     `salvage/originals/`, and rescues intact files from partially damaged ingests into
+     `salvage/partial/` with a `loss.json` manifest for non-blocking `tape adopt-sealed` adoption.
+   - `tapelib-verifier`, `tape restore-drill`, `tape rebuild-catalog`, and `ArchiveReader` resolve
+     `<tree>/CURRENT -> generations/<id>/` authoritatively when present (verifying the committed
+     journal and `generation.json` digests once, refusing unpromoted divergence, and falling back
+     to `<tree>/journal/` + `<tree>/fixity/` on primary/ZFS trees without `CURRENT`).
 5. **Type-enforced single-writer ownership:** `Archive`, `ArchiveWriter` (holding `<root>/lock`
    for `repair_journal` and `rebuild_catalog`), and `DestinationWriter` (holding
    `<dst>/.tapelib-replicate.lock` for generation publication) make exclusive ownership a
@@ -78,8 +90,8 @@ the custody and publication boundary around five structural mechanisms:
 - **I11:** Salvage cannot invalidate a committed backup.
 - **I12:** Every client receives equivalent safety decisions for identical authoritative evidence.
 
-**Consequences.** Catalog projection bumps to v6 (`copies` lifecycle table replacing implicit
-withdrawal tombstones). Backwards compatibility with pre-redesign test journals is intentionally
-not carried; existing readable `originals/` directories remain unchanged and exitable via
-`b3sum -c` and ASC MHL. Verified by an independent physical-reality `proptest` oracle
-(`crates/tapelib-store/tests/custody_oracle.rs`) alongside deterministic regression suites.
+**Consequences.** Catalog projection bumps to v7 (`copies` lifecycle table + `declared_losses`
+table for explicit `content.lost` acknowledgements). Backwards compatibility with pre-redesign test
+journals is intentionally not carried; existing readable `originals/` directories remain unchanged
+and exitable via `b3sum -c` and ASC MHL. Verified by an independent physical-reality `proptest`
+oracle (`crates/tapelib-store/tests/custody_oracle.rs`) alongside deterministic regression suites.

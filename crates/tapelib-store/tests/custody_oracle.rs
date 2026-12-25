@@ -23,7 +23,9 @@ use tapelib_source_folder::FolderSource;
 use tapelib_store::custody::{
     ArchiveReader, ArchiveWriter, ReclaimRequest, ReleaseEntry, ReleaseInventory, authorize_reclaim,
 };
-use tapelib_store::drill::{resolve_inventory, restore_drill, validate_inventory_for_tree};
+use tapelib_store::drill::{
+    resolve_inventory, restore_drill, validate_inventory_for_tree, validate_resolved_inventory,
+};
 use tapelib_store::generations::resolve_current;
 use tapelib_store::replicate::{DestinationWriter, replicate, salvage};
 use tapelib_store::{Archive, Config, Error};
@@ -1003,4 +1005,613 @@ proptest! {
             oracle.verify_invariants();
         }
     }
+}
+
+fn test_clock() -> Arc<FakeClock> {
+    Arc::new(FakeClock::new("2026-12-25T12:00:00Z".parse().unwrap()))
+}
+
+fn ingest_files(
+    a: &mut Archive,
+    dir: &Path,
+    files: &[(&str, &[u8])],
+) -> (tapelib_store::Sealed, Vec<ContentId>) {
+    let raw: Vec<(&[u8], &[u8])> = files.iter().map(|(n, b)| (n.as_bytes(), *b)).collect();
+    let src = make_card(dir, &raw);
+    let s = ingest_card(a, &src);
+    let cids = files.iter().map(|(_, b)| ContentId::of(b)).collect();
+    (s, cids)
+}
+
+/// Review 2 (`restore-continue.sh`) & Review 1 (`r3_restored_nas_backs_up_new_cards`):
+/// Opening a generation-restored archive automatically promotes it to a writable primary
+/// (retiring `CURRENT` to `generations/PROMOTED_FROM`) so new cards are backed up to later disks.
+#[test]
+fn restored_archive_promotes_and_backs_up_new_cards() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let backup = t.path().join("backup");
+    let restored = t.path().join("restored");
+    let later = t.path().join("later");
+
+    let mut a = open_archive(&home, clock.clone());
+    let (s1, _) = ingest_files(&mut a, &t.path().join("card1"), &[("a.mov", b"clip-a")]);
+    drop(a);
+
+    replicate(&home, &backup).unwrap();
+    replicate(&backup, &restored).unwrap();
+    assert!(restored.join("CURRENT").is_file());
+
+    let mut r_arch = open_archive(&restored, clock.clone());
+    assert!(
+        !restored.join("CURRENT").exists(),
+        "CURRENT must be retired on promotion"
+    );
+    assert!(restored.join("generations/PROMOTED_FROM").is_file());
+    let (s2, _) = ingest_files(
+        &mut r_arch,
+        &t.path().join("card2"),
+        &[("b.mov", b"clip-b")],
+    );
+    drop(r_arch);
+
+    let rep = replicate(&restored, &later).unwrap();
+    assert_eq!(rep.ingests, 2);
+    assert!(
+        later
+            .join("originals")
+            .join(&s1.dir)
+            .join("SEALED")
+            .is_file()
+    );
+    assert!(
+        later
+            .join("originals")
+            .join(&s2.dir)
+            .join("SEALED")
+            .is_file()
+    );
+
+    let inv = resolve_inventory(&later).unwrap();
+    let b3 = String::from_utf8(inv.b3_bytes.clone()).unwrap();
+    let ids = String::from_utf8(inv.ids_bytes.clone()).unwrap();
+    let count = validate_resolved_inventory(&later, &inv, &b3, &ids).unwrap();
+    assert_eq!(count, 2);
+}
+
+/// Review 2 (`gen-late.sh`): a delayed positive verification from an older generation (`000001`)
+/// MUST be refused after a newer generation (`000002`) has been recorded.
+#[test]
+fn older_generation_verification_refused_after_newer_generation() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let mut a = open_archive(&home, clock.clone());
+    let (_, cids) = ingest_files(&mut a, &t.path().join("card"), &[("clip.mov", b"payload")]);
+    let cid = cids[0];
+
+    a.record_verification(&Verification {
+        location: REPLICA.into(),
+        method: Method::Full,
+        ok: vec![cid],
+        failed: vec![],
+        tool: "tapelib-verifier".into(),
+        uncached: true,
+        copy_id: None,
+        generation: Some("000001".into()),
+    })
+    .unwrap();
+    assert_eq!(
+        a.custody().assess_content(cid).unwrap().level,
+        Level::Archived
+    );
+
+    a.record_verification(&Verification {
+        location: REPLICA.into(),
+        method: Method::Full,
+        ok: vec![],
+        failed: vec![cid],
+        tool: "tapelib-verifier".into(),
+        uncached: true,
+        copy_id: None,
+        generation: Some("000002".into()),
+    })
+    .unwrap();
+    assert_eq!(
+        a.custody().assess_content(cid).unwrap().level,
+        Level::Ingested
+    );
+
+    let err = a
+        .record_verification(&Verification {
+            location: REPLICA.into(),
+            method: Method::Full,
+            ok: vec![cid],
+            failed: vec![],
+            tool: "tapelib-verifier".into(),
+            uncached: true,
+            copy_id: None,
+            generation: Some("000001".into()),
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::StaleVerification { .. }), "{err:?}");
+    assert_eq!(
+        a.custody().assess_content(cid).unwrap().level,
+        Level::Ingested
+    );
+}
+
+/// Review 2 (`retry-full.sh`) & Review 1 (`r3_delayed_sync_report_after_reclaim`):
+/// Once a location's copy is retired, even a `Method::Full` positive report with `copy_id: None`
+/// MUST be refused; only a brand-new explicit `CopyId` + uncached check can re-acquire.
+#[test]
+fn delayed_anonymous_full_verification_cannot_resurrect_retired_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let mut a = open_archive(&home, clock.clone());
+    let (_, cids) = ingest_files(&mut a, &t.path().join("card"), &[("clip.mov", b"payload")]);
+    let cid = cids[0];
+
+    for loc in [TRAVEL_A, TRAVEL_B] {
+        a.record_verification(&Verification {
+            location: loc.into(),
+            method: Method::Full,
+            ok: vec![cid],
+            failed: vec![],
+            tool: "tapelib-agent".into(),
+            uncached: true,
+            copy_id: None,
+            generation: None,
+        })
+        .unwrap();
+    }
+    authorize_reclaim(
+        &mut a,
+        ReclaimRequest {
+            location: TRAVEL_A.into(),
+            contents: vec![cid],
+            authorization_id: None,
+            reason: "reclaim".into(),
+            tool: "tapelib-agent".into(),
+        },
+    )
+    .unwrap();
+
+    let err = a
+        .record_verification(&Verification {
+            location: TRAVEL_A.into(),
+            method: Method::Full,
+            ok: vec![cid],
+            failed: vec![],
+            tool: "tapelib-agent".into(),
+            uncached: true,
+            copy_id: None,
+            generation: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::CopyRetired { .. }), "{err:?}");
+
+    assert!(matches!(
+        authorize_reclaim(
+            &mut a,
+            ReclaimRequest {
+                location: TRAVEL_B.into(),
+                contents: vec![cid],
+                authorization_id: None,
+                reason: "reclaim".into(),
+                tool: "tapelib-agent".into(),
+            }
+        ),
+        Err(Error::UnsafeReclaim { .. })
+    ));
+}
+
+/// Review 2 (`checkpoint.sh` & `ro-state.sh`):
+/// 1. Truncating a committed generation's journal is rejected by both `resolve_inventory` and `replicate`.
+/// 2. A stale SQLite catalog checkpoint or unknown sealed ingest on disk makes `ArchiveReader`
+///    refuse release authorization.
+#[test]
+fn committed_generation_journal_truncation_and_stale_or_unknown_reader_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let backup = t.path().join("backup");
+    let third = t.path().join("third");
+
+    let mut a = open_archive(&home, clock.clone());
+    let (_, cids) = ingest_files(&mut a, &t.path().join("card"), &[("clip.mov", b"payload")]);
+    let cid = cids[0];
+    a.record_verification(&Verification {
+        location: REPLICA.into(),
+        method: Method::Full,
+        ok: vec![cid],
+        failed: vec![],
+        tool: "tapelib-verifier".into(),
+        uncached: true,
+        copy_id: None,
+        generation: None,
+    })
+    .unwrap();
+    drop(a);
+
+    let saved_cat = t.path().join("saved_cat");
+    copy_dir_all(&home.join("catalog"), &saved_cat);
+
+    let mut a = open_archive(&home, clock.clone());
+    a.record_verification(&Verification {
+        location: REPLICA.into(),
+        method: Method::Full,
+        ok: vec![],
+        failed: vec![cid],
+        tool: "tapelib-verifier".into(),
+        uncached: true,
+        copy_id: None,
+        generation: None,
+    })
+    .unwrap();
+    drop(a);
+
+    // Part 1: Truncate committed generation's journal -> drill & replicate MUST fail!
+    replicate(&home, &backup).unwrap();
+    let cg = resolve_current(&backup).unwrap().unwrap();
+    let jfile = find_first_jsonl(&cg.journal_dir());
+    let raw = std::fs::read_to_string(&jfile).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    let truncated = format!("{}\n", lines[..lines.len() - 1].join("\n"));
+    std::fs::write(&jfile, truncated).unwrap();
+    assert!(resolve_inventory(&backup).is_err());
+    assert!(replicate(&backup, &third).is_err());
+
+    // Part 2: Restore older catalog -> offline ArchiveReader MUST refuse release!
+    std::fs::remove_dir_all(home.join("catalog")).unwrap();
+    copy_dir_all(&saved_cat, &home.join("catalog"));
+    let rel_inv = ReleaseInventory {
+        inventory_id: "inv-1".into(),
+        digest: "d-1".into(),
+        entries: vec![ReleaseEntry {
+            raw_path: b"clip.mov".to_vec(),
+            display_path: "clip.mov".into(),
+            size: 7,
+            content: Some(cid),
+            excluded: false,
+            unreadable: false,
+        }],
+    };
+    let reader = ArchiveReader::open(&home, HOME, Policy { numcopies: 2 }).unwrap();
+    let dec = reader
+        .custody(clock.now_ts())
+        .authorize_release(&rel_inv)
+        .unwrap();
+    assert!(
+        !dec.allowed,
+        "stale catalog checkpoint must block release: {dec:?}"
+    );
+    assert!(
+        dec.reasons.iter().any(|r| r.contains("out of sync")),
+        "{:?}",
+        dec.reasons
+    );
+
+    // Part 3: Catch up catalog and plant an unknown sealed ingest -> ArchiveReader MUST refuse!
+    ArchiveWriter::acquire(&home)
+        .unwrap()
+        .rebuild_catalog(true)
+        .unwrap();
+    let mut a = open_archive(&home, clock.clone());
+    a.record_verification(&Verification {
+        location: REPLICA.into(),
+        method: Method::Full,
+        ok: vec![cid],
+        failed: vec![],
+        tool: "tapelib-verifier".into(),
+        uncached: true,
+        copy_id: None,
+        generation: None,
+    })
+    .unwrap();
+    drop(a);
+
+    let other_root = t.path().join("other");
+    let mut other = open_archive(&other_root, clock.clone());
+    let (s_other, _) = ingest_files(&mut other, &t.path().join("other_card"), &[("x.mov", b"x")]);
+    drop(other);
+    copy_dir_all(
+        &other_root.join("originals").join(&s_other.dir),
+        &home.join("originals").join(&s_other.dir),
+    );
+    let reader = ArchiveReader::open(&home, HOME, Policy { numcopies: 2 }).unwrap();
+    let dec = reader
+        .custody(clock.now_ts())
+        .authorize_release(&rel_inv)
+        .unwrap();
+    assert!(
+        !dec.allowed,
+        "unknown sealed dir on disk must block offline release: {dec:?}"
+    );
+    assert!(
+        dec.reasons
+            .iter()
+            .any(|r| r.contains("unknown sealed ingest")),
+        "{:?}",
+        dec.reasons
+    );
+}
+
+/// Review 2 (`baseline.sh`) & Review 1 (`r3_level_query_cost_with_damage`):
+/// Removing `fixity/baseline` MUST trigger uncached rehash (catching equal-size read-only damage),
+/// and repeated queries against a damaged file hit the stat-keyed cache cleanly.
+#[test]
+fn missing_baseline_triggers_uncached_rehash_and_caches_damaged_queries() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let mut a = open_archive(&home, clock.clone());
+    let (s, cids) = ingest_files(&mut a, &t.path().join("card"), &[("clip.mov", b"payload!")]);
+    let cid = cids[0];
+    a.record_verification(&Verification {
+        location: REPLICA.into(),
+        method: Method::Full,
+        ok: vec![cid],
+        failed: vec![],
+        tool: "tapelib-verifier".into(),
+        uncached: true,
+        copy_id: None,
+        generation: None,
+    })
+    .unwrap();
+    assert_eq!(
+        a.custody().assess_content(cid).unwrap().level,
+        Level::Archived
+    );
+
+    let orig = home.join("originals").join(&s.dir).join("files/clip.mov");
+    make_writable(&orig);
+    std::fs::write(&orig, b"DAMAGED!").unwrap();
+    let mut ro = std::fs::metadata(&orig).unwrap().permissions();
+    ro.set_mode(0o444);
+    std::fs::set_permissions(&orig, ro).unwrap();
+    std::fs::remove_dir_all(home.join("fixity/baseline")).unwrap();
+
+    assert_eq!(
+        a.custody().assess_content(cid).unwrap().level,
+        Level::Ingested
+    );
+    for _ in 0..5 {
+        assert_eq!(
+            a.custody().assess_content(cid).unwrap().level,
+            Level::Ingested
+        );
+    }
+}
+
+/// Review 2 (`mirrors.sh`): mirror write failure reports committed generation accurately while
+/// `CURRENT` and `rebuild_catalog` remain consistent with the newly committed generation.
+#[test]
+fn mirror_write_failure_preserves_committed_generation_and_rebuild_reads_current() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let replica = t.path().join("replica");
+
+    let mut a = open_archive(&home, clock.clone());
+    ingest_files(&mut a, &t.path().join("card1"), &[("a.mov", b"clip-a")]);
+    drop(a);
+    replicate(&home, &replica).unwrap();
+
+    let mut a = open_archive(&home, clock.clone());
+    ingest_files(&mut a, &t.path().join("card2"), &[("b.mov", b"clip-b")]);
+    drop(a);
+
+    let j_mirror_year = find_first_jsonl(&replica.join("journal"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut perms = std::fs::metadata(&j_mirror_year).unwrap().permissions();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(&j_mirror_year, perms).unwrap();
+
+    let err = replicate(&home, &replica).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("committed to CURRENT") && msg.contains("convenience mirror"),
+        "error must distinguish committed CURRENT from mirror failure: {msg}"
+    );
+    let mut rw = std::fs::metadata(&j_mirror_year).unwrap().permissions();
+    rw.set_mode(0o755);
+    std::fs::set_permissions(&j_mirror_year, rw).unwrap();
+
+    let cg = resolve_current(&replica).unwrap().unwrap();
+    assert_eq!(cg.manifest.id, "000002");
+    ArchiveWriter::acquire(&replica)
+        .unwrap()
+        .rebuild_catalog(true)
+        .unwrap();
+    let cat =
+        tapelib_catalog::Catalog::open_read_only(&replica.join("catalog/catalog.db")).unwrap();
+    assert_eq!(cat.sealed_contents().unwrap().len(), 2);
+}
+
+/// Review 1 (`r3_generations_not_pruned`): repeated zero-change replications are idempotent and
+/// distinct generations are pruned to keep disk growth bounded.
+#[test]
+fn generation_idempotence_and_pruning_bound_growth() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let dst = t.path().join("dst");
+
+    let mut a = open_archive(&home, clock.clone());
+    ingest_files(&mut a, &t.path().join("c1"), &[("a.mov", b"aaa")]);
+    drop(a);
+
+    for _ in 0..5 {
+        let rep = replicate(&home, &dst).unwrap();
+        assert_eq!(rep.generation.as_deref(), Some("000001"));
+    }
+    let count_gens = |root: &Path| {
+        std::fs::read_dir(root.join("generations"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count()
+    };
+    assert_eq!(count_gens(&dst), 1);
+
+    for i in 2..=6 {
+        let mut a = open_archive(&home, clock.clone());
+        let name = format!("f{i}.mov");
+        let body = format!("data-{i}");
+        ingest_files(
+            &mut a,
+            &t.path().join(format!("c{i}")),
+            &[(name.as_str(), body.as_bytes())],
+        );
+        drop(a);
+        replicate(&home, &dst).unwrap();
+    }
+    assert!(
+        count_gens(&dst) <= 3,
+        "generations should be pruned, found {}",
+        count_gens(&dst)
+    );
+}
+
+/// Review 1 High #3 (`r3_salvage_then_adopt`):
+/// Per-file salvage preserves intact files from a damaged ingest + verified journal prefix,
+/// enabling `adopt_sealed` to recover healthy siblings, cards sharing surviving deduplicated
+/// clips, and unrelated healthy cards (skipping only cards whose deduplicated holder was lost).
+#[test]
+fn per_file_salvage_and_partial_adoption_rescue_healthy_files_and_shared_cards() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let dst = t.path().join("dst");
+
+    let mut a = open_archive(&home, clock.clone());
+    let (s1, _) = ingest_files(
+        &mut a,
+        &t.path().join("c1"),
+        &[
+            ("shared_ok.mov", b"shared-surviving-bytes"),
+            ("bad.mov", b"corrupt-me-bytes"),
+            ("good_only.mov", b"good-sibling-bytes"),
+        ],
+    );
+    let (s2, _) = ingest_files(
+        &mut a,
+        &t.path().join("c2"),
+        &[
+            ("shared_ok.mov", b"shared-surviving-bytes"),
+            ("s2_own.mov", b"s2-own-bytes"),
+        ],
+    );
+    let (s3, _) = ingest_files(
+        &mut a,
+        &t.path().join("c3"),
+        &[("bad.mov", b"corrupt-me-bytes"), ("s3_own.mov", b"s3-own")],
+    );
+    let (s4, _) = ingest_files(&mut a, &t.path().join("c4"), &[("s4.mov", b"s4-healthy")]);
+    drop(a);
+
+    let bad_path = home.join("originals").join(&s1.dir).join("files/bad.mov");
+    make_writable(&bad_path);
+    std::fs::write(&bad_path, b"CORRUPTED-DATA!!").unwrap();
+
+    let salv = salvage(&home, &dst).unwrap();
+    assert!(salv.journal_entries > 0, "journal prefix must be salvaged");
+    assert_eq!(salv.partial_ingests, vec![s1.dir.clone()]);
+    assert_eq!(salv.salvaged_partial_files, 2);
+    assert_eq!(salv.lost_files.len(), 1);
+    assert!(salv.salvaged.contains(&s2.dir));
+    assert!(salv.salvaged.contains(&s4.dir));
+
+    let adopted =
+        Archive::adopt_sealed(cfg(&dst), Box::new(NoImmutability), clock.clone()).unwrap();
+    let adopted_ids: BTreeSet<IngestId> = adopted.adopted.iter().map(|i| i.ingest).collect();
+    assert!(adopted_ids.contains(&s1.ingest), "s1 partial must adopt");
+    assert!(
+        adopted_ids.contains(&s2.ingest),
+        "s2 referencing surviving clip in s1 must adopt"
+    );
+    assert!(adopted_ids.contains(&s4.ingest), "unrelated s4 must adopt");
+    assert!(
+        !adopted_ids.contains(&s3.ingest),
+        "s3 referencing lost clip must be skipped"
+    );
+    assert_eq!(adopted.skipped.len(), 1);
+}
+
+/// Review 1 High #4: `declare_loss` records permanent loss explicitly in the journal, retires the
+/// local copy, and lets a fresh backup disk replicate all remaining healthy footage cleanly.
+#[test]
+fn declare_loss_retires_local_copy_and_unblocks_fresh_backup() {
+    let t = tempfile::tempdir().unwrap();
+    let clock = test_clock();
+    let home = t.path().join("home");
+    let fresh_disk = t.path().join("fresh");
+
+    let mut a = open_archive(&home, clock.clone());
+    let (s1, c1) = ingest_files(&mut a, &t.path().join("c1"), &[("lost.mov", b"lost-data")]);
+    let (s2, c2) = ingest_files(&mut a, &t.path().join("c2"), &[("ok.mov", b"healthy-data")]);
+    drop(a);
+
+    let bad = home.join("originals").join(&s1.dir).join("files/lost.mov");
+    make_writable(&bad);
+    std::fs::write(&bad, b"CORRUPTED").unwrap();
+    assert!(replicate(&home, &fresh_disk).is_err());
+
+    let mut a = open_archive(&home, clock.clone());
+    a.declare_loss(c1[0], "disk sector unrecoverable; no other copy exists")
+        .unwrap();
+    assert!(a.catalog().declared_losses().unwrap().contains(&c1[0]));
+    assert_eq!(
+        a.custody().assess_content(c1[0]).unwrap().level,
+        Level::None
+    );
+    drop(a);
+
+    let rep = replicate(&home, &fresh_disk).unwrap();
+    assert_eq!(rep.generation.as_deref(), Some("000001"));
+    assert!(
+        fresh_disk
+            .join("originals")
+            .join(&s2.dir)
+            .join("files/ok.mov")
+            .is_file()
+    );
+    let inv = resolve_inventory(&fresh_disk).unwrap();
+    let b3 = String::from_utf8(inv.b3_bytes.clone()).unwrap();
+    let ids = String::from_utf8(inv.ids_bytes.clone()).unwrap();
+    let count = validate_resolved_inventory(&fresh_disk, &inv, &b3, &ids).unwrap();
+    assert_eq!(count, 1);
+    assert!(ids.contains(&c2[0].to_string()));
+    assert!(!ids.contains(&c1[0].to_string()));
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap().flatten() {
+        let p = e.path();
+        let target = dst.join(e.file_name());
+        if p.is_dir() {
+            copy_dir_all(&p, &target);
+        } else {
+            std::fs::copy(&p, &target).unwrap();
+        }
+    }
+}
+
+fn find_first_jsonl(jdir: &Path) -> PathBuf {
+    for y in std::fs::read_dir(jdir).unwrap().flatten() {
+        if y.path().is_dir() {
+            for f in std::fs::read_dir(y.path()).unwrap().flatten() {
+                if f.path().extension().is_some_and(|e| e == "jsonl") {
+                    return f.path();
+                }
+            }
+        }
+    }
+    panic!("no jsonl found in {}", jdir.display());
 }

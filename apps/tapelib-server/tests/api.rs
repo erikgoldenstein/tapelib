@@ -1159,3 +1159,123 @@ fn intermediate_ca_mtls_and_csr_enrollment_verify_against_offline_root() {
     let _ = stop_tx.send(());
     let _ = thread.join();
 }
+
+/// Typed `POST /v1/reclaim`, delayed `Method::Full` post-retirement refusal, and generation
+/// monotonicity (`409 stale-verification`) over live mTLS.
+#[test]
+fn typed_reclaim_post_retirement_and_generation_order_enforced_over_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = pki_dir(dir.path());
+    let s = start(dir.path(), &pki);
+    let mut agent = client(&pki, "laptop", &s);
+    let verifier = client(&pki, "replica", &s);
+
+    let card_dir = dir.path().join("card");
+    let src = card(&card_dir);
+    let sealed = tapelib_ingest::ingest(
+        &mut [&mut agent as &mut dyn Target],
+        &src,
+        &AgentClock {
+            agent: "laptop".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .remove(0);
+    let cid = ContentId::of(b"clip one");
+
+    // Verify replica (gen 000001) + laptop/travel so we have 3 copies (SafeToFormat without laptop).
+    let travel_copy_id = tapelib_core::id::CopyId::new(jiff::Timestamp::now());
+    verifier
+        .report_verification(&Verification {
+            location: "replica".into(),
+            method: Method::Full,
+            ok: vec![cid],
+            failed: vec![],
+            tool: "tapelib-verifier".into(),
+            uncached: true,
+            copy_id: None,
+            generation: Some("000001".into()),
+        })
+        .unwrap();
+    agent
+        .report_verification(&Verification {
+            location: "laptop/travel".into(),
+            method: Method::Full,
+            ok: vec![cid],
+            failed: vec![],
+            tool: "tapelib-agent".into(),
+            uncached: true,
+            copy_id: Some(travel_copy_id),
+            generation: None,
+        })
+        .unwrap();
+
+    // Typed `POST /v1/reclaim` authorizes retiring laptop/travel (nas + replica remain >= SafeToFormat).
+    let auth_id = tapelib_core::id::CopyId::new(jiff::Timestamp::now());
+    let dec = agent
+        .try_reclaim(&tapelib_core::wire::ReclaimBody {
+            location: "laptop/travel".into(),
+            contents: vec![cid],
+            authorization_id: Some(auth_id),
+            reason: "reclaim".into(),
+            tool: "tapelib-agent".into(),
+        })
+        .unwrap()
+        .expect("reclaim should be authorized with replica present");
+    assert_eq!(dec.authorization_id, auth_id);
+    assert!(!dec.already_retired);
+    assert_eq!(dec.retired.len(), 1);
+    assert_eq!(dec.retired[0].copy_id, travel_copy_id);
+
+    // Delayed `Method::Full` without copy_id MUST be refused with 409 copy-retired!
+    let err = agent
+        .report_verification(&Verification {
+            location: "laptop/travel".into(),
+            method: Method::Full,
+            ok: vec![cid],
+            failed: vec![],
+            tool: "tapelib-agent".into(),
+            uncached: true,
+            copy_id: None,
+            generation: None,
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("copy-retired") || err.to_string().contains("409"),
+        "expected copy-retired 409, got {err}"
+    );
+
+    // Replica generation 000002 fails -> delayed gen 000001 ok MUST be refused with 409 stale-verification!
+    verifier
+        .report_verification(&Verification {
+            location: "replica".into(),
+            method: Method::Full,
+            ok: vec![],
+            failed: vec![cid],
+            tool: "tapelib-verifier".into(),
+            uncached: true,
+            copy_id: None,
+            generation: Some("000002".into()),
+        })
+        .unwrap();
+    let stale_err = verifier
+        .report_verification(&Verification {
+            location: "replica".into(),
+            method: Method::Full,
+            ok: vec![cid],
+            failed: vec![],
+            tool: "tapelib-verifier".into(),
+            uncached: true,
+            copy_id: None,
+            generation: Some("000001".into()),
+        })
+        .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("stale-verification")
+            || stale_err.to_string().contains("409"),
+        "expected stale-verification 409, got {stale_err}"
+    );
+    let st = agent.status(sealed.ingest).unwrap();
+    assert_eq!(st.level, Some(Level::Ingested));
+}
