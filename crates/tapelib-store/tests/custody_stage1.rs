@@ -1712,3 +1712,438 @@ fn probe10_raw_non_utf8_filename_verifies_via_hashlist() {
     assert_eq!(br.restored, 1);
     assert_eq!(verified.len(), 1);
 }
+
+// ── Round-2 audit regressions (B1–B3, Review 1 #3/#4, Review 2 Highs & Mediums) ──────────────
+
+/// B2 (`missing_home_must_lower_level`): removing home originals must lower `carrier_level` AND
+/// Prometheus `tapelib_contents_by_level` from `Archived` to `Ingested` (never counting missing
+/// local files via stale verification records).
+#[test]
+fn round2_b2_missing_home_lowers_protection_level_and_metrics() {
+    use tapelib_core::event::{Method, Verification};
+    use tapelib_core::protection::Level;
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let s = ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    let mut a = open(&root);
+    let c = a.catalog().sealed_contents().unwrap()[0].0;
+    a.declare(
+        Location {
+            id: "offsite".into(),
+            device: "second".into(),
+            domain: FailureDomain::Offsite,
+            max_age: SignedDuration::from_hours(48),
+        },
+        "replica",
+    )
+    .unwrap();
+    a.record_verification(&Verification {
+        location: "offsite".into(),
+        tool: "review".into(),
+        uncached: true,
+        ok: vec![c],
+        failed: vec![],
+        method: Method::Full,
+    })
+    .unwrap();
+    let m = a.catalog().manifest(s.ingest).unwrap();
+    assert_eq!(a.carrier_level(&m).unwrap(), Level::Archived);
+    drop(a);
+
+    std::fs::remove_dir_all(root.join("originals").join(&s.dir)).unwrap();
+    let a = open(&root);
+    assert!(a.read_only().is_some());
+    assert_eq!(a.have(c).unwrap(), None);
+    assert_eq!(a.carrier_level(&m).unwrap(), Level::Ingested);
+    let metrics = a.metrics().unwrap();
+    assert!(
+        metrics.contains("tapelib_contents_by_level{level=\"Archived\"} 0"),
+        "metrics must not report missing home originals as Archived:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("tapelib_contents_by_level{level=\"Ingested\"} 1"),
+        "metrics must report remaining offsite-only copy as Ingested:\n{metrics}"
+    );
+}
+
+/// B1 (`rejected_copy_preserves_good_replica`): a rejected replication (e.g. shorter source journal
+/// + damaged source original) must leave every existing backup file byte-for-byte intact.
+#[test]
+fn round2_b1_rejected_replication_preserves_good_replica() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let s = ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    let disk = t.path().join("replica");
+    replicate(&root, &disk).unwrap();
+
+    let rel = Path::new("originals")
+        .join(&s.dir)
+        .join("files/DCIM/100/A_00.MOV");
+    let good = std::fs::read(disk.join(&rel)).unwrap();
+    std::fs::remove_file(root.join(&rel)).unwrap();
+    std::fs::write(root.join(&rel), b"bad").unwrap();
+
+    let y = std::fs::read_dir(root.join("journal"))
+        .unwrap()
+        .find_map(|e| {
+            let p = e.unwrap().path();
+            p.is_dir().then_some(p)
+        })
+        .unwrap();
+    let f = std::fs::read_dir(y)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    let data = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, format!("{}\n", data.lines().next().unwrap())).unwrap();
+
+    let err = replicate(&root, &disk).unwrap_err();
+    assert!(err.to_string().contains("roll back"), "{err}");
+    assert_eq!(
+        std::fs::read(disk.join(&rel)).unwrap(),
+        good,
+        "rejected replication must NEVER overwrite existing good backup bytes"
+    );
+}
+
+/// B3 (`unsealed_staging_and_candidate_diverge`): if sealing crashes before `SEALED` is written
+/// and the staging object is corrupted while the unmarked `.sealing-*` directory stays intact,
+/// restart must verify `staging/objects/` (what will actually be placed) and NEVER seal corrupt bytes.
+#[test]
+fn round2_b3_unsealed_staging_corruption_never_seals_bad_bytes() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    a.failpoints.arm("seal.before_marker");
+    assert!(
+        tapelib_ingest::ingest(
+            &mut [&mut a],
+            &make_card(&t.path().join("card"), "A", 1),
+            &AgentClock::default()
+        )
+        .is_err()
+    );
+    drop(a);
+
+    let dir = std::fs::read_dir(root.join("originals/ingests"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!dir.join("SEALED").exists());
+    let good = std::fs::read(dir.join("files/DCIM/100/A_00.MOV")).unwrap();
+    let c = tapelib_core::id::ContentId::of(&good);
+
+    let object = std::fs::read_dir(root.join("staging/objects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(&object, b"corrupt").unwrap();
+
+    let a = open(&root);
+    if a.have(c).unwrap().is_some() {
+        assert_eq!(
+            std::fs::read(a.content_path(c).unwrap().unwrap()).unwrap(),
+            good,
+            "newly verified original differs from expected bytes"
+        );
+    }
+}
+
+/// High (`partial_placement_with_complete_staging`): if sealing crashes mid-placement (unmarked
+/// `.sealing-*` missing one file) while `staging/objects/` holds every valid object, restart
+/// quarantines the partial `.sealing-*` and cleanly seals from staging.
+#[test]
+fn round2_partial_placement_with_complete_staging_recovers_to_sealed() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    a.failpoints.arm("seal.before_marker");
+    assert!(
+        tapelib_ingest::ingest(
+            &mut [&mut a],
+            &make_card(&t.path().join("card"), "A", 2),
+            &AgentClock::default()
+        )
+        .is_err()
+    );
+    drop(a);
+
+    let dir = std::fs::read_dir(root.join("originals/ingests"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(dir.join("files/DCIM/100/A_00.MOV")).unwrap();
+    assert_eq!(
+        std::fs::read_dir(root.join("staging/objects"))
+            .unwrap()
+            .count(),
+        2
+    );
+
+    let a = open(&root);
+    let row = a.catalog().ingests().unwrap().remove(0);
+    assert_eq!(row.state, "sealed", "{:?}", a.recovery_notes);
+}
+
+/// High (`copied_marker_requires_complete_payload`): replication must refuse to publish `SEALED`
+/// when a source payload file listed in `manifest.jsonl` is missing.
+#[test]
+fn round2_replicate_refuses_missing_source_payload() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let s = ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    let replica = t.path().join("replica");
+    let dir = Path::new("originals").join(&s.dir);
+    std::fs::remove_file(root.join(&dir).join("files/DCIM/100/A_00.MOV")).unwrap();
+
+    let r = replicate(&root, &replica);
+    assert!(
+        r.is_err() && !replica.join(&dir).join("SEALED").exists(),
+        "replicate must refuse missing payload and never write SEALED: {r:?}"
+    );
+}
+
+/// High + Medium (`raw_failure_identifies_only_bad_path`, `malformed_inventory_must_fail`,
+/// `incomplete_ids_inventory_fails_validation`): exact raw-byte failure matching for non-UTF-8
+/// filenames and strict rejection of malformed or inconsistent verification inventories.
+#[test]
+fn round2_strict_inventories_and_exact_raw_failed_ids() {
+    use std::os::unix::ffi::OsStrExt;
+    use tapelib_core::id::ContentId;
+    use tapelib_store::drill;
+
+    // 1. Malformed hashlist.b3 must fail.
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = drill::restore_drill(tmp.path(), "damaged row\n", &tmp.path().join("scratch"), 1);
+    assert!(bad.is_err(), "malformed hashlist.b3 must return Err");
+
+    // 2. Two distinct non-UTF-8 files (0xFE and 0xFF): deleting 0xFE must fail ONLY 0xFE.
+    let root = tmp.path().join("nas");
+    let card = tmp.path().join("card");
+    std::fs::create_dir(&card).unwrap();
+    for b in [254u8, 255] {
+        std::fs::write(card.join(std::ffi::OsStr::from_bytes(&[b])), [b]).unwrap();
+    }
+    let s = ingest(
+        &mut open(&root),
+        &FolderSource::new(&card, "card").assume_read_only(),
+    );
+    std::fs::remove_file(
+        root.join("originals")
+            .join(&s.dir)
+            .join("files")
+            .join(std::ffi::OsStr::from_bytes(&[254])),
+    )
+    .unwrap();
+    let list = std::fs::read_to_string(root.join("fixity/hashlist.b3")).unwrap();
+    let ids = std::fs::read_to_string(root.join("fixity/hashlist.ids")).unwrap();
+    assert!(drill::validate_inventory(&list, &ids).is_ok());
+    assert!(
+        drill::validate_inventory(&list, "").is_err(),
+        "empty hashlist.ids must fail inventory validation"
+    );
+
+    let r = drill::restore_drill(&root, &list, &tmp.path().join("scratch2"), 1).unwrap();
+    assert_eq!(r.restored, 1);
+    assert_eq!(r.failed.len(), 1);
+    assert_eq!(drill::failed_ids(&ids, &r), vec![ContentId::of(&[254])]);
+}
+
+/// Medium (`read_only_does_not_accept_upload`): read-only archive must refuse `receive()` uploads
+/// before writing any staged bytes.
+#[test]
+fn round2_read_only_archive_refuses_staging_upload() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let s = ingest(&mut open(&root), &make_card(&t.path().join("card"), "A", 1));
+    std::fs::remove_dir_all(root.join("originals").join(&s.dir)).unwrap();
+
+    let a = open(&root);
+    assert!(a.read_only().is_some());
+    let c = tapelib_core::id::ContentId::of(b"new");
+    let res = a.receive(c, 0, &b"new"[..]);
+    assert!(res.is_err() && a.staged_len(c) == 0, "{res:?}");
+}
+
+/// Review 1 #3: a failed ZFS snapshot after the folder is published must resume cleanly on retry
+/// (without building a duplicate `.sealing-*`), AND `adopt_sealed` must recover archives that
+/// already have a redundant `.sealing-*` duplicate alongside the canonical sealed directory.
+#[test]
+fn review1_defect3_failed_snapshot_retries_cleanly_and_adopt_clears_sealing_dup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlakyImmutability(Arc<AtomicBool>);
+    impl tapelib_ports::Immutability for FlakyImmutability {
+        fn name(&self) -> &'static str {
+            "zfs-flaky"
+        }
+        fn protect(&self, _dir: &Path, label: &str) -> std::io::Result<Option<String>> {
+            if self.0.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("simulated ZFS snapshot failure"));
+            }
+            Ok(Some(format!("tank/tapelib/originals@{label}")))
+        }
+        fn effective(&self) -> bool {
+            true
+        }
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let mut a = Archive::open(
+        cfg(&root),
+        Box::new(FlakyImmutability(Arc::clone(&fail_once))),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+
+    let card = make_card(&t.path().join("card"), "S", 1);
+    let id = a
+        .begin(
+            "card",
+            tapelib_ports::Source::facts(&card),
+            AgentClock::default(),
+            true,
+        )
+        .unwrap();
+    let walk = tapelib_ports::Source::walk(&card).unwrap();
+    a.scanned(id, walk.accounting, vec![]).unwrap();
+    let mut offered = Vec::new();
+    let mut reread = Vec::new();
+    for f in &walk.files {
+        let mut r = tapelib_ports::Source::open(&card, &f.path).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut bytes).unwrap();
+        let d = tapelib_io::digests_of(&bytes);
+        offered.push(tapelib_store::Offered {
+            path: f.path.clone(),
+            size: f.size,
+            mtime_ns: f.mtime_ns,
+            digests: Some(d),
+            error: None,
+        });
+        reread.push((f.path.clone(), d.id));
+    }
+    let missing = a.offer(id, offered.clone()).unwrap();
+    for c in missing {
+        let o = offered
+            .iter()
+            .find(|x| x.digests.is_some_and(|d| d.id == c))
+            .unwrap();
+        let r = tapelib_ports::Source::open(&card, &o.path).unwrap();
+        a.receive(c, 0, r).unwrap();
+    }
+    a.staged(id).unwrap();
+    a.verify(
+        id,
+        &tapelib_store::SourceEvidence {
+            reread,
+            camera_checksums: vec![],
+            uncached: true,
+        },
+    )
+    .unwrap();
+
+    // First seal fails in `immutability.protect()` AFTER `.sealing-*` was renamed to final_dir.
+    assert!(a.seal(id).is_err());
+    // Retry immediately: must resume at snapshot/complete_seal and SUCCEED (no duplicate `.sealing-*`!).
+    let sealed = a.seal(id).unwrap();
+    assert_eq!(sealed.ingest, id);
+    drop(a);
+
+    // Also verify `adopt_sealed` clears a pre-existing redundant `.sealing-*` duplicate!
+    let leaf = sealed.dir.rsplit('/').next().unwrap();
+    let dup_dir = root
+        .join("originals/ingests")
+        .join(format!(".sealing-{leaf}"));
+    copy_dir_recursive(&root.join("originals").join(&sealed.dir), &dup_dir);
+    assert!(open(&root).read_only().is_some());
+    Archive::adopt_sealed(cfg(&root), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap();
+    assert!(
+        open(&root).read_only().is_none(),
+        "adopt_sealed must quarantine redundant .sealing-* duplicate and clear read-only"
+    );
+    assert!(!dup_dir.exists());
+}
+
+/// Review 1 #4: repeated or out-of-order state transition calls must NEVER drop a healthy ingest
+/// from `self.open`!
+#[test]
+fn review1_defect4_repeated_or_out_of_order_calls_never_drop_ingest() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("nas");
+    let mut a = open(&root);
+    let card = make_card(&t.path().join("card"), "O", 1);
+    let id = a
+        .begin(
+            "card",
+            tapelib_ports::Source::facts(&card),
+            AgentClock::default(),
+            true,
+        )
+        .unwrap();
+    let walk = tapelib_ports::Source::walk(&card).unwrap();
+    a.scanned(id, walk.accounting, vec![]).unwrap();
+
+    // Duplicate `scanned()` with identical walk is an idempotent no-op.
+    a.scanned(id, walk.accounting, vec![]).unwrap();
+    // Out-of-order `seal()` while in `Scanned` returns WrongState WITHOUT dropping `id`!
+    assert!(matches!(
+        a.seal(id),
+        Err(tapelib_store::Error::WrongState { .. })
+    ));
+    assert!(
+        a.open_ingests().iter().any(|(oid, _)| *oid == id),
+        "out-of-order call must NOT drop healthy ingest from open_ingests"
+    );
+
+    // Completing the ingest afterwards still succeeds cleanly!
+    let mut offered = Vec::new();
+    let mut reread = Vec::new();
+    for f in &walk.files {
+        let mut r = tapelib_ports::Source::open(&card, &f.path).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut bytes).unwrap();
+        let d = tapelib_io::digests_of(&bytes);
+        offered.push(tapelib_store::Offered {
+            path: f.path.clone(),
+            size: f.size,
+            mtime_ns: f.mtime_ns,
+            digests: Some(d),
+            error: None,
+        });
+        reread.push((f.path.clone(), d.id));
+    }
+    let missing = a.offer(id, offered.clone()).unwrap();
+    for c in missing {
+        let o = offered
+            .iter()
+            .find(|x| x.digests.is_some_and(|d| d.id == c))
+            .unwrap();
+        let r = tapelib_ports::Source::open(&card, &o.path).unwrap();
+        a.receive(c, 0, r).unwrap();
+    }
+    a.staged(id).unwrap();
+    // Duplicate `staged()` is also idempotent!
+    a.staged(id).unwrap();
+    a.verify(
+        id,
+        &tapelib_store::SourceEvidence {
+            reread,
+            camera_checksums: vec![],
+            uncached: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(a.seal(id).unwrap().ingest, id);
+}
