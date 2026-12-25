@@ -11,8 +11,8 @@ use std::str::FromStr;
 
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use tapelib_core::event::{self, kind};
-use tapelib_core::id::{ContentId, IngestId};
+use tapelib_core::event::{self, CopyState, kind};
+use tapelib_core::id::{ContentId, CopyId, IngestId};
 use tapelib_core::ingest::{Manifest, ManifestFile, Stored};
 use tapelib_core::protection::{Facts, FailureDomain, Location, Verification};
 use tapelib_journal::Entry;
@@ -43,7 +43,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// 3: `asset_tags` table for hierarchical project tags.
 /// 4: `annotation_decisions` table for durable `annotation.accepted` / `annotation.rejected` events.
 /// 5: `verification_latest.seq` orders verification updates and reclaim withdrawals by durable journal sequence.
-pub const PROJECTION: u32 = 5;
+/// 6: `copies` lifecycle table (`CopyId`, `copy.retired`, generation binding; ADR 0017) replaces `verification_latest`.
+pub const PROJECTION: u32 = 6;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -63,11 +64,22 @@ CREATE TABLE IF NOT EXISTS contents (
   id TEXT PRIMARY KEY, size INTEGER NOT NULL, xxh64 TEXT, ingest TEXT NOT NULL, path BLOB NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS verifications (
   seq INTEGER NOT NULL, location TEXT NOT NULL, content TEXT NOT NULL, at TEXT NOT NULL,
-  ok INTEGER NOT NULL, method TEXT NOT NULL, uncached INTEGER NOT NULL, PRIMARY KEY (seq, content)) STRICT;
-CREATE TABLE IF NOT EXISTS verification_latest (
-  content TEXT NOT NULL, location TEXT NOT NULL, at TEXT NOT NULL, ok INTEGER NOT NULL,
-  seq INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (content, location)) STRICT;
+  ok INTEGER NOT NULL, method TEXT NOT NULL, uncached INTEGER NOT NULL,
+  copy_id TEXT, generation TEXT,
+  PRIMARY KEY (seq, content)) STRICT;
+CREATE TABLE IF NOT EXISTS copies (
+  copy_id TEXT PRIMARY KEY,
+  content TEXT NOT NULL,
+  location TEXT NOT NULL,
+  state TEXT NOT NULL,
+  generation TEXT,
+  verified_at TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  retired_at TEXT,
+  retired_reason TEXT,
+  authorization_id TEXT) STRICT;
+CREATE INDEX IF NOT EXISTS copies_content_loc ON copies(content, location, state);
+CREATE INDEX IF NOT EXISTS copies_loc_state ON copies(location, state);
 CREATE TABLE IF NOT EXISTS capabilities (location TEXT PRIMARY KEY, body TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS overrides (seq INTEGER PRIMARY KEY, ingest TEXT NOT NULL, by TEXT NOT NULL, level TEXT NOT NULL, at TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS probes (content TEXT PRIMARY KEY, tool TEXT NOT NULL, body TEXT NOT NULL) STRICT;
@@ -152,6 +164,130 @@ pub struct VerificationDetailRow {
     pub ok: bool,
     pub method: Option<String>,
     pub uncached: Option<bool>,
+}
+
+/// One projected physical copy incarnation from the `copies` lifecycle table (ADR 0017).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyRow {
+    pub copy_id: CopyId,
+    pub content: ContentId,
+    pub location: String,
+    pub state: CopyState,
+    pub generation: Option<String>,
+    pub verified_at: Timestamp,
+    pub seq: u64,
+    pub retired_at: Option<String>,
+    pub retired_reason: Option<String>,
+    pub authorization_id: Option<CopyId>,
+}
+
+fn row_to_copy(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<CopyRow>> {
+    let copy_id_s: String = r.get(0)?;
+    let content_s: String = r.get(1)?;
+    let location: String = r.get(2)?;
+    let state_s: String = r.get(3)?;
+    let generation: Option<String> = r.get(4)?;
+    let verified_at_s: String = r.get(5)?;
+    let seq_i: i64 = r.get(6)?;
+    let retired_at: Option<String> = r.get(7)?;
+    let retired_reason: Option<String> = r.get(8)?;
+    let auth_s: Option<String> = r.get(9)?;
+    Ok((|| {
+        let copy_id: CopyId = copy_id_s
+            .parse()
+            .map_err(|_| Error::Invalid(format!("bad copy_id {copy_id_s}")))?;
+        let content: ContentId = content_s
+            .parse()
+            .map_err(|_| Error::Invalid(format!("bad content id {content_s}")))?;
+        let state = CopyState::from_db(&state_s)
+            .ok_or_else(|| Error::Invalid(format!("bad copy state {state_s}")))?;
+        let verified_at: Timestamp = verified_at_s
+            .parse()
+            .map_err(|e: jiff::Error| Error::Invalid(e.to_string()))?;
+        let seq = u64::try_from(seq_i).map_err(|_| Error::Invalid("negative seq".into()))?;
+        let authorization_id = auth_s
+            .map(|s| {
+                s.parse::<CopyId>()
+                    .map_err(|_| Error::Invalid(format!("bad authorization_id {s}")))
+            })
+            .transpose()?;
+        Ok(CopyRow {
+            copy_id,
+            content,
+            location,
+            state,
+            generation,
+            verified_at,
+            seq,
+            retired_at,
+            retired_reason,
+            authorization_id,
+        })
+    })())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retire_active_copies(
+    tx: &Transaction<'_>,
+    cid_s: &str,
+    location: &str,
+    at: &str,
+    seq: i64,
+    reason: &str,
+    auth: Option<&str>,
+    explicit_copy_id: Option<CopyId>,
+) -> Result<()> {
+    // Retire every active incarnation for `(content, location)` up to `seq`.
+    let updated = tx.execute(
+        "UPDATE copies
+         SET state = 'retired', seq = ?4, retired_at = ?3, retired_reason = ?5,
+             authorization_id = COALESCE(?6, authorization_id)
+         WHERE content = ?1 AND location = ?2 AND state != 'retired' AND seq <= ?4",
+        params![cid_s, location, at, seq, reason, auth],
+    )?;
+    if let Some(cid) = explicit_copy_id {
+        let id_s = cid.to_string();
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM copies WHERE copy_id = ?1)",
+            [&id_s],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        if exists {
+            tx.execute(
+                "UPDATE copies
+                 SET state = 'retired', seq = CASE WHEN seq < ?2 THEN ?2 ELSE seq END,
+                     retired_at = COALESCE(retired_at, ?3),
+                     retired_reason = COALESCE(retired_reason, ?4),
+                     authorization_id = COALESCE(?5, authorization_id)
+                 WHERE copy_id = ?1",
+                params![&id_s, seq, at, reason, auth],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO copies(copy_id, content, location, state, verified_at, seq, retired_at, retired_reason, authorization_id)
+                 VALUES (?1, ?2, ?3, 'retired', ?4, ?5, ?4, ?6, ?7)",
+                params![&id_s, cid_s, location, at, seq, reason, auth],
+            )?;
+        }
+    } else if updated == 0 {
+        let has_retired: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM copies WHERE content = ?1 AND location = ?2 AND state = 'retired')",
+                params![cid_s, location],
+                |r| r.get::<_, i64>(0),
+            )?
+            != 0;
+        if !has_retired {
+            let seed = format!("retire:{seq}:{location}:{cid_s}");
+            let derived = CopyId::deterministic(seed.as_bytes()).to_string();
+            tx.execute(
+                "INSERT INTO copies(copy_id, content, location, state, verified_at, seq, retired_at, retired_reason, authorization_id)
+                 VALUES (?1, ?2, ?3, 'retired', ?4, ?5, ?4, ?6, ?7)",
+                params![&derived, cid_s, location, at, seq, reason, auth],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// One projected `annotation.accepted` or `annotation.rejected` journal row.
@@ -491,7 +627,7 @@ impl Catalog {
             ("occurrences", "ingest, path"),
             ("contents", "id"),
             ("verifications", "seq, content"),
-            ("verification_latest", "content, location"),
+            ("copies", "copy_id"),
             ("capabilities", "location"),
             ("overrides", "seq"),
             ("probes", "content"),
@@ -574,12 +710,13 @@ impl Catalog {
             Ok(())
         };
         let mut st = self.db.prepare_cached(
-            "SELECT content, location, at, ok FROM verification_latest WHERE content = ?1",
+            "SELECT content, location, verified_at, state FROM copies WHERE content = ?1 AND state != 'retired'",
         )?;
         if let Some(cs) = contents {
             for c in cs {
                 let rows = st.query_map([c.to_string()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+                    let state: String = r.get(3)?;
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, state == "verified"))
                 })?;
                 for row in rows {
                     let (content, location, at, ok) = row?;
@@ -587,11 +724,12 @@ impl Catalog {
                 }
             }
         } else {
-            let mut all = self
-                .db
-                .prepare("SELECT content, location, at, ok FROM verification_latest")?;
+            let mut all = self.db.prepare(
+                "SELECT content, location, verified_at, state FROM copies WHERE state != 'retired'",
+            )?;
             let rows = all.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+                let state: String = r.get(3)?;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, state == "verified"))
             })?;
             for row in rows {
                 let (content, location, at, ok) = row?;
@@ -764,24 +902,25 @@ impl Catalog {
     /// Latest verification detail per location for a single content.
     pub fn verifications_for(&self, c: ContentId) -> Result<Vec<VerificationDetailRow>> {
         let mut st = self.db.prepare(
-            "SELECT vl.location, vl.at, vl.ok,
+            "SELECT cp.location, cp.verified_at, cp.state,
                     COALESCE((SELECT v.method FROM verifications v
-                     WHERE v.content = vl.content AND v.location = vl.location AND v.at = vl.at
+                     WHERE v.content = cp.content AND v.location = cp.location AND v.at = cp.verified_at
                      ORDER BY v.seq DESC LIMIT 1),
-                     (SELECT '\"seal-check\"' FROM sweeps s WHERE s.location = vl.location AND s.at = vl.at LIMIT 1)),
+                     (SELECT '\"seal-check\"' FROM sweeps s WHERE s.location = cp.location AND s.at = cp.verified_at LIMIT 1)),
                     COALESCE((SELECT v.uncached FROM verifications v
-                     WHERE v.content = vl.content AND v.location = vl.location AND v.at = vl.at
+                     WHERE v.content = cp.content AND v.location = cp.location AND v.at = cp.verified_at
                      ORDER BY v.seq DESC LIMIT 1),
-                     (SELECT 1 FROM sweeps s WHERE s.location = vl.location AND s.at = vl.at LIMIT 1))
-             FROM verification_latest vl
-             WHERE vl.content = ?1
-             ORDER BY vl.location",
+                     (SELECT 1 FROM sweeps s WHERE s.location = cp.location AND s.at = cp.verified_at LIMIT 1))
+             FROM copies cp
+             WHERE cp.content = ?1 AND cp.state != 'retired'
+             ORDER BY cp.location",
         )?;
         let rows = st.query_map([c.to_string()], |r| {
+            let state: String = r.get(2)?;
             Ok(VerificationDetailRow {
                 location: r.get(0)?,
                 at: r.get(1)?,
-                ok: r.get::<_, i64>(2)? != 0,
+                ok: state == "verified",
                 method: r.get(3)?,
                 uncached: r.get::<_, Option<i64>>(4)?.map(|v| v != 0),
             })
@@ -1070,13 +1209,17 @@ impl Catalog {
     }
 
     /// Latest verification time per content at a location (fixity scheduling).
+    /// Excludes retired physical copies.
     pub fn last_verified(&self, location: &str) -> Result<Vec<(ContentId, Timestamp, bool)>> {
-        let mut st = self.db.prepare("SELECT content, at, ok FROM verification_latest WHERE location = ?1 ORDER BY at, content")?;
+        let mut st = self.db.prepare(
+            "SELECT content, verified_at, state FROM copies WHERE location = ?1 AND state != 'retired' ORDER BY verified_at, content",
+        )?;
         let rows = st.query_map([location], |r| {
+            let state: String = r.get(2)?;
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)? != 0,
+                state == "verified",
             ))
         })?;
         let mut out = Vec::new();
@@ -1089,6 +1232,47 @@ impl Catalog {
                     .map_err(|e: jiff::Error| Error::Invalid(e.to_string()))?,
                 ok,
             ));
+        }
+        Ok(out)
+    }
+
+    /// Physical copy incarnation record for a specific `CopyId`.
+    pub fn copy_by_id(&self, copy_id: CopyId) -> Result<Option<CopyRow>> {
+        self.db
+            .query_row(
+                "SELECT copy_id, content, location, state, generation, verified_at, seq, retired_at, retired_reason, authorization_id
+                 FROM copies WHERE copy_id = ?1",
+                [copy_id.to_string()],
+                row_to_copy,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Active (non-retired) physical copy incarnations for one content across all locations.
+    pub fn active_copies_of(&self, content: ContentId) -> Result<Vec<CopyRow>> {
+        let mut st = self.db.prepare(
+            "SELECT copy_id, content, location, state, generation, verified_at, seq, retired_at, retired_reason, authorization_id
+             FROM copies WHERE content = ?1 AND state != 'retired' ORDER BY location, copy_id",
+        )?;
+        let rows = st.query_map([content.to_string()], row_to_copy)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    /// All copy incarnations (active and retired) for `location`.
+    pub fn copies_at_location(&self, location: &str) -> Result<Vec<CopyRow>> {
+        let mut st = self.db.prepare(
+            "SELECT copy_id, content, location, state, generation, verified_at, seq, retired_at, retired_reason, authorization_id
+             FROM copies WHERE location = ?1 ORDER BY content, seq",
+        )?;
+        let rows = st.query_map([location], row_to_copy)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
         }
         Ok(out)
     }
@@ -1396,45 +1580,168 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
             let p: event::Verification = payload(e)?;
             let at = ts(e.ts);
             let method = json(&p.method)?;
-            let mut hist = tx.prepare_cached(
-                "INSERT OR REPLACE INTO verifications(seq, location, content, at, ok, method, uncached) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            // Reclaim events report that a travel copy was intentionally removed after home
-            // confirmed SafeToFormat without it (or reconciled after an interrupted local
-            // reclaim): remove that location's verification entry by journal sequence so it
-            // stops counting toward protection levels WITHOUT polluting failed-fixity alarms,
-            // even across backward wall-clock adjustments!
-            let is_reclaim = (p.tool.ends_with(" reclaim") || p.tool.ends_with(" reclaim-gone"))
-                && p.ok.is_empty();
-            let mut latest = tx.prepare_cached(
-                "INSERT INTO verification_latest(content, location, at, ok, seq) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, ok = excluded.ok, seq = excluded.seq
-                 WHERE excluded.seq > verification_latest.seq
-                    OR (excluded.seq = verification_latest.seq AND excluded.ok = 0)",
-            )?;
-            let mut del_reclaimed = tx.prepare_cached(
-                "DELETE FROM verification_latest WHERE content = ?1 AND location = ?2 AND seq <= ?3",
-            )?;
             let seq = i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?;
+            let mut hist = tx.prepare_cached(
+                "INSERT OR REPLACE INTO verifications(seq, location, content, at, ok, method, uncached, copy_id, generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            let is_legacy_reclaim = (p.tool.ends_with(" reclaim")
+                || p.tool.ends_with(" reclaim-gone"))
+                && p.ok.is_empty();
+            let copy_id_str = p.copy_id.map(|id| id.to_string());
             for (c, ok) in
                 p.ok.iter()
                     .map(|c| (c, 1))
                     .chain(p.failed.iter().map(|c| (c, 0)))
             {
+                let cid_s = c.to_string();
                 hist.execute(params![
                     seq,
                     p.location,
-                    c.to_string(),
-                    at,
+                    &cid_s,
+                    &at,
                     ok,
-                    method,
-                    i64::from(p.uncached)
+                    &method,
+                    i64::from(p.uncached),
+                    &copy_id_str,
+                    &p.generation,
                 ])?;
-                if is_reclaim && ok == 0 {
-                    del_reclaimed.execute(params![c.to_string(), p.location, seq])?;
-                } else {
-                    latest.execute(params![c.to_string(), p.location, at, ok, seq])?;
+                if is_legacy_reclaim && ok == 0 {
+                    retire_active_copies(
+                        tx,
+                        &cid_s,
+                        &p.location,
+                        &at,
+                        seq,
+                        "reclaim",
+                        None,
+                        p.copy_id,
+                    )?;
+                    continue;
                 }
+                let next_state = if ok == 1 {
+                    CopyState::Verified.as_str()
+                } else {
+                    CopyState::Damaged.as_str()
+                };
+                if let Some(explicit_id) = p.copy_id {
+                    let eid = explicit_id.to_string();
+                    let existing: Option<(String, i64)> = tx
+                        .query_row(
+                            "SELECT state, seq FROM copies WHERE copy_id = ?1",
+                            [&eid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    match existing {
+                        Some((st, prev_seq)) if st == "retired" => {
+                            // I5: a retired physical copy incarnation is terminal and can never
+                            // be reactivated by a delayed report.
+                            let _ = prev_seq;
+                        }
+                        Some((_, prev_seq)) => {
+                            if seq > prev_seq || (seq == prev_seq && ok == 0) {
+                                tx.execute(
+                                    "UPDATE copies SET state = ?2, verified_at = ?3, seq = ?4,
+                                            generation = COALESCE(?5, generation)
+                                     WHERE copy_id = ?1",
+                                    params![&eid, next_state, &at, seq, &p.generation],
+                                )?;
+                            }
+                        }
+                        None => {
+                            let has_retired: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM copies WHERE content = ?1 AND location = ?2 AND state = 'retired')",
+                                    params![&cid_s, &p.location],
+                                    |r| r.get::<_, i64>(0),
+                                )?
+                                != 0;
+                            let has_active: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM copies WHERE content = ?1 AND location = ?2 AND state != 'retired')",
+                                    params![&cid_s, &p.location],
+                                    |r| r.get::<_, i64>(0),
+                                )?
+                                != 0;
+                            if ok == 1
+                                && p.method == event::Method::Copy
+                                && has_retired
+                                && !has_active
+                            {
+                                // Delayed copy report cannot resurrect a retired location without
+                                // fresh cryptographic verification (`Full`/`Drill`/`ReadBack`).
+                                continue;
+                            }
+                            // Supersede any earlier active incarnation at `(content, location)`.
+                            tx.execute(
+                                "UPDATE copies SET state = 'retired', retired_at = ?3, retired_reason = 'superseded'
+                                 WHERE content = ?1 AND location = ?2 AND state != 'retired' AND seq <= ?4",
+                                params![&cid_s, &p.location, &at, seq],
+                            )?;
+                            tx.execute(
+                                "INSERT INTO copies(copy_id, content, location, state, generation, verified_at, seq)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                params![&eid, &cid_s, &p.location, next_state, &p.generation, &at, seq],
+                            )?;
+                        }
+                    }
+                } else {
+                    let active: Option<(String, i64)> = tx
+                        .query_row(
+                            "SELECT copy_id, seq FROM copies WHERE content = ?1 AND location = ?2 AND state != 'retired' ORDER BY seq DESC LIMIT 1",
+                            params![&cid_s, &p.location],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((active_id, prev_seq)) = active {
+                        if seq > prev_seq || (seq == prev_seq && ok == 0) {
+                            tx.execute(
+                                "UPDATE copies SET state = ?2, verified_at = ?3, seq = ?4,
+                                        generation = COALESCE(?5, generation)
+                                 WHERE copy_id = ?1",
+                                params![&active_id, next_state, &at, seq, &p.generation],
+                            )?;
+                        }
+                    } else {
+                        let has_retired: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM copies WHERE content = ?1 AND location = ?2 AND state = 'retired')",
+                                params![&cid_s, &p.location],
+                                |r| r.get::<_, i64>(0),
+                            )?
+                            != 0;
+                        if ok == 1 && p.method == event::Method::Copy && has_retired {
+                            continue;
+                        }
+                        let seed = format!("copy:{seq}:{}:{cid_s}", p.location);
+                        let derived_id = CopyId::deterministic(seed.as_bytes()).to_string();
+                        tx.execute(
+                            "INSERT OR REPLACE INTO copies(copy_id, content, location, state, generation, verified_at, seq)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![&derived_id, &cid_s, &p.location, next_state, &p.generation, &at, seq],
+                        )?;
+                    }
+                }
+            }
+        }
+        kind::COPY_RETIRED => {
+            let p: event::CopyRetired = payload(e)?;
+            let at = ts(e.ts);
+            let seq = i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?;
+            let auth = p.authorization_id.to_string();
+            for rc in &p.copies {
+                let cid_s = rc.content.to_string();
+                retire_active_copies(
+                    tx,
+                    &cid_s,
+                    &p.location,
+                    &at,
+                    seq,
+                    &p.reason,
+                    Some(&auth),
+                    Some(rc.copy_id),
+                )?;
             }
         }
         kind::CAPABILITIES => {
@@ -1585,16 +1892,32 @@ fn apply_in(tx: &Transaction<'_>, e: &Entry) -> Result<()> {
                     json(&p)?
                 ],
             )?;
-            // Never let a stat-only sweep clear an existing fixity failure (`ok = 0`): only a
-            // real cryptographic re-hash (`kind::VERIFIED`) may clear a failed verification!
+            // Never let a stat-only sweep clear an existing fixity failure (`damaged`) or
+            // reactivate a `retired` copy: only renew currently `verified` active copies!
             let sweep_seq = i64::try_from(e.seq).map_err(|_| Error::Invalid("seq".into()))?;
-            let mut latest = tx.prepare_cached(
-                "INSERT INTO verification_latest(content, location, at, ok, seq) VALUES (?1, ?2, ?3, 1, ?4)
-                 ON CONFLICT(content, location) DO UPDATE SET at = excluded.at, seq = excluded.seq
-                 WHERE excluded.seq > verification_latest.seq AND verification_latest.ok = 1",
+            let mut renew = tx.prepare_cached(
+                "UPDATE copies SET verified_at = ?3, seq = ?4
+                 WHERE content = ?1 AND location = ?2 AND state = 'verified' AND seq < ?4",
             )?;
             for c in &covered {
-                latest.execute(params![c.to_string(), p.location, at, sweep_seq])?;
+                let cid_s = c.to_string();
+                let updated = renew.execute(params![&cid_s, &p.location, &at, sweep_seq])?;
+                if updated == 0 {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM copies WHERE content = ?1 AND location = ?2)",
+                        params![&cid_s, &p.location],
+                        |r| r.get::<_, i64>(0),
+                    )? != 0;
+                    if !exists {
+                        let seed = format!("sweep:{sweep_seq}:{}:{cid_s}", p.location);
+                        let derived_id = CopyId::deterministic(seed.as_bytes()).to_string();
+                        tx.execute(
+                            "INSERT INTO copies(copy_id, content, location, state, verified_at, seq)
+                             VALUES (?1, ?2, ?3, 'verified', ?4, ?5)",
+                            params![&derived_id, &cid_s, &p.location, &at, sweep_seq],
+                        )?;
+                    }
+                }
             }
         }
         kind::ANNOTATION_ACCEPTED => {

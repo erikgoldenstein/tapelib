@@ -7149,6 +7149,13 @@
           }
         }
       },
+      "CopyId": {
+        "type": "string",
+        "description": "Copy incarnation ID: 26 Crockford base32 characters",
+        "examples": [
+          "01JEQ4ZK3M9X0000000000000B"
+        ]
+      },
       "CoverageInfo": {
         "type": "object",
         "description": "Explicit timeline coverage recorded on every published `RunManifest`.",
@@ -11145,7 +11152,7 @@
       },
       "Verification": {
         "type": "object",
-        "description": "One batch of verification results at one location (spec §5 `Verification`).",
+        "description": "One batch of verification results at one location (spec §5 `Verification`, ADR 0017).",
         "required": [
           "location",
           "method",
@@ -11154,11 +11161,29 @@
           "uncached"
         ],
         "properties": {
+          "copy_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CopyId",
+                "description": "Optional explicit physical copy incarnation ID this verification examined (ADR 0017)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "failed": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ContentId"
             }
+          },
+          "generation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional immutable replication generation ID this verification examined (ADR 0017)."
           },
           "location": {
             "type": "string"

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::id::{ContentId, IngestId};
+use crate::id::{ContentId, CopyId, IngestId};
 use crate::ingest::{CarrierFacts, Manifest, WalkAccounting};
 use crate::protection::Location;
 
@@ -16,6 +16,8 @@ pub mod kind {
     pub const SEAL: &str = "seal";
     pub const FAILED: &str = "ingest.failed";
     pub const VERIFICATION: &str = "verification";
+    /// Explicit retirement of one or more physical copy incarnations (reclaim, replacement, loss).
+    pub const COPY_RETIRED: &str = "copy.retired";
     pub const CAPABILITIES: &str = "store.capabilities";
     pub const OVERRIDE: &str = "override.format";
     /// A travel-store ingest whose bytes were removed after home reached `SafeToFormat`.
@@ -53,6 +55,7 @@ pub mod kind {
         SEAL,
         FAILED,
         VERIFICATION,
+        COPY_RETIRED,
         CAPABILITIES,
         OVERRIDE,
         RECLAIMED,
@@ -195,7 +198,67 @@ pub fn sweep_digest<'a>(ids: impl IntoIterator<Item = &'a ContentId>) -> String 
     h.finalize().to_hex().to_string()
 }
 
-/// One batch of verification results at one location (spec §5 `Verification`).
+/// Lifecycle state of one physical copy incarnation (ADR 0017).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CopyState {
+    Present,
+    Verified,
+    Suspect,
+    Damaged,
+    Retiring,
+    Retired,
+}
+
+impl CopyState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Verified => "verified",
+            Self::Suspect => "suspect",
+            Self::Damaged => "damaged",
+            Self::Retiring => "retiring",
+            Self::Retired => "retired",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db(s: &str) -> Option<Self> {
+        match s {
+            "present" => Some(Self::Present),
+            "verified" => Some(Self::Verified),
+            "suspect" => Some(Self::Suspect),
+            "damaged" => Some(Self::Damaged),
+            "retiring" => Some(Self::Retiring),
+            "retired" => Some(Self::Retired),
+            _ => None,
+        }
+    }
+}
+
+/// One physical copy incarnation retired by a [`CopyRetired`] event.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredCopy {
+    pub content: ContentId,
+    pub copy_id: CopyId,
+}
+
+/// Durable retirement of physical copy incarnations at one location (`copy.retired`, ADR 0017).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyRetired {
+    pub authorization_id: CopyId,
+    pub location: String,
+    pub copies: Vec<RetiredCopy>,
+    /// Why the copies were retired (`reclaim`, `reclaim-gone`, `replaced`).
+    pub reason: String,
+    pub tool: String,
+}
+
+/// One batch of verification results at one location (spec §5 `Verification`, ADR 0017).
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
@@ -208,6 +271,12 @@ pub struct Verification {
     pub tool: String,
     /// Whether every read bypassed caches (S1.1).
     pub uncached: bool,
+    /// Optional explicit physical copy incarnation ID this verification examined (ADR 0017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_id: Option<CopyId>,
+    /// Optional immutable replication generation ID this verification examined (ADR 0017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
 #[allow(

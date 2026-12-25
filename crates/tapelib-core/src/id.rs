@@ -155,6 +155,62 @@ impl From<IngestId> for String {
     }
 }
 
+/// Durable identity of one physical copy incarnation (or reclaim authorization), formatted as a
+/// time-sortable 26-character Crockford base32 ULID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CopyId(u128);
+
+impl CopyId {
+    /// Mints a fresh unique `CopyId` for the given timestamp.
+    ///
+    /// # Panics
+    /// If the operating system has no random source.
+    #[must_use]
+    pub fn new(at: jiff::Timestamp) -> Self {
+        Self(IngestId::new(at).0)
+    }
+
+    /// Deterministically derives a valid `CopyId` from `seed` (used during catalog replay when
+    /// an event did not specify an explicit `copy_id`, preserving deterministic rebuilds).
+    #[must_use]
+    pub fn deterministic(seed: &[u8]) -> Self {
+        let h = blake3::hash(seed);
+        let mut v = 0u128;
+        for &b in h.as_bytes().iter().take(16) {
+            v = (v << 8) | u128::from(b);
+        }
+        // Clear top 2 bits so the first base32 digit is in `0..=7`, matching valid ULIDs.
+        Self(v & ((1u128 << 126) - 1))
+    }
+}
+
+impl fmt::Display for CopyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        IngestId(self.0).fmt(f)
+    }
+}
+
+impl FromStr for CopyId {
+    type Err = BadContentId;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.parse::<IngestId>()?.0))
+    }
+}
+
+impl TryFrom<String> for CopyId {
+    type Error = BadContentId;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<CopyId> for String {
+    fn from(id: CopyId) -> Self {
+        id.to_string()
+    }
+}
+
 /// Every hash tapelib keeps for one content: BLAKE3 (identity) and XXH64 (ASC MHL interchange).
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -203,4 +259,14 @@ mod openapi {
         }
     }
     impl utoipa::ToSchema for super::IngestId {}
+
+    impl utoipa::PartialSchema for super::CopyId {
+        fn schema() -> RefOr<Schema> {
+            string(
+                "Copy incarnation ID: 26 Crockford base32 characters",
+                "01JEQ4ZK3M9X0000000000000B",
+            )
+        }
+    }
+    impl utoipa::ToSchema for super::CopyId {}
 }

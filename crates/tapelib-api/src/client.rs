@@ -306,6 +306,8 @@ impl Client {
                 failed: vec![],
                 tool: v.tool.clone(),
                 uncached: v.uncached,
+                copy_id: v.copy_id,
+                generation: v.generation.clone(),
             };
             self.post::<_, serde_json::Value>("/v1/verifications", &part)?;
         }
@@ -317,6 +319,8 @@ impl Client {
                 failed: fail_chunk.to_vec(),
                 tool: v.tool.clone(),
                 uncached: v.uncached,
+                copy_id: v.copy_id,
+                generation: v.generation.clone(),
             };
             self.post::<_, serde_json::Value>("/v1/verifications", &part)?;
         }
