@@ -10,7 +10,7 @@
 pub mod config;
 pub mod send;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -61,6 +61,9 @@ struct SyncMap {
     /// travel stores goes home once.
     #[serde(default)]
     by_manifest: BTreeMap<String, String>,
+    /// Travel ingests (`<location>:<ingest_id>`) whose removal has been acknowledged by home.
+    #[serde(default)]
+    reclaimed_acked: BTreeSet<String>,
 }
 
 fn manifest_key(m: &tapelib_core::ingest::Manifest) -> String {
@@ -475,12 +478,69 @@ impl Agent {
     }
 
     /// Removes travel ingests whose home copy is at `SafeToFormat` or better.
+    ///
+    /// Safety ordering:
+    /// 1. First reconciles any already-`reclaimed` travel ingests whose withdrawal was not yet
+    ///    acknowledged by home (recovering from an earlier crash or dropped connection before
+    ///    considering any other travel store).
+    /// 2. For each eligible sealed ingest, withdraws the travel location at home **before**
+    ///    deleting local bytes so a crash or link drop can never leave home counting a deleted copy.
     pub fn reclaim(&self) -> Result<Vec<String>> {
         let home = self
             .home()
             .ok_or_else(|| Error::Other("home is not reachable: nothing is reclaimed".into()))?;
-        let map = self.sync_map();
+        let mut map = self.sync_map();
         let mut out = Vec::new();
+
+        // Pass 1: re-send withdrawals to home for any travel ingest already marked `reclaimed`
+        // whose home acknowledgement was not recorded yet, BEFORE checking any other travel store.
+        for t in &self.cfg.travel {
+            let Ok(a) = self.travel_archive(t) else {
+                continue;
+            };
+            let still_held: BTreeSet<ContentId> = a
+                .catalog()
+                .sealed_contents()?
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect();
+            for r in a
+                .catalog()
+                .ingests()?
+                .into_iter()
+                .filter(|r| r.state == "reclaimed")
+            {
+                let ack_key = format!("{}:{}", t.id, r.id);
+                if map.reclaimed_acked.contains(&ack_key) {
+                    continue;
+                }
+                let Ok(id) = r.id.parse::<IngestId>() else {
+                    continue;
+                };
+                let withdraw: Vec<ContentId> = a
+                    .catalog()
+                    .manifest(id)?
+                    .files
+                    .iter()
+                    .filter_map(|f| f.content)
+                    .filter(|c| !still_held.contains(c))
+                    .collect();
+                if !withdraw.is_empty() {
+                    home.report_verification(&Verification {
+                        location: t.id.clone(),
+                        method: Method::Copy,
+                        ok: vec![],
+                        failed: withdraw,
+                        tool: format!("tapelib-agent {} reclaim-sync", env!("CARGO_PKG_VERSION")),
+                        uncached: true,
+                    })?;
+                }
+                map.reclaimed_acked.insert(ack_key);
+                self.save_sync_map(&map)?;
+            }
+        }
+
+        // Pass 2: withdraw at home FIRST, then reclaim & delete locally.
         for t in &self.cfg.travel {
             let Ok(mut a) = self.travel_archive(t) else {
                 continue;
@@ -501,6 +561,16 @@ impl Agent {
                 let Ok(hid) = h.parse::<IngestId>() else {
                     continue;
                 };
+                let id: IngestId = r.id.parse().map_err(|_| Error::Other("bad id".into()))?;
+                // Check local reference constraints BEFORE withdrawing at home so we never
+                // withdraw an ingest that another sealed ingest in this travel store still needs.
+                if !a.can_reclaim(id)? {
+                    eprintln!(
+                        "tapelib-agent: kept {}: another sealed ingest still references its contents",
+                        r.id
+                    );
+                    continue;
+                }
                 // Ask home for the protection level WITHOUT counting this travel store, so
                 // reclaiming can never drop an ingest below SafeToFormat (e.g. down to 1 copy).
                 let level = home
@@ -510,35 +580,32 @@ impl Agent {
                 if level < Level::SafeToFormat {
                     continue;
                 }
-                let id: IngestId = r.id.parse().map_err(|_| Error::Other("bad id".into()))?;
-                let contents: Vec<ContentId> = a
-                    .catalog()
-                    .manifest(id)?
-                    .files
-                    .iter()
-                    .filter_map(|f| f.content)
-                    .collect();
-                match a.reclaim(id, Some(hid), level) {
-                    Ok(()) => {}
-                    // A later ingest that is not safe yet still needs these contents: keep this one
-                    // for the next reclaim, and go on with the rest.
-                    Err(e @ tapelib_store::Error::StillReferenced(_)) => {
-                        eprintln!("tapelib-agent: kept {}: {e}", r.id);
-                        continue;
+                // Only withdraw contents whose holder in this travel store is `id` (contents held
+                // by an earlier still-sealed ingest remain on this store until that ingest reclaims).
+                let mut withdraw: Vec<ContentId> = Vec::new();
+                for f in a.catalog().manifest(id)?.files {
+                    if let Some(c) = f.content
+                        && a.catalog().holder(c)?.is_some_and(|h| h.ingest == id)
+                        && !withdraw.contains(&c)
+                    {
+                        withdraw.push(c);
                     }
-                    Err(e) => return Err(e.into()),
                 }
-                // Home must stop counting the travel copy BEFORE we proceed to any other travel
-                // store (otherwise a transient reporting failure could let a second travel store
-                // reclaim too, dropping protection down to a single NAS copy).
-                home.report_verification(&Verification {
-                    location: t.id.clone(),
-                    method: Method::Copy,
-                    ok: vec![],
-                    failed: contents,
-                    tool: format!("tapelib-agent {} reclaim", env!("CARGO_PKG_VERSION")),
-                    uncached: true,
-                })?;
+                // Withdraw at home FIRST so a crash or link drop before local deletion is
+                // strictly fail-safe (more real copies exist than home counts, never fewer).
+                if !withdraw.is_empty() {
+                    home.report_verification(&Verification {
+                        location: t.id.clone(),
+                        method: Method::Copy,
+                        ok: vec![],
+                        failed: withdraw,
+                        tool: format!("tapelib-agent {} reclaim", env!("CARGO_PKG_VERSION")),
+                        uncached: true,
+                    })?;
+                }
+                a.reclaim(id, Some(hid), level)?;
+                map.reclaimed_acked.insert(format!("{}:{}", t.id, r.id));
+                self.save_sync_map(&map)?;
                 out.push(format!("{}: {}", t.id, r.id));
             }
         }

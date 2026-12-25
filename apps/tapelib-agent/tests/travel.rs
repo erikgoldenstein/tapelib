@@ -538,3 +538,143 @@ fn sync_does_not_vouch_for_deleted_travel_files() {
     let _ = stop.send(());
     th.join().unwrap();
 }
+
+/// Review 1 #1 (Critical): if a first travel store was already reclaimed locally before home
+/// acknowledged its withdrawal (simulating a crash/disconnect mid-reclaim), a subsequent
+/// `reclaim()` run MUST reconcile that pending withdrawal at home FIRST so it NEVER deletes
+/// the second travel store and leaves only a single copy on the NAS.
+#[test]
+fn interrupted_reclaim_reconciles_home_before_second_travel_store() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("pki");
+    pki::init(&p, "test").unwrap();
+    pki::issue(
+        &p,
+        None,
+        "localhost",
+        &["localhost".into()],
+        &p.join("server"),
+    )
+    .unwrap();
+    pki::issue(&p, Some(Role::Agent), "laptop", &[], &p.join("laptop")).unwrap();
+    pki::issue(&p, Some(Role::Verifier), "replica", &[], &p.join("replica")).unwrap();
+
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let trip = Agent::new(agent_cfg(t.path(), dead_port));
+    trip.ingest(&card(&t.path().join("card1"), 1)).unwrap();
+    trip.ingest(&card(&t.path().join("card2"), 2)).unwrap();
+
+    let cfg = ServerCfg {
+        listen: "127.0.0.1:0".into(),
+        root: t.path().join("nas"),
+        location: LocationCfg {
+            id: "nas".into(),
+            device: "nas".into(),
+            domain: FailureDomain::Home,
+            max_age_days: 7,
+            store: "local".into(),
+        },
+        numcopies: 2,
+        tls: Tls {
+            ca: p.join("ca.pem"),
+            ca_cert: None,
+            ca_key: None,
+            cert: p.join("server.pem"),
+            key: p.join("server.key"),
+            revoked: vec![],
+            revoked_file: None,
+            trusted_proxies: vec![],
+        },
+        immutability: "none".into(),
+        fixity: Fixity {
+            interval_s: 0,
+            ..Fixity::default()
+        },
+        analysis: tapelib_server::config::Analysis {
+            interval_s: 0,
+            ..Default::default()
+        },
+        locations: vec![
+            LocationCfg {
+                id: "laptop/disk".into(),
+                device: "laptop".into(),
+                domain: FailureDomain::Travel,
+                max_age_days: 30,
+                store: "travel".into(),
+            },
+            LocationCfg {
+                id: "laptop/ssd".into(),
+                device: "ssd-1".into(),
+                domain: FailureDomain::Travel,
+                max_age_days: 30,
+                store: "travel".into(),
+            },
+        ],
+    };
+    let archive = tapelib_server::open_archive(&cfg).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let th = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tapelib_server::serve(cfg, archive, tx, async {
+                let _ = stop_rx.await;
+            }))
+            .unwrap();
+    });
+    let port = rx.blocking_recv().unwrap().port();
+    let home = Agent::new(agent_cfg(t.path(), port));
+    home.sync().unwrap();
+
+    // Simulate a crash right after locally reclaiming every ingest on `laptop/disk` BEFORE
+    // home received the withdrawal notification (so home still thinks `laptop/disk` holds copies).
+    {
+        let disk_cfg = &agent_cfg(t.path(), port).travel[0];
+        let mut disk_arch = open_store(disk_cfg);
+        let mut rows: Vec<_> = disk_arch
+            .catalog()
+            .ingests()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.state == "sealed")
+            .collect();
+        rows.sort_by(|a, b| b.id.cmp(&a.id));
+        for r in rows {
+            let id = r.id.parse().unwrap();
+            disk_arch.reclaim(id, None, Level::SafeToFormat).unwrap();
+        }
+    }
+
+    // Now run `reclaim()`: Pass 1 must reconcile `laptop/disk`'s unacknowledged withdrawals at
+    // home FIRST, so `laptop/ssd` is NOT deleted (since NAS + `laptop/ssd` is the last 2 copies).
+    let gone = home.reclaim().unwrap();
+    assert!(
+        gone.is_empty(),
+        "reclaim must NOT delete laptop/ssd after reconciling unacknowledged laptop/disk reclaims: {gone:?}"
+    );
+    let ssd_arch = open_store(&agent_cfg(t.path(), port).travel[1]);
+    let ssd_sealed = ssd_arch
+        .catalog()
+        .ingests()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state == "sealed")
+        .count();
+    assert_eq!(ssd_sealed, 2, "all laptop/ssd copies must be preserved");
+
+    let c = Client::new(
+        &format!("https://localhost:{port}"),
+        &p.join("ca.pem"),
+        &p.join("replica.pem"),
+        &p.join("replica.key"),
+    )
+    .unwrap();
+    for ing in c.ingests().unwrap() {
+        assert_eq!(ing.level, Some(Level::SafeToFormat), "{ing:?}");
+    }
+
+    let _ = stop.send(());
+    th.join().unwrap();
+}

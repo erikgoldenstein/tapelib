@@ -42,8 +42,11 @@ in
         RestartSec = 2;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
-        # The send drop folder (projects are moved to sent/ or rejected/ after sending).
-        ReadWritePaths = [ "/var/lib/tapelib-agent" ] ++ lib.optional (cfg.settings ? send) cfg.settings.send.drop;
+        # The send drop folder and any configured travel store roots (optional `-` prefix lets
+        # removable/unmounted travel paths stay absent at service start without failing the unit).
+        ReadWritePaths = [ "/var/lib/tapelib-agent" ]
+          ++ lib.optional (cfg.settings ? send) cfg.settings.send.drop
+          ++ map (t: "-${t.root}") (cfg.settings.travel or [ ]);
         PrivateTmp = true;
       };
     };
