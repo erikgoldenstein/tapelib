@@ -123,6 +123,9 @@ struct World {
     archive: Option<Archive>,
     /// (location, content) whose bytes changed after the last check of that copy.
     unchecked_damage: BTreeSet<(&'static str, ContentId)>,
+    /// Every home file path that was ever rotted (and its expected content ID), including
+    /// older ingests superseded as holder by a later re-ingest.
+    home_damaged: BTreeMap<PathBuf, ContentId>,
     /// Open (interrupted) ingests and the card each came from.
     pending: BTreeMap<IngestId, usize>,
 }
@@ -148,6 +151,7 @@ impl World {
             clock: Arc::new(FakeClock::new("2025-01-01T00:00:00Z".parse().unwrap())),
             archive: None,
             unchecked_damage: BTreeSet::new(),
+            home_damaged: BTreeMap::new(),
             pending: BTreeMap::new(),
         };
         w.open();
@@ -227,15 +231,32 @@ impl World {
         walk(&root.join("originals"), c, false)
     }
 
+    /// Whether every path tracked for `c` in the disk's own `fixity/hashlist.ids` is intact
+    /// (falling back to `self.disk_path(c)` if no hash list exists on disk yet).
+    fn disk_tracked_intact(&mut self, c: ContentId) -> bool {
+        let Ok(ids) = std::fs::read_to_string(self.disk.join("fixity/hashlist.ids")) else {
+            return Self::intact(&self.disk_path(c), c);
+        };
+        let paths: Vec<_> = tapelib_store::drill::parse_ids(&ids)
+            .into_iter()
+            .filter_map(|(id, rel)| (id == c).then_some(rel))
+            .collect();
+        !paths.is_empty()
+            && paths
+                .iter()
+                .all(|rel| Self::intact(&self.disk.join(rel), c))
+    }
+
     /// The highest level the bytes on disk can support (ages ignored: an upper bound). With
-    /// `tracked_only`, only the copy the archive tracks (its holder path) counts.
+    /// `tracked_only`, only the copy each location actually tracks counts.
     fn supported(&mut self, c: ContentId, tracked_only: bool) -> Level {
         let now = self.now();
         let mut f = Facts::new([home(), disk_location()]);
-        let (h, d) = (self.home_path(c), self.disk_path(c));
-        let (root, disk) = (self.root.clone(), self.disk.clone());
-        for (loc, p, tree) in [(HOME, h, root), (DISK, d, disk)] {
-            let good = Self::intact(&p, c) || (!tracked_only && Self::any_intact(&tree, c));
+        let h = self.home_path(c);
+        let home_good = Self::intact(&h, c) || (!tracked_only && Self::any_intact(&self.root, c));
+        let disk_good =
+            self.disk_tracked_intact(c) || (!tracked_only && Self::any_intact(&self.disk, c));
+        for (loc, good) in [(HOME, home_good), (DISK, disk_good)] {
             if good || self.unchecked_damage.contains(&(loc, c)) {
                 f.record(&protection::Verification {
                     location: loc.into(),
@@ -268,6 +289,9 @@ impl World {
             .set_modified(mtime)
             .unwrap();
         self.unchecked_damage.insert((loc, c));
+        if loc == HOME {
+            self.home_damaged.insert(p.to_owned(), c);
+        }
     }
 
     fn fixity(&mut self) {
@@ -284,10 +308,7 @@ impl World {
     }
 
     fn replicate(&mut self) {
-        let home_healthy = self
-            .sealed()
-            .into_iter()
-            .all(|c| Self::intact(&self.home_path(c), c));
+        let home_healthy = self.home_damaged.iter().all(|(p, c)| Self::intact(p, *c));
         let res = tapelib_store::replicate::replicate(&self.root, &self.disk);
         assert_eq!(
             res.is_ok(),
