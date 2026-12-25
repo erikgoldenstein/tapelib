@@ -4,6 +4,9 @@
 let
   cfg = config.services.tapelib-agent;
   toml = pkgs.formats.toml { };
+  localTravelRoots = lib.filter
+    (r: !(lib.hasPrefix "/mnt/" r || lib.hasPrefix "/media/" r || lib.hasPrefix "/run/media/" r))
+    (map (t: t.root) (cfg.settings.travel or [ ]));
 in
 {
   options.services.tapelib-agent = {
@@ -16,6 +19,10 @@ in
     services.udisks2.enable = true;
     users.users.tapelib-agent = { isSystemUser = true; group = "tapelib-agent"; extraGroups = [ "storage" ]; };
     users.groups.tapelib-agent = { };
+    # Create non-removable local travel roots at boot so ReadWritePaths binds them writable
+    # on first start (removable /mnt, /media, /run/media roots stay optional via `-`).
+    systemd.tmpfiles.rules =
+      map (r: "d ${r} 0750 tapelib-agent tapelib-agent -") localTravelRoots;
     # Mount removable media through UDisks without a session (read-only is enforced by tapelib).
     security.polkit.enable = true;
     security.polkit.extraConfig = ''
