@@ -54,6 +54,17 @@ enum Cmd {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Explicitly declare a content permanently lost so fresh backups of healthy footage can proceed (server stopped).
+    DeclareLoss {
+        #[arg(long)]
+        config: PathBuf,
+        /// Content ID (`blake3-s...`) whose bytes are permanently unrecoverable.
+        #[arg(long)]
+        content: String,
+        /// Human-readable audit reason recorded in the journal.
+        #[arg(long)]
+        reason: String,
+    },
     /// Where a content is, and its protection level (read-only, from the catalog).
     Whereis {
         #[arg(long)]
@@ -412,11 +423,17 @@ fn rebuild(root: &Path, replace: bool) -> R {
     };
     let catalog_dir = root.join("catalog");
     std::fs::create_dir_all(&catalog_dir)?;
+    let author_jdir = if let Some(cg) = tapelib_store::generations::resolve_current(root)? {
+        cg.verify_journal()?;
+        cg.journal_dir()
+    } else {
+        root.join("journal")
+    };
     let live_path = catalog_dir.join("catalog.db");
     let live = Catalog::open(&live_path)?;
     let tmp = tempfile::tempdir_in(&catalog_dir)?;
     let mut fresh = Catalog::open(&tmp.path().join("catalog.db"))?;
-    let n = fresh.catch_up(&root.join("journal"))?;
+    let n = fresh.catch_up(&author_jdir)?;
     let (a, b) = (live.dump()?, fresh.dump()?);
     if a == b {
         println!(
@@ -490,6 +507,21 @@ fn run(cli: Cli) -> R {
             let cfg = server_cfg(&config)?;
             let r = tapelib_server::adopt_sealed_archive(&cfg)?;
             print(&r);
+        }
+        Cmd::DeclareLoss {
+            config,
+            content,
+            reason,
+        } => {
+            let cfg = server_cfg(&config)?;
+            let cid: tapelib_core::id::ContentId = content.parse()?;
+            let mut a = tapelib_server::open_archive(&cfg)?;
+            a.declare_loss(cid, &reason)?;
+            print(&serde_json::json!({
+                "declared_loss": cid.to_string(),
+                "location": cfg.location.id,
+                "reason": reason,
+            }));
         }
         Cmd::Verify { config, all } => {
             let cfg = server_cfg(&config)?;
@@ -590,9 +622,9 @@ fn run(cli: Cli) -> R {
                 || server.is_some()
             {
                 let inv = tapelib_store::drill::resolve_inventory(&from)?;
-                let list = String::from_utf8(inv.b3_bytes)?;
-                let ids = String::from_utf8(inv.ids_bytes)?;
-                tapelib_store::drill::validate_inventory_for_tree(&from, &list, &ids)?;
+                let list = String::from_utf8(inv.b3_bytes.clone())?;
+                let ids = String::from_utf8(inv.ids_bytes.clone())?;
+                tapelib_store::drill::validate_resolved_inventory(&from, &inv, &list, &ids)?;
                 (inv.generation, list, ids)
             } else {
                 let (gen_id, list) = tapelib_store::drill::resolve_b3_list(&from)?;
@@ -1058,17 +1090,21 @@ fn import(cmd: ImportCmd) -> R {
                 "reconciliation.json",
                 &serde_json::to_vec_pretty(&r)?,
             )?;
-            let _ = tapelib_import::finalize_inventory(&source, &state, &records, &items)?;
             print!("{}", r.text());
             if !r.sums_up() {
+                let _ = std::fs::remove_file(state.join(tapelib_import::FINALIZED));
                 return Err("reconciliation does not sum up".into());
             }
             if r.external
                 .as_ref()
                 .is_some_and(|x| !x.differing.is_empty() || !x.missing.is_empty())
             {
+                let _ = std::fs::remove_file(state.join(tapelib_import::FINALIZED));
                 return Err("the source differs from its external listing".into());
             }
+            let _ = tapelib_import::finalize_inventory_with_rules(
+                &source, &state, &records, &items, &rules,
+            )?;
         }
         ImportCmd::Run {
             source,
@@ -1119,6 +1155,7 @@ fn import(cmd: ImportCmd) -> R {
             let fin = tapelib_import::load_finalized(&state).map_err(|e| {
                 format!("Keep the source: finalized inventory invalid or missing ({e}; re-run `tape import inventory`)")
             })?;
+            let source_drift = tapelib_import::verify_source_matches_finalized(&fin)?;
             let rel_inv = tapelib_store::custody::ReleaseInventory {
                 inventory_id: fin.inventory_id.clone(),
                 digest: fin.digest.clone(),
@@ -1136,9 +1173,13 @@ fn import(cmd: ImportCmd) -> R {
                     .collect(),
             };
             let reader = tapelib_store::custody::ArchiveReader::open(&root, local_id, policy)?;
-            let decision = reader
+            let mut decision = reader
                 .custody(jiff::Timestamp::now())
                 .authorize_release(&rel_inv)?;
+            if !source_drift.is_empty() {
+                decision.allowed = false;
+                decision.reasons.extend(source_drift);
+            }
             if decision.allowed {
                 println!(
                     "The source may be deleted: every file is in the archive at SafeToFormat or better (inventory {}).",

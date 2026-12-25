@@ -18,8 +18,9 @@ use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use tapelib_api::Client;
 use tapelib_core::event::{AgentClock, Method, Verification};
-use tapelib_core::id::{ContentId, IngestId};
+use tapelib_core::id::{ContentId, CopyId, IngestId};
 use tapelib_core::protection::{FailureDomain, Level, Location, Policy};
+use tapelib_core::wire::ReclaimBody;
 use tapelib_ingest::Target;
 use tapelib_ports::{NoImmutability, Source, SystemClock};
 use tapelib_store::{Archive, Config as StoreConfig};
@@ -64,6 +65,12 @@ struct SyncMap {
     /// Travel ingests (`<location>:<ingest_id>`) whose removal has been acknowledged by home.
     #[serde(default)]
     reclaimed_acked: BTreeSet<String>,
+    /// Persistent physical copy incarnation IDs (`<location>:<content_id>` → `CopyId`, ADR 0017).
+    #[serde(default)]
+    copy_ids: BTreeMap<String, CopyId>,
+    /// Pending reclaim authorization IDs (`<location>:<ingest_id>` → `CopyId`) for idempotent retries.
+    #[serde(default)]
+    reclaim_auth_ids: BTreeMap<String, CopyId>,
 }
 
 fn manifest_key(m: &tapelib_core::ingest::Manifest) -> String {
@@ -442,33 +449,45 @@ impl Agent {
                 }
                 // Verify travel files on disk uncached before vouching for them to home:
                 // missing or corrupt files must be reported as failed, never silently renewed.
+                // Each `(travel_location, content)` carries a persistent `CopyId` (ADR 0017, I5)
+                // so delayed sync reports can never reactivate a retired travel copy.
                 let unique: std::collections::BTreeSet<ContentId> =
                     contents.iter().copied().collect();
-                let mut ok = Vec::new();
-                let mut failed = Vec::new();
-                let mut uncached = true;
+                let mut map_dirty = false;
+                let mut checks: Vec<(ContentId, CopyId, bool, bool)> = Vec::new();
                 for c in unique {
+                    let ckey = format!("{}:{c}", t.id);
+                    let copy_id = *map.copy_ids.entry(ckey).or_insert_with(|| {
+                        map_dirty = true;
+                        CopyId::new(jiff::Timestamp::now())
+                    });
+                    let mut uncached = true;
                     let verified_ok = a.content_path(c)?.is_some_and(|p| {
                         tapelib_io::hash_uncached(&p).is_ok_and(|r| {
                             uncached &= r.is_guaranteed();
                             r.digests.id == c
                         })
                     });
-                    if verified_ok {
-                        ok.push(c);
-                    } else {
-                        failed.push(c);
-                    }
+                    checks.push((c, copy_id, verified_ok, uncached));
                 }
-                if !ok.is_empty() || !failed.is_empty() {
+                if map_dirty {
+                    self.save_sync_map(&map)?;
+                }
+                let tool = format!("tapelib-agent {}", env!("CARGO_PKG_VERSION"));
+                for (c, copy_id, verified_ok, uncached) in checks {
+                    let (ok, failed) = if verified_ok {
+                        (vec![c], vec![])
+                    } else {
+                        (vec![], vec![c])
+                    };
                     let v = Verification {
                         location: t.id.clone(),
                         method: Method::Full,
                         ok,
                         failed,
-                        tool: format!("tapelib-agent {}", env!("CARGO_PKG_VERSION")),
+                        tool: tool.clone(),
                         uncached,
-                        copy_id: None,
+                        copy_id: Some(copy_id),
                         generation: None,
                     };
                     let _ = a.record_verification(&v);
@@ -528,17 +547,18 @@ impl Agent {
                     .filter(|c| !still_held.contains(c))
                     .collect();
                 if !withdraw.is_empty() {
-                    home.report_verification(&Verification {
+                    home.try_reclaim(&ReclaimBody {
                         location: t.id.clone(),
-                        method: Method::Copy,
-                        ok: vec![],
-                        failed: withdraw,
-                        tool: format!("tapelib-agent {} reclaim-gone", env!("CARGO_PKG_VERSION")),
-                        uncached: true,
-                        copy_id: None,
-                        generation: None,
+                        contents: withdraw.clone(),
+                        authorization_id: map.reclaim_auth_ids.get(&ack_key).copied(),
+                        reason: "reclaim-gone".into(),
+                        tool: format!("tapelib-agent {}", env!("CARGO_PKG_VERSION")),
                     })?;
+                    for c in &withdraw {
+                        map.copy_ids.remove(&format!("{}:{c}", t.id));
+                    }
                 }
+                map.reclaim_auth_ids.remove(&ack_key);
                 map.reclaimed_acked.insert(ack_key);
                 self.save_sync_map(&map)?;
             }
@@ -595,26 +615,34 @@ impl Agent {
                         withdraw.push(c);
                     }
                 }
-                // Atomically check and withdraw at home FIRST so neither a crash/link drop nor
-                // another concurrent agent reclaiming simultaneously can drop any content below
-                // `SafeToFormat`. If home refuses with 409 Conflict, keep the local copy intact.
+                // Atomically check and withdraw at home FIRST via typed `POST /v1/reclaim` so
+                // neither a crash/link drop nor another concurrent agent reclaiming simultaneously
+                // can drop any content below `SafeToFormat`. If home refuses with 409 Conflict,
+                // keep the local copy intact.
+                let ack_key = format!("{}:{}", t.id, r.id);
                 if !withdraw.is_empty() {
-                    let authorized = home.try_reclaim_verification(&Verification {
+                    let auth_id = *map
+                        .reclaim_auth_ids
+                        .entry(ack_key.clone())
+                        .or_insert_with(|| CopyId::new(jiff::Timestamp::now()));
+                    self.save_sync_map(&map)?;
+                    let decision = home.try_reclaim(&ReclaimBody {
                         location: t.id.clone(),
-                        method: Method::Copy,
-                        ok: vec![],
-                        failed: withdraw,
-                        tool: format!("tapelib-agent {} reclaim", env!("CARGO_PKG_VERSION")),
-                        uncached: true,
-                        copy_id: None,
-                        generation: None,
+                        contents: withdraw.clone(),
+                        authorization_id: Some(auth_id),
+                        reason: "reclaim".into(),
+                        tool: format!("tapelib-agent {}", env!("CARGO_PKG_VERSION")),
                     })?;
-                    if !authorized {
+                    if decision.is_none() {
                         continue;
                     }
                 }
                 a.reclaim(id, Some(hid), level)?;
-                map.reclaimed_acked.insert(format!("{}:{}", t.id, r.id));
+                for c in &withdraw {
+                    map.copy_ids.remove(&format!("{}:{c}", t.id));
+                }
+                map.reclaim_auth_ids.remove(&ack_key);
+                map.reclaimed_acked.insert(ack_key);
                 self.save_sync_map(&map)?;
                 out.push(format!("{}: {}", t.id, r.id));
             }

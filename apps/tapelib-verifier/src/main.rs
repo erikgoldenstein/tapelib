@@ -14,7 +14,7 @@ use clap::Parser;
 use tapelib_api::Client;
 use tapelib_core::event::{Method, Verification};
 use tapelib_store::drill::{
-    failed_ids, restore_drill_offset, validate_inventory_for_tree, verify_tree_batched,
+    failed_ids, restore_drill_offset, validate_resolved_inventory, verify_tree_batched,
 };
 
 #[derive(Parser)]
@@ -80,9 +80,9 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             .into());
         }
     }
-    let list = String::from_utf8(inv.b3_bytes)?;
-    let ids = String::from_utf8(inv.ids_bytes)?;
-    validate_inventory_for_tree(&cli.tree, &list, &ids)?;
+    let list = String::from_utf8(inv.b3_bytes.clone())?;
+    let ids = String::from_utf8(inv.ids_bytes.clone())?;
+    validate_resolved_inventory(&cli.tree, &inv, &list, &ids)?;
     let c = Client::new(&cli.server, &cli.ca, &cli.cert, &cli.key)?;
     let tool = format!("tapelib-verifier {}", env!("CARGO_PKG_VERSION"));
     let sample = cli.sample.max(1);

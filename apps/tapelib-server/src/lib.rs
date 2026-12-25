@@ -461,6 +461,9 @@ impl From<Error> for ApiFailure {
             Error::WrongState { .. } => api_err(StatusCode::CONFLICT, "wrong-state", e),
             Error::UnsafeReclaim { .. } => api_err(StatusCode::CONFLICT, "unsafe-reclaim", e),
             Error::CopyRetired { .. } => api_err(StatusCode::CONFLICT, "copy-retired", e),
+            Error::StaleVerification { .. } => {
+                api_err(StatusCode::CONFLICT, "stale-verification", e)
+            }
             Error::UnknownIngest(_) => api_err(StatusCode::NOT_FOUND, "not-found", e),
             Error::BadPath(_) | Error::Mismatch { .. } => {
                 api_err(StatusCode::BAD_REQUEST, "bad-request", e)
@@ -734,6 +737,7 @@ fn api() -> (Router<AppState>, utoipa::openapi::OpenApi) {
                 .routes(routes!(verify))
                 .routes(routes!(have))
                 .routes(routes!(verifications))
+                .routes(routes!(reclaim))
                 .routes(routes!(checkout, checkout_post))
                 .routes(routes!(send_project, projects))
                 .layer(axum::extract::DefaultBodyLimit::max(64 << 20)),
@@ -1337,6 +1341,60 @@ async fn verifications(
     })
     .await?;
     Ok(Json(serde_json::json!({})))
+}
+
+#[utoipa::path(post, path = "/v1/reclaim", tag = "custody", request_body = tapelib_core::wire::ReclaimBody, responses((status = 200, body = tapelib_core::wire::ReclaimResponse), (status = "default", description = "Error", body = ApiError)))]
+async fn reclaim(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Json(req): Json<tapelib_core::wire::ReclaimBody>,
+) -> ApiResult<tapelib_core::wire::ReclaimResponse> {
+    let own = req.location == peer.name || req.location.starts_with(&format!("{}/", peer.name));
+    if peer.role != Role::Admin && !own {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("{} may not reclaim location {}", peer.name, req.location),
+        ));
+    }
+    let decision = with_archive(&st, move |a| {
+        if !a
+            .catalog()
+            .locations()
+            .map_err(Error::from)?
+            .iter()
+            .any(|l| l.id == req.location)
+        {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "bad-request",
+                format!("unknown location {}", req.location),
+            ));
+        }
+        let d = if req.reason == "reclaim-gone" {
+            tapelib_store::custody::reconcile_gone(a, &req.location, &req.contents, &req.tool)?
+        } else {
+            tapelib_store::custody::authorize_reclaim(
+                a,
+                tapelib_store::custody::ReclaimRequest {
+                    location: req.location,
+                    contents: req.contents,
+                    authorization_id: req.authorization_id,
+                    reason: req.reason,
+                    tool: req.tool,
+                },
+            )?
+        };
+        Ok(tapelib_core::wire::ReclaimResponse {
+            authorization_id: d.authorization_id,
+            location: d.location,
+            retired: d.retired,
+            already_retired: d.already_retired,
+            remaining_level: d.remaining_level,
+        })
+    })
+    .await?;
+    Ok(Json(decision))
 }
 
 #[utoipa::path(get, path = "/v1/hashlist", tag = "custody", responses((status = 200, description = "b3sum list of every original", content_type = "text/plain", body = String), (status = "default", description = "Error", body = ApiError)))]

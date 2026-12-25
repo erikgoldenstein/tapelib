@@ -74,6 +74,8 @@ pub const WRITES: &[(&str, &str, &[Role])] = &[
     ("POST", "/v1/projects", &[Agent]),
     ("POST", "/v1/proposals/{id}/accept", &[]),
     ("POST", "/v1/proposals/{id}/reject", &[]),
+    // Agents only for their own locations (checked in the handler).
+    ("POST", "/v1/reclaim", &[Agent]),
     ("POST", "/v1/renders/{id}", &[Worker]),
     ("PUT", "/v1/renders/{id}", &[Worker]),
     ("POST", "/v1/renders/{id}/fail", &[Worker]),

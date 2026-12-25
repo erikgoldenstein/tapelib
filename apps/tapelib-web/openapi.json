@@ -3924,6 +3924,45 @@
         }
       }
     },
+    "/v1/reclaim": {
+      "post": {
+        "tags": [
+          "custody"
+        ],
+        "operationId": "reclaim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReclaimBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReclaimResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/renders/failures": {
       "get": {
         "tags": [
@@ -9196,6 +9235,74 @@
           }
         }
       },
+      "ReclaimBody": {
+        "type": "object",
+        "description": "Request body for `POST /v1/reclaim` (typed voluntary travel-copy retirement, ADR 0017).",
+        "required": [
+          "location",
+          "contents",
+          "tool"
+        ],
+        "properties": {
+          "authorization_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CopyId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "contents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentId"
+            }
+          },
+          "location": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "`\"reclaim\"` (check policy first) or `\"reclaim-gone\"` (already deleted locally)."
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "ReclaimResponse": {
+        "type": "object",
+        "description": "Response body for `POST /v1/reclaim`.",
+        "required": [
+          "authorization_id",
+          "location",
+          "retired",
+          "already_retired",
+          "remaining_level"
+        ],
+        "properties": {
+          "already_retired": {
+            "type": "boolean"
+          },
+          "authorization_id": {
+            "$ref": "#/components/schemas/CopyId"
+          },
+          "location": {
+            "type": "string"
+          },
+          "remaining_level": {
+            "$ref": "#/components/schemas/Level"
+          },
+          "retired": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetiredCopy"
+            }
+          }
+        }
+      },
       "RedeemReq": {
         "type": "object",
         "description": "`POST /v1/enroll/redeem` request body.",
@@ -9415,6 +9522,22 @@
           },
           "rule_id": {
             "type": "string"
+          }
+        }
+      },
+      "RetiredCopy": {
+        "type": "object",
+        "description": "One physical copy incarnation retired by a [`CopyRetired`] event.",
+        "required": [
+          "content",
+          "copy_id"
+        ],
+        "properties": {
+          "content": {
+            "$ref": "#/components/schemas/ContentId"
+          },
+          "copy_id": {
+            "$ref": "#/components/schemas/CopyId"
           }
         }
       },

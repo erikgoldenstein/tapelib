@@ -327,6 +327,29 @@ impl Client {
         Ok(())
     }
 
+    /// Typed voluntary travel-copy retirement (`POST /v1/reclaim`, ADR 0017).
+    /// Returns `Ok(Some(decision))` when authorized (or idempotently already retired), or
+    /// `Ok(None)` if home refused with `409 Conflict` because removing this copy would drop a
+    /// content below `SafeToFormat`.
+    pub fn try_reclaim(
+        &self,
+        req: &tapelib_core::wire::ReclaimBody,
+    ) -> Result<Option<tapelib_core::wire::ReclaimResponse>> {
+        let r = self
+            .http
+            .post(self.url("/v1/reclaim"))
+            .json(req)
+            .send()
+            .map_err(err)?;
+        if r.status() == StatusCode::CONFLICT {
+            return Ok(None);
+        }
+        let resp = Self::check(r)?
+            .json::<tapelib_core::wire::ReclaimResponse>()
+            .map_err(err)?;
+        Ok(Some(resp))
+    }
+
     /// Requests atomic voluntary travel-copy withdrawal at home (`POST /v1/verifications` with a
     /// `... reclaim` tool). Returns `Ok(true)` if home authorized and recorded the withdrawal
     /// (including idempotent retries), `Ok(false)` if home refused with `409 Conflict` because
