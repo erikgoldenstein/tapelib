@@ -138,6 +138,8 @@ fn a_damaged_copy_is_not_had_and_gets_sent_again() {
         failed: vec![c],
         tool: "test".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     })
     .unwrap();
     assert!(
@@ -974,6 +976,8 @@ fn daily_seal_check_never_erases_existing_fixity_failure() {
         failed: vec![c],
         tool: "test-bitrot".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     })
     .unwrap();
     let before = a.catalog().last_verified(&loc).unwrap();
@@ -1027,6 +1031,8 @@ fn reclaim_verification_removes_travel_copy_without_incrementing_failed_metric()
         failed: vec![],
         tool: "tapelib-agent 0.0.0".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     })
     .unwrap();
     assert_eq!(a.catalog().last_verified("laptop-ssd").unwrap().len(), 1);
@@ -1039,6 +1045,8 @@ fn reclaim_verification_removes_travel_copy_without_incrementing_failed_metric()
         failed: vec![c],
         tool: "tapelib-agent 0.0.0 reclaim".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     })
     .unwrap();
     assert!(

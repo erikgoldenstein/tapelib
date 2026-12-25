@@ -195,6 +195,8 @@ fn agent_ingests_over_mtls_and_roles_hold() {
             failed: vec![],
             tool: "t".into(),
             uncached: true,
+            copy_id: None,
+            generation: None,
         })
         .unwrap();
     assert_eq!(
@@ -210,6 +212,8 @@ fn agent_ingests_over_mtls_and_roles_hold() {
         failed: vec![],
         tool: "t".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     });
     assert!(e.is_err(), "an agent cannot report for the replica");
     agent
@@ -220,6 +224,8 @@ fn agent_ingests_over_mtls_and_roles_hold() {
             failed: vec![],
             tool: "t".into(),
             uncached: true,
+            copy_id: None,
+            generation: None,
         })
         .unwrap();
     assert!(agent.delete(&format!("/v1/contents/{}", ids[0])).is_err());
@@ -233,7 +239,9 @@ fn agent_ingests_over_mtls_and_roles_hold() {
                 ok: vec![],
                 failed: vec![],
                 tool: "t".into(),
-                uncached: true
+                uncached: true,
+                copy_id: None,
+                generation: None,
             })
             .is_err()
     );
@@ -802,6 +810,8 @@ fn large_verifications_and_project_uploads_succeed() {
         failed: vec![],
         tool: "test".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     };
     verifier.report_verification(&v).unwrap();
     verifier

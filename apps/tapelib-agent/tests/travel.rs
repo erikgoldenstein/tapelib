@@ -189,6 +189,8 @@ fn travel_then_sync_then_reclaim() {
         failed: vec![],
         tool: "t".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     })
     .unwrap();
     let reclaimed = home.reclaim().unwrap();

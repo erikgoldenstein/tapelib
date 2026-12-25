@@ -1748,6 +1748,8 @@ fn round2_b2_missing_home_lowers_protection_level_and_metrics() {
         ok: vec![c],
         failed: vec![],
         method: Method::Full,
+        copy_id: None,
+        generation: None,
     })
     .unwrap();
     let m = a.catalog().manifest(s.ingest).unwrap();
@@ -2181,6 +2183,8 @@ fn round3_1a_missing_payload_drops_level_and_have_list_and_reimport_recovers() {
         failed: vec![],
         tool: "test".into(),
         uncached: true,
+        copy_id: None,
+        generation: None,
     })
     .unwrap();
     let m = a.catalog().manifest(s.ingest).unwrap();
@@ -2258,6 +2262,8 @@ fn round3_1b_atomic_reclaim_refuses_second_concurrent_agent_and_is_idempotent() 
             failed: vec![],
             tool: "test".into(),
             uncached: true,
+            copy_id: None,
+            generation: None,
         })
         .unwrap();
     }
@@ -2333,6 +2339,8 @@ fn round3_1c_clock_rollback_never_resurrects_failed_or_withdrawn_copies() {
             failed: vec![],
             tool: "review".into(),
             uncached: true,
+            copy_id: None,
+            generation: None,
         })
         .unwrap();
     }
@@ -2352,6 +2360,8 @@ fn round3_1c_clock_rollback_never_resurrects_failed_or_withdrawn_copies() {
             failed: vec![c],
             tool: tool.into(),
             uncached: true,
+            copy_id: None,
+            generation: None,
         })
         .unwrap();
     }
@@ -2463,8 +2473,8 @@ fn round3_2b_replicate_skips_damaged_ingest_and_copies_healthy_ones() {
     fs::set_permissions(&bad_path, perms).unwrap();
     fs::write(&bad_path, b"corrupted").unwrap();
 
-    // Replicate to a fresh target: MUST copy healthy card 2, skip damaged card 1 (naming it),
-    // and NOT publish `SEALED` for damaged card 1.
+    // Normal transactional `replicate` MUST abort without publishing unindexed ingests into
+    // `dst/originals/` (I2, I3), naming the damaged ingest and file.
     let dst = t.path().join("backup");
     let err = replicate(&root, &dst).unwrap_err();
     let msg = err.to_string();
@@ -2481,11 +2491,22 @@ fn round3_2b_replicate_skips_damaged_ingest_and_copies_healthy_ones() {
         "damaged ingest must NOT be published as SEALED"
     );
     assert!(
-        dst.join("originals").join(&s2.dir).join("SEALED").is_file(),
-        "healthy ingest MUST still be copied and sealed on backup"
+        !dst.join("CURRENT").exists(),
+        "failed replication must NOT publish CURRENT"
     );
 
-    // Salvaging `dst` via `adopt_sealed` recovers healthy card 2 cleanly!
+    // Explicit `salvage` (ADR 0017 / I11) rescues healthy card 2 into `salvage/originals/`
+    // without touching `CURRENT` or `originals/`, and `adopt_sealed` adopts it cleanly!
+    let salv = tapelib_store::replicate::salvage(&root, &dst).unwrap();
+    assert_eq!(salv.salvaged, vec![s2.dir.clone()]);
+    assert_eq!(salv.skipped.len(), 1);
+    assert!(
+        dst.join("salvage/originals")
+            .join(&s2.dir)
+            .join("SEALED")
+            .is_file(),
+        "salvage must write healthy ingest under salvage/originals/"
+    );
     let adopted =
         Archive::adopt_sealed(cfg(&dst), Box::new(NoImmutability), Arc::new(SystemClock)).unwrap();
     assert_eq!(adopted.adopted.len(), 1);

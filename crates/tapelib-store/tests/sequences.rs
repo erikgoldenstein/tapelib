@@ -340,6 +340,10 @@ impl World {
         };
         let r = tapelib_store::drill::verify_tree(&self.disk, &list, 1);
         let failed = tapelib_store::drill::failed_ids(&ids, &r);
+        let gen_id = tapelib_store::generations::resolve_current(&self.disk)
+            .ok()
+            .flatten()
+            .map(|g| g.manifest.id);
         self.a()
             .record_verification(&Verification {
                 location: DISK.into(),
@@ -348,6 +352,8 @@ impl World {
                 failed,
                 tool: "test-verifier".into(),
                 uncached: true,
+                copy_id: None,
+                generation: gen_id,
             })
             .unwrap();
         for (c, _) in tapelib_store::drill::parse_ids(&ids) {
@@ -513,4 +519,59 @@ proptest! {
         // Every sequence ends with an audit: what the archive says equals the bytes.
         w.apply(&Op::Audit);
     }
+}
+
+/// Deterministic replay of the randomized `b1db527` review sequence (crash + rot + replicate + rot + audit).
+#[test]
+fn review_replay_partial_replicate_preserves_audit_invariant() {
+    let ops = [
+        Op::Crash {
+            card: 0,
+            failpoint: 1,
+            resume: false,
+        },
+        Op::Rot {
+            on_disk: false,
+            k: 0,
+        },
+        Op::Ingest(1),
+        Op::Replicate,
+        Op::Rot {
+            on_disk: true,
+            k: 7_903_516_162_280_114_030,
+        },
+    ];
+    let mut w = World::new();
+    for (i, op) in ops.iter().enumerate() {
+        w.apply(op);
+        w.check(&ops[..=i]);
+    }
+    w.apply(&Op::Audit);
+    w.check(&ops);
+}
+
+/// Deterministic shorter sequence without crash: ingest 0, rot home, ingest 1, failed replicate,
+/// rot disk, full audit. Verifies I2/I3 transactional replication never leaves unindexed files.
+#[test]
+fn review_shorter_partial_replicate_preserves_audit_invariant() {
+    let ops = [
+        Op::Ingest(0),
+        Op::Rot {
+            on_disk: false,
+            k: 0,
+        },
+        Op::Ingest(1),
+        Op::Replicate,
+        Op::Rot {
+            on_disk: true,
+            k: 7_903_516_162_280_114_030,
+        },
+    ];
+    let mut w = World::new();
+    for (i, op) in ops.iter().enumerate() {
+        w.apply(op);
+        w.check(&ops[..=i]);
+    }
+    w.apply(&Op::Audit);
+    w.check(&ops);
 }
