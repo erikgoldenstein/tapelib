@@ -13,7 +13,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use tapelib_api::Client;
 use tapelib_core::event::{Method, Verification};
-use tapelib_store::drill::{failed_ids, restore_drill_offset, verify_tree_batched};
+use tapelib_store::drill::{
+    failed_ids, restore_drill_offset, validate_inventory, verify_tree_batched,
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -71,6 +73,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 .map_err(|e| format!("{f}: signature check failed: {e}"))?;
         }
     }
+    validate_inventory(&list, &ids)?;
     let c = Client::new(&cli.server, &cli.ca, &cli.cert, &cli.key)?;
     let tool = format!("tapelib-verifier {}", env!("CARGO_PKG_VERSION"));
     let sample = cli.sample.max(1);

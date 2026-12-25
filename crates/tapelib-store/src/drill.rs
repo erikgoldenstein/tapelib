@@ -13,6 +13,124 @@ use serde::{Deserialize, Serialize};
 use tapelib_core::id::ContentId;
 use tapelib_io::hash_uncached;
 
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Strictly parses a `b3sum` list into `(hex, raw_path_bytes)`. Every non-empty line MUST have
+/// a valid 64-hex digest, two spaces, and a non-empty path; any malformed line returns `Err`.
+pub fn parse_b3sum_strict(list: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for (idx, line) in list.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let (esc, rest) = line.strip_prefix('\\').map_or((false, line), |r| (true, r));
+        let Some((hex, path)) = rest.split_once("  ") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed hashlist.b3 line {}: missing separator", idx + 1),
+            ));
+        };
+        if !is_hex64(hex) || path.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "malformed hashlist.b3 line {}: invalid digest or path",
+                    idx + 1
+                ),
+            ));
+        }
+        let path_bytes = if esc {
+            unescape_bytes(path)
+        } else {
+            path.as_bytes().to_vec()
+        };
+        out.push((hex.to_ascii_lowercase(), path_bytes));
+    }
+    Ok(out)
+}
+
+/// Strictly parses `fixity/hashlist.ids` into `(ContentId, raw_path_bytes)`.
+pub fn parse_ids_strict(ids: &str) -> std::io::Result<Vec<(ContentId, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for (idx, line) in ids.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((cid_s, path)) = line.split_once("  ") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed hashlist.ids line {}: missing separator", idx + 1),
+            ));
+        };
+        let cid: ContentId = cid_s.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "malformed hashlist.ids line {}: invalid content ID",
+                    idx + 1
+                ),
+            )
+        })?;
+        if path.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed hashlist.ids line {}: empty path", idx + 1),
+            ));
+        }
+        out.push((cid, unescape_bytes(path)));
+    }
+    Ok(out)
+}
+
+/// Validates that `hashlist.b3` and `hashlist.ids` are both well-formed and have an exact
+/// 1-to-1 path and digest correspondence before any verification or reporting begins.
+pub fn validate_inventory(list: &str, ids: &str) -> std::io::Result<usize> {
+    let b3 = parse_b3sum_strict(list)?;
+    let id_rows = parse_ids_strict(ids)?;
+    if b3.len() != id_rows.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "inconsistent verification inventory: hashlist.b3 has {} entries, hashlist.ids has {}",
+                b3.len(),
+                id_rows.len()
+            ),
+        ));
+    }
+    let mut id_map: BTreeMap<Vec<u8>, ContentId> = BTreeMap::new();
+    for (cid, path) in id_rows {
+        if id_map.insert(path, cid).is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "inconsistent verification inventory: duplicate path in hashlist.ids",
+            ));
+        }
+    }
+    for (hex, path) in &b3 {
+        let Some(cid) = id_map.get(path) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "inconsistent verification inventory: path {} missing from hashlist.ids",
+                    String::from_utf8_lossy(path)
+                ),
+            ));
+        };
+        if blake3::Hash::from_bytes(cid.blake3).to_hex().as_str() != hex {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "inconsistent verification inventory: digest mismatch for {}",
+                    String::from_utf8_lossy(path)
+                ),
+            ));
+        }
+    }
+    Ok(b3.len())
+}
+
 /// One line of a `b3sum` list: `(hex, raw_path_bytes)`, losslessly reversing `\\`, `\n`, `\r`,
 /// and `\xHH` escapes on leading-`\` lines so arbitrary non-UTF-8 Unix filenames round-trip.
 #[must_use]
@@ -59,6 +177,9 @@ pub struct DrillReport {
     pub bytes: u64,
     /// Paths whose restored bytes differ from the list, or that could not be restored.
     pub failed: Vec<String>,
+    /// Exact raw path bytes for each failed entry (lossless for non-UTF-8 and colon filenames).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_paths: Vec<Vec<u8>>,
     /// Content IDs of every file restored and verified.
     pub ok: Vec<ContentId>,
     /// True iff every restored/verified file was hashed with a guaranteed uncached read.
@@ -89,6 +210,7 @@ pub fn restore_drill_offset(
 ) -> std::io::Result<DrillReport> {
     let sample = sample.max(1);
     let offset = sample_offset % sample;
+    let entries = parse_b3sum_strict(list)?;
     let mut r = DrillReport {
         source: tree.display().to_string(),
         uncached: true,
@@ -96,7 +218,7 @@ pub fn restore_drill_offset(
     };
     let mut seen_ok = BTreeSet::new();
     let mut failed_hexes = BTreeSet::new();
-    for (hex, path_bytes) in parse_b3sum_bytes(list) {
+    for (hex, path_bytes) in entries {
         if sample > 1 && content_bucket(&hex, sample) != offset {
             continue;
         }
@@ -126,10 +248,12 @@ pub fn restore_drill_offset(
             Ok(_) => {
                 failed_hexes.insert(hex);
                 r.failed.push(format!("{disp}: restored bytes differ"));
+                r.failed_paths.push(path_bytes);
             }
             Err(e) => {
                 failed_hexes.insert(hex);
                 r.failed.push(format!("{disp}: {e}"));
+                r.failed_paths.push(path_bytes);
             }
         }
     }
@@ -152,11 +276,18 @@ pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
         uncached: true,
         ..DrillReport::default()
     };
+    let entries = match parse_b3sum_strict(list) {
+        Ok(e) => e,
+        Err(e) => {
+            r.failed.push(e.to_string());
+            return r;
+        }
+    };
     let mut seen_ok = BTreeSet::new();
     let mut failed_hexes = BTreeSet::new();
     let mut inode_cache: BTreeMap<(u64, u64), std::result::Result<(ContentId, bool), String>> =
         BTreeMap::new();
-    for (hex, path_bytes) in parse_b3sum_bytes(list) {
+    for (hex, path_bytes) in entries {
         if sample > 1 && content_bucket(&hex, sample) != 0 {
             continue;
         }
@@ -193,10 +324,12 @@ pub fn verify_tree(tree: &Path, list: &str, sample: usize) -> DrillReport {
             Ok(_) => {
                 failed_hexes.insert(hex);
                 r.failed.push(format!("{disp}: bytes differ"));
+                r.failed_paths.push(path_bytes);
             }
             Err(e) => {
                 failed_hexes.insert(hex);
                 r.failed.push(format!("{disp}: {e}"));
+                r.failed_paths.push(path_bytes);
             }
         }
     }
@@ -341,6 +474,7 @@ pub fn verify_tree_batched<E>(
             }
             Ok(_) => {
                 r.failed.push(format!("{disp}: bytes differ"));
+                r.failed_paths.push(path_bytes);
                 failed_hexes.insert(hex);
                 if let Some(cid) = expected_cid {
                     failed_cids.insert(cid);
@@ -351,6 +485,7 @@ pub fn verify_tree_batched<E>(
             }
             Err(e) => {
                 r.failed.push(format!("{disp}: {e}"));
+                r.failed_paths.push(path_bytes);
                 failed_hexes.insert(hex);
                 if let Some(cid) = expected_cid {
                     failed_cids.insert(cid);
@@ -446,9 +581,19 @@ pub fn parse_ids(ids: &str) -> Vec<(ContentId, String)> {
         .collect()
 }
 
-/// Content IDs of the failed paths of a report.
+/// Content IDs of the failed paths of a report. Matches exact raw path bytes when available
+/// (`DrillReport::failed_paths`), preventing collisions between distinct non-UTF-8 or colon paths.
 #[must_use]
 pub fn failed_ids(ids: &str, r: &DrillReport) -> Vec<ContentId> {
+    if !r.failed_paths.is_empty() {
+        let failed_set: BTreeSet<&[u8]> = r.failed_paths.iter().map(Vec::as_slice).collect();
+        let mut seen = BTreeSet::new();
+        return parse_ids_bytes(ids)
+            .into_iter()
+            .filter(|(_, p)| failed_set.contains(p.as_slice()))
+            .filter_map(|(c, _)| seen.insert(c).then_some(c))
+            .collect();
+    }
     parse_ids(ids)
         .into_iter()
         .filter(|(_, p)| {

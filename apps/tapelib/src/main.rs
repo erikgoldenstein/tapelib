@@ -389,9 +389,11 @@ fn server_cfg(p: &Path) -> Result<tapelib_server::Config, Box<dyn std::error::Er
 }
 
 fn rebuild(root: &Path, replace: bool) -> R {
-    let live_path = root.join("catalog/catalog.db");
+    let catalog_dir = root.join("catalog");
+    std::fs::create_dir_all(&catalog_dir)?;
+    let live_path = catalog_dir.join("catalog.db");
     let live = Catalog::open(&live_path)?;
-    let tmp = tempfile::tempdir_in(root.join("catalog"))?;
+    let tmp = tempfile::tempdir_in(&catalog_dir)?;
     let mut fresh = Catalog::open(&tmp.path().join("catalog.db"))?;
     let n = fresh.catch_up(&root.join("journal"))?;
     let (a, b) = (live.dump()?, fresh.dump()?);
@@ -516,7 +518,14 @@ fn run(cli: Cli) -> R {
             identity,
         } => {
             let list = std::fs::read_to_string(from.join("fixity/hashlist.b3"))?;
-            let ids = std::fs::read_to_string(from.join("fixity/hashlist.ids")).unwrap_or_default();
+            let ids_path = from.join("fixity/hashlist.ids");
+            let ids = if ids_path.exists() || server.is_some() {
+                let ids = std::fs::read_to_string(&ids_path)?;
+                tapelib_store::drill::validate_inventory(&list, &ids)?;
+                ids
+            } else {
+                String::new()
+            };
             let tmp;
             let scratch = if let Some(t) = to {
                 t
