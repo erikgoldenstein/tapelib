@@ -483,9 +483,17 @@ impl Journal {
             payload: &raw,
             prev: &self.last_hash,
         })?;
-        // Never move back to an earlier file when the clock steps back: order is by file name.
+        // Never move back to an earlier file when the clock steps back (even across restarts
+        // where `last_ts` was the entry's own timestamp rather than the last file's date):
+        // replay order is strictly by `YYYY/YYYY-MM-DD.jsonl` path.
         let file_ts = self.last_ts.map_or(ts, |l| l.max(ts));
-        let path = file_for(&self.dir, file_ts);
+        let candidate = file_for(&self.dir, file_ts);
+        let path = match self.last_pos.as_ref().map(|p| p.file.as_str()) {
+            Some(last_file) if rel(&self.dir, &candidate).as_str() < last_file => {
+                self.dir.join(last_file)
+            }
+            _ => candidate,
+        };
         let file = self.file(&path)?;
         let mut buf = line.clone().into_bytes();
         buf.push(b'\n');

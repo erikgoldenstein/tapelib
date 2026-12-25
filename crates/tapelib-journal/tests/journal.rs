@@ -358,6 +358,38 @@ fn a_checkpoint_that_does_not_match_is_refused_and_verify_upto_finds_old_damage(
     ));
 }
 
+/// Review 1 #2: clock step backward followed by a restart must NEVER write a new entry into an
+/// earlier-dated journal file than the last file written (which would break seq ordering on reopen).
+#[test]
+fn clock_step_back_across_restart_keeps_monotonic_file_order() {
+    let d = tempfile::tempdir().unwrap();
+    {
+        let (mut j, _) = Journal::open(d.path()).unwrap();
+        j.append_at(ts("2027-01-02T00:00:01Z"), "t", "k", &json!({"n": 1}))
+            .unwrap();
+        // Clock steps backward to an earlier date while still running: stays in 2027-01-02.jsonl.
+        j.append_at(ts("2027-01-01T12:00:00Z"), "t", "k", &json!({"n": 2}))
+            .unwrap();
+    }
+    // Restart: the reopened journal must remember the last FILE's path (2027-01-02.jsonl),
+    // not just entry #2's earlier timestamp (2027-01-01).
+    {
+        let (mut j, rec) = Journal::open(d.path()).unwrap();
+        assert_eq!(rec.entries, 2);
+        j.append_at(ts("2027-01-01T12:05:00Z"), "t", "k", &json!({"n": 3}))
+            .unwrap();
+    }
+    // Reopening again must succeed cleanly with seq 1, 2, 3 all in 2027-01-02.jsonl!
+    let (j, rec) = Journal::open(d.path()).unwrap();
+    assert_eq!((rec.entries, j.last_seq()), (3, 3));
+    assert_eq!(kinds(d.path()), vec![1, 2, 3]);
+    let names: Vec<_> = files(d.path())
+        .iter()
+        .map(|p| p.strip_prefix(d.path()).unwrap().to_owned())
+        .collect();
+    assert_eq!(names, [PathBuf::from("2027/2027-01-02.jsonl")]);
+}
+
 #[test]
 fn verify_upto_stops_before_a_line_being_written() {
     let d = tempfile::tempdir().unwrap();
