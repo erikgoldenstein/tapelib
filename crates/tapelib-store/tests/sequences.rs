@@ -284,8 +284,17 @@ impl World {
     }
 
     fn replicate(&mut self) {
-        tapelib_store::replicate::replicate(&self.root, &self.disk).unwrap();
-        // A copy of a damaged home file arrives damaged, and nobody has checked it yet.
+        let home_healthy = self
+            .sealed()
+            .into_iter()
+            .all(|c| Self::intact(&self.home_path(c), c));
+        let res = tapelib_store::replicate::replicate(&self.root, &self.disk);
+        assert_eq!(
+            res.is_ok(),
+            home_healthy,
+            "replicate must succeed iff every home original is intact: {res:?}"
+        );
+        // If replication ran, ensure no damaged copy is ever left unchecked on disk.
         for c in self.sealed() {
             let d = self.disk_path(c);
             if d.exists() && !Self::intact(&d, c) {

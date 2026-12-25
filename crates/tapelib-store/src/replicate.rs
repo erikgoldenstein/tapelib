@@ -359,43 +359,69 @@ fn verify_dst_journal_is_prefix(dst: &Path, src_journal: &VerifiedJournal) -> Re
     Ok(())
 }
 
+/// Validates a source sealed ingest directory against its `SEALED` marker, `manifest.jsonl`,
+/// `ascmhl/` chain, and every `Stored::Here` payload file before copying any bytes to `dst`.
+fn validate_source_ingest(dir: &Path, rel: &str) -> Result<()> {
+    let leaf = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::BadPath(format!("bad sealed dir name: {rel}")))?;
+    let id: tapelib_core::id::IngestId = leaf
+        .split_once('_')
+        .and_then(|(_, i)| i.parse().ok())
+        .ok_or_else(|| Error::BadPath(format!("cannot parse ingest ID from {rel}")))?;
+    let _ = crate::seal::validate_sealed_tree(dir, id, rel, true)?;
+    Ok(())
+}
+
 /// Copies every sealed ingest of `src` (an archive root) to `dst`, a consistent verified prefix
 /// of `journal/` covering every copied ingest, and the hash lists. Ingests without `SEALED`
 /// (in progress, interrupted) are skipped.
 ///
-/// Publication order guarantees crash-recoverability: every sealed original referenced by the
-/// verified journal prefix is durably copied to `dst` BEFORE any `dst/journal/` file is written,
-/// and an existing `dst/journal/` must be an exact prefix of `src/journal/` (preventing rollback).
+/// Safety guarantees:
+/// 1. Validates `src/journal/` AND verifies that an existing `dst/journal/` is an exact prefix
+///    of `src/journal/` **before** modifying a single byte on `dst` (preventing rollback and
+///    preserving existing backups on any rejected replication).
+/// 2. Validates every source sealed ingest directory (`SEALED`, `manifest.jsonl`, `ascmhl/`, and
+///    all `Stored::Here` payload bytes) before copying so a damaged or incomplete source never
+///    publishes a `SEALED` marker or corrupts an existing copy on `dst`.
+/// 3. Publishes `dst/journal/` only after every non-reclaimed sealed original referenced by the
+///    journal prefix is durably present on `dst`.
 pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
     let mut r = Report::default();
-    let mut copied_dirs: BTreeSet<String> = BTreeSet::new();
 
-    // Pass 1: copy every currently sealed ingest directory (`SEALED` written last per ingest).
+    // 1. Discover sealed ingest directories on `src` (read-only).
+    let mut pass1_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut planned_rels: BTreeSet<String> = BTreeSet::new();
     for group in ["ingests", "imports"] {
         let g = src.join("originals").join(group);
-        let Ok(rd) = fs::read_dir(&g) else { continue };
+        let rd = match fs::read_dir(&g) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_at(&g)(e)),
+        };
         let mut dirs: Vec<PathBuf> = rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.join("SEALED").is_file())
             .collect();
         dirs.sort();
         for d in dirs {
-            copy_sealed_ingest_dir(src, dst, &d, &mut r)?;
             if let Some(name) = d.file_name().and_then(|n| n.to_str()) {
-                copied_dirs.insert(format!("{group}/{name}"));
+                let rel = format!("{group}/{name}");
+                planned_rels.insert(rel.clone());
+                pass1_dirs.push((rel, d));
             }
         }
     }
 
-    // Verify the source journal prefix in memory BEFORE writing any journal file to `dst`,
-    // and ensure `dst/journal/` (if present) is an exact prefix of `src/journal/`.
-    let journal = read_verified_journal(src, !copied_dirs.is_empty())?;
+    // 2. Verify `src/journal/` and check `dst/journal/` prefix compatibility BEFORE touching `dst`.
+    let journal = read_verified_journal(src, !pass1_dirs.is_empty())?;
     verify_dst_journal_is_prefix(dst, &journal)?;
 
-    // Pass 2: copy any ingest sealed concurrently between Pass 1 and reading the journal, so
-    // `dst` holds every non-reclaimed sealed ingest referenced by `journal` BEFORE publishing it.
+    // 3. Include any non-reclaimed ingest referenced by `journal` (e.g. sealed concurrently) and
+    //    verify every planned source ingest is complete and intact BEFORE modifying `dst`.
     for rel in &journal.active_sealed_dirs {
-        if copied_dirs.contains(rel) {
+        if planned_rels.contains(rel) {
             continue;
         }
         let d = src.join("originals").join(rel);
@@ -405,12 +431,20 @@ pub fn replicate(src: &Path, dst: &Path) -> Result<Report> {
                 d.display()
             )));
         }
-        copy_sealed_ingest_dir(src, dst, &d, &mut r)?;
-        copied_dirs.insert(rel.clone());
+        planned_rels.insert(rel.clone());
+        pass1_dirs.push((rel.clone(), d));
+    }
+    for (rel, d) in &pass1_dirs {
+        validate_source_ingest(d, rel)?;
     }
 
-    // Pass 3: publish the verified journal prefix only now that all referenced originals exist
-    // durably on `dst` and destination prefix continuity was verified.
+    // 4. All source payloads and journal continuity validated: copy sealed ingests to `dst`.
+    for (_, d) in &pass1_dirs {
+        copy_sealed_ingest_dir(src, dst, d, &mut r)?;
+    }
+
+    // 5. Publish the verified journal prefix only now that all referenced originals exist
+    //    durably on `dst`.
     for (rel, verified_buf) in &journal.files {
         let target = dst.join(rel);
         let already_same = fs::read(&target).is_ok_and(|existing| existing == *verified_buf);
