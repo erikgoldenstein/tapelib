@@ -2293,3 +2293,417 @@ fn window_water_ood_and_cadence_invariance_suite() {
         "59s vs 61s cadence invariance broke across the 60s sampling cliff: 59s={j59:?}, 61s={j61:?}"
     );
 }
+
+/// Brutal 8-chapter adversarial shake & trustworthiness gauntlet (32 s, 4 s/chapter):
+///
+///   01 (0–4 s):   Rolling-shutter jello / prop-wash wobble (zero rigid centroid shift, MUST score HIGH shake!)
+///   02 (4–8 s):   Sharp start-stop cinematic pan (clean linear pan with crisp 0.15 s start/stop, LOW shake!)
+///   03 (8–12 s):  Slow seasick handheld drift/sway at 0.75 Hz (±2.8% fw + ±2.5° roll, MUST score shake!)
+///   04 (12–16 s): Single sharp tripod kick / camera tap (one-shot damped impulse, MUST spike shake!)
+///   05 (16–20 s): Smooth pan WITH superimposed 5 Hz handheld jitter (BOTH motion AND shake!)
+///   06 (20–24 s): Locked tripod with huge jerky foreground subject crossing 40% of frame (ZERO camera shake!)
+///   07 (24–28 s): Mild native optical defocus (24–26 s) vs focused fast pan with directional motion blur (26–28 s)
+///   08 (28–32 s): Smooth gimbal pan-tilt-roll arc + simultaneous zoom-in 1.0×→1.65× (LOW shake, clean zoom!)
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn brutal_shake_and_trust_gauntlet() {
+    tapelib_media_gstreamer::init().unwrap();
+    let (_tmp, dir) = output_dir();
+    let mp4 = dir.join("brutal_shake_gauntlet.mp4");
+    let json = dir.join("brutal_shake_gauntlet.json");
+
+    let total_s = 32.0_f64;
+    let total_frames = (total_s * FPS as f64).round() as usize;
+    let landscape = WorldCanvas::landscape();
+
+    encode_mp4(&mp4, total_frames, |f, buf| {
+        let t = f as f32 / FPS as f32;
+        let ch = (t / 4.0).floor() as usize;
+        let lt = t - ch as f32 * 4.0;
+
+        match ch {
+            // 01: Rolling-shutter jello / prop-wash wobble (zero mean translation, strong row-varying shear!)
+            0 => {
+                render_canvas(buf, &landscape, 0.0, 0.0, 1.15, 0.0);
+                let src_y = buf.y.clone();
+                let phase = lt * 2.0 * std::f32::consts::PI * 9.5;
+                for py in 0..H {
+                    // 1.5 cycles of horizontal rolling-shutter wobble across frame height ->
+                    // frame-average shift is ~0, but rows visibly shear by ±7.5 px (~1.2% fw)!
+                    let yf = py as f32 / H as f32;
+                    let shift = (7.5 * (phase + yf * 2.0 * std::f32::consts::PI * 1.5).sin())
+                        .round() as isize;
+                    let row = py * W;
+                    for px in 0..W {
+                        let sx = (px as isize + shift).clamp(0, (W - 1) as isize) as usize;
+                        buf.y[row + px] = src_y[row + sx];
+                    }
+                }
+            }
+            // 02: Crisp start-stop cinematic pan (hold 0.9s -> crisp linear pan 2.2s -> hold 0.9s)
+            1 => {
+                let speed = 155.0_f32; // ~0.24 fw/s
+                let tx = if lt < 0.9 {
+                    -170.0
+                } else if lt < 1.05 {
+                    let u = (lt - 0.9) / 0.15;
+                    -170.0 + 0.5 * speed * 0.15 * u * u
+                } else if lt < 2.95 {
+                    -170.0 + 0.5 * speed * 0.15 + speed * (lt - 1.05)
+                } else if lt < 3.10 {
+                    let u = (lt - 2.95) / 0.15;
+                    let base = -170.0 + 0.5 * speed * 0.15 + speed * 1.90;
+                    base + speed * 0.15 * (u - 0.5 * u * u)
+                } else {
+                    -170.0 + speed * 2.05
+                };
+                render_canvas(buf, &landscape, tx, 0.0, 1.10, 0.0);
+            }
+            // 03: Slow seasick handheld boat-deck drift/sway (0.75 Hz, ±18 px = ±2.8% fw + ±2.5° roll)
+            2 => {
+                let w1 = 2.0 * std::f32::consts::PI * 0.75;
+                let w2 = 2.0 * std::f32::consts::PI * 0.55;
+                let tx = 18.0 * (lt * w1).sin() + 6.0 * (lt * w2 + 0.7).cos();
+                let ty = 14.0 * (lt * w1 + 1.2).cos() + 5.0 * (lt * w2).sin();
+                let roll = 0.044 * (lt * w1 + 0.4).sin();
+                render_canvas(buf, &landscape, tx, ty, 1.15, roll);
+            }
+            // 04: Single sharp tripod kick / camera tap at lt = 2.0s (one-shot damped impulse!)
+            3 => {
+                let (tx, ty, roll) = if (1.95..=2.65).contains(&lt) {
+                    let dt = lt - 1.95;
+                    // Single crisp impulse kick (+28 px ≈ 4.4% fw) with fast critically-damped return
+                    let env = (dt / 0.07).min(1.0) * (-dt * 8.5).exp();
+                    let kick = 32.0 * env * (dt * 11.0).sin();
+                    (kick, -0.75 * kick, 0.035 * env)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                render_canvas(buf, &landscape, tx, ty, 1.15, roll);
+            }
+            // 05: Smooth horizontal pan WITH superimposed 5.5 Hz handheld micro-jitter!
+            4 => {
+                let pan_tx = -160.0 + 85.0 * lt; // ~0.13 fw/s smooth pan
+                let pan_tx = pan_tx + 55.0 * (lt / 4.0); // total ~0.22 fw/s
+                let jit_x = 6.0 * (lt * 2.0 * std::f32::consts::PI * 5.5).sin()
+                    + 3.5 * (lt * 2.0 * std::f32::consts::PI * 3.8 + 0.9).cos();
+                let jit_y = 5.5 * (lt * 2.0 * std::f32::consts::PI * 6.2 + 0.5).cos()
+                    + 3.0 * (lt * 2.0 * std::f32::consts::PI * 4.1).sin();
+                let jit_r = 0.012 * (lt * 2.0 * std::f32::consts::PI * 5.0).sin();
+                render_canvas(buf, &landscape, pan_tx + jit_x, jit_y, 1.15, jit_r);
+            }
+            // 06: Locked tripod with huge jerky foreground vehicle/subject covering ~38% of frame!
+            5 => {
+                render_canvas(buf, &landscape, 0.0, 0.0, 1.10, 0.0);
+                // Moving textured foreground block with bouncy gait crossing center
+                let cx = (W as f32 * (0.15 + 0.70 * (lt / 4.0))) as isize;
+                let cy = (H as f32 * 0.56 + 14.0 * (lt * 19.0).sin()) as isize;
+                let bw = (W as f32 * 0.36) as isize;
+                let bh = (H as f32 * 0.52) as isize;
+                let x0 = (cx - bw / 2).clamp(0, W as isize) as usize;
+                let x1 = (cx + bw / 2).clamp(0, W as isize) as usize;
+                let y0 = (cy - bh / 2).clamp(0, H as isize) as usize;
+                let y1 = (cy + bh / 2).clamp(0, H as isize) as usize;
+                for py in y0..y1 {
+                    let ly = (py as isize - (cy - bh / 2)) as usize;
+                    for px in x0..x1 {
+                        let lx = (px as isize - (cx - bw / 2)) as usize;
+                        // Rich internal structure on the moving subject so it spawns strong corners
+                        let checker = ((lx / 14) ^ (ly / 12)) & 1;
+                        let stripe = if lx % 14 < 2 || ly % 12 < 2 { 45 } else { 0 };
+                        let v = (50 + checker * 95 + stripe).min(220) as u8;
+                        buf.y[py * W + px] = v;
+                    }
+                }
+            }
+            // 07: Mild native optical defocus (lt < 2.0s) vs focused fast pan with directional motion blur (lt >= 2.0s)
+            6 => {
+                if lt < 2.0 {
+                    render_canvas(buf, &landscape, 0.0, 0.0, 1.15, 0.0);
+                    // Mild 2-pass radius-2 isotropic optical defocus (often hidden by 320px downsampling!)
+                    blur_luma(&mut buf.y, W, H, 2);
+                    blur_luma(&mut buf.y, W, H, 2);
+                } else {
+                    let pt = lt - 2.0;
+                    let tx = -180.0 + 180.0 * pt; // fast crisp pan (~0.28 fw/s)
+                    render_canvas(buf, &landscape, tx, 0.0, 1.15, 0.0);
+                    // Purely horizontal 180°-shutter motion blur (radius 4 horizontally, 0 vertically!)
+                    let src = buf.y.clone();
+                    let r = 4isize;
+                    for py in 0..H {
+                        let row = py * W;
+                        for px in 0..W {
+                            let mut acc = 0u32;
+                            for dx in -r..=r {
+                                let sx = (px as isize + dx).clamp(0, (W - 1) as isize) as usize;
+                                acc += u32::from(src[row + sx]);
+                            }
+                            buf.y[row + px] = (acc / (2 * r + 1) as u32) as u8;
+                        }
+                    }
+                }
+            }
+            // 08: Smooth gimbal pan-tilt-roll arc + simultaneous optical zoom-in (1.0× -> 1.65×)
+            _ => {
+                let s = smoothstep(lt / 4.0);
+                let tx = -130.0 + 260.0 * s;
+                let ty = -45.0 + 90.0 * s;
+                let roll = 0.14 * (s * std::f32::consts::PI).sin();
+                let zoom = 1.0 + 0.65 * s;
+                render_canvas(buf, &landscape, tx, ty, zoom, roll);
+            }
+        }
+    });
+
+    let doc = analyze_clip(&mp4, &json).expect("analyze brutal shake gauntlet");
+
+    let c01 = stats_in_window(&doc, 0.5, 3.5);
+    let c02 = stats_in_window(&doc, 4.4, 7.6);
+    let c03 = stats_in_window(&doc, 8.4, 11.6);
+    let c04 = stats_in_window(&doc, 13.4, 15.0);
+    let c05 = stats_in_window(&doc, 16.4, 19.6);
+    let c06 = stats_in_window(&doc, 20.4, 23.6);
+    let c07a = stats_in_window(&doc, 24.3, 25.7);
+    let c07b = stats_in_window(&doc, 26.3, 27.7);
+    let c08 = stats_in_window(&doc, 28.4, 31.6);
+
+    println!("\n=== BRUTAL 8-CHAPTER SHAKE & TRUSTWORTHINESS GAUNTLET (32s) ===");
+    for (name, st) in [
+        ("01_rs_jello_wobble    ", &c01),
+        ("02_crisp_start_stop   ", &c02),
+        ("03_seasick_0.75hz_sway", &c03),
+        ("04_single_tripod_kick ", &c04),
+        ("05_pan_plus_5hz_jitter", &c05),
+        ("06_big_fg_subject     ", &c06),
+        ("07a_mild_native_defoc ", &c07a),
+        ("07b_focused_pan_mblur ", &c07b),
+        ("08_gimbal_arc_zoom    ", &c08),
+    ] {
+        println!(
+            "{name} | sharp={:.2} mot={:.2} shkM={:.2} shkX={:.2} jerk={:.2} act={:.2} z={:.2}..{:.2}x imp={}",
+            st.mean_sharp,
+            st.mean_motion,
+            st.mean_shake,
+            st.max_shake,
+            st.max_jerk,
+            st.mean_activity,
+            if st.zoom_min.is_finite() { st.zoom_min } else { 0.0 },
+            st.zoom_max,
+            st.impacts,
+        );
+    }
+
+    assert!(c01.max_shake >= 0.50, "Ch01 rolling-shutter jello missed: {c01:?}");
+    assert!(
+        c02.max_shake <= 0.18 && c02.mean_motion >= 0.12 && c02.impacts == 0,
+        "Ch02 crisp start-stop pan false shake/impact: {c02:?}"
+    );
+    assert!(
+        c03.max_shake >= 0.40 && c03.mean_shake >= 0.25,
+        "Ch03 slow 0.75 Hz seasick handheld sway missed: {c03:?}"
+    );
+    assert!(
+        c04.max_shake >= 0.40,
+        "Ch04 single tripod kick / tap missed: {c04:?}"
+    );
+    assert!(
+        c05.mean_motion >= 0.15 && c05.max_shake >= 0.40 && c05.mean_shake >= 0.25,
+        "Ch05 pan + 5Hz handheld jitter under-scored: {c05:?}"
+    );
+    assert!(
+        c06.max_shake <= 0.12 && c06.mean_motion <= 0.08 && c06.mean_activity >= 0.12,
+        "Ch06 big moving foreground subject fabricated camera shake: {c06:?}"
+    );
+    assert!(
+        c07a.mean_sharp <= 0.62 && c07b.mean_sharp >= c07a.mean_sharp + 0.08,
+        "Ch07 mild native defocus vs focused pan motion-blur failed: defocus={c07a:?}, pan_mblur={c07b:?}"
+    );
+    assert!(
+        c08.max_shake <= 0.16 && c08.mean_motion >= 0.15 && c08.zoom_max / c08.zoom_min.max(0.5) >= 1.35,
+        "Ch08 smooth gimbal arc + zoom failed: {c08:?}"
+    );
+}
+
+/// Renders a frame with true 180°-shutter sub-frame motion blur (averaging 5 sub-frame camera
+/// poses across `[t - 0.5/FPS, t]`) plus realistic high-ISO sensor shot noise (`sigma` luma).
+fn render_dirty_shutter_frame(
+    buf: &mut FrameBuf,
+    canvas: &WorldCanvas,
+    t: f32,
+    iso_sigma: f32,
+    frame_idx: usize,
+    pose: impl Fn(f32) -> (f32, f32, f32, f32),
+) {
+    const SUBS: usize = 5;
+    let shutter_dt = 0.5 / FPS as f32; // 180-degree shutter
+    let mut y_acc = vec![0u32; W * H];
+    let mut u_acc = vec![0u32; (W / 2) * (H / 2)];
+    let mut v_acc = vec![0u32; (W / 2) * (H / 2)];
+    let mut tmp = FrameBuf::new();
+
+    for s in 0..SUBS {
+        let frac = s as f32 / (SUBS - 1) as f32;
+        let ts = (t - shutter_dt * (1.0 - frac)).max(0.0);
+        let (tx, ty, zoom, roll) = pose(ts);
+        render_canvas(&mut tmp, canvas, tx, ty, zoom, roll);
+        for (a, &p) in y_acc.iter_mut().zip(tmp.y.iter()) {
+            *a += u32::from(p);
+        }
+        for (a, &p) in u_acc.iter_mut().zip(tmp.u.iter()) {
+            *a += u32::from(p);
+        }
+        for (a, &p) in v_acc.iter_mut().zip(tmp.v.iter()) {
+            *a += u32::from(p);
+        }
+    }
+
+    // Add deterministic high-ISO Gaussian-like sensor noise on luma
+    let mut rng = (frame_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+    let mut next_g = || -> f32 {
+        let mut s = 0.0_f32;
+        for _ in 0..4 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            s += ((rng & 0xffff) as f32 / 65535.0) - 0.5;
+        }
+        s * 1.732_050_8 * iso_sigma
+    };
+
+    for (dst, &acc) in buf.y.iter_mut().zip(y_acc.iter()) {
+        let mean = acc as f32 / SUBS as f32;
+        *dst = (mean + next_g()).round().clamp(16.0, 235.0) as u8;
+    }
+    for (dst, &acc) in buf.u.iter_mut().zip(u_acc.iter()) {
+        *dst = (acc / SUBS as u32).clamp(16, 240) as u8;
+    }
+    for (dst, &acc) in buf.v.iter_mut().zip(v_acc.iter()) {
+        *dst = (acc / SUBS as u32).clamp(16, 240) as u8;
+    }
+}
+
+/// Compound real-world dirty-camera stress test (16 s, 4 s/chapter):
+/// Combines genuine 180°-shutter sub-frame motion blur + ISO-6400 sensor grain + H.264 encode:
+///
+///   01 (0–4 s):   Dirty low-light handheld walk + 5 Hz tremor (180° shutter blur + ISO grain)
+///   02 (4–8 s):   Dirty low-light smooth pan (180° shutter blur + ISO grain, LOW shake!)
+///   03 (8–12 s):  Handheld hold with hard shutter-smeared bump at 10.0 s (HIGH shake spike!)
+///   04 (12–16 s): Low-light slow zoom-in (1.0×→1.7×) + ISO grain + 0.5 s blur occlusion mid-zoom
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn real_world_dirty_camera_stress_test() {
+    tapelib_media_gstreamer::init().unwrap();
+    let (_tmp, dir) = output_dir();
+    let mp4 = dir.join("dirty_camera_stress.mp4");
+    let json = dir.join("dirty_camera_stress.json");
+
+    let total_s = 16.0_f64;
+    let total_frames = (total_s * FPS as f64).round() as usize;
+    let landscape = WorldCanvas::landscape();
+
+    encode_mp4(&mp4, total_frames, |f, buf| {
+        let t = f as f32 / FPS as f32;
+        let ch = (t / 4.0).floor() as usize;
+
+        match ch {
+            // 01: Dirty low-light handheld walk (2.0 Hz bob + 5.5 Hz hand tremor) + 180° shutter + ISO grain
+            0 => {
+                render_dirty_shutter_frame(buf, &landscape, t, 10.0, f, |ts| {
+                    let lt = ts.clamp(0.0, 4.0);
+                    let tx = -80.0 + 40.0 * lt + 8.5 * (lt * 2.0 * std::f32::consts::PI * 5.2).sin();
+                    let ty = 14.0 * (lt * 2.0 * std::f32::consts::PI * 2.0).sin()
+                        + 6.5 * (lt * 2.0 * std::f32::consts::PI * 6.1 + 0.6).cos();
+                    let roll = 0.022 * (lt * 2.0 * std::f32::consts::PI * 2.0 + 0.4).sin()
+                        + 0.012 * (lt * 2.0 * std::f32::consts::PI * 5.0).cos();
+                    (tx, ty, 1.15, roll)
+                });
+            }
+            // 02: Dirty low-light smooth gimbal pan + 180° shutter blur + ISO grain (ZERO shake!)
+            1 => {
+                render_dirty_shutter_frame(buf, &landscape, t, 10.0, f, |ts| {
+                    let lt = (ts - 4.0).clamp(0.0, 4.0);
+                    let tx = -180.0 + 180.0 * smoothstep(lt / 4.0) + 120.0 * (lt / 4.0);
+                    (tx, 0.0, 1.15, 0.0)
+                });
+            }
+            // 03: Low-light handheld hold with a hard shutter-smeared bump at lt = 2.0 s
+            2 => {
+                render_dirty_shutter_frame(buf, &landscape, t, 9.0, f, |ts| {
+                    let lt = (ts - 8.0).clamp(0.0, 4.0);
+                    if (1.92..=2.70).contains(&lt) {
+                        let dt = lt - 1.92;
+                        let env = (dt / 0.06).min(1.0) * (-dt * 7.5).exp();
+                        let jolt = 44.0 * env * (dt * 15.0).sin();
+                        (jolt, -0.7 * jolt, 1.15, 0.045 * env)
+                    } else {
+                        (0.0, 0.0, 1.15, 0.0)
+                    }
+                });
+            }
+            // 04: Low-light smooth zoom-in (1.0× -> 1.7×) + ISO grain + brief 0.5 s heavy defocus occlusion
+            _ => {
+                let lt = (t - 12.0).clamp(0.0, 4.0);
+                render_dirty_shutter_frame(buf, &landscape, t, 8.0, f, |ts| {
+                    let s = smoothstep(((ts - 12.0).clamp(0.0, 4.0)) / 4.0);
+                    (0.0, 0.0, 1.0 + 0.70 * s, 0.0)
+                });
+                // Brief 0.5 s heavy blur / occlusion mid-zoom (`lt in 1.7..2.2`)
+                if (1.7..=2.2).contains(&lt) {
+                    blur_luma(&mut buf.y, W, H, 14);
+                    blur_luma(&mut buf.y, W, H, 14);
+                }
+            }
+        }
+    });
+
+    let doc = analyze_clip(&mp4, &json).expect("analyze dirty camera stress clip");
+
+    let d01 = stats_in_window(&doc, 0.4, 3.6);
+    let d02 = stats_in_window(&doc, 4.4, 7.6);
+    let d03 = stats_in_window(&doc, 9.3, 11.0);
+    let d04 = stats_in_window(&doc, 12.3, 15.7);
+    let d04_mid = stats_in_window(&doc, 13.6, 14.3);
+
+    println!("\n=== COMPOUND REAL-WORLD DIRTY-CAMERA STRESS TEST (16s) ===");
+    for (name, st) in [
+        ("01_dirty_handheld_walk ", &d01),
+        ("02_dirty_smooth_pan    ", &d02),
+        ("03_dirty_smeared_bump  ", &d03),
+        ("04_dirty_zoom_occluded ", &d04),
+        ("04m_mid_zoom_occlusion ", &d04_mid),
+    ] {
+        println!(
+            "{name} | sharp={:.2} mot={:.2} shkM={:.2} shkX={:.2} jerk={:.2} confM={:.2} z={:.2}..{:.2}x imp={}",
+            st.mean_sharp,
+            st.mean_motion,
+            st.mean_shake,
+            st.max_shake,
+            st.max_jerk,
+            st.mean_conf_motion,
+            if st.zoom_min.is_finite() { st.zoom_min } else { 0.0 },
+            st.zoom_max,
+            st.impacts,
+        );
+    }
+
+    assert!(
+        d01.max_shake >= 0.50 && d01.mean_shake >= 0.30,
+        "Ch01 dirty handheld walk (shutter blur + ISO grain) missed shake: {d01:?}"
+    );
+    assert!(
+        d02.mean_motion >= 0.14 && d02.max_shake <= 0.18 && d02.impacts == 0,
+        "Ch02 dirty smooth pan (shutter blur + ISO grain) fabricated shake/impact: {d02:?}"
+    );
+    assert!(
+        d03.max_shake >= 0.45,
+        "Ch03 dirty shutter-smeared bump missed shake spike: {d03:?}"
+    );
+    assert!(
+        d04.max_shake <= 0.18 && d04.zoom_max / d04.zoom_min.max(0.5) >= 1.30,
+        "Ch04 dirty zoom + mid-zoom occlusion failed: {d04:?}"
+    );
+    assert!(
+        d04_mid.zoom_min.is_finite() && d04_mid.zoom_min >= 1.15,
+        "Ch04 mid-zoom occlusion plunged zoom_level back toward 1.0×: {d04_mid:?}"
+    );
+}

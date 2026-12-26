@@ -8,6 +8,7 @@ pub mod analyze;
 mod analyze_dsp;
 mod analyze_flow;
 pub mod derive;
+pub mod gyro;
 pub mod hw;
 pub mod inputs;
 pub mod inspect;
