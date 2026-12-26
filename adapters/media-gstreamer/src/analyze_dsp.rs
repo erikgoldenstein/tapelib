@@ -336,21 +336,44 @@ pub fn analyze_artifacts(
         mean_luma_est,
     );
 
-    let analog = snow
-        .max(impulse)
-        .max(line_tear)
-        .max(combing)
-        .max(static_band)
-        .max(signal_loss)
-        .max(chroma_noise.unwrap_or(0.0) * 0.75)
-        .max(color_dropout.unwrap_or(0.0) * 0.85)
-        .clamp(0.0, 1.0);
+    // Multi-cue analog corroboration: when two or more independent analog detectors fire on the
+    // same frame (e.g. RF snow + line tear + colorburst dropout + static bands), boost severity
+    // decisively without affecting clean footage (where all cues are ~0).
+    let analog_cues = [
+        snow,
+        impulse,
+        line_tear,
+        combing,
+        static_band,
+        signal_loss,
+        chroma_noise.unwrap_or(0.0) * 0.75,
+        color_dropout.unwrap_or(0.0) * 0.85,
+    ];
+    let mut a_top1 = 0.0_f32;
+    let mut a_top2 = 0.0_f32;
+    for c in analog_cues {
+        if c > a_top1 {
+            a_top2 = a_top1;
+            a_top1 = c;
+        } else if c > a_top2 {
+            a_top2 = c;
+        }
+    }
+    let analog = (a_top1 + if a_top2 >= 0.15 { 0.30 * a_top2 } else { 0.0 }).clamp(0.0, 1.0);
 
-    let digital = blockiness
+    // When analog RF breakup is active on a frame, H.264/HEVC DVR encoders inevitably emit
+    // secondary DCT block edges and ringing while trying to compress the analog static; attenuate
+    // `digital` smoothly so hard analog breakup is not misattributed to digital compression.
+    let digital_raw = blockiness
         .max(macroblock_collapse)
         .max(ringing * 0.70)
         .max(banding * 0.75)
         .clamp(0.0, 1.0);
+    let digital = if analog >= 0.22 {
+        (digital_raw * (1.0 - ramp(analog, 0.22, 0.55) * 0.80)).clamp(0.0, 1.0)
+    } else {
+        digital_raw
+    };
 
     let artifacts = analog.max(digital).clamp(0.0, 1.0);
     let valid_fraction = ((1.0 - corrupt_row_frac) * (1.0 - signal_loss)).clamp(0.0, 1.0);

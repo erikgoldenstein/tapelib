@@ -2311,14 +2311,78 @@ fn compute_geometric_diagnostics(
             0.0
         };
         let rad_frac = rad_out as f32 / obs.len().max(1) as f32;
-        let par = if d_ln_s.abs() >= 0.008 && sign_consistency >= 0.50 {
+        let par_outliers = if d_ln_s.abs() >= 0.008 && sign_consistency >= 0.50 {
             ramp(rad_frac * sign_consistency, 0.12, 0.40)
         } else {
             0.0
         };
-        // Forward travel (dolly/FPV) = strong outward radial expansion + depth-dependent parallax!
-        let trav = if d_ln_s > 0.010 && par >= 0.25 {
-            (par * ramp(d_ln_s, 0.010, 0.06)).clamp(0.0, 1.0)
+
+        // Depth-stratified radial expansion asymmetry across halves (top vs bottom, left vs right):
+        // True optical zoom scales all quadrants identically (`u_r / r ≈ d_ln_s`), whereas forward
+        // drone flight / dolly-in expands near ground/walls much faster than distant horizon/sky.
+        let mut top_s = Vec::new();
+        let mut bot_s = Vec::new();
+        let mut left_s = Vec::new();
+        let mut right_s = Vec::new();
+        if d_ln_s.abs() >= 0.006 {
+            let theta = refined.rotation_rad();
+            let (st, ct) = theta.sin_cos();
+            let a_r = ct - 1.0;
+            let b_r = st;
+            for &i in bg_inliers {
+                let o = &obs[i];
+                let r2 = o.cx * o.cx + o.cy * o.cy;
+                if r2 < 36.0 {
+                    continue;
+                }
+                // Remove fitted translation + rotation to isolate local radial expansion rate.
+                let ru = o.u - (refined.tx + a_r * o.cx - b_r * o.cy);
+                let rv = o.v - (refined.ty + b_r * o.cx + a_r * o.cy);
+                let local_s = (ru * o.cx + rv * o.cy) / r2;
+                if o.cy < -3.0 {
+                    top_s.push(local_s);
+                } else if o.cy > 3.0 {
+                    bot_s.push(local_s);
+                }
+                if o.cx < -4.0 {
+                    left_s.push(local_s);
+                } else if o.cx > 4.0 {
+                    right_s.push(local_s);
+                }
+            }
+        }
+        let mut asym_diff = 0.0_f32;
+        if top_s.len() >= 3 && bot_s.len() >= 3 {
+            let mt = median_in_place(&mut top_s);
+            let mb = median_in_place(&mut bot_s);
+            asym_diff = asym_diff.max((mt - mb).abs());
+        }
+        if left_s.len() >= 3 && right_s.len() >= 3 {
+            let ml = median_in_place(&mut left_s);
+            let mr = median_in_place(&mut right_s);
+            asym_diff = asym_diff.max((ml - mr).abs());
+        }
+        let asym_ratio = asym_diff / d_ln_s.abs().max(0.015);
+        let par_asym = if d_ln_s.abs() >= 0.006 && asym_diff >= 0.010 {
+            ramp(asym_ratio, 0.55, 1.35) * ramp(asym_diff, 0.010, 0.035)
+        } else {
+            0.0
+        };
+
+        // Similarity residual vs scale gain: pure optical zoom is tightly explained by 4-DOF
+        // similarity (`incoherence_px << rigid_res_gain`), while 3D forward flight leaves large
+        // non-planar depth residuals.
+        let par_res = if d_ln_s.abs() >= 0.008 && incoherence_px >= 0.70 {
+            let ratio = incoherence_px / rigid_res_gain.max(0.05);
+            ramp(ratio, 1.25, 2.50) * ramp(incoherence_px, 0.70, 1.60)
+        } else {
+            0.0
+        };
+
+        let par = par_outliers.max(par_asym).max(par_res).clamp(0.0, 1.0);
+        // Forward travel (dolly/FPV) = outward radial expansion + depth-dependent parallax!
+        let trav = if d_ln_s > 0.006 && par >= 0.22 {
+            (par * ramp(d_ln_s, 0.006, 0.045)).clamp(0.0, 1.0)
         } else {
             0.0
         };

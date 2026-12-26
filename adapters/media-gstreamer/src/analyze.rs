@@ -3656,6 +3656,10 @@ fn reconstruct_zoom_trajectory(
             && s.radial_spread >= 0.10
             && s.confidence.motion >= 0.30
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
+            && s.analog_artifacts < 0.35
+            && s.parallax_score < 0.35
+            && s.travel_evidence < 0.20
+            && s.vel_rot.abs() < 0.45
     };
 
     let mut frame_conf = vec![0.0_f32; n];
@@ -3677,6 +3681,25 @@ fn reconstruct_zoom_trajectory(
         }
 
         let len = shot_end - shot_start;
+        let shot_slice = &samples[shot_start..shot_end];
+        let has_analog_fpv = shot_slice.iter().any(|s| s.analog_artifacts >= 0.45)
+            && shot_slice.iter().any(|s| s.screen_locked_frac >= 0.005);
+        let scale_active_frames = shot_slice
+            .iter()
+            .filter(|s| s.contiguous && s.scale_observable && s.d_ln_zoom.abs() >= 0.006)
+            .count();
+        let parallax_frames = shot_slice
+            .iter()
+            .filter(|s| {
+                s.contiguous
+                    && s.scale_observable
+                    && s.d_ln_zoom.abs() >= 0.006
+                    && (s.parallax_score >= 0.30 || s.travel_evidence >= 0.20)
+            })
+            .count();
+        let shot_is_3d_flight = has_analog_fpv
+            || (scale_active_frames >= 3 && parallax_frames * 10 >= scale_active_frames * 3);
+
         let mut step_dz = vec![0.0_f32; len];
         let mut post_rate = vec![0.0_f32; len];
         let mut observed_k = vec![false; len];
@@ -3692,7 +3715,7 @@ fn reconstruct_zoom_trajectory(
             let dt = (s.dt_s as f32).clamp(0.02, 1.0);
             let conf = frame_conf[gi];
 
-            if k == 0 {
+            if k == 0 || shot_is_3d_flight {
                 continue;
             }
 
@@ -5080,6 +5103,156 @@ mod tests {
         assert!(
             shk_max >= 0.65,
             "gyro-fused 5 Hz tremor in fog should score high shake: shk_max={shk_max:.2}"
+        );
+    }
+
+    #[test]
+    fn analog_breakup_burst_dominates_mild_dvr_digital_baseline() {
+        let mut samples = Vec::new();
+        // 60 s clip at 1 Hz: 52 s clean flight with mild 10% DVR digital floor + 8 s hard 72%
+        // analog RF breakup burst in the middle.
+        for i in 0..60usize {
+            let breakup = (24..32).contains(&i);
+            let analog: f32 = if breakup { 0.72 } else { 0.0 };
+            let digital: f32 = if breakup { 0.08 } else { 0.10 };
+            samples.push(FrameSample {
+                time_s: i as f64,
+                dt_s: if i == 0 { 0.0 } else { 1.0 },
+                sharpness: 0.70,
+                exposure: 0.75,
+                mean_luma: 0.50,
+                shadow_clip: 0.0,
+                highlight_clip: 0.0,
+                contrast: 0.45,
+                artifacts: analog.max(digital),
+                analog_artifacts: analog,
+                digital_artifacts: digital,
+                artifact_detail: ArtifactBreakdown {
+                    snow: Some(if breakup { 0.65 } else { 0.0 }),
+                    line_tear: Some(if breakup { 0.50 } else { 0.0 }),
+                    ..ArtifactBreakdown::default()
+                },
+                confidence: SegmentConfidence {
+                    sharpness: 0.9,
+                    exposure: 0.9,
+                    motion: 0.8,
+                    shake: 0.8,
+                    artifacts: 0.92,
+                },
+                valid_fraction: if breakup { 0.4 } else { 1.0 },
+                hist_diff: 0.03,
+                motion_speed: 0.20,
+                vel_tx: 0.15,
+                vel_ty: 0.0,
+                vel_rot: 0.0,
+                vel_zoom: 0.0,
+                d_ln_zoom: 0.0,
+                inlier_frac: 0.85,
+                inlier_count: 16,
+                inlier_res_px: 0.3,
+                radial_spread: 0.25,
+                rigid_res_gain: 0.02,
+                parallax_score: 0.0,
+                fit_sigma_px: 0.3,
+                scale_observable: true,
+                effective_anchors: 10.0,
+                lr_disagree_px: 0.2,
+                camera_uncertain: false,
+                unobservable_reason: None,
+                switched_background: false,
+                screen_locked_frac: 0.02,
+                travel_evidence: 0.0,
+                scene: SceneActivity::default(),
+                micro: MicroPairEstimate::default(),
+                sub_vels: Vec::new(),
+                flow_gw: 112,
+                flow_jerk: 0.0,
+                shake: 0.1,
+                impact_evidence: 0.0,
+                contiguous: i > 0,
+            });
+        }
+
+        let doc = build_clip_analysis(60.0, &samples);
+        let mean_art = doc.mean_artifacts.unwrap_or(0.0);
+        let mean_an = doc.mean_analog_artifacts.unwrap_or(0.0);
+        let mean_dig = doc.mean_digital_artifacts.unwrap_or(0.0);
+        assert!(
+            mean_an >= 0.35 && mean_an > mean_dig * 2.5,
+            "hard analog breakup burst must clearly dominate mild DVR digital floor: art={mean_art:.2}, analog={mean_an:.2}, digital={mean_dig:.2}"
+        );
+        assert!(
+            doc.flags.iter().any(|f| f == "analog-artifacts"),
+            "clip with hard analog breakup must carry analog-artifacts flag: {:?}",
+            doc.flags
+        );
+    }
+
+    #[test]
+    fn drone_forward_flight_with_parallax_or_fpv_osd_never_reports_false_zoom() {
+        let mut samples = Vec::new();
+        for i in 0..30usize {
+            let diving = (10..20).contains(&i);
+            samples.push(FrameSample {
+                time_s: i as f64 * 0.2,
+                dt_s: if i == 0 { 0.0 } else { 0.2 },
+                sharpness: 0.72,
+                exposure: 0.78,
+                mean_luma: 0.50,
+                shadow_clip: 0.0,
+                highlight_clip: 0.0,
+                contrast: 0.45,
+                artifacts: 0.05,
+                analog_artifacts: 0.02,
+                digital_artifacts: 0.05,
+                artifact_detail: ArtifactBreakdown::default(),
+                confidence: SegmentConfidence {
+                    sharpness: 0.9,
+                    exposure: 0.9,
+                    motion: 0.9,
+                    shake: 0.85,
+                    artifacts: 0.92,
+                },
+                valid_fraction: 1.0,
+                hist_diff: 0.03,
+                motion_speed: 0.35,
+                vel_tx: 0.20,
+                vel_ty: 0.10,
+                vel_rot: 0.05,
+                vel_zoom: if diving { 0.25 } else { 0.0 },
+                d_ln_zoom: if diving { 0.05 } else { 0.0 },
+                inlier_frac: 0.85,
+                inlier_count: 16,
+                inlier_res_px: 0.9,
+                radial_spread: 0.30,
+                rigid_res_gain: 0.08,
+                parallax_score: if diving { 0.45 } else { 0.0 },
+                fit_sigma_px: 0.3,
+                scale_observable: true,
+                effective_anchors: 12.0,
+                lr_disagree_px: 0.2,
+                camera_uncertain: false,
+                unobservable_reason: None,
+                switched_background: false,
+                screen_locked_frac: 0.0,
+                travel_evidence: if diving { 0.35 } else { 0.0 },
+                scene: SceneActivity::default(),
+                micro: MicroPairEstimate::default(),
+                sub_vels: Vec::new(),
+                flow_gw: 112,
+                flow_jerk: 0.0,
+                shake: 0.08,
+                impact_evidence: 0.0,
+                contiguous: i > 0,
+            });
+        }
+
+        let doc = build_clip_analysis(6.0, &samples);
+        let z_change = doc.zoom_change.unwrap_or(1.0);
+        assert!(
+            z_change <= 1.02,
+            "forward drone flight with depth parallax must not report false zoom: zoom_change={z_change:.2}, zoom_max={:?}",
+            doc.zoom_max
         );
     }
 }

@@ -47,7 +47,11 @@ pub const CLIP_QUALITY_ANALYZER: &str = "clip-quality";
 /// shrinkage (`dz → 0` when radial observability is low), background-switch gating, and segment
 /// carry-forward so `zoom_level` holds its prior state through uncertain stretches instead of
 /// jumping to `1.0×` while still reporting low `zoom_confidence` and `unknown` cause.
-pub const CLIP_QUALITY_VERSION: u32 = 9;
+/// Version 10 makes analog breakup decisive over secondary DVR digital compression (multi-cue
+/// analog corroboration, DVR digital attenuation on analog breakup frames, burst-aware clip
+/// artifact aggregation) and eliminates false zoom on fixed-lens drones / 3D forward flight via
+/// quadrant radial-expansion parallax detection and shot-level 3D-flight / analog-FPV zoom gating.
+pub const CLIP_QUALITY_VERSION: u32 = 10;
 /// Derivative recipe name stored under `derived/analysis/<cid>/clip-quality-v1.json`.
 /// Keeping the canonical recipe key while bumping [`CLIP_QUALITY_VERSION`] ensures workers and
 /// hosts automatically upgrade v1 results in place without duplicating derivative entries.

@@ -287,28 +287,28 @@ pub fn finalize_clip_analysis(
     let has_artifacts = segments.iter().any(|s| s.artifacts.is_some());
     let (mean_artifacts, max_artifacts, mean_analog_artifacts, mean_digital_artifacts) =
         if has_artifacts {
-            let ma = (segments
-                .iter()
-                .map(|s| s.artifacts.unwrap_or(0.0))
-                .sum::<f32>()
-                / n)
-                .clamp(0.0, 1.0);
+            // Burst-aware clip aggregation (0.50 mean + 0.50 p90) so hard analog RF breakup
+            // bursts are not washed out by clean segments or out-voted by mild DVR baseline floor.
+            let burst_agg = |f: fn(&SegmentObservation) -> f32| -> f32 {
+                let mut vals: Vec<f32> = segments.iter().map(f).collect();
+                let mean = vals.iter().sum::<f32>() / n;
+                vals.sort_by(f32::total_cmp);
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_precision_loss,
+                    clippy::cast_sign_loss
+                )]
+                let p90_idx = ((vals.len() - 1) as f32 * 0.90).round() as usize;
+                let p90 = vals[p90_idx.min(vals.len() - 1)];
+                (0.50 * mean + 0.50 * p90).clamp(0.0, 1.0)
+            };
+            let ma = burst_agg(|s| s.artifacts.unwrap_or(0.0));
             let xa = segments
                 .iter()
                 .map(|s| s.artifacts.unwrap_or(0.0))
                 .fold(0.0_f32, f32::max);
-            let man = (segments
-                .iter()
-                .map(|s| s.analog_artifacts.unwrap_or(0.0))
-                .sum::<f32>()
-                / n)
-                .clamp(0.0, 1.0);
-            let md = (segments
-                .iter()
-                .map(|s| s.digital_artifacts.unwrap_or(0.0))
-                .sum::<f32>()
-                / n)
-                .clamp(0.0, 1.0);
+            let man = burst_agg(|s| s.analog_artifacts.unwrap_or(0.0));
+            let md = burst_agg(|s| s.digital_artifacts.unwrap_or(0.0));
             (Some(ma), Some(xa), Some(man), Some(md))
         } else {
             (None, None, None, None)
