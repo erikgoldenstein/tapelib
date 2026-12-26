@@ -2234,13 +2234,21 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
             }
         }
         let zoom_conf = (z_conf_sum / len_f).clamp(0.0, 1.0);
-        let zoom_level = if z_den > 0.0 && zoom_conf >= 0.15 {
+        // Physically, zoom level persists across brief uncertain stretches within a shot rather
+        // than jumping back to 1.0×; keep the carried-forward level whenever the shot has an
+        // established trajectory (`z_den > 0`) while honestly reporting low `zoom_confidence` and
+        // zero observed `zoom_rate`.
+        let zoom_level = if z_den > 0.0 {
             Some(((z_num / z_den) * 100.0).round() / 100.0)
         } else {
             None
         };
         let zoom_rate = if zoom_level.is_some() {
-            Some((z_rate_peak * 100.0).round() / 100.0)
+            if zoom_conf >= 0.15 {
+                Some((z_rate_peak * 100.0).round() / 100.0)
+            } else {
+                Some(0.0)
+            }
         } else {
             None
         };
@@ -3257,8 +3265,17 @@ fn decompose_path_and_dynamics(
 }
 
 /// Reconstructs a zero-drift, shot-aware time-varying zoom trajectory `(zoom_level, zoom_rate,
-/// zoom_confidence, parallax_score)` per frame using exact log-scale steps `ln(sqrt((1+a)^2+b^2))`.
-#[allow(clippy::cast_precision_loss)]
+/// zoom_confidence, parallax_score)` per frame using a hybrid Bayesian state-space filter over
+/// `(log_zoom, zoom_rate)`:
+///
+/// - Past posterior `(μ_r, σ_r²)` predicts the prior zoom rate at each step (inertia when zooming,
+///   persistence at `0` when steady).
+/// - Uncertain observations are compared against the prior via normalized innovation: consistent
+///   weak observations fuse with the prior to continue a real zoom, while inconsistent noisy spikes
+///   are rejected via Student-t variance inflation so zoom stays steady under uncertainty.
+/// - Confident, geometrically supported regime transitions (zoom onset/stop) adapt process noise
+///   for unbiased magnitude tracking without lag.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn reconstruct_zoom_trajectory(
     samples: &[FrameSample],
     is_cut: &[bool],
@@ -3270,7 +3287,7 @@ fn reconstruct_zoom_trajectory(
         return out;
     }
 
-    let valid_zoom = |idx: usize| -> bool {
+    let can_observe = |idx: usize| -> bool {
         let s = &samples[idx];
         let prev_flash = idx > 0 && is_flash[idx - 1];
         s.contiguous
@@ -3279,41 +3296,21 @@ fn reconstruct_zoom_trajectory(
             && !prev_flash
             && !s.camera_uncertain
             && s.scale_observable
-            && s.effective_anchors >= 4.5
+            && s.effective_anchors >= 4.0
             && s.inlier_count >= 5
-            && s.radial_spread >= 0.12
-            && s.confidence.motion >= 0.35
+            && s.radial_spread >= 0.10
+            && s.confidence.motion >= 0.30
             && s.artifact_detail.signal_loss.unwrap_or(0.0) < 0.45
     };
 
-    let mut accepted_dz = vec![0.0_f32; n];
     let mut frame_conf = vec![0.0_f32; n];
     for i in 0..n {
-        if !valid_zoom(i) {
-            continue;
-        }
-        let s = &samples[i];
-        let dz = s.d_ln_zoom;
-        let abs_dz = dz.abs();
-        let conf = (ramp(s.radial_spread, 0.10, 0.24)
-            * ramp(s.effective_anchors, 4.0, 10.0)
-            * s.confidence.motion)
-            .clamp(0.0, 1.0);
-        frame_conf[i] = conf;
-
-        let prev_same = i > 0
-            && valid_zoom(i - 1)
-            && samples[i - 1].d_ln_zoom * dz > 0.0
-            && samples[i - 1].d_ln_zoom.abs() >= 0.0020;
-        let next_same = i + 1 < n
-            && valid_zoom(i + 1)
-            && samples[i + 1].d_ln_zoom * dz > 0.0
-            && samples[i + 1].d_ln_zoom.abs() >= 0.0020;
-
-        let strong_step = abs_dz >= 0.006 && (s.rigid_res_gain >= 0.030 || abs_dz >= 0.014);
-        let sustained_slow = abs_dz >= 0.0020 && (prev_same || next_same);
-        if strong_step || sustained_slow {
-            accepted_dz[i] = dz.clamp(-0.45, 0.45);
+        if can_observe(i) {
+            let s = &samples[i];
+            frame_conf[i] = (ramp(s.radial_spread, 0.10, 0.24)
+                * ramp(s.effective_anchors, 4.0, 10.0)
+                * s.confidence.motion)
+                .clamp(0.0, 1.0);
         }
     }
 
@@ -3326,14 +3323,130 @@ fn reconstruct_zoom_trajectory(
 
         let len = shot_end - shot_start;
         let mut z = vec![0.0_f32; len];
+        let mut post_rate = vec![0.0_f32; len];
         let mut z_min = 0.0_f32;
         let mut obs_count = 0usize;
+
+        // Bayesian Gaussian belief over current zoom rate `r = d(ln s)/dt` (s⁻¹).
+        let mut mu_r = 0.0_f32;
+        let mut var_r = 0.04_f32;
+
         for k in 0..len {
             let gi = shot_start + k;
-            if k > 0 {
-                z[k] = (z[k - 1] + accepted_dz[gi]).clamp(-2.5, 2.5);
+            let s = &samples[gi];
+            #[allow(clippy::cast_possible_truncation)]
+            let dt = (s.dt_s as f32).clamp(0.02, 1.0);
+            let conf = frame_conf[gi];
+
+            if k == 0 {
+                if conf >= 0.20 {
+                    obs_count += 1;
+                    z_min = z_min.min(z[0]);
+                }
+                continue;
             }
-            if frame_conf[gi] >= 0.20 {
+
+            if !can_observe(gi) {
+                // Unobservable frame: hold zoom level steady (`dz = 0`) and decay velocity prior
+                // smoothly back toward 0 so brief dropouts retain recent context while sustained
+                // uncertainty never extrapolates blindly.
+                let rho_unobs = (-dt / 0.18).exp();
+                mu_r *= rho_unobs;
+                var_r = (rho_unobs * rho_unobs * var_r + 0.08 * dt).min(0.16);
+                z[k] = z[k - 1];
+                continue;
+            }
+
+            let dz_obs = s.d_ln_zoom;
+            let y = dz_obs / dt;
+
+            let prev_same = k > 1
+                && can_observe(gi - 1)
+                && frame_conf[gi - 1] >= 0.12
+                && samples[gi - 1].d_ln_zoom * dz_obs > 0.0
+                && samples[gi - 1].d_ln_zoom.abs() >= 0.0020;
+            let next_same = gi + 1 < shot_end
+                && can_observe(gi + 1)
+                && frame_conf[gi + 1] >= 0.12
+                && samples[gi + 1].d_ln_zoom * dz_obs > 0.0
+                && samples[gi + 1].d_ln_zoom.abs() >= 0.0020;
+            let neighbor_agrees = prev_same || next_same;
+
+            // High-certainty geometric observation can drive rapid regime transitions (zoom
+            // onset/stop/crash-zoom) without attenuation lag.
+            let high_cert = conf >= 0.25 && (s.rigid_res_gain >= 0.030 || neighbor_agrees);
+
+            // 1. Time-update (prior prediction from previous posterior).
+            let rho = (-dt / 0.45).exp();
+            let mu_prior = rho * mu_r;
+            let innov = y - mu_prior;
+            let var_prior = if high_cert {
+                rho * rho * var_r + 0.25 * dt + 0.85 * innov * innov
+            } else {
+                rho * rho * var_r + 0.12 * dt
+            };
+
+            // 2. Observation variance from radial observability + Student-t outlier inflation
+            //    for uncertain frames that jump away from the prior state.
+            let unc = (1.0 - ramp(conf, 0.05, 0.28)).clamp(0.0, 1.0);
+            let sigma_obs = 0.03 + 1.20 * unc * unc;
+            let mut var_obs = sigma_obs * sigma_obs;
+            let z_innov = innov.abs() / (var_prior + var_obs).sqrt().max(1e-4);
+
+            let reject_outlier = !high_cert && conf < 0.22 && z_innov > 2.0;
+            if !high_cert && z_innov > 1.5 {
+                let tail = z_innov - 1.5;
+                var_obs *= 1.0 + 3.0 * tail * tail;
+            }
+
+            // 3. Conjugate Gaussian Bayesian measurement update.
+            let (mu_post, var_post) = if reject_outlier {
+                // Wild spike under low confidence: reject observation, stay with prior (damped).
+                (mu_prior * 0.80, (var_prior + 0.02 * dt).min(0.20))
+            } else {
+                let k_gain = var_prior / (var_prior + var_obs);
+                let mp = mu_prior + k_gain * innov;
+                let vp = ((1.0 - k_gain) * var_prior).max(1e-4);
+                (mp, vp)
+            };
+
+            mu_r = mu_post;
+            var_r = var_post;
+
+            // 4. Zero-drift deadband + physical max zoom rate clamp.
+            let dz_post = mu_post * dt;
+            let abs_dz_post = dz_post.abs();
+            // When uncertain (`conf < 0.25`), only integrate if corroborated by a nonzero prior
+            // from recent certain frames (`|mu_prior| >= 0.04`) or consistent neighbor motion!
+            let prior_supported =
+                mu_prior.abs() >= 0.04 && mu_post * mu_prior > 0.0 && !reject_outlier;
+            let sustained =
+                abs_dz_post >= 0.0020 && (neighbor_agrees || prior_supported);
+            let strong_isolated =
+                high_cert && abs_dz_post >= 0.006 && s.rigid_res_gain >= 0.030;
+
+            let accepted_dz = if (conf >= 0.12 && sustained)
+                || strong_isolated
+                || (prior_supported && abs_dz_post >= 0.0020)
+            {
+                let max_phys_step = (2.2 * dt).min(0.45);
+                dz_post.clamp(-max_phys_step, max_phys_step)
+            } else {
+                // Below noise floor or unsupported uncertain jitter: hold steady & damp prior.
+                if conf < 0.35 || abs_dz_post < 0.0020 {
+                    mu_r *= 0.50;
+                }
+                0.0
+            };
+
+            z[k] = (z[k - 1] + accepted_dz).clamp(-2.5, 2.5);
+            post_rate[k] = if accepted_dz == 0.0 {
+                0.0
+            } else {
+                (accepted_dz / dt).clamp(-6.0, 6.0)
+            };
+
+            if conf >= 0.20 {
                 obs_count += 1;
                 z_min = z_min.min(z[k]);
             }
@@ -3346,19 +3459,12 @@ fn reconstruct_zoom_trajectory(
             } else {
                 None
             };
-            let rate = if accepted_dz[gi] == 0.0 {
-                0.0
-            } else {
-                #[allow(clippy::cast_possible_truncation)]
-                let dt = (samples[gi].dt_s as f32).max(0.02);
-                (accepted_dz[gi] / dt).clamp(-6.0, 6.0)
-            };
             let conf = if k == 0 && len > 1 && frame_conf[gi] == 0.0 {
                 frame_conf[gi + 1]
             } else {
                 frame_conf[gi]
             };
-            out[gi] = (level, rate, conf, samples[gi].parallax_score);
+            out[gi] = (level, post_rate[k], conf, samples[gi].parallax_score);
         }
 
         shot_start = shot_end;
@@ -4207,6 +4313,160 @@ mod tests {
         assert!(
             hv.vel_tx.abs() >= 0.70,
             "unmasked static OSD glyphs must not hijack moving high-rate step to 0.00: got {hv:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_level_holds_steady_through_uncertainty_and_rejects_noisy_spikes() {
+        let make_sample = |idx: usize,
+                           d_ln_zoom: f32,
+                           radial_spread: f32,
+                           eff_anchors: f32,
+                           conf_motion: f32,
+                           uncertain: bool,
+                           switched_bg: bool|
+         -> FrameSample {
+            let dt = 0.20;
+            FrameSample {
+                time_s: idx as f64 * dt,
+                dt_s: dt,
+                sharpness: 0.8,
+                exposure: 0.8,
+                mean_luma: 0.5,
+                shadow_clip: 0.0,
+                highlight_clip: 0.0,
+                contrast: 0.5,
+                artifacts: 0.0,
+                analog_artifacts: 0.0,
+                digital_artifacts: 0.0,
+                artifact_detail: ArtifactBreakdown::default(),
+                confidence: SegmentConfidence {
+                    sharpness: 0.9,
+                    exposure: 0.9,
+                    motion: conf_motion,
+                    shake: conf_motion,
+                    artifacts: 0.9,
+                },
+                valid_fraction: 1.0,
+                hist_diff: 0.02,
+                motion_speed: 0.05,
+                vel_tx: 0.0,
+                vel_ty: 0.0,
+                vel_rot: 0.0,
+                vel_zoom: d_ln_zoom / dt as f32,
+                d_ln_zoom,
+                inlier_frac: 0.9,
+                inlier_count: 18,
+                inlier_res_px: 0.2,
+                radial_spread,
+                rigid_res_gain: 0.06,
+                parallax_score: 0.0,
+                fit_sigma_px: 0.2,
+                scale_observable: !uncertain,
+                effective_anchors: eff_anchors,
+                lr_disagree_px: 0.1,
+                camera_uncertain: uncertain,
+                unobservable_reason: uncertain.then_some(UnobservableReason::Nonrigid),
+                switched_background: switched_bg,
+                screen_locked_frac: 0.0,
+                travel_evidence: 0.0,
+                scene: SceneActivity::default(),
+                micro: MicroPairEstimate::default(),
+                sub_vels: Vec::new(),
+                flow_gw: 112,
+                flow_jerk: 0.0,
+                shake: 0.0,
+                impact_evidence: 0.0,
+                contiguous: idx > 0,
+            }
+        };
+
+        let mut samples = Vec::new();
+        // 0..10: confident smooth zoom-in from 1.0× to ~1.8× (10 steps * 0.06 = 0.60 -> e^0.60 = 1.82×)
+        for i in 0..=10 {
+            let dz = if i == 0 { 0.0 } else { 0.06 };
+            samples.push(make_sample(i, dz, 0.30, 12.0, 0.90, false, false));
+        }
+        // 11..15: completely uncertain stretch (camera_uncertain = true) -> must hold ~1.82×!
+        for i in 11..=15 {
+            samples.push(make_sample(i, 0.25, 0.0, 0.0, 0.05, true, false));
+        }
+        // 16..19: borderline low-confidence frames with huge noisy d_ln_zoom spikes -> must hold ~1.82×!
+        for i in 16..=19 {
+            let noisy_dz = if i % 2 == 0 { 0.30 } else { -0.28 };
+            samples.push(make_sample(i, noisy_dz, 0.13, 4.8, 0.38, false, false));
+        }
+        // 20: isolated single-frame spike with low rigid_res_gain -> must hold ~1.82×!
+        let mut spike = make_sample(20, -0.35, 0.30, 12.0, 0.90, false, false);
+        spike.rigid_res_gain = 0.01;
+        samples.push(spike);
+        // 21..25: confident steady hold -> must remain ~1.82×!
+        for i in 21..=25 {
+            samples.push(make_sample(i, 0.0, 0.30, 12.0, 0.90, false, false));
+        }
+
+        let doc = build_clip_analysis(5.2, &samples);
+        let held_segs: Vec<_> = doc
+            .segments
+            .iter()
+            .filter(|s| s.start_s >= 2.2 && s.end_s <= 4.0)
+            .collect();
+        assert!(!held_segs.is_empty(), "expected uncertain segments");
+        for seg in &held_segs {
+            let zl = seg
+                .zoom_level
+                .expect("zoom_level must hold carried-forward value in uncertainty, not None");
+            assert!(
+                (zl - 1.82).abs() <= 0.12,
+                "zoom jumped during uncertainty at {:.1}-{:.1}s: got {zl:.2}× (conf={:?})",
+                seg.start_s,
+                seg.end_s,
+                seg.zoom_confidence
+            );
+            assert_eq!(
+                seg.zoom_cause.as_deref(),
+                Some("unknown"),
+                "uncertain segment must still report unknown cause: {seg:?}"
+            );
+            assert!(
+                seg.zoom_rate.unwrap_or(1.0).abs() <= 0.01,
+                "uncertain segment must not fabricate zoom_rate: {seg:?}"
+            );
+        }
+        let final_seg = doc.segments.last().unwrap();
+        assert!(
+            (final_seg.zoom_level.unwrap_or(0.0) - 1.82).abs() <= 0.12,
+            "final zoom drifted after uncertainty/spike: {final_seg:?}"
+        );
+
+        // Now verify Bayesian prior fusion: an uncertain observation that *agrees* with an active
+        // certain zoom-in continues the zoom smoothly, while an uncertain opposite-sign spike is
+        // rejected in favor of the prior!
+        let mut s_agree = Vec::new();
+        let mut s_contra = Vec::new();
+        for i in 0..=5 {
+            let dz = if i == 0 { 0.0 } else { 0.08 }; // +0.40 s⁻¹ certain zoom-in
+            s_agree.push(make_sample(i, dz, 0.30, 12.0, 0.90, false, false));
+            s_contra.push(make_sample(i, dz, 0.30, 12.0, 0.90, false, false));
+        }
+        // Frame 6: low-confidence observation (`conf ≈ 0.14`)
+        // - In `s_agree`: observes +0.07 (consistent with +0.08 prior!)
+        // - In `s_contra`: observes -0.30 (wild opposite-sign outlier!)
+        s_agree.push(make_sample(6, 0.07, 0.14, 5.2, 0.45, false, false));
+        s_contra.push(make_sample(6, -0.30, 0.14, 5.2, 0.45, false, false));
+
+        let tr_agree = reconstruct_zoom_trajectory(&s_agree, &vec![false; 7], &vec![false; 7]);
+        let tr_contra = reconstruct_zoom_trajectory(&s_contra, &vec![false; 7], &vec![false; 7]);
+        let z5 = tr_agree[5].0.unwrap();
+        let z6_agree = tr_agree[6].0.unwrap();
+        let z6_contra = tr_contra[6].0.unwrap();
+        assert!(
+            z6_agree > z5 * 1.03,
+            "uncertain frame agreeing with prior zoom-in should continue zooming: z5={z5:.3}, z6={z6_agree:.3}"
+        );
+        assert!(
+            z6_contra >= z5 * 0.98,
+            "uncertain opposite-sign spike must not pull zoom backwards: z5={z5:.3}, z6={z6_contra:.3}"
         );
     }
 }

@@ -96,6 +96,23 @@
 	const hasZoom = $derived(
 		Boolean(analysis && analysis.segments.some((s) => s.zoom_level != null))
 	);
+	const displayZoomLevels = $derived.by(() => {
+		const segs = analysis?.segments ?? [];
+		const out: number[] = [];
+		let held = 1.0;
+		let prevSpan: number | undefined;
+		for (const seg of segs) {
+			if (seg.scene_cut || (prevSpan !== undefined && seg.coverage_span !== prevSpan)) {
+				held = 1.0;
+			}
+			prevSpan = seg.coverage_span;
+			if (seg.zoom_level != null) {
+				held = seg.zoom_level;
+			}
+			out.push(held);
+		}
+		return out;
+	});
 	const zoomScaleMax = $derived(Math.max(2.0, analysis?.zoom_max ?? 2.0));
 	const matchedMoments = $derived(analysis ? extractMoments(analysis, filter) : []);
 	const activeLensLabel = $derived(
@@ -726,7 +743,7 @@
 							<span class="lane-label lane-zoom-txt">Zoom</span>
 							<div class="lane-track">
 								{#each analysis.segments as seg, i (i)}
-									{@const zl = seg.zoom_level ?? 1.0}
+									{@const zl = displayZoomLevels[i] ?? 1.0}
 									{@const lowConf = seg.zoom_level == null || (seg.zoom_confidence ?? 1) < 0.25}
 									{@const normZ = Math.min(1, Math.max(0, Math.log2(Math.max(1, zl)) / Math.log2(zoomScaleMax)))}
 									<button
