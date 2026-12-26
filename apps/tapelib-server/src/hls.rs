@@ -562,7 +562,7 @@ pub async fn segment_response(
                 }
                 crate::media::chown_for_media(&sess.dir);
                 let bin = tapelib_binary();
-                let mut cmd = crate::media::media_command(&bin);
+                let mut cmd = crate::media::media_command_for(&bin, path);
                 cmd.arg("hls-stream")
                     .arg(path)
                     .arg("--quality")

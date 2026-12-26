@@ -1785,7 +1785,7 @@ async fn run_tape_analyze_jsonl(src: &Path, out_jsonl: &Path) -> Result<Completi
         crate::media::chown_for_media(parent);
     }
     let bin = tapelib_binary();
-    let mut cmd = crate::media::media_command(&bin);
+    let mut cmd = crate::media::media_command_for(&bin, src);
     cmd.arg("analyze")
         .arg(src)
         .arg("--format")
@@ -1836,7 +1836,7 @@ async fn run_prepare_input(
 ) -> Result<Vec<PathBuf>, String> {
     crate::media::chown_for_media(out_dir);
     let bin = tapelib_binary();
-    let mut cmd = crate::media::media_command(&bin);
+    let mut cmd = crate::media::media_command_for(&bin, src);
     cmd.arg("prepare-input")
         .arg("--source")
         .arg(src)

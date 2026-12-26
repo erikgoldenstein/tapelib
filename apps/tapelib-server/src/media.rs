@@ -134,15 +134,82 @@ fn media_scratch_home(uid: u32, gid: u32) -> &'static Path {
     })
 }
 
+/// Checks whether `(uid, gid)` has search (`x`) permission on every ancestor directory of `path`
+/// and read (`r`) permission on `path` itself. Returns `Err((offending_path, mode, owner_uid, owner_gid))`
+/// when any path component would fail with `EACCES` after dropping privileges.
+fn check_path_readable_by(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<(), (PathBuf, u32, u32, u32)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let can_access = |meta: &std::fs::Metadata, owner_bit: u32, group_bit: u32, other_bit: u32| {
+        let mode = meta.mode();
+        if meta.uid() == uid {
+            mode & owner_bit != 0
+        } else if meta.gid() == gid {
+            mode & group_bit != 0
+        } else {
+            mode & other_bit != 0
+        }
+    };
+
+    if let Ok(meta) = std::fs::metadata(path) {
+        let (o, g, t) = if meta.is_dir() {
+            (0o100, 0o010, 0o001)
+        } else {
+            (0o400, 0o040, 0o004)
+        };
+        if !can_access(&meta, o, g, t) {
+            return Err((path.to_path_buf(), meta.mode() & 0o7777, meta.uid(), meta.gid()));
+        }
+    }
+
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = std::fs::metadata(dir)
+            && !can_access(&meta, 0o100, 0o010, 0o001)
+        {
+            return Err((dir.to_path_buf(), meta.mode() & 0o7777, meta.uid(), meta.gid()));
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
 /// Builds a child `tape` media command, dropping root privileges to the unprivileged `tapelib`
-/// user whenever the server runs as root with `CAP_SETUID`/`CAP_SETGID` so GStreamer/FFmpeg
-/// codecs never execute as UID 0.
-pub(crate) fn media_command(bin: &Path) -> Command {
+/// user whenever the server runs as root with `CAP_SETUID`/`CAP_SETGID` and `input` (plus all
+/// its ancestor directories) is readable/traversable by that user.
+pub(crate) fn media_command_for(bin: &Path, input: &Path) -> Command {
     let mut cmd = Command::new(bin);
     if let Some((uid, gid)) = media_drop_ids() {
-        cmd.uid(uid).gid(gid);
-        let home = media_scratch_home(uid, gid);
-        cmd.env("HOME", home).env("XDG_CACHE_HOME", home);
+        match check_path_readable_by(input, uid, gid) {
+            Ok(()) => {
+                cmd.uid(uid).gid(gid);
+                let home = media_scratch_home(uid, gid);
+                cmd.env("HOME", home).env("XDG_CACHE_HOME", home);
+            }
+            Err((bad_path, mode, file_user, file_group)) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "skipping media subprocess privilege drop: {} (mode {:04o}, owner {}:{} \
+                         is not accessible by media user uid={} gid={}); grant 0755 or group \
+                         read/traverse permission on the archive path to re-enable privilege drop",
+                        bad_path.display(),
+                        mode,
+                        file_user,
+                        file_group,
+                        uid,
+                        gid,
+                    );
+                });
+            }
+        }
     }
     cmd
 }
@@ -488,7 +555,7 @@ async fn run_inspect_subprocess(rt: &MediaRuntime, path: &Path) -> Result<MediaI
         .await
         .map_err(|_| "inspection pool unavailable".to_owned())?;
     let bin = tapelib_binary();
-    let mut cmd = media_command(&bin);
+    let mut cmd = media_command_for(&bin, path);
     cmd.arg("inspect")
         .arg(path)
         .env("ORC_CODE", "backup")
@@ -586,7 +653,7 @@ pub async fn live_stream_response(
         })?;
 
     let bin = tapelib_binary();
-    let mut cmd = media_command(&bin);
+    let mut cmd = media_command_for(&bin, path);
     cmd.arg("live-stream")
         .arg(path)
         .arg("--quality")
@@ -748,7 +815,7 @@ pub async fn poster_response(
                 )
             })?;
         let bin = tapelib_binary();
-        let mut cmd = media_command(&bin);
+        let mut cmd = media_command_for(&bin, path);
         cmd.arg("poster")
             .arg(path)
             .arg("--width")
@@ -870,7 +937,7 @@ pub async fn sprite_response(
             std::process::id()
         ));
         let bin = tapelib_binary();
-        let mut cmd = media_command(&bin);
+        let mut cmd = media_command_for(&bin, path);
         cmd.arg("sprite")
             .arg(path)
             .arg("--out")
@@ -1025,7 +1092,7 @@ pub async fn scrub_stream_response(
         })?;
 
     let bin = tapelib_binary();
-    let mut cmd = media_command(&bin);
+    let mut cmd = media_command_for(&bin, path);
     cmd.arg("scrub-stream")
         .arg(path)
         .arg("--width")
@@ -1119,7 +1186,7 @@ pub async fn run_host_analysis(
         std::process::id()
     ));
     let bin = tapelib_binary();
-    let mut cmd = media_command(&bin);
+    let mut cmd = media_command_for(&bin, path);
     cmd.arg("analyze")
         .arg(path)
         .arg("--out")
@@ -2078,7 +2145,9 @@ impl<K: std::hash::Hash + Eq + Clone, V> BoundedCache<K, V> {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{BoundedCache, PrivilegeDropEligibility, privilege_drop_eligibility};
+    use super::{
+        BoundedCache, PrivilegeDropEligibility, check_path_readable_by, privilege_drop_eligibility,
+    };
 
     #[test]
     fn oldest_entries_go_first() {
@@ -2112,5 +2181,30 @@ mod cache_tests {
             privilege_drop_eligibility("Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000\n"),
             PrivilegeDropEligibility::NotRoot
         );
+    }
+
+    #[test]
+    fn path_readable_check_catches_untraversable_archive_ancestor() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        // `tempfile::tempdir_in` defaults to 0700; make the test root world-traversable.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = dir.path().join("archive");
+        let files = archive.join("originals/ing/files");
+        std::fs::create_dir_all(&files).unwrap();
+        let clip = files.join("C0001.MP4");
+        std::fs::write(&clip, b"data").unwrap();
+        std::fs::set_permissions(&clip, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Restrict archive root to 0750 (not world-traversable) and test with an unrelated uid/gid.
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let err = check_path_readable_by(&clip, 65534, 65534).unwrap_err();
+        assert_eq!(err.0, archive);
+        assert_eq!(err.1, 0o750);
+
+        // Once archive root is 0755, an unprivileged media user can traverse and read the 0444 clip.
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_path_readable_by(&clip, 65534, 65534).is_ok());
     }
 }
