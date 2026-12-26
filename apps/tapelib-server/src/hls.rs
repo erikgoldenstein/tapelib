@@ -557,6 +557,9 @@ pub async fn segment_response(
                     }
                 };
 
+                if let Some(parent) = sess.dir.parent() {
+                    crate::media::chown_for_media(parent);
+                }
                 crate::media::chown_for_media(&sess.dir);
                 let bin = tapelib_binary();
                 let mut cmd = crate::media::media_command(&bin);
@@ -577,6 +580,7 @@ pub async fn segment_response(
                     .kill_on_drop(true);
 
                 let mut child = cmd.spawn().map_err(|e| {
+                    tracing::warn!("hls-stream spawn failed for {}: {e}", path.display());
                     api_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "hls-spawn",

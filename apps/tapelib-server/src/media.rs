@@ -39,21 +39,60 @@ use tokio_util::io::ReaderStream;
 
 use crate::{ApiFailure, api_err};
 
+const CAP_SETGID_BIT: u64 = 1 << 6;
+const CAP_SETUID_BIT: u64 = 1 << 7;
+const CAP_DROP_MASK: u64 = CAP_SETGID_BIT | CAP_SETUID_BIT;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivilegeDropEligibility {
+    NotRoot,
+    MissingCapabilities(u64),
+    Allowed,
+}
+
+/// Inspects Linux `/proc/self/status` text to verify both effective UID 0 AND that `CapEff`
+/// actually holds `CAP_SETGID` (bit 6) and `CAP_SETUID` (bit 7). Systemd 256+ strips
+/// `CAP_SETUID` when `User=root` and `NoNewPrivileges=true` are combined, which otherwise makes
+/// every `Command::uid` spawn fail with `EPERM (os error 1)`.
+fn privilege_drop_eligibility(status: &str) -> PrivilegeDropEligibility {
+    let is_root = status
+        .lines()
+        .find(|l| l.starts_with("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(2))
+        .is_some_and(|euid| euid == "0");
+    if !is_root {
+        return PrivilegeDropEligibility::NotRoot;
+    }
+    let cap_eff = status
+        .lines()
+        .find(|l| l.starts_with("CapEff:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+    match cap_eff {
+        Some(mask) if (mask & CAP_DROP_MASK) == CAP_DROP_MASK => PrivilegeDropEligibility::Allowed,
+        Some(mask) => PrivilegeDropEligibility::MissingCapabilities(mask),
+        None => PrivilegeDropEligibility::MissingCapabilities(0),
+    }
+}
+
 /// Unprivileged `(uid, gid)` to drop to for child media-decoding processes when `tapelib-server`
 /// runs as root (e.g. for ZFS snapshot/hold management). Resolved once from `/etc/passwd` using
 /// `TAPELIB_MEDIA_USER` (default `tapelib`) with zero extra dependencies.
 fn media_drop_ids() -> Option<(u32, u32)> {
     static IDS: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
     *IDS.get_or_init(|| {
-        // Only drop privileges when actually running with effective UID 0.
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let is_root = status
-            .lines()
-            .find(|l| l.starts_with("Uid:"))
-            .and_then(|l| l.split_whitespace().nth(2))
-            .is_some_and(|euid| euid == "0");
-        if !is_root {
-            return None;
+        match privilege_drop_eligibility(&status) {
+            PrivilegeDropEligibility::NotRoot => return None,
+            PrivilegeDropEligibility::MissingCapabilities(cap_eff) => {
+                tracing::warn!(
+                    "media subprocess privilege drop disabled: running as root without \
+                     CAP_SETUID/CAP_SETGID (CapEff={cap_eff:016x}); remove explicit User=root \
+                     alongside NoNewPrivileges=true in systemd unit to re-enable privilege drop"
+                );
+                return None;
+            }
+            PrivilegeDropEligibility::Allowed => {}
         }
         let target = std::env::var("TAPELIB_MEDIA_USER").unwrap_or_else(|_| "tapelib".into());
         if target.is_empty() || target == "root" {
@@ -79,12 +118,31 @@ fn media_drop_ids() -> Option<(u32, u32)> {
     })
 }
 
+/// Returns a writable scratch `HOME` directory owned by `(uid, gid)` under `$TMPDIR` so dropped
+/// media subprocesses never try to read/write `/root/.cache` (which is inaccessible under
+/// `ProtectHome=true`).
+fn media_scratch_home(uid: u32, gid: u32) -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "tapelib-media-home-{}-{uid}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::os::unix::fs::chown(&dir, Some(uid), Some(gid));
+        dir
+    })
+}
+
 /// Builds a child `tape` media command, dropping root privileges to the unprivileged `tapelib`
-/// user whenever the server runs as root so GStreamer/FFmpeg codecs never execute as UID 0.
+/// user whenever the server runs as root with `CAP_SETUID`/`CAP_SETGID` so GStreamer/FFmpeg
+/// codecs never execute as UID 0.
 pub(crate) fn media_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
     if let Some((uid, gid)) = media_drop_ids() {
         cmd.uid(uid).gid(gid);
+        let home = media_scratch_home(uid, gid);
+        cmd.env("HOME", home).env("XDG_CACHE_HOME", home);
     }
     cmd
 }
@@ -438,7 +496,7 @@ async fn run_inspect_subprocess(rt: &MediaRuntime, path: &Path) -> Result<MediaI
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+    let res = match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => {
             serde_json::from_slice::<MediaInspection>(&out.stdout)
                 .map_err(|e| format!("bad inspect JSON: {e}"))
@@ -453,7 +511,11 @@ async fn run_inspect_subprocess(rt: &MediaRuntime, path: &Path) -> Result<MediaI
         }
         Ok(Err(e)) => Err(format!("could not spawn {}: {e}", bin.display())),
         Err(_) => Err("media inspection timed out".into()),
+    };
+    if let Err(ref e) = res {
+        tracing::warn!("media inspect failed for {}: {e}", path.display());
     }
+    res
 }
 
 /// Stream body that yields an initial pre-read chunk followed by the rest of a child process's
@@ -538,6 +600,7 @@ pub async fn live_stream_response(
         .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| {
+        tracing::warn!("live-stream spawn failed for {}: {e}", path.display());
         api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "transcode-unavailable",
@@ -713,7 +776,11 @@ pub async fn poster_response(
             Ok(Err(e)) => Err(format!("could not spawn {}: {e}", bin.display())),
             Err(_) => Err("poster extraction timed out".into()),
         };
-        rt.store_poster(key, fetched.clone());
+        if fetched.is_ok() {
+            rt.store_poster(key, fetched.clone());
+        } else if let Err(ref e) = fetched {
+            tracing::warn!("poster extraction failed for {cid}: {e}");
+        }
         fetched
     };
 
@@ -840,7 +907,11 @@ pub async fn sprite_response(
             Err(_) => Err("sprite extraction timed out".into()),
         };
         let _ = tokio::fs::remove_file(&tmp).await;
-        rt.store_sprite(key, fetched.clone());
+        if fetched.is_ok() {
+            rt.store_sprite(key, fetched.clone());
+        } else if let Err(ref e) = fetched {
+            tracing::warn!("sprite extraction failed for {cid}: {e}");
+        }
         fetched
     };
 
@@ -967,6 +1038,7 @@ pub async fn scrub_stream_response(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
+        tracing::warn!("scrub-stream spawn failed for {}: {e}", path.display());
         api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "scrub-spawn",
@@ -2006,7 +2078,7 @@ impl<K: std::hash::Hash + Eq + Clone, V> BoundedCache<K, V> {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::BoundedCache;
+    use super::{BoundedCache, PrivilegeDropEligibility, privilege_drop_eligibility};
 
     #[test]
     fn oldest_entries_go_first() {
@@ -2018,6 +2090,27 @@ mod cache_tests {
         assert_eq!(
             (c.get(&1), c.get(&2), c.get(&3), c.len()),
             (None, Some(&"b"), Some(&"c"), 2)
+        );
+    }
+
+    #[test]
+    fn privilege_drop_requires_root_and_setuid_setgid_caps() {
+        assert_eq!(
+            privilege_drop_eligibility("Uid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n"),
+            PrivilegeDropEligibility::Allowed
+        );
+        // Systemd 256+ strips CAP_SETUID (bit 7 = 0x80) when User=root + NoNewPrivileges=true.
+        assert_eq!(
+            privilege_drop_eligibility("Uid:\t0\t0\t0\t0\nCapEff:\t000001ffffffff7f\n"),
+            PrivilegeDropEligibility::MissingCapabilities(0x0000_01ff_ffff_ff7f)
+        );
+        assert_eq!(
+            privilege_drop_eligibility("Uid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffbf\n"),
+            PrivilegeDropEligibility::MissingCapabilities(0x0000_01ff_ffff_ffbf)
+        );
+        assert_eq!(
+            privilege_drop_eligibility("Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000\n"),
+            PrivilegeDropEligibility::NotRoot
         );
     }
 }

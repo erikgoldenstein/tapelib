@@ -51,9 +51,11 @@ in
         // cfg.environment;
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/tapelib-server --config /etc/tapelib/server.toml";
-        # ZFS snapshots and holds need the dataset delegation or root; the archive tree is
-        # the only writable path.
-        User = "root";
+        # Runs as root (systemd's default) for ZFS snapshot/hold management; the archive tree is
+        # the only writable path, and child `tape` media subprocesses drop privileges to `tapelib`.
+        # Do NOT set `User = "root"` explicitly alongside `NoNewPrivileges = true`: systemd 256+
+        # strips `CAP_SETUID` from `CapEff`/`CapPrm` when both are set, causing child `setuid`
+        # to fail with EPERM.
         SupplementaryGroups = [ "video" "render" ];
         Restart = "always";
         RestartSec = 2;

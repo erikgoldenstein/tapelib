@@ -29,6 +29,14 @@ let
           - tapelibXadmins
     YML
   '';
+  testCard = pkgs.runCommand "tapelib-web-test-card" {
+    nativeBuildInputs = with pkgs.gst_all_1; [ gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad ];
+  } ''
+    mkdir -p $out/DCIM
+    gst-launch-1.0 -q videotestsrc num-buffers=30 \
+      ! video/x-raw,width=320,height=180,framerate=30/1 \
+      ! openh264enc ! mpegtsmux ! filesink location=$out/DCIM/C0001.TS
+  '';
   tls = { onlySSL = true; sslCertificate = "${pki}/https.pem"; sslCertificateKey = "${pki}/https.key"; };
 in
 pkgs.testers.runNixOSTest {
@@ -149,5 +157,45 @@ pkgs.testers.runNixOSTest {
         body = json.dumps({"device": "cam-b", "from": "2026-07-14T10:00:00", "to": None, "offset": "PT5S", "tz": "UTC", "source": "user"})
         code = machine.succeed(f"{c} -o /dev/null -w '%{{http_code}}' -b /tmp/viewer-jar -H 'content-type: application/json' -d '{body}' https://tapelib.test/v1/clock-periods")
         assert code.strip() == "403", f"non-admin must be denied writes (403), got {code}"
+
+    with subtest("video streaming, posters, sprites, scrub-stream, and HLS work with privilege drop"):
+        machine.succeed("systemctl stop tapelib-server.service")
+        machine.succeed("tape import run --config /etc/tapelib/server.toml --assume-read-only --label testcard ${testCard}")
+        machine.succeed("systemctl start tapelib-server.service")
+        machine.wait_for_open_port(7443)
+
+        clips = json.loads(machine.succeed(f"{c} -f -b /tmp/jar https://tapelib.test/v1/clips"))
+        assert len(clips) == 1, clips
+        cid = clips[0]["id"]
+
+        meta = json.loads(machine.succeed(f"{c} -f -b /tmp/jar https://tapelib.test/v1/contents/{cid}/metadata?inspect=true"))
+        assert meta.get("media") is not None, f"media inspection failed: {meta.get('media_error')}"
+        assert meta["media"]["duration_s"] > 0, meta["media"]
+
+        # Poster JPEG (SOI 0xFF 0xD8)
+        machine.succeed(f"{c} -f -b /tmp/jar -o /tmp/poster.jpg https://tapelib.test/v1/contents/{cid}/poster?width=320")
+        assert machine.succeed("od -An -tx1 -N2 /tmp/poster.jpg").strip() == "ff d8"
+
+        # Hover sprite JPEG
+        machine.succeed(f"{c} -f -b /tmp/jar -o /tmp/sprite.jpg 'https://tapelib.test/v1/contents/{cid}/sprite?width=240&frames=4'")
+        assert machine.succeed("od -An -tx1 -N2 /tmp/sprite.jpg").strip() == "ff d8"
+
+        # Progressive hover scrub-stream NDJSON
+        machine.succeed(f"{c} -f -b /tmp/jar -o /tmp/scrub.ndjson 'https://tapelib.test/v1/contents/{cid}/scrub-stream?width=240&frames=4'")
+        assert int(machine.succeed("wc -l < /tmp/scrub.ndjson").strip()) >= 1
+
+        # Live fMP4 stream (ISO BMFF `ftyp` at offset 4)
+        machine.succeed(f"{c} -f -b /tmp/jar -o /tmp/stream.mp4 'https://tapelib.test/v1/contents/{cid}/stream?quality=360p'")
+        assert machine.succeed("dd if=/tmp/stream.mp4 bs=1 skip=4 count=4 2>/dev/null") == "ftyp"
+
+        # VOD HLS master playlist + MPEG-TS segment 0 (sync byte 0x47)
+        master = machine.succeed(f"{c} -f -b /tmp/jar https://tapelib.test/v1/contents/{cid}/hls/master.m3u8")
+        assert master.startswith("#EXTM3U"), master
+        machine.succeed(f"{c} -f -b /tmp/jar -o /tmp/seg0.ts 'https://tapelib.test/v1/contents/{cid}/hls/seg/0.ts?quality=360p'")
+        assert machine.succeed("od -An -tx1 -N1 /tmp/seg0.ts").strip() == "47"
+
+        # Confirm child media subprocesses actually dropped privileges to `tapelib`.
+        logs = machine.succeed("journalctl -u tapelib-server --no-pager")
+        assert "media subprocess privilege drop enabled: user=tapelib" in logs, logs
   '';
 }
