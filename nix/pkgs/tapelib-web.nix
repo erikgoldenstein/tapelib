@@ -1,5 +1,5 @@
 # The web UI (apps/tapelib-web) as static files: serve them and forward /v1 (nix/modules/web.nix).
-{ lib, buildNpmPackage, nodejs_22 }:
+{ lib, buildNpmPackage, nodejs_22, gitRev ? "dev" }:
 
 buildNpmPackage {
   pname = "tapelib-web";
@@ -20,7 +20,10 @@ buildNpmPackage {
   # After changing package-lock.json: nix run nixpkgs#prefetch-npm-deps apps/tapelib-web/package-lock.json
   npmDepsHash = "sha256-UM9BdGkdQeS4abzmoR/6AHn1YOa93uWlQ8i2nVIYhd8=";
   # Browsers come from the dev shell for e2e tests; the build needs none.
-  env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+  env = {
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+    VITE_TAPELIB_GIT_REV = gitRev;
+  };
   installPhase = ''
     runHook preInstall
     cp -r build $out

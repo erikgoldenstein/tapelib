@@ -1,6 +1,6 @@
 # The tapelib programs (apps/): server, agent, verifier, worker, CLI. Tests of the custody crates
 # run with the external oracles they compare against (b3sum, ascmhl).
-{ lib, stdenv, rustPlatform, pkg-config, makeWrapper, gst_all_1, b3sum, ascmhl, sqlite, minisign }:
+{ lib, stdenv, rustPlatform, pkg-config, makeWrapper, gst_all_1, b3sum, ascmhl, sqlite, minisign, gitRev ? "dev" }:
 
 let
   fs = lib.fileset;
@@ -17,6 +17,7 @@ in
 rustPlatform.buildRustPackage {
   pname = "tapelib";
   version = "0.0.0";
+  TAPELIB_GIT_REV = gitRev;
 
   src = fs.toSource {
     root = ../..;

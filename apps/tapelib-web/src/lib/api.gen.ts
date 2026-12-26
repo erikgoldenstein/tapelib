@@ -2453,6 +2453,8 @@ export interface components {
         FieldType: "string" | "number" | "integer" | "boolean" | "array" | "object";
         /** @description `GET /v1/health` */
         Health: {
+            /** @description Git commit hash of the deployed server binary, if embedded at build time. */
+            commit?: string | null;
             /** @description Journal chain damage reported by the latest fixity seal check, if any. */
             journal_damage?: string | null;
             /** Format: int64 */

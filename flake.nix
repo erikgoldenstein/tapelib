@@ -11,7 +11,11 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system (import nixpkgs { inherit system; }));
     in
     {
-      packages = forAllSystems (system: pkgs: {
+      packages = forAllSystems (system: pkgs:
+        let
+          gitRev = self.shortRev or self.dirtyShortRev or "dev";
+        in
+        {
         ascmhl = pkgs.callPackage ./nix/pkgs/ascmhl.nix { };
         tapelib-fixtures = pkgs.callPackage ./nix/pkgs/tapelib-fixtures.nix { };
         tapelib-testkit = pkgs.callPackage ./nix/pkgs/tapelib-testkit.nix { };
@@ -19,9 +23,12 @@
         tapelib-matrix = pkgs.callPackage ./nix/pkgs/tapelib-matrix.nix { };
         tapelib-proxybench = pkgs.callPackage ./nix/pkgs/tapelib-proxybench.nix { };
         tapelib-roundtrip = pkgs.callPackage ./nix/pkgs/tapelib-roundtrip.nix { };
-        tapelib = pkgs.callPackage ./nix/pkgs/tapelib.nix { inherit (self.packages.${system}) ascmhl; };
+        tapelib = pkgs.callPackage ./nix/pkgs/tapelib.nix {
+          inherit (self.packages.${system}) ascmhl;
+          inherit gitRev;
+        };
         tapelib-analyzers = pkgs.callPackage ./nix/pkgs/tapelib-analyzers.nix { };
-        tapelib-web = pkgs.callPackage ./nix/pkgs/tapelib-web.nix { };
+        tapelib-web = pkgs.callPackage ./nix/pkgs/tapelib-web.nix { inherit gitRev; };
         tapelib-desktop = pkgs.callPackage ./nix/pkgs/tapelib-desktop.nix { };
         card-images = pkgs.callPackage ./nix/pkgs/card-images.nix {
           inherit (self.packages.${system}) tapelib-testkit;

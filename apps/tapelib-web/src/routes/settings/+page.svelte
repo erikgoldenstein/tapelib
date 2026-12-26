@@ -14,6 +14,10 @@
 	import { fmtAge, fmtBytes, fmtDate } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
 
+	const webCommit: string =
+		((import.meta as unknown as { env?: Record<string, string | undefined> }).env
+			?.VITE_TAPELIB_GIT_REV ?? '').trim();
+
 	let workersStatus = $state<WorkersStatus | null>(null);
 	let workOverview = $state<WorkOverview | null>(null);
 	let analyzersOverview = $state<AnalyzersOverview | null>(null);
@@ -598,11 +602,20 @@
 	<div class="section-head">
 		<h2>Server &amp; Content Analysis</h2>
 		{#if health}
-			<span class="pill-muted">v{health.version}</span>
+			<span class="pill-muted">
+				v{health.version}{#if health.commit} · {health.commit}{/if}
+			</span>
 		{/if}
 	</div>
 	{#if health || workersStatus}
 		<dl class="kv">
+			<dt>Instance commit</dt>
+			<dd data-testid="instance-commit">
+				<code>{health?.commit ?? '—'}</code>
+				{#if webCommit && webCommit !== health?.commit}
+					<span class="muted small"> (Web UI: <code>{webCommit}</code>)</span>
+				{/if}
+			</dd>
 			<dt>Archive location</dt>
 			<dd><code>{workersStatus?.host_location ?? health?.location ?? '—'}</code></dd>
 			<dt>Signed in as</dt>

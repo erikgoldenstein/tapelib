@@ -7963,6 +7963,13 @@
           "you"
         ],
         "properties": {
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Git commit hash of the deployed server binary, if embedded at build time."
+          },
           "journal_damage": {
             "type": [
               "string",

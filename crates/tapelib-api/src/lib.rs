@@ -96,6 +96,9 @@ pub struct IngestStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Health {
     pub version: String,
+    /// Git commit hash of the deployed server binary, if embedded at build time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub location: String,
     pub journal_seq: u64,
     pub read_only: Option<String>,

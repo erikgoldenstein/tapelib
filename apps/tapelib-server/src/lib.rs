@@ -929,6 +929,9 @@ async fn health(State(st): State<AppState>, Extension(peer): Extension<Peer>) ->
     let s = st.snapshot.get();
     Ok(Json(Health {
         version: env!("CARGO_PKG_VERSION").into(),
+        commit: option_env!("TAPELIB_GIT_REV")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         location: s.location,
         journal_seq: s.journal_seq,
         read_only: s.read_only,
