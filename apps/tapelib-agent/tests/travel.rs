@@ -28,7 +28,7 @@ fn agent_cfg(t: &Path, port: u16) -> Config {
         name: "laptop".into(),
         state_dir: t.join("agent-state"),
         server: Some(Server {
-            url: format!("https://localhost:{port}"),
+            url: format!("https://127.0.0.1:{port}"),
             ca: t.join("pki/ca.pem"),
             cert: t.join("pki/laptop.pem"),
             key: t.join("pki/laptop.key"),
@@ -63,7 +63,7 @@ fn travel_then_sync_then_reclaim() {
         &p,
         None,
         "localhost",
-        &["localhost".into()],
+        &["localhost".into(), "127.0.0.1".into()],
         &p.join("server"),
     )
     .unwrap();
@@ -159,7 +159,7 @@ fn travel_then_sync_then_reclaim() {
 
     // The travel copies count at home: the NAS + the laptop = SafeToFormat already.
     let c = Client::new(
-        &format!("https://localhost:{port}"),
+        &format!("https://127.0.0.1:{port}"),
         &p.join("ca.pem"),
         &p.join("replica.pem"),
         &p.join("replica.key"),
@@ -289,7 +289,7 @@ fn reclaim_refuses_to_leave_only_one_copy_without_replica() {
         &p,
         None,
         "localhost",
-        &["localhost".into()],
+        &["localhost".into(), "127.0.0.1".into()],
         &p.join("server"),
     )
     .unwrap();
@@ -368,7 +368,7 @@ fn reclaim_refuses_to_leave_only_one_copy_without_replica() {
     home.sync().unwrap();
 
     let c = Client::new(
-        &format!("https://localhost:{port}"),
+        &format!("https://127.0.0.1:{port}"),
         &p.join("ca.pem"),
         &p.join("replica.pem"),
         &p.join("replica.key"),
@@ -445,7 +445,7 @@ fn sync_does_not_vouch_for_deleted_travel_files() {
         &p,
         None,
         "localhost",
-        &["localhost".into()],
+        &["localhost".into(), "127.0.0.1".into()],
         &p.join("server"),
     )
     .unwrap();
@@ -511,12 +511,12 @@ fn sync_does_not_vouch_for_deleted_travel_files() {
             .unwrap();
     });
     let port = rx.blocking_recv().unwrap().port();
-    cfg_agent.server.as_mut().unwrap().url = format!("https://localhost:{port}");
+    cfg_agent.server.as_mut().unwrap().url = format!("https://127.0.0.1:{port}");
     let home = Agent::new(cfg_agent);
     home.sync().unwrap();
 
     let c = Client::new(
-        &format!("https://localhost:{port}"),
+        &format!("https://127.0.0.1:{port}"),
         &p.join("ca.pem"),
         &p.join("replica.pem"),
         &p.join("replica.key"),
@@ -554,7 +554,7 @@ fn interrupted_reclaim_reconciles_home_before_second_travel_store() {
         &p,
         None,
         "localhost",
-        &["localhost".into()],
+        &["localhost".into(), "127.0.0.1".into()],
         &p.join("server"),
     )
     .unwrap();
@@ -667,7 +667,7 @@ fn interrupted_reclaim_reconciles_home_before_second_travel_store() {
     assert_eq!(ssd_sealed, 2, "all laptop/ssd copies must be preserved");
 
     let c = Client::new(
-        &format!("https://localhost:{port}"),
+        &format!("https://127.0.0.1:{port}"),
         &p.join("ca.pem"),
         &p.join("replica.pem"),
         &p.join("replica.key"),

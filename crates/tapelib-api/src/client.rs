@@ -271,7 +271,13 @@ impl Client {
     }
 
     pub fn health(&self) -> Result<Health> {
-        self.get("/v1/health")
+        let r = self
+            .http
+            .get(self.url("/v1/health"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .map_err(err)?;
+        Self::check(r)?.json().map_err(err)
     }
 
     pub fn status(&self, id: IngestId) -> Result<IngestStatus> {

@@ -1432,7 +1432,7 @@ pub async fn serve(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tls = tokio_rustls::TlsAcceptor::from(tls_config(&cfg)?);
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
-    let _ = bound.send(listener.local_addr()?);
+    let local_addr = listener.local_addr()?;
     let cfg = Arc::new(cfg);
     let (events, _) = tokio::sync::broadcast::channel(1024);
     let tx = events.clone();
@@ -1480,6 +1480,7 @@ pub async fn serve(
         tokio::spawn(analysis_scheduler(state.clone()));
     }
     let app = router(state);
+    let _ = bound.send(local_addr);
     tokio::pin!(shutdown);
     loop {
         let (tcp, addr) = tokio::select! {

@@ -101,7 +101,7 @@ fn a_card_that_breaks_off_resumes_the_same_ingest() {
         &p,
         None,
         "localhost",
-        &["localhost".into()],
+        &["localhost".into(), "127.0.0.1".into()],
         &p.join("server"),
     )
     .unwrap();
@@ -155,7 +155,7 @@ fn a_card_that_breaks_off_resumes_the_same_ingest() {
         name: "laptop".into(),
         state_dir: t.path().join("agent-state"),
         server: Some(Server {
-            url: format!("https://localhost:{port}"),
+            url: format!("https://127.0.0.1:{port}"),
             ca: p.join("ca.pem"),
             cert: p.join("laptop.pem"),
             key: p.join("laptop.key"),
@@ -165,12 +165,13 @@ fn a_card_that_breaks_off_resumes_the_same_ingest() {
         send: None,
     });
     let admin = Client::new(
-        &format!("https://localhost:{port}"),
+        &format!("https://127.0.0.1:{port}"),
         &p.join("ca.pem"),
         &p.join("me.pem"),
         &p.join("me.key"),
     )
     .unwrap();
+    admin.health().unwrap();
 
     let src = Yanked {
         inner: card(&t.path().join("card")),
