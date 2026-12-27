@@ -161,14 +161,42 @@ pub fn compute_segment_quality(seg: &SegmentObservation) -> f32 {
         return 0.0;
     }
     let stability = (1.0 - seg.shake).clamp(0.0, 1.0);
+    // Weakest-link multiplicative gate: a single fatal flaw on a confident axis (severe defocus,
+    // hard analog/digital breakup, violent shake, or blown exposure) caps segment quality so
+    // unusable footage scores Poor instead of being averaged up to ~60% by the other axes.
+    let weakest_gate = |axes: &[(f32, f32)]| -> f32 {
+        let worst = axes
+            .iter()
+            .filter(|&&(_, c)| c >= 0.25)
+            .map(|&(v, _)| v)
+            .fold(1.0_f32, f32::min);
+        if worst < 0.55 {
+            let r = worst / 0.55;
+            0.20 + 0.80 * r * r
+        } else {
+            1.0
+        }
+    };
     if let Some(art) = seg.artifacts {
         let impact_pen = if seg.impact { 0.25 } else { 0.0 };
         let clean = (1.0 - art).clamp(0.0, 1.0);
-        (0.35 * seg.sharpness + 0.25 * seg.exposure + 0.20 * stability + 0.20 * clean - impact_pen)
-            .clamp(0.0, 1.0)
+        let base = 0.35 * seg.sharpness + 0.25 * seg.exposure + 0.20 * stability + 0.20 * clean;
+        let gate = weakest_gate(&[
+            (seg.sharpness, conf.sharpness),
+            (seg.exposure, conf.exposure),
+            (stability, conf.shake),
+            (clean, conf.artifacts),
+        ]);
+        (base * gate - impact_pen).clamp(0.0, 1.0)
     } else {
         let impact_pen = if seg.impact { 0.35 } else { 0.0 };
-        (0.40 * seg.sharpness + 0.30 * seg.exposure + 0.30 * stability - impact_pen).clamp(0.0, 1.0)
+        let base = 0.40 * seg.sharpness + 0.30 * seg.exposure + 0.30 * stability;
+        let gate = weakest_gate(&[
+            (seg.sharpness, conf.sharpness),
+            (seg.exposure, conf.exposure),
+            (stability, conf.shake),
+        ]);
+        (base * gate - impact_pen).clamp(0.0, 1.0)
     }
 }
 
@@ -929,5 +957,64 @@ mod tests {
         );
         assert!(rebuilt.zoom_max.unwrap_or(0.0) >= 1.64);
         assert!(rebuilt.best_window.is_some());
+    }
+
+    #[test]
+    fn weakest_link_gate_pushes_single_fatal_flaw_to_poor() {
+        let base = SegmentObservation {
+            start_s: 0.0,
+            end_s: 2.0,
+            quality: 0.0,
+            rating: QualityBand::Fair,
+            sharpness: 0.85,
+            exposure: 0.85,
+            stability: 0.90,
+            motion: 0.10,
+            shake: 0.10,
+            jerk: 0.05,
+            zoom_level: None,
+            zoom_rate: None,
+            zoom_confidence: None,
+            zoom_cause: None,
+            dynamics: None,
+            artifacts: Some(0.05),
+            analog_artifacts: Some(0.02),
+            digital_artifacts: Some(0.05),
+            artifact_detail: None,
+            confidence: Some(SegmentConfidence {
+                sharpness: 0.9,
+                exposure: 0.9,
+                motion: 0.9,
+                shake: 0.9,
+                artifacts: 0.92,
+            }),
+            valid_fraction: Some(1.0),
+            mean_luma: 0.50,
+            shadow_clip: 0.0,
+            highlight_clip: 0.0,
+            contrast: 0.50,
+            scene_cut: false,
+            impact: false,
+            coverage_span: 1,
+            flags: Vec::new(),
+        };
+        let q_clean = compute_segment_quality(&base);
+        assert!(q_clean >= 0.80, "clean segment must stay high: {q_clean:.2}");
+
+        let mut blurry = base.clone();
+        blurry.sharpness = 0.05;
+        let q_blur = compute_segment_quality(&blurry);
+        assert!(
+            q_blur <= 0.30,
+            "severely blurry segment must score Poor, not ~0.57: {q_blur:.2}"
+        );
+
+        let mut breakup = base;
+        breakup.artifacts = Some(0.85);
+        let q_art = compute_segment_quality(&breakup);
+        assert!(
+            q_art <= 0.45,
+            "heavy 85% breakup must score low: {q_art:.2}"
+        );
     }
 }

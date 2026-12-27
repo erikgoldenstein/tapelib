@@ -67,6 +67,58 @@ DEFAULT_CONCEPTS = [
     "bridge",
 ]
 
+# CLIP-IQA antonym pairs `(pos_label, neg_label, pos_prompt, neg_prompt, pos_thresh, neg_thresh)`.
+# Evaluated via a single dot product against the already-computed GPU keyframe embeddings
+# (~0.1 ms extra per clip) for decisive perceptual quality & artifact classification.
+QUALITY_ANTONYM_PAIRS: list[tuple[str | None, str | None, str, str, float, float]] = [
+    (
+        "quality:sharp",
+        "quality:blurry",
+        "a sharp, crisp, in-focus video frame",
+        "a blurry, out-of-focus, soft video frame",
+        0.72,
+        0.28,
+    ),
+    (
+        "quality:analog-breakup",
+        None,
+        "a video frame with heavy analog static snow, RF interference, and horizontal tearing",
+        "a clean video frame without analog static or RF interference",
+        0.65,
+        0.0,
+    ),
+    (
+        "quality:digital-artifacts",
+        None,
+        "a heavily compressed pixelated blocky video frame with digital macroblock artifacts",
+        "a clean high-bitrate video frame without compression blocking",
+        0.68,
+        0.0,
+    ),
+    (
+        None,
+        "quality:bad-exposure",
+        "a well-exposed balanced video frame",
+        "a badly overexposed blown-out or pitch-dark underexposed video frame",
+        1.0,
+        0.28,
+    ),
+    (
+        "quality:cinematic",
+        "quality:unusable",
+        "high quality professional cinematic video footage",
+        "low quality accidental shaky unusable camera footage",
+        0.72,
+        0.28,
+    ),
+]
+
+
+def clip_iqa_pair_prob(pos_sim: float, neg_sim: float, temp: float = 0.04) -> float:
+    """Two-class softmax probability for a CLIP-IQA antonym prompt pair."""
+    diff = max(-40.0, min(40.0, (pos_sim - neg_sim) / max(temp, 1e-4)))
+    return 1.0 / (1.0 + math.exp(-diff))
+
 
 def make_ssl_context(ca: str, cert: str, key: str) -> ssl.SSLContext:
     ctx = ssl.create_default_context(cafile=ca)
@@ -118,6 +170,15 @@ class OpenClipEmbedder:
             feats = feats / feats.norm(dim=-1, keepdim=True)
             self.concept_feats = feats.cpu()
 
+            q_prompts: list[str] = []
+            for _pl, _nl, pos_p, neg_p, _pt, _nt in QUALITY_ANTONYM_PAIRS:
+                q_prompts.append(pos_p)
+                q_prompts.append(neg_p)
+            q_toks = self.tokenizer(q_prompts).to(device)
+            q_feats = self.model.encode_text(q_toks)
+            q_feats = q_feats / q_feats.norm(dim=-1, keepdim=True)
+            self.quality_feats = q_feats.cpu()
+
     def encode_text(self, text: str) -> list[float]:
         with self.torch.no_grad():
             toks = self.tokenizer([text]).to(self.device)
@@ -138,22 +199,30 @@ class OpenClipEmbedder:
             img_feats = img_feats / img_feats.norm(dim=-1, keepdim=True)
             img_cpu = img_feats.cpu()
             sims = (img_cpu @ self.concept_feats.T).tolist()
+            q_sims = (img_cpu @ self.quality_feats.T).tolist()
             vecs = img_cpu.tolist()
 
         results = []
-        for vec, sim_row in zip(vecs, sims):
+        for vec, sim_row, q_row in zip(vecs, sims, q_sims):
             scored = sorted(
                 [(c, float(s)) for c, s in zip(self.concepts, sim_row)],
                 key=lambda x: x[1],
                 reverse=True,
             )
             top_tags = [(c, max(0.0, min(1.0, round(s, 4)))) for c, s in scored[:5] if s >= 0.22]
+            for idx, (pos_lbl, neg_lbl, _pp, _np, pos_th, neg_th) in enumerate(QUALITY_ANTONYM_PAIRS):
+                prob = clip_iqa_pair_prob(float(q_row[2 * idx]), float(q_row[2 * idx + 1]))
+                if pos_lbl and prob >= pos_th:
+                    top_tags.append((pos_lbl, round(prob, 4)))
+                elif neg_lbl and prob <= neg_th:
+                    top_tags.append((neg_lbl, round(1.0 - prob, 4)))
             results.append(([round(float(x), 6) for x in vec], top_tags))
         return results
 
     def unload(self) -> None:
         del self.model
         del self.concept_feats
+        del self.quality_feats
         gc.collect()
         if self.device == "cuda" and self.torch.cuda.is_available():
             self.torch.cuda.empty_cache()

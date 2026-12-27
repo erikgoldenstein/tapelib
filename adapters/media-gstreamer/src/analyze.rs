@@ -146,6 +146,74 @@ pub struct AnalyzeJsonlMeta {
     pub summary: ClipAnalysisSummary,
 }
 
+/// Lightweight camera/profile priors inferred in `< 1 ms` from container headers before
+/// pixel analysis (`is_log` avoids penalizing flat S-Log3/V-Log/D-Log contrast; `fixed_lens`
+/// prevents false optical zoom on drones/action-cams/analog DVR; `default_fov_deg` improves
+/// gyro-to-frame-width projection when visual lens confidence is low).
+#[derive(Debug, Clone, Copy)]
+pub struct SourcePriors {
+    pub is_log: bool,
+    pub fixed_lens: bool,
+    pub default_fov_deg: f32,
+}
+
+impl Default for SourcePriors {
+    fn default() -> Self {
+        Self {
+            is_log: false,
+            fixed_lens: false,
+            default_fov_deg: 70.0,
+        }
+    }
+}
+
+fn infer_source_priors(src: &Path, width: u32, height: u32, gyro: Option<&GyroTrack>) -> SourcePriors {
+    let mut priors = SourcePriors::default();
+    if let Some(cp) = tapelib_media::color_profile::extract_from_file(src, &[]) {
+        priors.is_log = cp.is_log && !cp.baked_lut;
+        let ev = format!("{} {} {}", cp.profile, cp.label, cp.evidence).to_ascii_lowercase();
+        if ev.contains("dji") || ev.contains("d-log") || ev.contains("d-gamut") {
+            priors.fixed_lens = true;
+            priors.default_fov_deg = 84.0;
+        } else if ev.contains("gopro") || ev.contains("protune") {
+            priors.fixed_lens = true;
+            priors.default_fov_deg = 105.0;
+        }
+    }
+    if let Some(g) = gyro
+        && g.source == crate::gyro::GyroSource::GoProGpmf
+    {
+        priors.fixed_lens = true;
+        priors.default_fov_deg = 105.0;
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "ts" | "m2ts" | "mts") && width <= 768 && height <= 576 {
+        priors.fixed_lens = true;
+        priors.default_fov_deg = 110.0;
+    }
+    priors
+}
+
+fn apply_log_exposure_prior(samples: &mut [FrameSample]) {
+    for s in samples {
+        // Flat ungraded Log (S-Log3, V-Log, D-Log) intentionally compresses scene contrast into
+        // mid-tones; when luma is centered and clipping is low, don't penalize flat Log contrast.
+        if (0.24..=0.74).contains(&s.mean_luma) && s.shadow_clip < 0.15 && s.highlight_clip < 0.15
+        {
+            let center_dist = (s.mean_luma - 0.48).abs();
+            let log_exp = (1.0 - (center_dist / 0.34).powi(2) * 0.45
+                - s.shadow_clip * 0.8
+                - s.highlight_clip * 0.9)
+                .clamp(0.0, 1.0);
+            s.exposure = s.exposure.max(log_exp);
+        }
+    }
+}
+
 /// Runs v3 artifact-decoupled clip analysis on `src`, writes generic `observations.jsonl`
 /// (`quality.segment@3`, `quality.impact@1`, `scene.cut@1`) to `out_jsonl`, and returns
 /// accurate coverage & summary metadata.
@@ -154,23 +222,28 @@ pub fn analyze_clip_jsonl(src: &Path, out_jsonl: &Path) -> Result<AnalyzeJsonlMe
     let dur = info.duration_s.max(0.1);
     let (aw, ah) = analysis_dims(info.width, info.height);
 
+    let gyro = extract_mp4_gyro(src);
+    let priors = infer_source_priors(src, info.width, info.height, gyro.as_ref());
     let is_sparse = dur > SEQUENTIAL_MAX_DUR_S;
     let (mut samples, lens_signal) = if is_sparse {
         sample_paired_bursts(src, aw, ah, dur)?
     } else {
-        sample_sequential(src, aw, ah, dur)?
+        sample_sequential(src, aw, ah, dur, gyro.is_some())?
     };
-    if let Some(gyro) = extract_mp4_gyro(src) {
+    if priors.is_log {
+        apply_log_exposure_prior(&mut samples);
+    }
+    if let Some(ref gyro) = gyro {
         let fov_h_rad = lens_signal
             .as_ref()
             .filter(|s| s.confidence >= 0.30)
-            .map_or(70.0_f32.to_radians(), |s| {
+            .map_or(priors.default_fov_deg.to_radians(), |s| {
                 tapelib_analysis::lens::horizontal_fov_deg(s.focal_mm_ff).to_radians()
             });
-        fuse_gyro_telemetry(&mut samples, &gyro, fov_h_rad);
+        fuse_gyro_telemetry(&mut samples, gyro, fov_h_rad);
     }
     let sampled_frames = samples.len() as u64;
-    let analysis = build_clip_analysis(dur, &samples);
+    let analysis = build_clip_analysis_with_priors(dur, &samples, priors);
     let mut observations = clip_analysis_to_observations(&analysis);
     if let Some(sig) = lens_signal {
         observations.push(tapelib_analysis::observation::ObservationEnvelope {
@@ -240,22 +313,27 @@ pub fn analyze_clip(src: &Path, out_json: &Path) -> Result<ClipAnalysis> {
     let dur = info.duration_s.max(0.1);
     let (aw, ah) = analysis_dims(info.width, info.height);
 
+    let gyro = extract_mp4_gyro(src);
+    let priors = infer_source_priors(src, info.width, info.height, gyro.as_ref());
     let (mut samples, lens_signal) = if dur <= SEQUENTIAL_MAX_DUR_S {
-        sample_sequential(src, aw, ah, dur)?
+        sample_sequential(src, aw, ah, dur, gyro.is_some())?
     } else {
         sample_paired_bursts(src, aw, ah, dur)?
     };
-    if let Some(gyro) = extract_mp4_gyro(src) {
+    if priors.is_log {
+        apply_log_exposure_prior(&mut samples);
+    }
+    if let Some(ref gyro) = gyro {
         let fov_h_rad = lens_signal
             .as_ref()
             .filter(|s| s.confidence >= 0.30)
-            .map_or(70.0_f32.to_radians(), |s| {
+            .map_or(priors.default_fov_deg.to_radians(), |s| {
                 tapelib_analysis::lens::horizontal_fov_deg(s.focal_mm_ff).to_radians()
             });
-        fuse_gyro_telemetry(&mut samples, &gyro, fov_h_rad);
+        fuse_gyro_telemetry(&mut samples, gyro, fov_h_rad);
     }
 
-    let analysis = build_clip_analysis(dur, &samples);
+    let analysis = build_clip_analysis_with_priors(dur, &samples, priors);
     let json = serde_json::to_vec(&analysis)?;
     std::fs::write(out_json, json)?;
     Ok(analysis)
@@ -338,6 +416,7 @@ fn sample_sequential(
     aw: usize,
     ah: usize,
     dur: f64,
+    has_gyro: bool,
 ) -> Result<(
     Vec<FrameSample>,
     Option<tapelib_analysis::lens::VisualLensSignal>,
@@ -346,6 +425,8 @@ fn sample_sequential(
     // eliminates Nyquist aliasing on 3/2 fps clips so quick 0.6–1.0 s smooth turns never alias
     // into shake while brief 0.2–0.5 s bumps/crashes are captured with 4× lower differentiation
     // noise than isolated 1-frame 16.7 ms pairs and exact gap-free path integration!
+    // When embedded gyro telemetry is present (`has_gyro`), `fuse_gyro_telemetry` supplies an
+    // exact 15 Hz velocity spine directly, so we skip the intermediate optical-flow `hi_step`s.
     const HI_STEP_S: f64 = 1.0 / 15.0;
     let step_s = if dur <= 60.0 {
         1.0 / 6.0
@@ -354,12 +435,10 @@ fn sample_sequential(
     } else {
         0.5
     };
-    // Pull native frames directly (discarding non-selected frames by PTS in Rust with zero pixel
-    // touch!) so we can grab a cheap native **micro-pair** (`frame(t + Δt_native)`) right after
-    // each analysis tick — zero extra decode cost, eliminates 3–12 Hz tremor aliasing, enforces
-    // 59s-vs-61s cadence invariance, and tracks fast FPV maneuvers cleanly!
+    // Accept both I420 and NV12 directly so hardware/NV12 decoders skip full-frame CPU
+    // `videoconvert` on every decoded frame.
     let desc = "filesrc name=src ! decodebin ! videoconvert ! \
-                video/x-raw,format=I420 ! appsink name=sink sync=false max-buffers=4";
+                video/x-raw,format={I420,NV12} ! appsink name=sink sync=false max-buffers=4";
     let pipeline = gst::parse::launch(desc)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
@@ -401,7 +480,8 @@ fn sample_sequential(
         // Require >=24 ms so 60i/60p takes 2 frames (33 ms, same-field parity, half velocity noise)
         // matching 30p (33 ms) and 24p (42 ms) seamlessly.
         let is_micro = !is_tick && want_micro_pair && (0.024..=0.090).contains(&dt_micro);
-        let is_hi_step = !is_tick
+        let is_hi_step = !has_gyro
+            && !is_tick
             && !is_micro
             && !samples.is_empty()
             && hi_prev.is_some()
@@ -426,7 +506,8 @@ fn sample_sequential(
             // Compute closing ~67 ms step `[prev_hi_t .. time_s]` BEFORE `push_native_frame`
             // mutates `persistent.tracks` and using the exact same `downsample_active_grid`
             // representation + already-rescued `samples.last()` `prefer_fresh` state!
-            let closing_hi = if let Some((prev_t, prev_g)) = hi_prev.take()
+            let closing_hi = if !has_gyro
+                && let Some((prev_t, prev_g)) = hi_prev.take()
                 && let Some(prev_s) = samples.last()
                 && (0.025..=0.140).contains(&(time_s - prev_t))
             {
@@ -451,7 +532,7 @@ fn sample_sequential(
                     new_sample.sub_vels.push(hv);
                 }
                 hi_prev = Some((time_s, curr_hi));
-            } else {
+            } else if !has_gyro {
                 hi_prev = Some((time_s, tracker.downsample_active_grid(&frame)));
             }
             samples.push(new_sample);
@@ -830,6 +911,24 @@ fn decode_sample_frame<'a>(raw: &'a [u8], caps: &gst::CapsRef) -> Option<NativeF
                 limited_range,
             });
         }
+    } else if fmt == "NV12" {
+        let y_stride_aligned = (w + 3) & !3;
+        let y_h_aligned = (h + 1) & !1;
+        let y_size_aligned = y_stride_aligned * y_h_aligned;
+        if raw.len() >= y_size_aligned {
+            return Some(NativeFrame {
+                y: &raw[..y_size_aligned],
+                y_stride: y_stride_aligned,
+                w,
+                h,
+                u: None,
+                v: None,
+                uv_stride: 0,
+                uv_w: 0,
+                uv_h: 0,
+                limited_range,
+            });
+        }
     }
 
     // Fallback: grayscale plane
@@ -973,38 +1072,58 @@ impl FlowTracker {
         if cropped.w < 4 || cropped.h < 4 {
             return grid;
         }
-        let y_step = if self.prev_single_field && cropped.h >= self.gh * 2 {
+        let sx = (cropped.w / self.gw).max(1);
+        let sy = (cropped.h / self.gh).max(1);
+        let x_step = if sx >= 12 {
+            4
+        } else if sx >= 6 {
+            3
+        } else if sx >= 3 {
+            2
+        } else {
+            1
+        };
+        let y_step: usize = if self.prev_single_field && cropped.h >= self.gh * 2 {
+            if sy >= 8 { 4 } else { 2 }
+        } else if sy >= 12 {
+            4
+        } else if sy >= 6 {
+            3
+        } else if sy >= 3 {
             2
         } else {
             1
         };
         for gy in 0..self.gh {
             let mut y0 = gy * cropped.h / self.gh;
-            if y_step == 2 {
+            if self.prev_single_field && y_step.is_multiple_of(2) {
                 y0 &= !1;
             }
             let y1 = ((gy + 1) * cropped.h / self.gh).max(y0 + 1).min(cropped.h);
+            let dst_row = gy * self.gw;
             for gx in 0..self.gw {
                 let x0 = gx * cropped.w / self.gw;
                 let x1 = ((gx + 1) * cropped.w / self.gw).max(x0 + 1).min(cropped.w);
-                let mut sum = 0.0_f32;
+                let mut sum = 0u32;
                 let mut cnt = 0u32;
                 let mut y = y0;
                 while y < y1 {
                     let row = y * cropped.y_stride;
-                    for x in x0..x1 {
-                        let raw = f32::from(cropped.y[row + x]);
-                        let v = if cropped.limited_range {
-                            ((raw - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0)
-                        } else {
-                            raw
-                        };
-                        sum += v;
+                    let mut x = x0;
+                    while x < x1 {
+                        sum += u32::from(cropped.y[row + x]);
                         cnt += 1;
+                        x += x_step;
                     }
                     y += y_step;
                 }
-                grid[gy * self.gw + gx] = (sum / cnt.max(1) as f32).round().clamp(0.0, 255.0) as u8;
+                let mean = sum as f32 / cnt.max(1) as f32;
+                let norm = if cropped.limited_range {
+                    ((mean - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0)
+                } else {
+                    mean
+                };
+                grid[dst_row + gx] = norm.round() as u8;
             }
         }
         grid
@@ -1947,6 +2066,15 @@ fn map_row_mask(src: &[bool], gh: usize) -> Vec<bool> {
 #[must_use]
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnalysis {
+    build_clip_analysis_with_priors(duration_s, samples, SourcePriors::default())
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub fn build_clip_analysis_with_priors(
+    duration_s: f64,
+    samples: &[FrameSample],
+    priors: SourcePriors,
+) -> ClipAnalysis {
     if samples.is_empty() {
         return finalize_clip_analysis(
             CLIP_QUALITY_VERSION,
@@ -2011,7 +2139,12 @@ pub fn build_clip_analysis(duration_s: f64, samples: &[FrameSample]) -> ClipAnal
 
     // 3. Reconstruct time-varying zoom trajectories AND run cadence-invariant path-domain
     //    decomposition (`P(t) = S(t) + (P - S)` + native micro-pair tremor + directional mix)!
-    let zoom_track = reconstruct_zoom_trajectory(samples, &is_cut, &is_flash);
+    let zoom_track = reconstruct_zoom_trajectory_with_priors(
+        samples,
+        &is_cut,
+        &is_flash,
+        priors.fixed_lens,
+    );
     let decomposed = decompose_path_and_dynamics(samples, &is_cut, &is_flash, &zoom_track);
 
     // 4. Partition samples into contiguous spans using actual PTS (`sample.time_s`), subdividing
@@ -3630,11 +3763,22 @@ fn decompose_path_and_dynamics(
 ///   are rejected via Student-t variance inflation so zoom stays steady under uncertainty.
 /// - Confident, geometrically supported regime transitions (zoom onset/stop) adapt process noise
 ///   for unbiased magnitude tracking without lag.
+#[cfg(test)]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn reconstruct_zoom_trajectory(
     samples: &[FrameSample],
     is_cut: &[bool],
     is_flash: &[bool],
+) -> Vec<(Option<f32>, f32, f32, f32)> {
+    reconstruct_zoom_trajectory_with_priors(samples, is_cut, is_flash, false)
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn reconstruct_zoom_trajectory_with_priors(
+    samples: &[FrameSample],
+    is_cut: &[bool],
+    is_flash: &[bool],
+    fixed_lens: bool,
 ) -> Vec<(Option<f32>, f32, f32, f32)> {
     let n = samples.len();
     let mut out = vec![(None, 0.0_f32, 0.0_f32, 0.0_f32); n];
@@ -3697,7 +3841,8 @@ fn reconstruct_zoom_trajectory(
                     && (s.parallax_score >= 0.30 || s.travel_evidence >= 0.20)
             })
             .count();
-        let shot_is_3d_flight = has_analog_fpv
+        let shot_is_3d_flight = fixed_lens
+            || has_analog_fpv
             || (scale_active_frames >= 3 && parallax_frames * 10 >= scale_active_frames * 3);
 
         let mut step_dz = vec![0.0_f32; len];

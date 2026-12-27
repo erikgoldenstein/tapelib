@@ -2707,3 +2707,101 @@ fn real_world_dirty_camera_stress_test() {
         "Ch04 mid-zoom occlusion plunged zoom_level back toward 1.0×: {d04_mid:?}"
     );
 }
+
+/// Real-world FPV drone + weakest-link decisiveness + speed benchmark:
+/// - Chapter 1 (0–4 s): Clean smooth FPV flight with Betaflight OSD
+/// - Chapter 2 (4–7 s): Hard analog RF breakup burst (snow + line tear + static bands) with OSD
+/// - Chapter 3 (7–11 s): Forward FPV dive (radial expansion on fixed-lens camera with OSD)
+/// - Chapter 4 (11–14 s): Severely defocused static shot (weakest-link must score Poor, not Fair)
+#[test]
+fn fpv_drone_and_decisive_scoring_benchmark() {
+    tapelib_media_gstreamer::init().unwrap();
+    let (_tmp, dir) = output_dir();
+    let landscape = WorldCanvas::landscape();
+    let mp4 = dir.join("fpv_drone_decisive.mp4");
+    encode_mp4(&mp4, 14 * FPS, |i, fb| {
+        let t = i as f32 / FPS as f32;
+        if t < 4.0 {
+            // Smooth forward/pan FPV flight with OSD
+            let cx = 60.0 + t * 18.0;
+            let cy = 22.0 + (t * 0.8).sin() * 3.0;
+            render_canvas(fb, &landscape, cx, cy, 0.0, 1.0);
+            draw_betaflight_osd(fb);
+        } else if t < 7.0 {
+            // Hard analog RF breakup burst
+            let cx = 132.0 + (t - 4.0) * 18.0;
+            render_canvas(fb, &landscape, cx, 22.0, 0.0, 1.0);
+            apply_analog_artifacts(fb, i);
+            draw_betaflight_osd(fb);
+        } else if t < 11.0 {
+            // Forward FPV dive: apparent scale expansion with Betaflight OSD on a fixed-lens drone
+            let lt = t - 7.0;
+            let cx = 186.0 + lt * 12.0;
+            let zoom_sim = 1.0 + 0.14 * lt;
+            render_canvas(fb, &landscape, cx, 22.0, 0.08 * lt.sin(), zoom_sim);
+            draw_betaflight_osd(fb);
+        } else {
+            // Severely defocused static shot
+            render_canvas(fb, &landscape, 234.0, 22.0, 0.0, 1.0);
+            blur_luma(&mut fb.y, W, H, 10);
+        }
+    });
+    let out_json = dir.join("fpv_drone_decisive.json");
+
+    let t0 = std::time::Instant::now();
+    let doc = tapelib_media_gstreamer::analyze::analyze_clip(&mp4, &out_json).unwrap();
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let rt_factor = 14.0 / elapsed_s.max(1e-3);
+
+    let mean_qual = |t0: f64, t1: f64| -> f32 {
+        let segs: Vec<_> = doc
+            .segments
+            .iter()
+            .filter(|s| s.end_s > t0 && s.start_s < t1)
+            .collect();
+        if segs.is_empty() {
+            return 0.0;
+        }
+        segs.iter().map(|s| s.quality).sum::<f32>() / segs.len() as f32
+    };
+
+    let mean_an = doc.mean_analog_artifacts.unwrap_or(0.0);
+    let mean_dig = doc.mean_digital_artifacts.unwrap_or(0.0);
+    let z_change = doc.zoom_change.unwrap_or(1.0);
+    let c_clean = stats_in_window(&doc, 0.5, 3.5);
+    let c_breakup = stats_in_window(&doc, 4.3, 6.7);
+    let c_defocus = stats_in_window(&doc, 11.5, 13.5);
+    let q_clean = mean_qual(0.5, 3.5);
+    let q_breakup = mean_qual(4.3, 6.7);
+    let q_defocus = mean_qual(11.5, 13.5);
+
+    eprintln!(
+        "\n=== FPV DRONE & DECISIVE SCORING BENCHMARK (14s @ {FPS}fps) ===\n\
+         wall={elapsed_s:.2}s ({rt_factor:.1}x realtime)\n\
+         clip: analog={mean_an:.2}, digital={mean_dig:.2}, zoom_change={z_change:.2}, flags={:?}\n\
+         clean: qual={q_clean:.2} sharp={:.2} | breakup: qual={q_breakup:.2} analog={:.2} | defocus: qual={q_defocus:.2} sharp={:.2}",
+        doc.flags, c_clean.mean_sharp, c_breakup.mean_analog, c_defocus.mean_sharp,
+    );
+
+    assert!(
+        mean_an >= 0.30 && mean_an > mean_dig * 1.5,
+        "FPV analog breakup must clearly dominate digital: analog={mean_an:.2}, digital={mean_dig:.2}"
+    );
+    assert!(
+        doc.flags.iter().any(|f| f == "analog-artifacts"),
+        "FPV breakup clip must carry analog-artifacts flag: {:?}",
+        doc.flags
+    );
+    assert!(
+        z_change <= 1.05,
+        "Fixed-lens FPV drone dive must NOT report false zoom: zoom_change={z_change:.2}"
+    );
+    assert!(
+        q_breakup <= 0.55 && q_breakup < q_clean - 0.15,
+        "Weakest-link gate must push hard analog breakup well below clean flight: breakup={q_breakup:.2}, clean={q_clean:.2}"
+    );
+    assert!(
+        q_defocus <= 0.45 && q_defocus < q_clean - 0.20,
+        "Weakest-link gate must push severe defocus to Poor/low quality: defocus={q_defocus:.2}, clean={q_clean:.2}"
+    );
+}

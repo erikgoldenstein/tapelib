@@ -440,29 +440,51 @@ fn native_patch_rects(
     out
 }
 
-/// Anti-aliased box downsample from native `Y` into `aw × ah` normalized `0..=255` luma.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+/// Fast integer box downsample from native `Y` into `aw × ah` normalized `0..=255` luma.
+/// Uses `u32` accumulation with stride subsampling on large native frames (1080p/4K) and applies
+/// limited-range normalization once per output pixel instead of once per input pixel.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
 fn downsample_luma_normalized(frame: &NativeFrame<'_>, aw: usize, ah: usize) -> Vec<u8> {
     let mut out = vec![0u8; aw * ah];
     if frame.w == aw && frame.h == ah && !frame.limited_range && frame.y_stride == aw {
         out.copy_from_slice(&frame.y[..aw * ah]);
         return out;
     }
+    let sx = (frame.w / aw).max(1);
+    let sy = (frame.h / ah).max(1);
+    let x_step = if sx >= 8 { 3 } else if sx >= 4 { 2 } else { 1 };
+    let y_step = if sy >= 8 { 3 } else if sy >= 4 { 2 } else { 1 };
     for ay in 0..ah {
         let y0 = ay * frame.h / ah;
         let y1 = ((ay + 1) * frame.h / ah).max(y0 + 1).min(frame.h);
+        let dst_row = ay * aw;
         for ax in 0..aw {
             let x0 = ax * frame.w / aw;
             let x1 = ((ax + 1) * frame.w / aw).max(x0 + 1).min(frame.w);
-            let mut sum = 0.0_f32;
+            let mut sum = 0u32;
             let mut cnt = 0u32;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    sum += frame.y_at(x, y);
+            let mut y = y0;
+            while y < y1 {
+                let row = y * frame.y_stride;
+                let mut x = x0;
+                while x < x1 {
+                    sum += u32::from(frame.y[row + x]);
                     cnt += 1;
+                    x += x_step;
                 }
+                y += y_step;
             }
-            out[ay * aw + ax] = (sum / cnt.max(1) as f32).round().clamp(0.0, 255.0) as u8;
+            let mean = sum as f32 / cnt.max(1) as f32;
+            let norm = if frame.limited_range {
+                ((mean - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0)
+            } else {
+                mean
+            };
+            out[dst_row + ax] = norm.round() as u8;
         }
     }
     out
