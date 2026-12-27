@@ -1091,12 +1091,29 @@ impl Archive {
             }
         }
         let mut missing = BTreeSet::new();
+        let mut verified_staged = BTreeSet::new();
         for f in &files {
             if let Some(d) = f.digests
                 && self.have(d.id)?.is_none()
-                && !self.object(d.id).exists()
+                && !verified_staged.contains(&d.id)
+                && !missing.contains(&d.id)
             {
-                missing.insert(d.id);
+                let obj = self.object(d.id);
+                if obj.exists() {
+                    let intact = hash_uncached(&obj).is_ok_and(|r| r.digests.id == d.id);
+                    if intact {
+                        verified_staged.insert(d.id);
+                    } else {
+                        // A corrupt staged object (e.g. bit rot, or hardlinked to an original
+                        // that later rotted while an earlier open ingest kept it in staging)
+                        // must be evicted so the agent uploads a fresh copy instead of failing
+                        // verification forever.
+                        let _ = fs::remove_file(&obj);
+                        missing.insert(d.id);
+                    }
+                } else {
+                    missing.insert(d.id);
+                }
             }
         }
         // FMEA T2 free-space precheck: refuse before copying if missing content bytes exceed

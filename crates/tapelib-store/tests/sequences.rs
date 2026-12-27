@@ -575,3 +575,31 @@ fn review_shorter_partial_replicate_preserves_audit_invariant() {
     w.apply(&Op::Audit);
     w.check(&ops);
 }
+
+/// Deterministic regression for the proptest counterexample: an unresumed crash keeps a staged
+/// object in `staging/objects/`, a subsequent ingest hardlinks it into `originals/`, the original
+/// rots on disk (corrupting the shared inode in staging too), and a fresh re-ingest must evict the
+/// corrupt staged object during `offer` and re-upload cleanly instead of failing verification.
+#[test]
+fn reingest_evicts_corrupt_staged_object_after_unresumed_crash_and_rot() {
+    let ops = [
+        Op::Crash {
+            card: 0,
+            failpoint: 0,
+            resume: false,
+        },
+        Op::Ingest(0),
+        Op::Rot {
+            on_disk: false,
+            k: 0,
+        },
+        Op::Ingest(0),
+    ];
+    let mut w = World::new();
+    for (i, op) in ops.iter().enumerate() {
+        w.apply(op);
+        w.check(&ops[..=i]);
+    }
+    w.apply(&Op::Audit);
+    w.check(&ops);
+}
